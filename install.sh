@@ -79,9 +79,55 @@ parse_args() {
 # ── Affichage et terminal ─────────────────────────────────────────────────────
 
 setup_colors() {
-    RED=""; GREEN=""; YELLOW=""; BOLD=""; RESET=""
+    RED=""; GREEN=""; YELLOW=""; BOLD=""; DIM=""; RESET=""
+    B1=""; B2=""; B3=""; B4=""; B5=""; B6=""
     [ -t 1 ] || return 0
-    esc=$(printf '\033'); RED="${esc}[0;31m"; GREEN="${esc}[0;32m"; YELLOW="${esc}[1;33m"; BOLD="${esc}[1m"; RESET="${esc}[0m"
+    [ -z "${NO_COLOR:-}" ] || return 0
+    [ "${TERM:-}" != "dumb" ] || return 0
+    esc=$(printf '\033')
+    RED="${esc}[0;31m"; GREEN="${esc}[0;32m"; YELLOW="${esc}[1;33m"
+    BOLD="${esc}[1m"; DIM="${esc}[2m"; RESET="${esc}[0m"
+    # Dégradé bannière (Émeraude -> Cyan -> Indigo -> Violet) aligné sur le logo SVG.
+    case "${COLORTERM:-}" in
+        *truecolor*|*24bit*)
+            B1="${esc}[38;2;25;245;168m"
+            B2="${esc}[38;2;16;222;240m"
+            B3="${esc}[38;2;6;200;244m"
+            B4="${esc}[38;2;59;130;246m"
+            B5="${esc}[38;2;99;102;241m"
+            B6="${esc}[38;2;168;85;247m"
+            ;;
+        *)
+            case "${TERM:-}" in
+                *256color*)
+                    B1="${esc}[38;5;49m"
+                    B2="${esc}[38;5;45m"
+                    B3="${esc}[38;5;39m"
+                    B4="${esc}[38;5;69m"
+                    B5="${esc}[38;5;99m"
+                    B6="${esc}[38;5;135m"
+                    ;;
+                *)
+                    B1="${esc}[1;36m"; B2="${esc}[1;36m"
+                    B3="${esc}[1;34m"; B4="${esc}[1;34m"
+                    B5="${esc}[1;35m"; B6="${esc}[1;35m"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# Bannière <= 74 colonnes : ne casse jamais dans un terminal SSH de 80 colonnes.
+print_banner() {
+    say "" \
+        "${B1}  █████╗██╗  ██╗ ████╗  █████╗ ██╗  ██╗███╗  ██╗██████╗██╗███╗  ███╗█████╗${RESET}" \
+        "${B2}  ██╔══╝██║  ██║██╔═██╗ ██╔═██╗██║  ██║████╗ ██║╚═██╔═╝██║████╗████║██╔══╝${RESET}" \
+        "${B3}  ████╗ ██║  ██║██████║ █████╔╝██║  ██║██╔██╗██║  ██║  ██║██╔███╔██║████╗ ${RESET}" \
+        "${B4}  ██╔═╝ ╚██╗██╔╝██╔═██║ ██╔═██╗██║  ██║██║╚████║  ██║  ██║██║╚█╔╝██║██╔═╝ ${RESET}" \
+        "${B5}  █████╗ ╚███╔╝ ██║ ██║ ██║ ██║╚█████╔╝██║ ╚███║  ██║  ██║██║ ╚╝ ██║█████╗${RESET}" \
+        "${B6}  ╚════╝  ╚═══╝ ╚═╝ ╚═╝ ╚═╝ ╚═╝ ╚═════╝╚═╝  ╚══╝  ╚═╝  ╚═╝╚═╝    ╚═╝╚════╝${RESET}" \
+        "${DIM}        Sovereign LLM Control Plane  ·  Shared GPUs  ·  Zero Kubernetes${RESET}" \
+        ""
 }
 
 say() { printf '%s\n' "$@"; }  # un argument par ligne
@@ -398,6 +444,7 @@ print_summary() {
 main() {
     setup_colors
     parse_args "$@"
+    print_banner
     detect_platform
     check_privileges
     check_existing_install
