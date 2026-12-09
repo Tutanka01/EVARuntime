@@ -685,12 +685,18 @@ def test_dry_run_refuses_a_foreign_evaruntime_command(tmp_path):
 
 def test_dry_run_with_nginx_present_passes(tmp_path):
     env, _ = fake_linux_host(tmp_path, nginx=True)
-    # Les répertoires Debian n'existent pas dans le bac à sable : bloquant attendu
-    # et nommé, et rien d'autre.
     result = run_install(env, "--mode", "local", "--dry-run", "--nginx")
-    assert result.returncode == 1
-    assert "sites-available" in result.stderr
-    assert "Préflight : 1 point(s) bloquant(s)" in result.stdout
+    # install.sh contrôle les VRAIS répertoires Debian de l'hôte (chemins non
+    # surchargeables) : présents sur un runner Ubuntu qui a nginx, absents
+    # ailleurs. C'est le seul bloquant possible, et il doit être nommé.
+    debian_dirs = ("/etc/nginx/sites-available", "/etc/nginx/sites-enabled")
+    if all(Path(d).is_dir() for d in debian_dirs):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Préflight validé" in result.stdout
+    else:
+        assert result.returncode == 1
+        assert "sites-available" in result.stderr
+        assert "Préflight : 1 point(s) bloquant(s)" in result.stdout
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="vérifie le refus hors root")
