@@ -14,6 +14,7 @@ import dataclasses
 import io
 import logging
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -641,6 +642,35 @@ def test_setup_does_not_offer_a_build_the_host_does_not_need(buildable):
     refused = run("setup", "--yes", "--user", "alice")
     assert refused.exit_code == 1 and "ALLOW_NO_GPU" in refused.output
     assert buildable.builds == [] and buildable.pins == [rp.BACKEND_METAL]
+
+
+# ── Barre d'avancement ────────────────────────────────────────────────────────
+
+def test_download_progress_never_goes_backwards_and_relabels_when_complete(monkeypatch):
+    """Runtime : les archives sont retirées après extraction — la barre ne doit pas repartir."""
+    updates: list[dict] = []
+    enough = threading.Event()
+
+    class FakeProgress:
+        def __init__(self, *_columns, **_options): ...
+        def __enter__(self): return self
+        def __exit__(self, *_exc): return False
+        def add_task(self, description, total): return 1
+
+        def update(self, _task, **fields):
+            updates.append(fields)
+            if fields.get("description"):
+                enough.set()
+
+    measures = iter([100, 400, 150, 1000, 0])
+    monkeypatch.setattr(qc, "Progress", FakeProgress)
+    monkeypatch.setattr(qc, "_PROGRESS_INTERVAL_S", 0.001)
+    with qc._download_progress("b13079-cpu", 1000, lambda: next(measures, 0), then="extraction…"):
+        assert enough.wait(5), "la barre doit annoncer l'extraction une fois tout reçu"
+
+    completed = [u["completed"] for u in updates if "completed" in u]
+    assert completed[:4] == [100, 400, 400, 1000] and completed == sorted(completed)
+    assert {"description": "extraction…"} in updates
 
 
 # ── Proxy sortant ─────────────────────────────────────────────────────────────

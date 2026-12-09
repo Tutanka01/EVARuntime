@@ -626,6 +626,28 @@ def _extract_flat(archive: Path, release: Path, scratch: Path, archive_bytes: in
     shutil.rmtree(scratch)
 
 
+STAGING_PREFIX = ".download-"       # répertoire de téléchargement d'une installation en cours
+
+
+def staging_names(runtime_root: Path) -> frozenset[str]:
+    """Répertoires de téléchargement déjà là (exécution tuée) : à ne pas compter dans l'avancement."""
+    try:
+        return frozenset(p.name for p in runtime_root.iterdir() if p.name.startswith(STAGING_PREFIX))
+    except OSError:
+        return frozenset()
+
+
+def staged_bytes(runtime_root: Path, ignore: frozenset[str] = frozenset()) -> int:
+    """Octets d'archives reçus par l'installation en cours : l'avancement affiché."""
+    total = 0
+    for name in staging_names(runtime_root) - ignore:
+        try:
+            total += sum(p.stat().st_size for p in (runtime_root / name).iterdir() if p.is_file())
+        except OSError:              # répertoire retiré entre-temps : l'installation se termine
+            continue
+    return total
+
+
 def install_prebuilt(
     pin: RuntimePin,
     runtime_root: Path,
@@ -647,7 +669,7 @@ def install_prebuilt(
 
     _require_space(runtime_root, 4 * pin.download_bytes + 512 * _MIB, f"le runtime {pin.backend}")
     transport = transport if transport is not None else runtime_installer.UrllibTransport()
-    staging = Path(tempfile.mkdtemp(prefix=".download-", dir=runtime_root))
+    staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=runtime_root))
     incoming: Path | None = None
     try:
         archives = [_fetch_verified(asset, staging, transport) for asset in pin.assets]

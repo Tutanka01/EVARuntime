@@ -234,6 +234,29 @@ def test_broken_existing_release_is_replaced(tmp_path):
     assert _leftovers(root) == []
 
 
+def test_staged_bytes_follow_the_archives_of_the_running_install_only(tmp_path):
+    """L'avancement affiché par `setup` : octets reçus par CETTE installation, rien d'autre."""
+    root = tmp_path / "llama.cpp"
+    stale = root / f"{qs.STAGING_PREFIX}tuee"                # reste d'une exécution tuée
+    stale.mkdir(parents=True)
+    (stale / "ancienne.tar.gz").write_bytes(b"x" * 999)
+    ignore = qs.staging_names(root)
+    pin, bodies = two_archive_pin()
+    seen: list[int] = []
+
+    class Watching(FakeTransport):
+        async def fetch(self, url, destination, *, max_bytes):
+            seen.append(qs.staged_bytes(root, ignore))
+            return await super().fetch(url, destination, max_bytes=max_bytes)
+
+    qs.install_prebuilt(pin, root, probe=qs.run_probe, transport=Watching(bodies))
+
+    assert seen == [0, pin.assets[0].size], "la seconde archive part quand la première est reçue"
+    assert qs.staged_bytes(root, ignore) == 0, "répertoire de téléchargement retiré après installation"
+    assert qs.staged_bytes(root) == 999                      # contrôle : sans `ignore`, le reste compterait
+    assert qs.staged_bytes(tmp_path / "absent") == 0 and qs.staging_names(tmp_path / "absent") == frozenset()
+
+
 def test_current_that_is_a_directory_is_not_replaced(tmp_path):
     root = tmp_path / "llama.cpp"
     (root / "current").mkdir(parents=True)
