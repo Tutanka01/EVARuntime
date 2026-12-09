@@ -223,10 +223,7 @@ info "Copie du code source vers ${INSTALL_DIR}…"
 deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"
 
 # Fichiers statiques (dashboard admin servi par /admin/dashboard)
-if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
-fi
+deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
 
 # Fichiers opérationnels (backup, smoke test, désinstalleur macOS, etc.)
 info "Copie des fichiers opérationnels…"

@@ -150,7 +150,6 @@ fi
 CODE_MUTATED=false
 VENV_MUTATED=false
 SERVICE_RESTARTED=false
-TRANSACTION_ARMED=false
 SNAPSHOT_CODE=""
 SNAPSHOT_VENV=""
 
@@ -218,7 +217,6 @@ rollback_update() {
     local reason="$1"
     trap - ERR
     set +e
-    TRANSACTION_ARMED=false
     warn "ROLLBACK transactionnel : $reason"
     if [[ "$CODE_MUTATED" == true && -d "$SNAPSHOT_CODE" ]]; then
         info "Restauration du code précédent depuis $SNAPSHOT_CODE…"
@@ -275,7 +273,6 @@ fi
 
 info "Sauvegarde terminée : $BACKUP_DIR/$BACKUP_NAME/"
 
-TRANSACTION_ARMED=true
 trap 'rollback_update "erreur inattendue (code $?)"' ERR
 
 # ── 2. Synchronisation du code ────────────────────────────────────────────────
@@ -284,10 +281,7 @@ section "Synchronisation du code…"
 
 CODE_MUTATED=true
 deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"
-if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
-fi
+deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
 
 # Fichiers opérationnels (backup, smoke test, désinstalleur macOS, etc.)
 info "Copie des fichiers opérationnels…"
@@ -374,7 +368,6 @@ else
     warn "smoke_test.sh introuvable — la recette est ignorée."
 fi
 
-TRANSACTION_ARMED=false
 trap - ERR
 
 # ── 5b. Commande evaruntime ──────────────────────────────────────────────────
