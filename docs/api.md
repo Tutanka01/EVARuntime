@@ -1068,7 +1068,7 @@ tokens du prompt y sont comptés, le nombre de tokens de complétion vaut `0`
 | `GET /ready` | — | JSON | Readiness — capacité à servir maintenant (sans authentification) |
 
 Tous ces chemins sont exposés sur l'URL publique. Aucun autre n'y répond : les
-routes d'administration sont restreintes au réseau campus par le reverse-proxy,
+routes d'administration sont restreintes au réseau privé d'administration par le reverse-proxy,
 et tout chemin non listé ici renvoie `404`.
 
 ---

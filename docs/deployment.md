@@ -575,7 +575,7 @@ l'inférence et `/admin/`, anti-slowloris, `limit_conn` bornant les streams SSE,
 Trois divergences sont volontaires, déclarées dans l'en-tête du fichier : TLS
 inactif par défaut (recette HTTPS commentée en fin de fichier), `/admin/`
 restreint à `127.0.0.1` (poste de développement, là où Linux autorise les plages
-RFC1918 du réseau campus), chemins Homebrew
+RFC1918 du réseau privé), chemins Homebrew
 (`/opt/homebrew/var/log/nginx/llm-gateway-*.log`). La parité de ces invariants
 est gardée par `tests/test_deploy_trees_parity.py` (paires sémantiques) :
 toute divergence de timeout ou de rédaction entre les deux confs échoue en CI.
@@ -2254,7 +2254,7 @@ Le dashboard est servi à l'URL :
 https://gateway.example.com/admin/dashboard
 ```
 
-> **Prérequis réseau :** la route `/admin/` est restreinte au réseau campus par nginx
+> **Prérequis réseau :** la route `/admin/` est restreinte au réseau privé par nginx
 > (plages `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Le dashboard n'est donc
 > pas accessible depuis Internet.
 
@@ -2555,7 +2555,7 @@ et la comptabilisation.
   cela : un premier token vert en direct peut rester invisible côté client
   derrière un nginx mal configuré.
 - `--admin-url` vise la gateway **en direct** par défaut, volontairement : les
-  routes `/admin/*` sont restreintes au réseau campus par nginx, et la recette
+  routes `/admin/*` sont restreintes au réseau privé par nginx, et la recette
   doit rester exécutable depuis l'hôte lui-même. Depuis COR-009, viser nginx
   fonctionne aussi : `/ready` y est proxifiée et `location /admin/` laisse 900 s,
   soit au-delà des ~310 s qu'un `POST /admin/models/{id}/load` peut légitimement
@@ -3768,7 +3768,7 @@ traîne un contexte `request: "GET /admin/users/<nom> HTTP/1.1"` — l'URI brute
 hors de portée des `map`. La seule parade native est le seuil : `location /admin/`
 porte `error_log /var/log/nginx/error.log crit;`. Conséquence à connaître —
 sur `/admin/` uniquement, trois messages disparaissent du journal d'erreur :
-`access forbidden by rule` (le filtrage IP campus), `upstream timed out` et
+`access forbidden by rule` (le filtrage IP sur `/admin/`), `upstream timed out` et
 `connect() failed`. Les événements correspondants restent visibles dans le
 journal d'accès rédigé sous leur statut (403, 502, 504), avec l'adresse cliente
 et la durée ; seul le commentaire de nginx est perdu. Les routes `/v1/*` gardent

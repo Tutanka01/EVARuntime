@@ -48,9 +48,9 @@ Utilisez un checkout permanent, avec votre utilisateur normal :
 sudo install -d -m 0755 /opt/src
 sudo chown "$USER":"$(id -gn)" /opt/src
 
-# Si la sortie Internet passe par le proxy UPPA :
-export http_proxy=http://cache.univ-pau.fr:3128
-export https_proxy=http://cache.univ-pau.fr:3128
+# Si la sortie Internet passe par un proxy d'entreprise :
+export http_proxy=http://proxy.example.org:3128
+export https_proxy=http://proxy.example.org:3128
 
 git clone https://github.com/ggml-org/llama.cpp.git /opt/src/llama.cpp
 export LLAMA_SRC=/opt/src/llama.cpp

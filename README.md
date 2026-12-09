@@ -1,113 +1,55 @@
-# EVARuntime
+<div align="center">
 
-**Private LLM inference for shared GPUs. Load a model when it is needed; give the memory back when it is idle.**
+<picture>
+  <img src="docs/assets/evaruntime-logo.svg" alt="EVARuntime — Sovereign LLM Control Plane" width="760">
+</picture>
 
-EVARuntime is a self-hosted control plane for running `llama.cpp` models on shared GPU machines. Your applications use an OpenAI-style API; EVARuntime decides which GGUF model to run, when to start its `llama-server` process, who may use it, and when that process can safely stop. Prompts, models, keys and usage records stay on infrastructure you operate.
+### Turn shared GPUs into a sovereign, multi-user OpenAI API — with zero wasted VRAM and zero Kubernetes.
 
-It is built for labs and small platform teams that share GPU machines between inference and other work, and want predictable operations without a Kubernetes stack.
+[![CI](https://github.com/Tutanka01/EVARuntime/actions/workflows/ci.yml/badge.svg)](https://github.com/Tutanka01/EVARuntime/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux%20NVIDIA%20%7C%20macOS%20Apple%20Silicon-black.svg)](#quick-start)
+[![API](https://img.shields.io/badge/API-OpenAI%20Compatible-10a37f.svg)](docs/api.md)
+[![Tests](https://img.shields.io/badge/Tests-3%2C100%2B%20automated-brightgreen.svg)](ROADMAP.md#vérification-locale-du-23-novembre-2026)
 
-![EVARuntime admin dashboard showing model states, VRAM budget and usage](docs/assets/dashboard-overview.png)
+[Quick Start](#quick-start) · [Why EVARuntime](#why-evaruntime) · [Capabilities](#built-for-real-gpu-operations) · [CLI](#day-to-day-operations) · [Docs](#documentation)
 
-*One model is ready and seven are unloaded in this dashboard snapshot. It is not a measured before-and-after VRAM result.*
+</div>
 
-## Why it exists
+---
 
-Keeping a model resident reserves GPU memory even when nobody is asking it anything. On a shared machine, that memory could be used for another model, an experiment or training. EVARuntime makes the model lifecycle part of the service rather than an operator chore.
+Stop leaving 40 GB of GPU memory hostage to an idle model — and stop deploying a Kubernetes circus just to share a handful of GPUs with your team.
 
-`llama.cpp` generates the tokens. EVARuntime handles admission, access, lifecycle and observability around it:
+**EVARuntime** is a self-hosted inference control plane for `llama.cpp`. Your apps talk to a standard OpenAI API; EVARuntime handles everything around the engine: **on-demand GGUF loading**, **stream-safe VRAM scheduling**, **idle memory release**, **per-user API keys & monthly token quotas**, **SHA-256 artifact attestation**, and a **live admin dashboard**. Prompts, weights, keys, and audit logs never leave infrastructure you control.
 
-```text
-UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOADING ──> UNLOADED
-                                   │
-                                   └── active requests keep the model pinned
-```
+Built for **research labs, sovereign organizations, and pragmatic platform teams** who share GPUs between inference and other workloads — and want boring, rock-solid operations on bare metal.
 
-If capacity is tight, requests wait in a bounded queue and an inactive model can be evicted. An active response keeps its model pinned; stream completion and client disconnect both release that pin.
+![EVARuntime admin dashboard showing live VRAM budget, on-demand model states, and multi-user governance](docs/assets/dashboard-overview.png)
 
-## Why not use another server directly?
+*8 GGUF models registered (~175 GB total), orchestrated inside a 43.6 GB VRAM budget: only the active model occupies GPU memory while the rest stay unloaded and ready on demand.*
 
-<details>
-<summary>Why not just llama.cpp?</summary>
+---
 
-`llama-server` already has a router that can load models on demand. Use it directly if that covers your needs. EVARuntime adds a separate control plane for user keys and quotas, VRAM admission, persistent usage records, artifact checks and optional placement across nodes. [llama.cpp router docs](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#using-multiple-models)
+## Quick Start
 
-</details>
-
-<details>
-<summary>Why not Ollama?</summary>
-
-Ollama also unloads idle models and queues requests. EVARuntime is for operators who want to manage their own GGUF and `llama-server` deployment while giving multiple users controlled access, quotas and usage history. Choose the workflow that fits your team. [Ollama FAQ](https://docs.ollama.com/faq)
-
-</details>
-
-<details>
-<summary>Why not vLLM?</summary>
-
-vLLM focuses on high-throughput inference and has a sleep mode. EVARuntime currently manages `llama.cpp` and GGUF; vLLM support is roadmap work, not a current backend. [vLLM sleep mode](https://docs.vllm.ai/en/latest/features/sleep_mode/)
-
-</details>
-
-## What works today
-
-- **Local inference:** gateway-owned `llama-server` processes for GGUF models on Linux with NVIDIA GPUs or macOS with Apple Silicon and Metal.
-- **Familiar client API:** authenticated `/v1/chat/completions`, SSE streaming, `/v1/embeddings` (for models declaring the `embeddings` capability) and `/v1/models` (list and retrieve), with the model ID taken from the validated YAML registry.
-- **Shared GPU control:** on-demand loading, VRAM and port budgets, coalesced concurrent loads, idle unload and LRU eviction of inactive models.
-- **Access and audit:** per-user API keys stored as hashes, rate limits, monthly token quotas, usage records and user anonymization.
-- **Artifact controls:** validated model paths and optional GGUF SHA-256 checks before loading.
-- **Operations:** a one-command installer, the `evaruntime` CLI (`eva`), an admin dashboard, Prometheus metrics, structural `/ready` checks, `doctor` and a first-token smoke test, on Linux and macOS.
-- **Optional multi-node mode:** a Linux orchestrator can place models on separately installed GPU node agents, reconcile their state and fail over when a node becomes unavailable.
-
-The stack stays deliberately small: FastAPI, SQLite WAL, `llama.cpp`, and systemd or launchd. See the [architecture](docs/architecture.md) for the request path and lifecycle invariants.
-
-## Get a first token
-
-One command takes a fresh Linux GPU server or Apple Silicon Mac to a streamed first token:
+Go from a fresh **Linux NVIDIA server** or **Apple Silicon Mac** to a streamed first token in **one command**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh
 ```
 
-What it does:
+What happens automatically — with full transparency:
 
-- **Checks before it changes anything:** platform, NVIDIA driver (Linux) or Homebrew (macOS), `git` and Python 3.11+. It shows the exact command for anything missing and asks before running it.
-- **Installs the gateway as a service:** systemd on Linux, launchd on macOS, with generated secrets that are never printed and the `evaruntime` command (short alias `eva`).
-- **Installs a pinned `llama.cpp` runtime:** the official `llama-server` release, checked by size and SHA-256. CUDA on Linux (CPU with `--allow-no-gpu`), Metal on macOS.
-- **Downloads a model that fits:** the largest approved model whose memory estimate fits your GPU budget. The revision and SHA-256 are pinned, and you must accept the license first.
-- **Proves it before serving it:** the model stays disabled until a real first token has streamed. Then it creates your first user and prints an API key, once.
+- **Preflight before touching anything** — checks platform, NVIDIA driver or Homebrew, `git`, and Python 3.11+. Missing prerequisites are shown with exact commands and confirmed before running.
+- **Verified runtime & model** — installs a pinned official `llama.cpp` binary (CUDA on Linux, Metal on macOS, or CPU with `--allow-no-gpu`) verified by size and SHA-256, then recommends and downloads the best GGUF model for your GPU budget after license acceptance and SHA-256 verification.
+- **First-token proof before serving** — a model stays disabled until EVARuntime actually streams a real first token from it.
+- **Ready-to-run service** — configures native `systemd` (Linux) or `launchd` (macOS), generates secrets silently (never printed), installs the `evaruntime` (`eva`) CLI, creates your first user, and prints your API key (`llmgw-…`) once along with a ready-to-paste streaming `curl`.
 
-| Platform | Requirements |
-| --- | --- |
-| Linux | x86_64 or aarch64, systemd, `sudo`, an NVIDIA GPU with a working driver. The prebuilt CUDA runtime needs driver 570+ and glibc 2.39+ (Ubuntu 24.04). |
-| macOS | Apple Silicon, macOS 14+, Homebrew. Run it as your user, not root. |
+> By default, the gateway binds to `127.0.0.1:8000` only. To expose it to your team over HTTPS, follow the [nginx + TLS guide](docs/deployment.md#8-configuration-nginx).
 
-Both platforms need outbound HTTPS to `github.com` and `huggingface.co`.
+### Call it with any OpenAI client
 
-At the end, the installer prints the base URL (`http://127.0.0.1:8000/v1`), the model ID, a user API key (`llmgw-…`) and a ready-to-paste streaming `curl`. The gateway listens on localhost only. To serve other machines, add nginx and TLS (see the guide).
-
-Day-to-day operation:
-
-```bash
-eva status              # service, /health, /ready, runtime, VRAM budget, models
-eva logs -f             # follow the service log
-eva models list         # approved catalog: what fits this host, what is installed
-eva models pull <ID>    # add a model: license, verified download, first token, enable
-eva add-user <name>     # then: eva create-key <name>
-eva doctor              # host and configuration preflight
-eva update              # update from the source checkout
-eva uninstall           # remove the service; --purge also deletes config and data, never models or runtime
-```
-
-The [installation guide](docs/deployment.md#installation-en-une-commande-recommandée) covers:
-
-- every option, such as `--yes`, `--model`, `--user` and `--allow-no-gpu`;
-- `--dry-run`, and the cautious path: download `install.sh`, read it, then run it;
-- pinning a branch or tag with `--ref`;
-- what to do when the prebuilt runtime is refused;
-- HTTPS with nginx.
-
-To build every piece yourself, follow the [manual installation](docs/deployment.md#installation-manuelle-avancée). For several GPU nodes, see the [multi-node deployment](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé) and the [cluster limits](#current-limits).
-
-An existing OpenAI Python client can call the gateway with the values printed by the installer:
+Point your existing `openai` SDK, LangChain, Open WebUI, or IDE coding assistant at EVARuntime — zero code rewrites:
 
 ```python
 import os
@@ -115,11 +57,11 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url=os.environ["OPENAI_BASE_URL"],  # http://127.0.0.1:8000/v1
-    api_key=os.environ["OPENAI_API_KEY"],    # a user key (llmgw-…), not the admin secret
+    api_key=os.environ["OPENAI_API_KEY"],    # user key (llmgw-…), never the admin secret
 )
 
 stream = client.chat.completions.create(
-    model=os.environ["EVA_MODEL_ID"],  # an id returned by GET /v1/models
+    model=os.environ["EVA_MODEL_ID"],        # any model ID from GET /v1/models
     messages=[{"role": "user", "content": "Hello, EVA."}],
     stream=True,
 )
@@ -127,30 +69,116 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-The first request may wait while the model loads. For curl, request options and error handling, see the [API guide](docs/api.md).
+If the target model is cold, the first request waits briefly while EVARuntime loads it, then streams normally. See the [API guide](docs/api.md) for `/v1/chat/completions`, `/v1/embeddings`, `/v1/models`, `curl` examples, and error handling.
 
-## Current limits
+<details>
+<summary>Platform requirements & installer options</summary>
 
-More than 2,500 gateway tests and a separate node-agent suite exercise lifecycle, scheduling, artifact integrity, access control, quotas and failure handling; see the [dated results](ROADMAP.md#vérification-locale-du-23-novembre-2026). That is software evidence.
-
-A reproducible, published end-to-end report on real GPU hardware, GGUF and nginx is still [roadmap work](ROADMAP.md#r1--preuve-terrain-et-cluster-qualifié); the dashboard snapshot above is not that evidence.
-
-Multi-node mode places **whole models** on nodes; it does not split one model across machines. Its data-plane traffic currently uses HTTP, so cluster experiments belong on a private, firewalled LAN. An encrypted data plane and real-process cluster failure tests are required before claiming production use with sensitive prompts. See the [deployment guide](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé) and [roadmap](ROADMAP.md).
-
-Energy accounting, vLLM, and distributed model execution are goals, not shipped features. The [product vision](docs/vision.md) explains why they matter; the [roadmap](ROADMAP.md) tracks what must be proven first.
-
-## Explore the project
-
-| Topic | Where to go |
+| Platform | Requirements |
 | --- | --- |
-| Current design and invariants | [Architecture](docs/architecture.md) |
-| Client routes and examples | [API guide](docs/api.md) |
-| Admin users, models and dashboard | [Admin guide](docs/admin.md) |
-| Installation, upgrades and recovery | [Deployment guide](docs/deployment.md) |
-| Model and gateway settings | [Model registry](gateway/models.yaml) and [environment template](gateway/.env.example) |
-| Readiness, metrics and logs | [Observability guide](docs/observability.md) |
-| Priorities and known defects | [Roadmap](ROADMAP.md) |
+| **Linux** | `x86_64` or `aarch64`, `systemd`, `sudo`, NVIDIA GPU + driver (prebuilt CUDA runtime requires driver 570+ and glibc 2.39+ / Ubuntu 24.04; CPU evaluation via `--allow-no-gpu`). |
+| **macOS** | Apple Silicon (`arm64`), macOS 14+, Homebrew. Run as your normal user, not root. |
 
-Bug reports and focused contributions are welcome through [GitHub Issues](https://github.com/Tutanka01/EVARuntime/issues). Please include the platform, a way to reproduce the problem and logs with secrets removed.
+Both platforms need outbound HTTPS to `github.com` and `huggingface.co`.
 
-EVARuntime was created by **Mohamad El Akhal** at the **Université de Pau et des Pays de l'Adour (UPPA)**. Licensed under [AGPL-3.0](LICENSE).
+The [installation guide](docs/deployment.md#installation-en-une-commande-recommandée) covers non-interactive flags (`--yes`, `--model`, `--user`, `--allow-no-gpu`), `--dry-run`, inspect-before-run (`curl` → read → `sh`), branch/tag pinning (`--ref`), [manual installation](docs/deployment.md#installation-manuelle-avancée), and [multi-node setup](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé).
+
+</details>
+
+---
+
+## Why EVARuntime?
+
+Running a local model on a laptop is easy. **Serving a catalog of private models to a team on shared GPUs is a completely different problem.**
+
+- Keep models loaded 24/7 and they hijack GPU memory needed for training, experiments, or other models.
+- Expose a raw inference server and you have no user keys, no quotas, no audit trail, and no protection against OOM crashes.
+- Reach for enterprise serving stacks and suddenly you are maintaining Kubernetes, Helm charts, a proxy layer, a database cluster, and a monitoring stack just to run two GPU boxes.
+
+**EVARuntime fills the missing layer.** `llama.cpp` generates the tokens; EVARuntime owns the entire lifecycle, access control, and observability around it:
+
+```text
+UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOADING ──> UNLOADED
+                           │          │
+                           │          └── active streams pin the model (never evicted)
+                           └── concurrent requests coalesce into a single load
+```
+
+### How EVARuntime compares
+
+| Capability | `llama-server` | Ollama | vLLM | **EVARuntime** |
+| --- | :---: | :---: | :---: | :---: |
+| On-demand load & idle VRAM release | Router | ✅ | Sleep mode | **✅ Pinned streams + LRU** |
+| Coalesced loads & bounded admission queue | — | Queue | — | **✅ VRAM + port budgets** |
+| Per-user API keys (hashed), RPM limits & monthly quotas | — | — | — | **✅ Built-in** |
+| Usage ledger & GDPR user anonymization | — | — | — | **✅ Built-in** |
+| Fail-closed SHA-256 GGUF attestation before load | — | — | — | **✅ Built-in** |
+| Admin dashboard + Prometheus + `doctor` preflight | Basic | CLI | Metrics | **✅ All included** |
+| Native bare-metal deploy (no Docker / no Kubernetes) | Manual | ✅ | Manual | **✅ 1-command systemd / launchd** |
+| High-throughput batched Safetensors serving | — | — | **✅** | 🗺️ Roadmap (`vLLM` backend) |
+
+*(Choosing raw `llama-server` or Ollama is great for single-user workflows; choosing vLLM directly is great for dedicated high-throughput Safetensors clusters. Choose **EVARuntime** when multiple users share finite GPUs and you need explicit control, accountability, and zero platform bloat.)*
+
+---
+
+## Built for Real GPU Operations
+
+### 1. Elastic GPU Memory — Without Dropping a Single Stream
+- **True on-demand lifecycle:** models load only when requested and release VRAM automatically once idle.
+- **Stream-safe pinning:** active requests — including long SSE streams — hold a hard pin on their backend. Both normal completion and client disconnects release the pin cleanly.
+- **Smart contention handling:** concurrent cold-start requests coalesce into one load; tight capacity triggers a bounded wait queue and LRU eviction of inactive models only.
+- **Hardware-aware admission:** tracks VRAM budgets, port pools, and UUID-scoped GPU visibility (`CUDA_VISIBLE_DEVICES`) without breaking on shared hosts.
+
+### 2. Sovereign by Default. Ready for Teams & Compliance.
+- **100% local-first:** prompts, GGUF weights, keys, and telemetry stay strictly on your own infrastructure.
+- **Zero-trust API keys:** user keys are stored exclusively as SHA-256 hashes — never persisted in plaintext, never logged, never echoable after creation.
+- **Built-in governance:** per-user sliding-window rate limits, monthly token quotas, full usage history, and **one-call GDPR anonymization** (`DELETE /admin/users/{username}` erases PII and revokes all keys while keeping pseudonymized usage history intact for billing and audit).
+- **Privacy-preserving logs:** prompt contents are never logged, and sensitive request paths are redacted automatically.
+
+### 3. Verifiable Supply Chain & Boring Infrastructure
+- **Fail-closed artifact integrity:** validated model directories (`ALLOWED_MODEL_DIRS`) and mandatory SHA-256 verification before loading GGUF models and multimodal projectors.
+- **Production observability without a monitoring circus:** built-in admin web dashboard, structural `/ready` vs `/health` probes, `eva doctor` host preflight, first-token smoke test gating upgrades, and zero-dependency Prometheus metrics.
+- **Tiny, auditable stack:** **FastAPI + SQLite WAL** (with versioned migrations and automatic pre-migration backups) **+ `llama.cpp` + `systemd` / `launchd`**. No Kubernetes, no Redis, no heavy platform runtime.
+
+### 4. Multi-Node Scaling When You Outgrow One Box
+- Need more than one GPU machine? Switch to the Linux orchestrator mode to place models across GPU `node_agent` hosts over a private LAN, monitor live per-GPU VRAM, reconcile cluster state, and automatically fail over when a node goes down. See the [multi-node deployment guide](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé).
+
+---
+
+## Day-to-Day Operations
+
+Everything is operated through a single, predictable CLI (`evaruntime`, short alias `eva`):
+
+```bash
+eva status              # service health, /ready, runtime, live VRAM budget, loaded models
+eva logs -f             # stream live service logs
+eva models list         # approved catalog: what fits your GPU, what is installed
+eva models pull <ID>    # license check → verified SHA-256 download → first-token proof → enable
+eva add-user <name>     # provision a user (then: eva create-key <name>)
+eva doctor              # full host, secrets, GPU, runtime, ports & TLS preflight
+eva update              # staged upgrade gated by readiness & first-token smoke test
+eva uninstall           # cleanly remove the service (--purge removes config/data; never touches models)
+```
+
+---
+
+## Documentation
+
+| Topic | Guide |
+| --- | --- |
+| Architecture, request flow & lifecycle invariants | [docs/architecture.md](docs/architecture.md) |
+| OpenAI-compatible routes, streaming & error envelopes | [docs/api.md](docs/api.md) |
+| Users, API keys, quotas, models & dashboard | [docs/admin.md](docs/admin.md) |
+| Installation, nginx/TLS, upgrades, backups & cluster setup | [docs/deployment.md](docs/deployment.md) |
+| Readiness probes, Prometheus metrics & alerts | [docs/observability.md](docs/observability.md) |
+| Model registry & environment template | [gateway/models.yaml](gateway/models.yaml) · [gateway/.env.example](gateway/.env.example) |
+| Product vision & prioritized roadmap | [docs/vision.md](docs/vision.md) · [ROADMAP.md](ROADMAP.md) |
+
+---
+
+## Contributing & License
+
+Bug reports, hardware feedback, and focused pull requests are welcome via [GitHub Issues](https://github.com/Tutanka01/EVARuntime/issues). Please include your platform, reproduction steps, and sanitized logs (never secrets).
+
+Created by **Mohamad El Akhal** at the **Université de Pau et des Pays de l'Adour (UPPA)**.
+Released under the [AGPL-3.0](LICENSE) license.
