@@ -22,6 +22,7 @@ Règles d'interaction
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -85,10 +86,16 @@ class _Env:
     settings: Any
     layout: qs.Layout
     allow_no_gpu: bool
+    proxy: Any = None           # public_https.Proxy des téléchargements, None = connexion directe
 
 
-def _load_env() -> _Env:
-    """Installation (lanceur), configuration EXACTE du service, refus du mode cluster."""
+def _load_env(*, downloads: bool = False) -> _Env:
+    """
+    Installation (lanceur), configuration EXACTE du service, refus du mode cluster.
+
+    `downloads` : la commande télécharge — le proxy sortant est résolu et annoncé
+    avant de servir (`DOWNLOAD_PROXY`, sinon `https_proxy` de l'environnement).
+    """
     ops = _ops()
     try:
         context = ops.install_context()
@@ -111,7 +118,16 @@ def _load_env() -> _Env:
         )
     layout = qs.layout_for(context, settings.allowed_model_dirs)
     waiver = doctor.gpu_waiver_declared(doctor.parse_env_file(env_file))
-    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver)
+    proxy = None
+    if downloads:
+        try:
+            found = qs.outbound_proxy(str(getattr(settings, "download_proxy", "") or ""), os.environ)
+        except qs.QuickstartError as exc:
+            _fail(str(exc))
+        if found is not None:
+            proxy, source = found
+            console.print(f"Proxy sortant des téléchargements : {proxy} ({source})", soft_wrap=True)
+    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver, proxy=proxy)
 
 
 def _gateway_host(env: _Env) -> str:
@@ -247,7 +263,9 @@ def _runtime_step(env: _Env, host: qs.HostFacts, backend: str, *, keep_current: 
             raise qs.QuickstartError(selection.reason)
         pin = selection.pin
         with console.status(f"{pin.release_name} : archives vérifiées ({pin.download_bytes / 1e6:.0f} Mo)…"):
-            outcome = qs.install_prebuilt(pin, env.layout.runtime_root, probe=probe)
+            outcome = qs.install_prebuilt(
+                pin, env.layout.runtime_root, probe=probe, transport=qs.runtime_transport(env.proxy),
+            )
         env_changed = qs.publish_runtime_env(env.layout.env_file, env.layout.binary)
         state = "installé" if outcome.installed else "déjà en place"
         return f"{pin.release_name} {state} ({selection.reason}) · {outcome.version}", outcome.switched or env_changed
@@ -455,7 +473,9 @@ def _download_step(
     """Rend l'entrée à enregistrer : hors catalogue, son estimation est refaite sur l'en-tête du GGUF vérifié."""
     def action() -> tuple[str, catalog_mod.CatalogEntry]:
         with _download_progress(env, entry):
-            wrote = qs.download_model(catalog, entry, env.layout.models_dir)
+            wrote = qs.download_model(
+                catalog, entry, env.layout.models_dir, transport=qs.model_transport(env.proxy),
+            )
         qs.chown_model_files(entry, env.layout.models_dir, env.layout.service_user)
         detail = "téléchargé et vérifié" if wrote else "déjà présent et vérifié"
         detail += f" dans {env.layout.models_dir}"
@@ -603,6 +623,10 @@ def _ask_conversion(refusal: hub.NoConversion) -> str:
         err_console.print(f"[red]Répondez par un numéro de 0 à {len(refusal.candidates)}.[/red]")
 
 
+def _hub_transport(env: _Env) -> Any | None:
+    return qs.model_transport(env.proxy, timeout=hub.API_TIMEOUT_SECONDS)
+
+
 def _resolve_model(
     env: _Env, catalog: catalog_mod.Catalog, text: str, *, ask: bool, budget: float | None = None,
 ) -> catalog_mod.CatalogEntry:
@@ -628,14 +652,14 @@ def _resolve_model(
     try:
         try:
             with console.status(f"Hugging Face : {escape(reference)}…"):
-                resolution = qs.resolve_hub_model(reference, catalog)
+                resolution = qs.resolve_hub_model(reference, catalog, transport=_hub_transport(env))
         except hub.NoConversion as exc:
             if not ask or not exc.candidates:
                 raise
             # Un tiers n'est jamais retenu d'office : l'opérateur le désigne lui-même.
             reference = _ask_conversion(exc)
             with console.status(f"Hugging Face : {escape(reference)}…"):
-                resolution = qs.resolve_hub_model(reference, catalog)
+                resolution = qs.resolve_hub_model(reference, catalog, transport=_hub_transport(env))
         if ask and resolution.reference.selector is None and len(resolution.source.variants) > 1:
             if budget is None:
                 budget = _budget(env, _detect_host(env))
@@ -830,7 +854,7 @@ def setup(
             qs.validate_username(user)
         except qs.QuickstartError as exc:
             _fail(str(exc))
-    env = _load_env()
+    env = _load_env(downloads=True)
     _require_admin_secret(env)
     catalog = _load_catalog()
 
@@ -877,7 +901,7 @@ def runtime_install(
 ) -> None:
     """Installe le llama-server officiel épinglé (taille et SHA-256 vérifiés), bascule `current`."""
     _validate_backend(backend)
-    env = _load_env()
+    env = _load_env(downloads=True)
     host = _host_step(env)
     _service_step(env, _runtime_step(env, host, backend))
 
@@ -956,7 +980,7 @@ def models_pull(
 ) -> None:
     """Licence, téléchargement vérifié, enregistrement, premier token prouvé, puis activation."""
     interactive = _interactive()
-    env = _load_env()
+    env = _load_env(downloads=True)
     _require_admin_secret(env)
     catalog = _load_catalog()
     try:

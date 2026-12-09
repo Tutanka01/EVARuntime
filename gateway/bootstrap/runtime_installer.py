@@ -307,6 +307,9 @@ class UrllibTransport:
     l'adresse validée, tout en conservant le nom original pour SNI et le
     certificat TLS : un second résultat DNS ne peut pas la faire rebondir vers
     le réseau privé entre le contrôle et `connect()`.
+
+    `proxy` (désigné par l'opérateur, jamais lu dans l'environnement ici) :
+    chaque saut passe par un tunnel `CONNECT` — voir `public_https`.
     """
 
     def __init__(
@@ -316,6 +319,7 @@ class UrllibTransport:
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
         resolver: Resolver | None = None,
         connection_factory: ConnectionFactory | None = None,
+        proxy: public_https.Proxy | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout doit être > 0")
@@ -331,6 +335,7 @@ class UrllibTransport:
         self._connection_factory = (
             connection_factory if connection_factory is not None else _pinned_connection_factory
         )
+        self.proxy = proxy
 
     async def fetch(self, url: str, destination: Path, *, max_bytes: int) -> int:
         validate_artifact_url(url)
@@ -347,8 +352,11 @@ class UrllibTransport:
                     "URL d'artefact sans hôte après validation — téléchargement refusé"
                 )
             port = parts.port or 443
-            addresses = _resolve_public_addresses(host, port, self._resolver)
-            connection = self._connection_factory(host, port, addresses, self._timeout)
+            if self.proxy is not None:
+                connection = public_https.tunnel_connection(self.proxy, host, port, self._timeout)
+            else:
+                addresses = _resolve_public_addresses(host, port, self._resolver)
+                connection = self._connection_factory(host, port, addresses, self._timeout)
             response: Any | None = None
             try:
                 target = urlunsplit(("", "", parts.path or "/", parts.query, ""))
