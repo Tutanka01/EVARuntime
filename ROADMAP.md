@@ -324,6 +324,9 @@ et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
     l'opérateur ; licence des model cards, jamais tenue pour permissive si elle
     est inconnue.
   - Téléchargement : barre d'avancement (octets, débit, temps restant).
+  - Proxy sortant : `DOWNLOAD_PROXY`, sinon le `https_proxy` de l'opérateur,
+    par tunnel `CONNECT` (runtime, modèles, API Hugging Face) ; annoncé avant
+    de servir.
   - Activation : premier token prouvé avant activation, par le protocole
     `bootstrap-sync` de `bootstrap-apply`.
   - Premier utilisateur et sa clé, affichée une seule fois.
@@ -382,6 +385,7 @@ par `TST-004`, plus haut) :
 | `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de GGUF en sous-dossier, pas de projecteur multimodal ni d'embeddings ; contexte fixé à 8 192 tokens et un slot | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
 | `OPS-026` | P2 | Modèle hors catalogue : révision et SHA-256 épinglés au premier usage, sans revue ; une republication en amont sous le même nom de fichier est refusée comme « fichier divergent », sans commande de mise à jour | L'intégrité protège le transport, pas la provenance ; mettre à jour un modèle demande de déplacer le fichier à la main | Révision conservée dans le manifeste et réutilisée, `eva models update` explicite |
 | `OPS-027` | P2 | GPU à mémoire unifiée (GB10, Jetson) : `install.sh` ne mesure pas le budget (`memory.total` absent) et écrit `TOTAL_VRAM_GB=48.0` | Une machine de 120 Go se voit proposer des modèles pour 48 Go tant que la valeur n'est pas réglée à la main | Budget dérivé de la RAM de l'hôte par une règle décidée (part laissée au système), comme sous macOS |
+| `OPS-028` | P2 | Proxy sortant : HTTP sans identifiants seulement ; `bootstrap-apply` l'ignore ; `install.sh` lancé par `sudo` perd `https_proxy` (clone Git, puis `setup`) si `sudoers` ne le conserve pas | Proxy authentifié non couvert ; premier lancement par un compte non root à préparer à la main | Identifiants lus hors URL et jamais journalisés, même réglage pour `bootstrap-apply`, proxy transmis par `install.sh` |
 
 ## 5. Vision produit
 

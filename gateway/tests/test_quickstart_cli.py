@@ -74,7 +74,10 @@ def wired(monkeypatch, tmp_path):
     registry = tmp_path / "models.yaml"
     registry.write_text("models: []\n", encoding="utf-8")
     events: list[str] = []
+    for name in qs.PROXY_ENV_VARS:                 # le proxy du poste ne décide pas des tests
+        monkeypatch.delenv(name, raising=False)
     state = SimpleNamespace(
+        proxies={},                                # étape → proxy du transport reçu (None : direct)
         license=False, references=[], downloads=[], pins=[], smoke_code=0, tty=[], terminal=True,
         smoke_kwargs=[], detect_cuda=[], wait_healthy_calls=[], admin_urls=[],
         settings=SimpleNamespace(
@@ -112,6 +115,7 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(qs, "detect_host", detect_host)
 
     def install(pin, root, *, probe, transport=None):
+        state.proxies["runtime"] = getattr(transport, "proxy", None)
         state.pins.append(pin.backend)
         release = root / "releases" / pin.release_name
         return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
@@ -125,6 +129,7 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(qs, "record_license", record)
 
     def download(_c, entry, _d, *, transport=None):
+        state.proxies["model"] = getattr(transport, "proxy", None)
         state.downloads.append(entry.id)
         return True
     monkeypatch.setattr(qs, "download_model", download)
@@ -345,6 +350,7 @@ def terminal(wired, monkeypatch):
     wired.hub = tiny_hub()
 
     def resolve(reference, catalog, *, transport=None):
+        wired.proxies["hub"] = getattr(transport, "proxy", None)
         return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, transport=wired.hub))
     monkeypatch.setattr(qs, "resolve_hub_model", resolve)
     return wired
@@ -635,6 +641,49 @@ def test_setup_does_not_offer_a_build_the_host_does_not_need(buildable):
     refused = run("setup", "--yes", "--user", "alice")
     assert refused.exit_code == 1 and "ALLOW_NO_GPU" in refused.output
     assert buildable.builds == [] and buildable.pins == [rp.BACKEND_METAL]
+
+
+# ── Proxy sortant ─────────────────────────────────────────────────────────────
+
+PROXY_URL = "http://proxy.example.test:3128"
+
+
+def test_setup_downloads_through_the_configured_proxy(terminal, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    terminal.settings.download_proxy = PROXY_URL
+    result = run("setup", "--model", "Qwen/Tiny-1B", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert f"Proxy sortant des téléchargements : {PROXY_URL} (DOWNLOAD_PROXY)" in result.output
+    assert {step: str(proxy) for step, proxy in terminal.proxies.items()} == {
+        "hub": PROXY_URL, "runtime": PROXY_URL, "model": PROXY_URL,
+    }
+
+
+def test_setup_follows_https_proxy_of_the_environment_and_says_so(wired, monkeypatch):
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    result = run("setup", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert f"{PROXY_URL} (https_proxy de l'environnement)" in result.output
+    assert str(wired.proxies["runtime"]) == str(wired.proxies["model"]) == PROXY_URL
+
+
+def test_setup_without_proxy_stays_direct(wired):
+    """Contrôle : rien de désigné, rien d'annoncé, transports par défaut."""
+    result = run("setup", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert "Proxy sortant" not in result.output
+    assert wired.proxies == {"runtime": None, "model": None}
+
+
+def test_unusable_proxy_stops_download_commands_only(wired, monkeypatch):
+    monkeypatch.setenv("https_proxy", "http://alice:s3cret@proxy.example.test:3128")
+    for command in (["setup", "--yes", "--user", "alice"], ["runtime", "install"]):
+        result = run(*command)
+        assert result.exit_code == 2 and "identifiants" in result.output and "DOWNLOAD_PROXY" in result.output
+        assert "s3cret" not in result.output
+    assert wired.pins == [] and wired.downloads == []
+    # Une commande qui ne télécharge rien ne lit pas le proxy.
+    assert CliRunner().invoke(make_app(), ["models", "list"], env=WIDE).exit_code == 0
 
 
 def test_models_list_marks_the_recommendation(wired):

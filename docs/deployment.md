@@ -116,6 +116,35 @@ Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
 Le script n'exécute rien tant qu'il n'est pas entièrement téléchargé : un
 transfert interrompu ne lance aucune étape.
 
+### Derrière un proxy sortant
+
+`setup`, `runtime install` et `models pull` téléchargent le runtime, les modèles
+et les fiches Hugging Face par un proxy HTTP quand un proxy est désigné, dans
+cet ordre :
+
+1. `DOWNLOAD_PROXY=http://hôte:port` dans `/etc/llm-gateway/env` — à préférer :
+   il survit à `sudo`, qui efface `https_proxy` ;
+2. sinon le `https_proxy` (ou `HTTPS_PROXY`) de l'environnement de la commande,
+   celui que `git` et `pip` suivent déjà pendant l'installation.
+
+Le proxy retenu et son origine sont affichés avant tout téléchargement. Chaque
+connexion passe par un tunnel `CONNECT` : le certificat de GitHub ou de Hugging
+Face est vérifié de bout en bout et l'empreinte SHA-256 épinglée reste exigée,
+le proxy ne voit qu'un flux chiffré. En direct, EVARuntime refuse une
+destination qui résout vers une adresse privée ; derrière un proxy, c'est lui
+qui résout les noms, et ce contrôle lui revient.
+
+```bash
+# Hôte déjà installé :
+echo 'DOWNLOAD_PROXY=http://proxy.example.org:3128' | sudo tee -a /etc/llm-gateway/env
+sudo evaruntime setup
+```
+
+Limites : proxy HTTP seulement (`http://`, pas `https://` ni SOCKS), sans
+identifiants — une valeur inutilisable arrête la commande et le dit, sans
+l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. La gateway en
+service n'utilise jamais ce réglage : ses appels restent internes.
+
 ### Ce que vous obtenez
 
 ```text
@@ -281,6 +310,9 @@ eva setup                     # runtime compilé conservé, puis modèle, premie
 
 `eva runtime install` et `eva setup --backend …` resélectionnent, eux, le
 binaire officiel.
+
+**Un téléchargement expire (`Connection timed out`).** L'hôte sort sans doute
+par un proxy : voir [Derrière un proxy sortant](#derrière-un-proxy-sortant).
 
 **`nvidia-smi` est présent mais échoue** — le pilote est cassé : réparez-le.
 Aucun repli silencieux vers le CPU n'est fait sur un hôte qui a un GPU.

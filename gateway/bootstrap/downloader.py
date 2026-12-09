@@ -242,7 +242,8 @@ class UrllibTransport:
     Chaque hôte est résolu une seule fois. Toute réponse DNS privée ou mixte est
     refusée, puis la connexion TCP emploie exactement les adresses contrôlées en
     conservant le nom original pour SNI et le certificat. Aucun proxy issu de
-    l'environnement n'est consulté.
+    l'environnement n'est consulté ; un proxy désigné par l'appelant (`proxy`)
+    fait passer chaque saut par un tunnel `CONNECT`.
 
     Les appels bloquants passent par `asyncio.to_thread` : la boucle reste libre,
     conformément à la règle « async de bout en bout » du dépôt.
@@ -255,6 +256,7 @@ class UrllibTransport:
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
         resolver: public_https.Resolver | None = None,
         connection_factory: public_https.ConnectionFactory | None = None,
+        proxy: public_https.Proxy | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout doit être > 0")
@@ -268,6 +270,8 @@ class UrllibTransport:
             if connection_factory is not None
             else public_https.pinned_connection_factory
         )
+        # Désigné par l'opérateur : tunnel CONNECT à chaque saut (voir `public_https`).
+        self.proxy = proxy
 
     async def open(self, url: str, headers: Mapping[str, str]) -> HttpResponse:
         return await asyncio.to_thread(self._open, url, dict(headers))
@@ -280,8 +284,11 @@ class UrllibTransport:
             if host is None:  # couvert par validate_url, garde de typage
                 raise public_https.PublicHttpsError("URL d'artefact sans hôte")
             port = parts.port or 443
-            addresses = public_https.resolve_public_addresses(host, port, self._resolver)
-            connection = self._connection_factory(host, port, addresses, self._timeout)
+            if self.proxy is not None:
+                connection = public_https.tunnel_connection(self.proxy, host, port, self._timeout)
+            else:
+                addresses = public_https.resolve_public_addresses(host, port, self._resolver)
+                connection = self._connection_factory(host, port, addresses, self._timeout)
         except public_https.PublicHttpsError as exc:
             raise DownloadError(str(exc)) from exc
 
@@ -294,6 +301,7 @@ class UrllibTransport:
             connection.close()
             raise DownloadError(
                 f"connexion HTTPS impossible vers la source d'artefact {host!r}"
+                f"{public_https.connection_hint(self.proxy)}"
             ) from exc
 
 

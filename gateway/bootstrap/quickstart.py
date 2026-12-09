@@ -48,7 +48,8 @@ import httpx
 from llama_version import parse_llama_build
 
 from . import catalog as catalog_mod
-from . import downloader, execution, gguf_meta, hub, inventory, registry_writer, runtime_installer, schema
+from . import downloader, execution, gguf_meta, hub, inventory, public_https, registry_writer
+from . import runtime_installer, schema
 from . import service_env
 from .runtime_pins import (
     BACKEND_CPU,
@@ -268,6 +269,53 @@ def select_for_host(host: HostFacts, requested: str, *, allow_no_gpu: bool) -> S
         gpu_probe_failed=host.gpu_probe_failed,
         requested=requested,
     )
+
+
+# ── Proxy sortant des téléchargements ─────────────────────────────────────────
+
+PROXY_ENV_VARS = ("https_proxy", "HTTPS_PROXY")      # même ordre que curl
+
+
+def outbound_proxy(
+    configured: str, environ: Mapping[str, str],
+) -> tuple[public_https.Proxy, str] | None:
+    """
+    Le proxy des téléchargements et d'où il vient, ou None (connexion directe).
+
+    `DOWNLOAD_PROXY` du fichier d'environnement d'abord : il survit à `sudo`,
+    qui efface `https_proxy`. Sinon le `https_proxy` de l'opérateur, celui que
+    git et pip ont déjà suivi pendant l'installation. Une valeur inutilisable
+    arrête la commande : l'ignorer mènerait à un délai dépassé inexpliqué.
+    """
+    candidates = [("DOWNLOAD_PROXY", configured)]
+    candidates += [(name, environ.get(name, "")) for name in PROXY_ENV_VARS]
+    for name, value in candidates:
+        if not (value or "").strip():
+            continue
+        source = name if name == "DOWNLOAD_PROXY" else f"{name} de l'environnement"
+        try:
+            return public_https.parse_proxy(value), source
+        except public_https.PublicHttpsError as exc:
+            remedy = (
+                "corrigez-la dans le fichier d'environnement du service" if name == "DOWNLOAD_PROXY"
+                else "renseignez DOWNLOAD_PROXY=http://hôte:port dans le fichier d'environnement "
+                     f"du service, ou retirez {name} pour une connexion directe"
+            )
+            raise QuickstartError(f"{source} : {exc} — {remedy}") from exc
+    return None
+
+
+def runtime_transport(proxy: public_https.Proxy | None) -> Any | None:
+    """Transport des archives du runtime ; None = celui par défaut (direct, épinglé)."""
+    return None if proxy is None else runtime_installer.UrllibTransport(proxy=proxy)
+
+
+def model_transport(proxy: public_https.Proxy | None, *, timeout: float | None = None) -> Any | None:
+    """Transport des modèles et de l'API du Hub ; None = celui par défaut (direct, épinglé)."""
+    if proxy is None:
+        return None
+    options = {} if timeout is None else {"timeout": timeout}
+    return downloader.UrllibTransport(proxy=proxy, **options)
 
 
 # ── Runtime : vérification, publication ───────────────────────────────────────
@@ -521,8 +569,11 @@ def _fetch_verified(asset: Any, staging: Path, transport: Any) -> Path:
     destination = staging / asset.name
     try:
         written = asyncio.run(transport.fetch(asset.url, destination, max_bytes=asset.size))
-    except (runtime_installer.InstallError, OSError) as exc:
+    except runtime_installer.InstallError as exc:
         raise QuickstartError(f"téléchargement de {asset.name} impossible : {exc}") from exc
+    except OSError as exc:      # réseau : délai dépassé, connexion ou tunnel refusé
+        hint = public_https.connection_hint(getattr(transport, "proxy", None))
+        raise QuickstartError(f"téléchargement de {asset.name} impossible : {exc}{hint}") from exc
     if written != asset.size:
         destination.unlink(missing_ok=True)
         raise QuickstartError(

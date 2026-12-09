@@ -289,6 +289,12 @@ class Settings(BaseSettings):
     # ── GPU ────────────────────────────────────────────────────────────────────
     cuda_visible_devices: str = "0"
 
+    # ── Téléchargements de l'opérateur (setup, runtime install, models pull) ──
+    # Proxy HTTP sortant, `http://hôte:port`, sans identifiants. Vide : le
+    # `https_proxy` de l'environnement de la commande, sinon connexion directe.
+    # La gateway en service ne s'en sert jamais : ses appels restent internes.
+    download_proxy: str = ""
+
     # ── Cluster multi-nœuds (opt-in avancé) ───────────────────────────────────
     # local   : comportement historique — la gateway lance llama-server localement
     #           (mode par défaut, rétro-compatible avec tous les déploiements existants)

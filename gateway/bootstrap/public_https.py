@@ -5,6 +5,7 @@ import http.client
 import ipaddress
 import socket
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -188,14 +189,89 @@ def pinned_connection_factory(
     return PinnedHTTPSConnection(host, port, addresses, timeout)
 
 
+# ── Proxy sortant désigné par l'opérateur ─────────────────────────────────────
+#
+# Derrière un proxy d'entreprise, la connexion directe et épinglée ci-dessus est
+# impossible : l'hôte ne joint (et souvent ne résout) rien d'externe. Le proxy
+# n'est jamais lu dans l'environnement par ce module : l'appelant le désigne.
+# Ce qui tient toujours : `validate_url` à chaque saut, TLS de bout en bout
+# (certificat et SNI de la destination, le proxy ne voit qu'un tunnel) et
+# l'empreinte épinglée du contenu. Ce qui est délégué au proxy : la résolution
+# du nom, donc le refus d'une destination qui résoudrait vers une adresse privée.
+
+@dataclass(frozen=True)
+class Proxy:
+    """Proxy HTTP (`http://hôte:port`), sans identifiants : affichable et journalisable."""
+    host: str
+    port: int
+
+    def __str__(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}"
+
+
+def parse_proxy(value: Any) -> Proxy:
+    """`http://hôte:port` ou `hôte:port`. Le message d'erreur ne recopie jamais la valeur."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        raise PublicHttpsError("proxy absent")
+    if "://" not in text:
+        text = f"http://{text}"
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as exc:
+        raise PublicHttpsError("proxy invalide : hôte ou port illisible") from exc
+    if parts.scheme.lower() != "http":
+        raise PublicHttpsError(
+            f"proxy {parts.scheme}:// non pris en charge : seul un proxy HTTP (http://hôte:port) l'est"
+        )
+    if parts.username is not None or parts.password is not None:
+        raise PublicHttpsError(
+            "proxy avec identifiants non pris en charge : un secret dans une URL finit "
+            "dans les journaux"
+        )
+    if not parts.hostname or port is None:
+        raise PublicHttpsError("proxy invalide : attendu http://hôte:port, port compris")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise PublicHttpsError("proxy invalide : attendu http://hôte:port, sans chemin")
+    return Proxy(parts.hostname, port)
+
+
+def tunnel_connection(proxy: Proxy, host: str, port: int, timeout: float) -> HTTPSConnectionLike:
+    """
+    Connexion HTTPS vers `host:port` par un tunnel `CONNECT` ouvert sur le proxy.
+
+    Bibliothèque standard telle quelle : TCP vers le proxy, `CONNECT`, puis TLS
+    avec le certificat et le SNI de la destination, vérifiés comme en direct.
+    """
+    connection = http.client.HTTPSConnection(proxy.host, proxy.port, timeout=timeout)
+    connection.set_tunnel(host, port)
+    return connection
+
+
+def connection_hint(proxy: Proxy | None) -> str:
+    """Suffixe d'un message d'échec de connexion : le proxy employé, ou comment en désigner un."""
+    if proxy is not None:
+        return f" (via le proxy {proxy})"
+    return (
+        " — hôte derrière un proxy sortant ? Renseignez DOWNLOAD_PROXY=http://hôte:port "
+        "dans le fichier d'environnement du service"
+    )
+
+
 __all__ = [
     "AddressInfo",
     "ConnectionFactory",
     "HTTPSConnectionLike",
     "PinnedHTTPSConnection",
+    "Proxy",
     "PublicHttpsError",
     "Resolver",
+    "connection_hint",
+    "parse_proxy",
     "pinned_connection_factory",
+    "tunnel_connection",
     "require_public_ip",
     "resolve_public_addresses",
     "system_resolve",
