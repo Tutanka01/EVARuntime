@@ -54,40 +54,68 @@ vLLM focuses on high-throughput inference and has a sleep mode. EVARuntime curre
 - **Shared GPU control:** on-demand loading, VRAM and port budgets, coalesced concurrent loads, idle unload and LRU eviction of inactive models.
 - **Access and audit:** per-user API keys stored as hashes, rate limits, monthly token quotas, usage records and user anonymization.
 - **Artifact controls:** validated model paths and optional GGUF SHA-256 checks before loading.
-- **Operations:** an admin dashboard, Prometheus metrics, structural `/ready` checks, `doctor`, a first-token smoke test and deployment scripts for Linux and macOS.
+- **Operations:** a one-command installer, the `evaruntime` CLI (`eva`), an admin dashboard, Prometheus metrics, structural `/ready` checks, `doctor` and a first-token smoke test, on Linux and macOS.
 - **Optional multi-node mode:** a Linux orchestrator can place models on separately installed GPU node agents, reconcile their state and fail over when a node becomes unavailable.
 
 The stack stays deliberately small: FastAPI, SQLite WAL, `llama.cpp`, and systemd or launchd. See the [architecture](docs/architecture.md) for the request path and lifecycle invariants.
 
 ## Get a first token
 
-You need Python 3.11+, a working `llama-server` build and a GGUF model. The installer sets up the gateway; it does **not** download or compile the inference runtime or model for you.
-
-| Where you run it | Start here |
-| --- | --- |
-| Linux with NVIDIA GPU | [Local first-token walkthrough](docs/deployment.md#déploiement-local--premier-token-linux), from CUDA build to smoke test |
-| macOS 14+ on Apple Silicon | [macOS local installation](docs/deployment.md#déploiement-macos-apple-silicon), including Metal and model registration |
-| Several Linux GPU nodes | [Multi-node deployment](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé), after understanding the [cluster limits](#current-limits) |
-
-On Linux, you can preview the installer before changing the host:
+One command takes a fresh Linux GPU server or Apple Silicon Mac to a streamed first token:
 
 ```bash
-git clone https://github.com/Tutanka01/EVARuntime.git
-cd EVARuntime
-bash gateway/deploy/install.sh --mode local --dry-run
+curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh
 ```
 
-Follow the linked walkthrough to prepare the runtime and model, install the service, then run `smoke_test.sh`. `/ready` checks whether the gateway is structurally ready; the smoke test actually loads a model and checks the first streamed token.
+What it does:
 
-Once an admin has [created a user API key](docs/deployment.md#première-requête-authentifiée), an existing OpenAI Python client can call the gateway:
+- **Checks before it changes anything:** platform, NVIDIA driver (Linux) or Homebrew (macOS), `git` and Python 3.11+. It shows the exact command for anything missing and asks before running it.
+- **Installs the gateway as a service:** systemd on Linux, launchd on macOS, with generated secrets that are never printed and the `evaruntime` command (short alias `eva`).
+- **Installs a pinned `llama.cpp` runtime:** the official `llama-server` release, checked by size and SHA-256. CUDA on Linux (CPU with `--allow-no-gpu`), Metal on macOS.
+- **Downloads a model that fits:** the largest approved model whose memory estimate fits your GPU budget. The revision and SHA-256 are pinned, and you must accept the license first.
+- **Proves it before serving it:** the model stays disabled until a real first token has streamed. Then it creates your first user and prints an API key, once.
+
+| Platform | Requirements |
+| --- | --- |
+| Linux | x86_64 or aarch64, systemd, `sudo`, an NVIDIA GPU with a working driver. The prebuilt CUDA runtime needs driver 570+ and glibc 2.39+ (Ubuntu 24.04). |
+| macOS | Apple Silicon, macOS 14+, Homebrew. Run it as your user, not root. |
+
+Both platforms need outbound HTTPS to `github.com` and `huggingface.co`.
+
+At the end, the installer prints the base URL (`http://127.0.0.1:8000/v1`), the model ID, a user API key (`llmgw-…`) and a ready-to-paste streaming `curl`. The gateway listens on localhost only. To serve other machines, add nginx and TLS (see the guide).
+
+Day-to-day operation:
+
+```bash
+eva status              # service, /health, /ready, runtime, VRAM budget, models
+eva logs -f             # follow the service log
+eva models list         # approved catalog: what fits this host, what is installed
+eva models pull <ID>    # add a model: license, verified download, first token, enable
+eva add-user <name>     # then: eva create-key <name>
+eva doctor              # host and configuration preflight
+eva update              # update from the source checkout
+eva uninstall           # remove the service; --purge also deletes config and data, never models or runtime
+```
+
+The [installation guide](docs/deployment.md#installation-en-une-commande-recommandée) covers:
+
+- every option, such as `--yes`, `--model`, `--user` and `--allow-no-gpu`;
+- `--dry-run`, and the cautious path: download `install.sh`, read it, then run it;
+- pinning a branch or tag with `--ref`;
+- what to do when the prebuilt runtime is refused;
+- HTTPS with nginx.
+
+To build every piece yourself, follow the [manual installation](docs/deployment.md#installation-manuelle-avancée). For several GPU nodes, see the [multi-node deployment](docs/deployment.md#13-déploiement-multi-nœuds-optionnel--avancé) and the [cluster limits](#current-limits).
+
+An existing OpenAI Python client can call the gateway with the values printed by the installer:
 
 ```python
 import os
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:8000/v1",
-    api_key=os.environ["EVA_API_KEY"],
+    base_url=os.environ["OPENAI_BASE_URL"],  # http://127.0.0.1:8000/v1
+    api_key=os.environ["OPENAI_API_KEY"],    # a user key (llmgw-…), not the admin secret
 )
 
 stream = client.chat.completions.create(
@@ -99,11 +127,11 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-The first request may wait while the model loads. Set `EVA_API_KEY` to a **user** key (`llmgw-…`), not the admin secret, and `EVA_MODEL_ID` to an ID from your registry. For curl, request options and error handling, see the [API guide](docs/api.md).
+The first request may wait while the model loads. For curl, request options and error handling, see the [API guide](docs/api.md).
 
 ## Current limits
 
-More than 2,500 gateway tests and a separate node-agent suite exercise lifecycle, scheduling, artifact integrity, access control, quotas and failure handling; see the [dated results](ROADMAP.md#vérification-locale-du-3-septembre-2026). That is software evidence.
+More than 2,500 gateway tests and a separate node-agent suite exercise lifecycle, scheduling, artifact integrity, access control, quotas and failure handling; see the [dated results](ROADMAP.md#vérification-locale-du-23-novembre-2026). That is software evidence.
 
 A reproducible, published end-to-end report on real GPU hardware, GGUF and nginx is still [roadmap work](ROADMAP.md#r1--preuve-terrain-et-cluster-qualifié); the dashboard snapshot above is not that evidence.
 

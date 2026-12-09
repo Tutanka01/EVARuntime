@@ -60,8 +60,8 @@ deploy_gpu_verdict() {
 Préflight local : $probe introuvable — aucun GPU NVIDIA utilisable sur cet hôte.
 
 Conduite à tenir, au choix :
-  1. Installer le pilote NVIDIA, puis vérifier que « $probe » répond :
-       sudo apt install -y nvidia-driver-535 && $probe
+  1. Installer un pilote NVIDIA (>= 570), puis vérifier que « $probe » répond :
+       sudo ubuntu-drivers install && sudo reboot   # puis : $probe
   2. Installer malgré tout sur un banc CPU, en assumant l'absence de GPU :
        sudo bash install.sh --mode local --allow-no-gpu
      Ce choix est inscrit dans /etc/llm-gateway/env ($GPU_WAIVER_ENV_KEY=true)
@@ -71,4 +71,42 @@ Conduite à tenir, au choix :
        sudo bash install.sh --mode cluster
 EOF
     return 1
+}
+
+# deploy_gpu_vram_budget [commande_de_sonde]
+#
+# Mesure, pour le PREMIER rendu de l'environnement, le budget VRAM réel :
+# écrit « <TOTAL_VRAM_GB> <CUDA_VISIBLE_DEVICES> » sur stdout, par exemple
+# « 44.9 0 » (une L40S : 46068 MiB) ou « 89.9 0,1 ». TOTAL_VRAM_GB est la somme
+# des memory.total en Gio (MiB / 1024, comme `doctor`), arrondie par DÉFAUT au
+# dixième : jamais au-dessus de ce que doctor mesure (vram_detected).
+# CUDA_VISIBLE_DEVICES liste les mêmes GPU : un budget qui additionne des GPU
+# que llama-server ne verrait pas serait refusé par doctor, et donc par la
+# porte d'update.sh.
+#
+# Retourne 1 (rien sur stdout) si la sonde est absente, échoue, ou rend une
+# valeur non numérique (« [N/A] » sur certains GPU à mémoire unifiée) :
+# l'appelant garde alors le budget historique, à ajuster à la main.
+deploy_gpu_vram_budget() {
+    local probe="${1:-nvidia-smi}" output
+    command -v "$probe" >/dev/null 2>&1 || return 1
+    output="$("$probe" --query-gpu=index,memory.total --format=csv,noheader,nounits 2>/dev/null)" \
+        || return 1
+    printf '%s\n' "$output" | awk -F',' '
+        NF == 0 || $0 ~ /^[[:space:]]*$/ { next }
+        {
+            if (NF != 2) { invalid = 1; exit }
+            index_ = $1; memory = $2
+            gsub(/[[:space:]]/, "", index_); gsub(/[[:space:]]/, "", memory)
+            if (index_ !~ /^[0-9]+$/ || memory !~ /^[0-9]+$/) { invalid = 1; exit }
+            total += memory
+            devices = devices (count++ ? "," : "") index_
+        }
+        END {
+            if (invalid || count == 0 || total <= 0) exit 1
+            # Entiers seulement : « %.1f » suivrait LC_NUMERIC (« 44,9 » en fr_FR).
+            tenths = int(total * 10 / 1024)
+            if (tenths <= 0) exit 1
+            printf "%d.%d %s\n", int(tenths / 10), tenths % 10, devices
+        }'
 }

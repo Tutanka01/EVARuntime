@@ -75,6 +75,10 @@ jobs:
           bash -n gateway/deploy-macos/*.sh
           bash -n node_agent/deploy/*.sh
 
+      # Le point d'entrée `curl … | sh` est du sh POSIX : sur Ubuntu, `sh` est dash.
+      - name: Parse POSIX front-door installer
+        run: sh -n install.sh
+
       - name: Test local and cluster mode selection
         run: bash gateway/deploy/test-deploy-modes.sh
 

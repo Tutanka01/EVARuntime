@@ -62,10 +62,14 @@ deploy_sync_gateway_code() {
 # lui, la recette installée ne peut pas être relancée hors du checkout pendant
 # un incident. Les libs propres à macOS (deploy-macos/*-lib.sh) restent sourcées
 # depuis le repo par install.sh/update.sh, pas depuis l'installation.
+# cli-shim-lib.sh et uninstall-lib.sh (sources uniques, deploy/) sont livrées
+# pour l'uninstall.sh macOS installé à côté par deploy_sync_macos_uninstaller.
 _DEPLOY_OPERATIONAL_FILES=(
     llm-gateway-backup.sh
     smoke_test.sh
     deploy-mode-lib.sh
+    cli-shim-lib.sh
+    uninstall-lib.sh
 )
 
 # deploy_sync_gateway_operational_files <source_root> <target_install_dir>
@@ -88,6 +92,26 @@ deploy_sync_gateway_operational_files() {
     for file in "${_DEPLOY_OPERATIONAL_FILES[@]}"; do
         cp "$source_root/deploy/$file" "$target_root/deploy/$file"
     done
+}
+
+
+# deploy_sync_macos_uninstaller <source_root> <target_install_dir>
+# Installe la copie macOS d'uninstall.sh sous <install>/deploy/ : c'est elle
+# qu'exécute `evaruntime uninstall` (contrat : $EVARUNTIME_HOME/deploy/). Elle
+# ne peut pas passer par _DEPLOY_OPERATIONAL_FILES, qui copie depuis deploy/
+# (l'uninstall.sh Linux, systemd).
+deploy_sync_macos_uninstaller() {
+    local source_root="$1" target_root="$2"
+
+    _deploy_code_safe_roots "$source_root" "$target_root" \
+        "Installation du désinstalleur" || return 1
+    [[ -f "$source_root/deploy-macos/uninstall.sh" ]] || {
+        echo "Source gateway incomplète : deploy-macos/uninstall.sh introuvable" >&2
+        return 1
+    }
+    mkdir -p "$target_root/deploy"
+    cp "$source_root/deploy-macos/uninstall.sh" "$target_root/deploy/uninstall.sh"
+    chmod 750 "$target_root/deploy/uninstall.sh"
 }
 
 

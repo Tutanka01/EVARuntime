@@ -207,20 +207,41 @@ un **plan** — un document — et n'applique rien.
 
 | Couche | Artefact | Privilèges | Écrit sur l'hôte |
 |---|---|---|---|
-| Installation du socle | `gateway/deploy/install.sh` | `root` | oui — utilisateur système, venv, systemd, nginx, secrets |
-| Planification | `python cli.py bootstrap-plan` | aucun | **non** |
-| Application relue | `python cli.py bootstrap-apply … --apply` | selon les chemins du plan | oui — runtime, modèles, registre et preuves |
+| Installation du socle | `gateway/deploy/install.sh` | `root` | oui — utilisateur système, venv, systemd, secrets, commande `evaruntime` (nginx avec `--nginx`) |
+| Planification | `evaruntime bootstrap-plan` | lecture seule | **non** |
+| Application relue | `evaruntime bootstrap-apply … --apply` | selon les chemins du plan | oui — runtime, modèles, registre et preuves |
 
 `install.sh` reste la voie supportée pour poser le **service** : utilisateur,
-venv, systemd, nginx et secrets. Il ne remplace ni `env` ni `models.yaml` (cf.
-[guide de déploiement](deployment.md#4-installation-du-gateway)). Une
-installation locale neuve pointe déjà `LLAMA_SERVER_BIN` sur le lien canonique
-`/opt/llama.cpp/current/llama-server`, mais tolère que ce lien n'existe pas
-encore : `/health` et l'administration restent disponibles, tandis que `/ready`
-reste rouge. Le registre livré ne contient aucun modèle actif dont le GGUF est
-absent. Une fois cette gateway mono-worker joignable sur loopback,
-`bootstrap-apply` exécute le plan relu pour poser le runtime et les modèles puis
-prouver le premier token.
+venv, systemd, secrets et commande `evaruntime`. Il ne remplace ni `env` ni
+`models.yaml` (cf. [guide de déploiement](deployment.md#4-installation-du-gateway)).
+Une installation locale neuve pointe déjà `LLAMA_SERVER_BIN` sur le lien
+canonique `/opt/llama.cpp/current/llama-server`, mais tolère que ce lien
+n'existe pas encore : `/health` et l'administration restent disponibles, tandis
+que `/ready` reste rouge. Le registre livré est vide (`models: []`). Une fois
+cette gateway mono-worker joignable sur loopback, `bootstrap-apply` exécute le
+plan relu pour poser le runtime et les modèles puis prouver le premier token.
+
+### Parcours court : `evaruntime setup`
+
+`evaruntime setup` (`gateway/quickstart_cli.py`, logique dans
+`gateway/bootstrap/quickstart.py`) atteint le même état sans plan à relire. Il
+ne fait aucun choix que le plan laisserait ouvert : le runtime est le
+`llama-server` officiel épinglé dans `gateway/bootstrap/runtime_pins.py` (tag,
+commit, taille et SHA-256 de chaque archive), le modèle vient du même catalogue
+approuvé, et son `vram_gb` est l'estimation du catalogue — pas de calibration.
+L'activation reprend le protocole de `bootstrap-apply` : `POST /admin/models`
+en `enabled: false`, activation provisoire en mémoire par `bootstrap-sync`,
+recette du premier token, retour de l'activation provisoire, puis
+`PATCH enabled: true` seulement si la recette a réussi. Un arrêt brutal laisse
+donc le modèle désactivé sur disque.
+
+La commande `evaruntime` est un lanceur généré par l'installeur
+(`gateway/deploy/cli-shim-lib.sh`) : il exporte le fichier de configuration du
+service (`EVARUNTIME_ENV_FILE`), le checkout source et la plateforme, puis lance
+`cli.py` avec le venv installé ; sous Linux il se relance via `sudo`, et les
+commandes qui ouvrent la base prennent l'identité du compte de service. Le
+pilotage du service (start, stop, logs, update…) vit dans `gateway/ops.py`,
+seul module à connaître systemd et launchd.
 Le caractère mono-worker est un invariant du protocole : le snapshot
 provisoire, son verrou et son bail vivent dans la mémoire du processus. L'unité
 systemd officielle respecte cet invariant (`--workers 1`) ; un lancement manuel

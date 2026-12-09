@@ -54,11 +54,16 @@ deploy_sync_gateway_code() {
 # Artefacts d'exploitation qui doivent exister sur une installation NEUVE
 # comme après une mise à jour. Les garder avec la règle de copie du code évite
 # qu'un runbook pointe vers un fichier uniquement livré par update.sh.
+# `evaruntime uninstall` et `evaruntime smoke` exécutent les copies installées
+# ($EVARUNTIME_HOME/deploy/) : uninstall.sh y trouve les libs qu'il source.
 _DEPLOY_OPERATIONAL_FILES=(
     llm-gateway-backup.sh
     smoke_test.sh
+    uninstall.sh
     deploy-mode-lib.sh
     nginx-lib.sh
+    cli-shim-lib.sh
+    uninstall-lib.sh
     runtime-variants.yaml.example
 )
 

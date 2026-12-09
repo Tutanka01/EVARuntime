@@ -1,5 +1,6 @@
 """
-Configuration — chargée depuis variables d'environnement ou fichier .env.
+Configuration — chargée depuis variables d'environnement ou fichier .env
+(`$EVARUNTIME_ENV_FILE` quand la CLI passe par le shim `evaruntime`).
 Toutes les valeurs sensibles (clés, chemins) vivent dans /etc/llm-gateway/env,
 jamais dans le code source.
 """
@@ -7,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -75,9 +77,41 @@ def split_list_setting(value: object, name: str) -> object:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+# Posée par le shim `evaruntime` (install.sh / update.sh) : chemin du fichier
+# d'environnement du service, que la CLI doit lire comme le service le lit.
+ENV_FILE_VARIABLE = "EVARUNTIME_ENV_FILE"
+
+
+def declared_env_file() -> Path | None:
+    """Fichier désigné par `$EVARUNTIME_ENV_FILE`, ou None hors du shim."""
+    raw = os.environ.get(ENV_FILE_VARIABLE, "").strip()
+    return Path(raw) if raw else None
+
+
+def _settings_env_file() -> Path | str | None:
+    """
+    Fichier d'environnement chargé par `Settings`.
+
+    `$EVARUNTIME_ENV_FILE` quand le shim le pose, sinon `.env` du répertoire
+    courant (développement et tests, comportement historique). Aucun fichier de
+    /etc n'est chargé sans la variable : le service, lui, reçoit sa
+    configuration par `EnvironmentFile=`.
+
+    Désigné mais illisible (non-root, fichier absent), il n'est PAS chargé ici :
+    pydantic-settings lèverait PermissionError à l'import, et `evaruntime
+    --version` / `--help` tournent sans root. Ce n'est pas un oubli silencieux :
+    la CLI refuse alors, code 2, toute commande qui lit la configuration
+    (`cli._require_env_file`).
+    """
+    declared = declared_env_file()
+    if declared is None:
+        return ".env"
+    return declared if os.access(declared, os.R_OK) else None
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_settings_env_file(),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",

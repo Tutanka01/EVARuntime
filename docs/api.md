@@ -54,12 +54,13 @@ stockée côté serveur (seule son empreinte SHA-256 est conservée) — copiez-
 immédiatement.
 
 ```bash
-cd /opt/llm-gateway
-
 # Créer l'utilisateur, puis sa clé API (remplacez <username>)
-sudo -u llmservice ./venv/bin/python cli.py add-user <username>
-sudo -u llmservice ./venv/bin/python cli.py create-key <username> --name <nom_de_cle>
+eva add-user <username>
+eva create-key <username> --name <nom_de_cle>
 ```
+
+`eva` est l'alias court de `evaruntime`, la commande posée par l'installeur ;
+`evaruntime setup` crée déjà un premier utilisateur et sa clé.
 
 > Les routes `/v1/*` s'authentifient avec cette **clé API utilisateur**
 > (`llmgw-…`), et non avec `ADMIN_SECRET`, qui ne protège que les routes

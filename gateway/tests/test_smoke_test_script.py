@@ -571,6 +571,35 @@ def test_echec_dechargement_est_un_exit_code_dedie(gateway, env_file):
     assert_identity_cleaned(gateway)
 
 
+def test_no_unload_charge_prouve_nettoie_l_identite_sans_decharger(gateway, env_file):
+    """Sous bootstrap-sync, POST /unload répond 409 : --no-unload laisse l'appelant décharger."""
+    gateway.unload_status = 409
+    # Contrôle positif : sans --no-unload, le 409 fait échouer la recette en code 6.
+    without = run_smoke(gateway, env_file)
+    assert without.returncode == EXIT_UNLOAD, combined(without)
+    assert gateway.seen("POST", f"/admin/models/{MODEL_ID}/unload")
+
+    gateway.calls.clear()
+    proc = run_smoke(gateway, env_file, "--no-unload", "--json")
+    assert proc.returncode == EXIT_OK, combined(proc)
+    report = json.loads(proc.stdout)
+    assert report["reason"] == "ok" and report["usage_entries"] == 1
+    assert gateway.seen("POST", f"/admin/models/{MODEL_ID}/load")
+    assert gateway.seen("POST", "/v1/chat/completions")
+    assert not gateway.seen("POST", f"/admin/models/{MODEL_ID}/unload")
+    assert_identity_cleaned(gateway)
+
+
+def test_no_unload_nettoie_l_identite_sur_echec_sans_decharger(gateway, env_file):
+    gateway.chat = "no_content"
+    gateway.unload_status = 409
+    proc = run_smoke(gateway, env_file, "--no-unload")
+    assert proc.returncode == EXIT_GENERATION, combined(proc)
+    assert gateway.seen("POST", f"/admin/models/{MODEL_ID}/load")
+    assert not gateway.seen("POST", f"/admin/models/{MODEL_ID}/unload")
+    assert_identity_cleaned(gateway)
+
+
 # ── Préflight ─────────────────────────────────────────────────────────────────
 
 def test_readiness_503_echoue_avant_toute_generation(gateway, env_file):
@@ -786,6 +815,7 @@ def test_aide_sort_en_zero():
         ["bash", str(SMOKE_SCRIPT), "--help"], capture_output=True, text=True, timeout=30
     )
     assert proc.returncode == EXIT_OK
+    assert "--no-unload" in proc.stdout
     for code in ("0 succès", "1 échec fonctionnel", "2 erreur d'usage",
                  "3 préflight", "4 seuil TTFT", "5 identité", "6 modèle de recette"):
         assert code in proc.stdout
@@ -813,7 +843,11 @@ def _platform_env(tmp_path: Path, system: str, **extra: str) -> dict[str, str]:
     uname = fake_bin / "uname"
     uname.write_text(f"#!/bin/sh\necho {system}\n", encoding="utf-8")
     uname.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if k != "LLM_GATEWAY_CONFIG_DIR"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"LLM_GATEWAY_CONFIG_DIR", "EVARUNTIME_ENV_FILE"}
+    }
     env.update(PATH=f"{fake_bin}{os.pathsep}{env.get('PATH', '')}", HOME=str(tmp_path / "home"))
     env.update(extra)
     return env
@@ -880,6 +914,55 @@ def test_llm_gateway_config_dir_prime_sur_le_defaut_macos(tmp_path, gateway):
     env = _platform_env(tmp_path, "Darwin", LLM_GATEWAY_CONFIG_DIR=str(config_dir))
     proc = _run_without_env_file(SMOKE_SCRIPT, gateway, env)
     assert proc.returncode == EXIT_OK, combined(proc)
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_evaruntime_env_file_prime_sur_config_dir_et_defaut(tmp_path, gateway, system):
+    """La commande `evaruntime` exporte le fichier EXACT de l'installation :
+    il passe devant LLM_GATEWAY_CONFIG_DIR et le défaut de plateforme."""
+    exact = tmp_path / "exact" / "env"
+    _write_env(exact, gateway)
+    env = _platform_env(
+        tmp_path,
+        system,
+        EVARUNTIME_ENV_FILE=str(exact),
+        # Contrôle : ce répertoire n'a pas d'env, le lire ferait échouer la recette.
+        LLM_GATEWAY_CONFIG_DIR=str(tmp_path / "vide"),
+    )
+    proc = _run_without_env_file(SMOKE_SCRIPT, gateway, env)
+    assert proc.returncode == EXIT_OK, combined(proc)
+    assert_no_secret(combined(proc))
+
+    help_proc = subprocess.run(
+        ["bash", str(SMOKE_SCRIPT), "--help"], capture_output=True, text=True, timeout=30, env=env
+    )
+    assert f"(défaut : {exact}, via EVARUNTIME_ENV_FILE)" in help_proc.stdout
+
+
+def test_env_file_explicite_prime_sur_evaruntime_env_file(tmp_path, gateway):
+    explicit = tmp_path / "explicit" / "env"
+    _write_env(explicit, gateway)
+    env = _platform_env(
+        tmp_path, "Linux", EVARUNTIME_ENV_FILE=str(tmp_path / "absent" / "env")
+    )
+    cmd = [
+        "bash", str(SMOKE_SCRIPT), "--env-file", str(explicit),
+        "--base-url", gateway.url, "--admin-url", gateway.url, "--model", MODEL_ID,
+        "--connect-timeout", "5", "--ready-timeout", "5", "--admin-timeout", "10",
+        "--load-timeout", "10", "--stream-timeout", "15", "--usage-timeout", "3",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, env=env)
+    assert proc.returncode == EXIT_OK, combined(proc)
+
+
+def test_evaruntime_env_file_absent_est_signale_avec_son_chemin(tmp_path, gateway):
+    """Contrôle négatif : le chemin désigné est bien celui qu'on lit."""
+    missing = tmp_path / "absent" / "env"
+    env = _platform_env(tmp_path, "Linux", EVARUNTIME_ENV_FILE=str(missing))
+    proc = _run_without_env_file(SMOKE_SCRIPT, gateway, env)
+    assert proc.returncode == EXIT_USAGE
+    assert str(missing) in combined(proc)
+    assert not gateway.calls
 
 
 def _without_home(env: dict[str, str]) -> dict[str, str]:

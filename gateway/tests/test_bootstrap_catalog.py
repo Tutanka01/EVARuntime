@@ -3,9 +3,11 @@ Tests d'AUT-005 — catalogue de modèles approuvés.
 
 Ce que ces tests verrouillent
 -----------------------------
-- le CATALOGUE LIVRÉ lui-même : deux modèles, licences réellement permissives,
-  non gated, révisions et SHA-256 épinglés. C'est le test qui échouera si
-  quelqu'un ajoute demain une entrée Llama en la faisant passer pour Apache ;
+- le CATALOGUE LIVRÉ lui-même : deux modèles d'amorçage et quatre paliers de
+  service, licences réellement permissives, non gated, révisions et SHA-256
+  épinglés, estimations jamais inférieures aux poids. C'est le test qui
+  échouera si quelqu'un ajoute demain une entrée Llama en la faisant passer
+  pour Apache ;
 - la validation STRICTE : champ inconnu, licence absente ou non identifiée,
   `id` non conforme, révision de forme invalide, SHA-256 approximatif — chacun
   est un rejet, jamais un avertissement ;
@@ -114,11 +116,22 @@ def _entry(document: dict[str, Any]) -> dict[str, Any]:
 
 # ── Le catalogue réellement livré ────────────────────────────────────────────
 
-def test_le_catalogue_livre_charge_et_contient_deux_modeles() -> None:
-    """Jalon M1 (§13) : « catalogue initial de deux petits modèles permissifs »."""
+def test_le_catalogue_livre_charge_les_entrees_attendues() -> None:
+    """
+    Jalon M1 (§13) : les deux petits modèles d'amorçage restent en tête ; les
+    paliers de service que `evaruntime setup` choisit selon le budget mémoire
+    les suivent. Liste exacte : un retrait ou un renommage doit être délibéré.
+    """
     loaded = catalog.load_catalog()
     assert loaded.version == catalog.CATALOG_VERSION
-    assert len(loaded.entries) == 2
+    assert [e.id for e in loaded.entries] == [
+        "qwen2.5-0.5b-instruct-q4_k_m",
+        "smollm2-360m-instruct-q8_0",
+        "qwen3.5-4b-q4_k_m",
+        "gpt-oss-20b-mxfp4",
+        "qwen3.8-27b-q4_k_m",
+        "qwen3.8-27b-q8_0",
+    ]
     assert loaded.source_path == str(LIVE_CATALOG)
 
 
@@ -158,13 +171,33 @@ def test_le_catalogue_livre_est_entierement_epingle() -> None:
             assert item.size_bytes and item.size_bytes > 0
 
 
-def test_le_catalogue_livre_reste_petit_et_realiste() -> None:
+def test_les_modeles_damorcage_livres_restent_petits_et_realistes() -> None:
     """Un modèle d'amorçage doit produire un premier token sur un hôte modeste."""
-    for entry in catalog.load_catalog().entries:
+    amorcage = [
+        e for e in catalog.load_catalog().entries if "smoke_test" in e.use_cases
+    ]
+    assert len(amorcage) >= 2  # contrôle positif : le filtre retient bien quelque chose
+    for entry in amorcage:
         assert entry.resources.disk_gb < 2.0, entry.id
         assert entry.resources.initial_vram_gb < 4.0, entry.id
         assert entry.files.total_bytes is not None
         assert entry.files.total_bytes < 2 * 1024 ** 3, entry.id
+
+
+def test_les_estimations_livrees_ne_passent_jamais_sous_les_poids() -> None:
+    """
+    Sous-estimer la mémoire est le sens dangereux : la gateway admettrait un
+    modèle qui ne se charge pas. Les poids sont la seule part connue à
+    l'octet près (taille épinglée) : disque et VRAM estimés doivent la couvrir,
+    la VRAM avec au moins la marge de 20 % de `gguf_meta`.
+    """
+    gib = 1024 ** 3
+    for entry in catalog.load_catalog().entries:
+        poids = entry.files.total_bytes
+        assert poids is not None and poids > 0, entry.id
+        assert entry.resources.disk_gb * gib >= poids, entry.id
+        assert entry.resources.initial_vram_gb * gib >= poids * 1.2, entry.id
+        assert entry.resources.initial_ram_gb >= entry.resources.initial_vram_gb, entry.id
 
 
 def test_le_catalogue_livre_distingue_la_licence_du_telechargeur() -> None:
@@ -683,8 +716,9 @@ def test_section_serialisable_json_et_sans_secret(tmp_path: Path) -> None:
 
 
 def test_le_catalogue_livre_se_projette_sans_secret() -> None:
-    data = catalog.to_plan_section(catalog.load_catalog()).to_dict()
-    assert len(data["data"]["models"]) == 2  # contrôle positif
+    loaded = catalog.load_catalog()
+    data = catalog.to_plan_section(loaded).to_dict()
+    assert len(data["data"]["models"]) == len(loaded.entries) >= 2  # contrôle positif
     assert schema.find_secret_leaks(data) == ()
     json.dumps(data)
 
@@ -783,3 +817,109 @@ def test_le_module_ne_telecharge_ni_necrit_rien(tmp_path: Path) -> None:
     before = sorted(p.name for p in tmp_path.iterdir())
     catalog.to_plan_section(catalog.load_catalog())
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+# ── Alignement budget VRAM macOS vs paliers du catalogue ─────────────────────
+
+@pytest.mark.parametrize(
+    ("ram_gb", "wired_mb", "expected_total", "expected_model"),
+    [
+        (16, "0", 10.0, "qwen3.5-4b-q4_k_m"),
+        (24, "0", 15.0, "qwen3.5-4b-q4_k_m"),
+        (32, "0", 20.0, "gpt-oss-20b-mxfp4"),
+        (36, "0", 23.0, "gpt-oss-20b-mxfp4"),
+        (48, "0", 31.0, "qwen3.8-27b-q4_k_m"),
+        (64, "0", 41.0, "qwen3.8-27b-q4_k_m"),
+        (64, "49152", 48.0, "qwen3.8-27b-q8_0"),
+        (96, "0", 62.0, "qwen3.8-27b-q8_0"),
+    ],
+    ids=[
+        "mac-16g", "mac-24g", "mac-32g", "mac-36g",
+        "mac-48g", "mac-64g-default", "mac-64g-wired-48g", "mac-96g",
+    ],
+)
+def test_budget_macos_et_catalogue_recommandent_un_modele_coherent(
+    tmp_path: Path, ram_gb: int, wired_mb: str, expected_total: float, expected_model: str
+) -> None:
+    """
+    Bout en bout : l'environnement réellement généré par `deploy-macos/env-template-lib.sh`
+    charge dans `Settings`, son `effective_vram_budget_gb()` n'empile plus les
+    marges au point d'exclure les paliers Mac annoncés, et `recommend_model`
+    retient le modèle attendu.
+    """
+    import subprocess
+
+    from bootstrap import quickstart
+    from doctor import load_settings_from_env_file
+
+    env_lib = Path(__file__).resolve().parents[1] / "deploy-macos" / "env-template-lib.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    memsize = ram_gb * 1024 ** 3
+    sysctl = bin_dir / "sysctl"
+    sysctl.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f'  iogpu.wired_limit_mb) echo "{wired_mb}" ;;\n'
+        f'  hw.memsize) echo "{memsize}" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    sysctl.chmod(0o755)
+    env_file = tmp_path / "env"
+    proc = subprocess.run(
+        [
+            "bash", "-c",
+            f'source "{env_lib}"; deploy_render_env_file "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"',
+            "bash",
+            str(env_file),
+            str(tmp_path / "data"),
+            str(tmp_path / "logs"),
+            str(tmp_path / "cfg"),
+            str(tmp_path / "models"),
+            str(tmp_path / "data" / "models.yaml"),
+            "llmgw-internal-test-key-0123456789abcdef",
+            "admin-secret-test-value-0123456789abcdef",
+        ],
+        capture_output=True, text=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    settings = load_settings_from_env_file(env_file)
+    assert settings.total_vram_gb == expected_total
+    assert settings.vram_overhead_gb == 1.0
+    assert settings.vram_safety_margin == 0.05
+
+    budget = settings.effective_vram_budget_gb()
+    loaded = catalog.load_catalog()
+    rec = quickstart.recommend_model(loaded, budget)
+    assert rec is not None, f"aucun modèle recommandé pour budget={budget}"
+    assert rec.id == expected_model, f"Mac {ram_gb} Go (budget={budget:.2f} Go) -> {rec.id}"
+    assert rec.resources.initial_vram_gb <= budget
+
+
+def test_macos_gpu_budget_ne_tronque_jamais_a_zero(tmp_path: Path) -> None:
+    """Un iogpu.wired_limit_mb minuscule (< 1024 Mo) ne doit pas donner TOTAL_VRAM_GB=0."""
+    import subprocess
+
+    env_lib = Path(__file__).resolve().parents[1] / "deploy-macos" / "env-template-lib.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sysctl = bin_dir / "sysctl"
+    sysctl.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        '  iogpu.wired_limit_mb) echo "512" ;;\n'
+        '  hw.memsize) echo "17179869184" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    sysctl.chmod(0o755)
+    proc = subprocess.run(
+        ["bash", "-c", f'source "{env_lib}"; deploy_macos_gpu_budget_gb'],
+        capture_output=True, text=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert int(proc.stdout.strip()) >= 1
