@@ -1,0 +1,470 @@
+"""
+`bootstrap.hub` : d'une référence Hugging Face (`org/nom[:quantisation]`) à une entrée épinglée.
+
+Aucun réseau : `FakeHub` répond à la place de l'API publique et sert les
+fichiers. Ce qui est tenu ici — le dépôt GGUF retenu (éditeur, puis ggml-org,
+jamais un tiers choisi d'office), la quantisation, l'épinglage révision +
+SHA-256, la licence jamais devinée, et la défiance envers chaque champ rendu
+par le Hub.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import struct
+
+import pytest
+
+from bootstrap import catalog as catalog_mod
+from bootstrap import gguf_meta, hub
+from bootstrap import quickstart as qs
+
+REVISION = "1c0b5292de5ccd62235595d1557c0d70d46c3d9d"
+BASE_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+
+
+def gguf_bytes(size: int, *, arch: str = "qwen2", context: int = 32768) -> bytes:
+    """GGUF minimal lisible, avec les dimensions dont dépend le cache KV."""
+    def u32(value: int) -> bytes:
+        return struct.pack("<I", value)
+
+    def kv_str(key: str, value: str) -> bytes:
+        k, v = key.encode(), value.encode()
+        return struct.pack("<Q", len(k)) + k + u32(gguf_meta._T_STRING) + struct.pack("<Q", len(v)) + v
+
+    def kv_u32(key: str, value: int) -> bytes:
+        k = key.encode()
+        return struct.pack("<Q", len(k)) + k + u32(gguf_meta._T_UINT32) + u32(value)
+
+    kvs = [
+        kv_str("general.architecture", arch),
+        kv_u32(f"{arch}.block_count", 24),
+        kv_u32(f"{arch}.embedding_length", 896),
+        kv_u32(f"{arch}.context_length", context),
+        kv_u32(f"{arch}.attention.head_count", 14),
+        kv_u32(f"{arch}.attention.head_count_kv", 2),
+    ]
+    head = b"GGUF" + u32(3) + struct.pack("<Q", 0) + struct.pack("<Q", len(kvs)) + b"".join(kvs)
+    assert size >= len(head)
+    return head + b"\0" * (size - len(head))
+
+
+def sibling(name: str, body: bytes | None = None, *, size: int | None = None, sha256: str | None = None) -> dict:
+    body = body if body is not None else gguf_bytes(512) + name.encode()
+    return {
+        "rfilename": name,
+        "size": size or len(body),
+        "lfs": {"sha256": sha256 or hashlib.sha256(body).hexdigest(), "size": size or len(body)},
+        "_body": body,
+    }
+
+
+def repo(repo_id: str, files=(), *, license="apache-2.0", base=None, revision=REVISION, **extra) -> dict:
+    card = {"license": license} if license else {}
+    if base:
+        card["base_model"] = [base]
+    card.update(extra.pop("card", {}))
+    tags = ["gguf"] if files else ["safetensors"]
+    if base:
+        tags += [f"base_model:{base}", f"base_model:quantized:{base}"]
+    document = {
+        "id": repo_id, "sha": revision, "gated": False, "private": False, "disabled": False,
+        "pipeline_tag": "text-generation", "tags": tags, "cardData": card,
+        "siblings": [{"rfilename": "README.md", "size": 10}, *files],
+    }
+    if files:
+        document["gguf"] = {"context_length": 32768, "architecture": "qwen2"}
+    document.update(extra)
+    return document
+
+
+class FakeResponse:
+    def __init__(self, status: int, body: bytes = b"", headers: dict | None = None) -> None:
+        self.status = status
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+        self._body = body
+        self.closed = False
+
+    async def chunks(self):
+        for index in range(0, len(self._body), 4096):
+            yield self._body[index:index + 4096]
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeHub:
+    """L'API publique et les fichiers d'un Hub simulé. Enregistre chaque requête."""
+
+    def __init__(self, *repos: dict, search: list | None = None) -> None:
+        self.repos = {r["id"].lower(): r for r in repos}
+        self.search = search or []
+        self.requests: list[tuple[str, dict]] = []
+        self.responses: list[FakeResponse] = []
+        self.overrides: dict[str, FakeResponse] = {}
+
+    def _answer(self, url: str) -> FakeResponse:
+        if url in self.overrides:
+            return self.overrides[url]
+        path = url.split("huggingface.co", 1)[1]
+        if path.startswith("/api/models?"):
+            return FakeResponse(200, json.dumps(self.search).encode())
+        if path.startswith("/api/models/"):
+            document = self.repos.get(path[len("/api/models/"):].split("?", 1)[0].lower())
+            if document is None:
+                return FakeResponse(401, b'{"error":"Invalid username or password."}')
+            public = {
+                **document,
+                "siblings": [{k: v for k, v in s.items() if k != "_body"} for s in document["siblings"]],
+            }
+            return FakeResponse(200, json.dumps(public).encode())
+        owner, name, _resolve, _revision, filename = path.strip("/").split("/")
+        document = self.repos.get(f"{owner}/{name}".lower(), {"siblings": []})
+        for item in document["siblings"]:
+            if item["rfilename"] == filename:
+                return FakeResponse(200, item["_body"])
+        return FakeResponse(404)
+
+    async def open(self, url: str, headers):
+        self.requests.append((url, dict(headers)))
+        response = self._answer(url)
+        self.responses.append(response)
+        return response
+
+    def urls(self) -> list[str]:
+        return [url for url, _ in self.requests]
+
+
+BASE = repo("Qwen/Tiny-1B", revision=BASE_REVISION)
+Q4 = sibling("Tiny-1B-Q4_0.gguf", gguf_bytes(4096))
+Q8 = sibling("Tiny-1B-Q8_0.gguf", gguf_bytes(8192))
+GGML = repo(
+    "ggml-org/Tiny-1B-GGUF",
+    [sibling("Tiny-1B-BF16.gguf"), Q4, Q8, sibling("mmproj-Tiny-1B-Q8_0.gguf")],
+    base="Qwen/Tiny-1B",
+)
+
+
+def tiny_hub(*extra: dict, **kwargs) -> FakeHub:
+    return FakeHub(BASE, GGML, *extra, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def catalog() -> catalog_mod.Catalog:
+    return catalog_mod.load_catalog()
+
+
+def resolve(reference: str, catalog, transport) -> hub.Resolution:
+    return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, transport=transport, today="2026-12-09"))
+
+
+# ── Référence ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text, repo_id, selector", [
+    ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-0.8B", None),
+    ("  Qwen/Qwen3.5-0.8B:Q8_0 ", "Qwen/Qwen3.5-0.8B", "Q8_0"),
+    ("https://huggingface.co/ggml-org/Tiny-1B-GGUF", "ggml-org/Tiny-1B-GGUF", None),
+    ("https://huggingface.co/ggml-org/Tiny-1B-GGUF/tree/main", "ggml-org/Tiny-1B-GGUF", None),
+    ("hf.co/a/b/blob/main/b-Q4_0.gguf", "a/b", "b-Q4_0.gguf"),
+    ("a/b:b-Q4_0.gguf", "a/b", "b-Q4_0.gguf"),
+])
+def test_reference_forms(text, repo_id, selector):
+    assert hub.parse_reference(text) == hub.HubReference(repo_id, selector)
+
+
+@pytest.mark.parametrize("text", [
+    "sans-slash", "a/b/c", "../etc/passwd", "a/..", "a/b:../x", "http://evil.example/a/b",
+    "a/b c", "a/b?x=1&y=/../", "/a", "a/",
+])
+def test_malformed_reference_is_a_usage_error(text):
+    try:
+        reference = hub.parse_reference(text)
+    except hub.InvalidReference as exc:
+        assert exc.exit_code == 2
+    else:
+        # Ce qui est accepté n'emporte jamais plus qu'un dépôt `org/nom` propre.
+        assert reference.repo_id.count("/") == 1 and ".." not in str(reference) and " " not in str(reference)
+
+
+# ── Dépôt retenu ──────────────────────────────────────────────────────────────
+
+def test_base_model_resolves_to_ggml_org_conversion_pinned(catalog):
+    transport = tiny_hub()
+    resolution = resolve("Qwen/Tiny-1B", catalog, transport)
+    entry = resolution.entry
+
+    assert resolution.converted and not resolution.catalogued
+    assert (entry.repo_id, entry.revision) == ("ggml-org/Tiny-1B-GGUF", REVISION)
+    assert entry.id == "tiny-1b-q4_0" and entry.plannable and entry.pinned
+    assert [(f.name, f.role, f.sha256, f.size_bytes) for f in entry.files] == [
+        ("Tiny-1B-Q4_0.gguf", "weights", hashlib.sha256(Q4["_body"]).hexdigest(), 4096),
+    ]
+    assert [v.label for v in resolution.source.variants] == ["BF16", "Q4_0", "Q8_0"]    # mmproj écarté
+    assert entry.license.permissive and entry.license.operator_acceptance_required
+    assert entry.license.base_model.repo_id == "Qwen/Tiny-1B"
+    assert entry.resources.estimation_basis == hub.ESTIMATION_ROUGH
+    assert entry.runtime.defaults.ctx_size == hub.DEFAULT_CTX_SIZE
+    assert resolution.pull_reference == "ggml-org/Tiny-1B-GGUF:Q4_0"
+
+
+def test_publisher_conversion_wins_over_ggml_org(catalog):
+    own = repo("Qwen/Tiny-1B-GGUF", [sibling("tiny-1b-q4_k_m.gguf")], base="Qwen/Tiny-1B")
+    resolution = resolve("Qwen/Tiny-1B", catalog, tiny_hub(own))
+    assert resolution.source.repo_id == "Qwen/Tiny-1B-GGUF" and resolution.variant.label == "Q4_K_M"
+
+
+def test_trusted_converter_must_declare_the_base_model(catalog):
+    stranger = repo("ggml-org/Tiny-1B-GGUF", [sibling("Tiny-1B-Q4_0.gguf")], base="Autre/Modele")
+    with pytest.raises(hub.NoConversion):
+        resolve("Qwen/Tiny-1B", catalog, FakeHub(BASE, stranger))
+
+
+def test_third_party_conversions_are_listed_never_chosen(catalog):
+    third = repo("unsloth/Tiny-1B-GGUF", [sibling("Tiny-1B-Q4_K_M.gguf")], base="Qwen/Tiny-1B")
+    search = [
+        {"id": "unsloth/Tiny-1B-GGUF", "tags": ["gguf"]},
+        {"id": "onnx-community/Tiny-1B-ONNX", "tags": ["onnx"]},
+        {"id": "ferme/Tiny-1B-GGUF", "tags": ["gguf"], "gated": "auto"},
+        {"id": "../../etc", "tags": ["gguf"]},
+    ]
+    transport = FakeHub(BASE, third, search=search)
+    with pytest.raises(hub.NoConversion) as caught:
+        resolve("Qwen/Tiny-1B", catalog, transport)
+    assert caught.value.candidates == ("unsloth/Tiny-1B-GGUF",)
+    assert "unsloth/Tiny-1B-GGUF" in str(caught.value) and "non vérifiées" in str(caught.value)
+    # Désigné explicitement, le même dépôt est accepté.
+    assert resolve("unsloth/Tiny-1B-GGUF", catalog, transport).entry.repo_id == "unsloth/Tiny-1B-GGUF"
+
+
+def test_unknown_repo_is_not_found(catalog):
+    with pytest.raises(hub.NotFound, match="introuvable"):
+        resolve("Qwen/Absent", catalog, tiny_hub())
+
+
+def test_no_token_is_ever_sent(catalog, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_jeton_de_test")
+    monkeypatch.setenv("EVA_HF_TOKEN", "hf_jeton_de_test")
+    transport = tiny_hub()
+    resolve("Qwen/Tiny-1B", catalog, transport)
+    assert len(transport.requests) >= 3                                   # contrôle positif
+    assert all("authorization" not in {k.lower() for k in headers} for _, headers in transport.requests)
+    assert all(url.startswith("https://huggingface.co/api/models/") for url in transport.urls())
+    assert all(response.closed for response in transport.responses)
+
+
+# ── Quantisation ──────────────────────────────────────────────────────────────
+
+def test_selector_picks_a_quantisation_or_a_file(catalog):
+    transport = tiny_hub()
+    assert resolve("Qwen/Tiny-1B:q8_0", catalog, transport).entry.id == "tiny-1b-q8_0"
+    assert resolve("ggml-org/Tiny-1B-GGUF:Tiny-1B-BF16.gguf", catalog, transport).variant.label == "BF16"
+    with pytest.raises(hub.HubError, match="Disponibles : BF16, Q4_0, Q8_0"):
+        resolve("Qwen/Tiny-1B:Q2_K", catalog, transport)
+
+
+def test_default_quantisation_follows_preference_then_smallest(catalog):
+    files = [sibling("m-Q8_0.gguf"), sibling("m-Q5_K_M.gguf"), sibling("m-Q4_K_M.gguf"), sibling("m.Q4_0.gguf")]
+    assert resolve("a/m-GGUF", catalog, FakeHub(repo("a/m-GGUF", files))).variant.label == "Q4_K_M"
+    exotic = [sibling("m-F32.gguf", gguf_bytes(9000)), sibling("m-BF16.gguf", gguf_bytes(5000))]
+    assert resolve("a/m-GGUF", catalog, FakeHub(repo("a/m-GGUF", exotic))).variant.label == "BF16"
+
+
+def test_with_variant_reuses_the_listing(catalog):
+    transport = tiny_hub()
+    first = resolve("Qwen/Tiny-1B", catalog, transport)
+    calls = len(transport.requests)
+    second = hub.with_variant(first, "Q8_0", catalog)
+    assert second.entry.id == "tiny-1b-q8_0" and len(transport.requests) == calls
+
+
+def test_split_gguf_is_one_indivisible_variant(catalog):
+    complete = [sibling(f"big-Q4_K_M-0000{i}-of-00003.gguf") for i in (1, 2, 3)]
+    amputated = [sibling(f"big-Q8_0-0000{i}-of-00003.gguf") for i in (1, 3)]
+    nested = {"rfilename": "Q6_K/big-Q6_K.gguf", "size": 5, "lfs": {"sha256": "a" * 64, "size": 5}}
+    info = repo("a/big-GGUF", [*complete, *amputated, nested])
+    resolution = resolve("a/big-GGUF", catalog, FakeHub(info))
+
+    assert [v.label for v in resolution.source.variants] == ["Q4_K_M"]
+    assert resolution.source.nested_gguf == 1
+    entry = resolution.entry
+    assert entry.id == "big-q4_k_m"
+    assert [(f.name, f.role) for f in entry.files] == [
+        (f"big-Q4_K_M-0000{i}-of-00003.gguf", "weights_shard") for i in (1, 2, 3)
+    ]
+
+
+def test_repo_with_only_nested_gguf_says_so(catalog):
+    nested = {"rfilename": "Q6_K/big-Q6_K.gguf", "size": 5, "lfs": {"sha256": "a" * 64, "size": 5}}
+    with pytest.raises(hub.NoConversion, match="sous-dossiers"):
+        resolve("a/big-GGUF", catalog, FakeHub(repo("a/big-GGUF", [nested])))
+
+
+# ── Catalogue ─────────────────────────────────────────────────────────────────
+
+def test_a_catalogued_file_resolves_to_the_reviewed_entry(catalog):
+    known = catalog.get("qwen3.5-4b-q4_k_m")
+    moved = repo(known.repo_id, [sibling("Qwen3.5-4B-Q4_K_M.gguf"), sibling("Qwen3.5-4B-Q8_0.gguf")])
+    resolution = resolve("ggml-org/qwen3.5-4b-gguf", catalog, FakeHub(moved))
+    assert resolution.catalogued and resolution.entry is known
+    assert resolution.entry.revision != REVISION                    # la révision revue, pas celle du jour
+    other = hub.with_variant(resolution, "Q8_0", catalog)
+    assert not other.catalogued and other.entry.id == "qwen3.5-4b-q8_0"
+
+
+def test_id_collision_with_the_catalogue_is_disambiguated_by_owner(catalog):
+    known = catalog.get("qwen2.5-0.5b-instruct-q4_k_m")
+    copy = repo("Tiers/Copie-GGUF", [sibling("qwen2.5-0.5b-instruct-q4_k_m.gguf")])
+    entry = resolve("Tiers/Copie-GGUF", catalog, FakeHub(copy)).entry
+    assert entry.id == "qwen2.5-0.5b-instruct-q4_k_m-tiers" and entry.id != known.id
+    assert catalog.get(entry.id) is None
+
+
+# ── Licence ───────────────────────────────────────────────────────────────────
+
+def test_unknown_license_is_other_and_never_permissive(catalog):
+    card = {"license_name": "tiny-research\x1b[31m", "license_link": "https://example.org/LICENSE"}
+    odd = repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")], license="tiny-research-1.0", card=card)
+    entry = resolve("a/m-GGUF", catalog, FakeHub(odd)).entry
+    assert entry.license.fine_tune.id == "other" and not entry.license.permissive
+    assert not entry.license.redistribution_allowed
+    assert "tiny-research[31m" in entry.license.usage_terms and "\x1b" not in entry.license.usage_terms
+    assert "https://example.org/LICENSE" in entry.license.usage_terms
+
+
+def test_missing_license_or_unreachable_base_is_not_permissive(catalog):
+    bare = repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")], license=None)
+    assert not resolve("a/m-GGUF", catalog, FakeHub(bare)).entry.license.permissive
+    orphan = repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")], base="Prive/Base")
+    entry = resolve("a/m-GGUF", catalog, FakeHub(orphan)).entry
+    assert entry.license.fine_tune.id == "apache-2.0" and entry.license.base_model.id == "other"
+    assert not entry.license.permissive and "Prive/Base" in entry.license.usage_terms
+
+
+def test_restrictive_base_license_taints_a_permissive_conversion(catalog):
+    base = repo("meta/Lama", license="llama3.1", revision=BASE_REVISION, gated="manual")
+    conv = repo("ggml-org/Lama-GGUF", [sibling("Lama-Q4_K_M.gguf")], base="meta/Lama")
+    entry = resolve("meta/Lama", catalog, FakeHub(base, conv)).entry
+    assert (entry.license.base_model.id, entry.license.fine_tune.id) == ("llama3.1", "apache-2.0")
+    assert not entry.license.permissive and "gated" in entry.license.notes
+
+
+@pytest.mark.parametrize("extra, word", [
+    ({"gated": "auto"}, "gated"), ({"private": True}, "privé"), ({"disabled": True}, "désactivé"),
+    ({"pipeline_tag": "feature-extraction"}, "embeddings"),
+])
+def test_restricted_or_embedding_repo_is_refused(catalog, extra, word):
+    document = repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")], **extra)
+    with pytest.raises(hub.HubError, match=word):
+        resolve("a/m-GGUF", catalog, FakeHub(document))
+
+
+# ── Champs non fiables ────────────────────────────────────────────────────────
+
+def test_unpinnable_or_unsafe_files_are_ignored():
+    good = sibling("m-Q4_K_M.gguf")
+    document = repo("a/m-GGUF", [
+        good,
+        sibling("m-Q8_0.gguf", sha256="pas-un-sha"),
+        {"rfilename": "m-Q5_K_M.gguf", "size": 10},                        # pas de bloc lfs
+        sibling("m Q6 K;rm -rf.gguf"),
+        sibling(".cache-Q3_K_M.gguf"),
+        {"rfilename": "m-Q2_K.gguf", "lfs": {"sha256": "b" * 64, "size": -4}},
+        "pas-un-objet",
+    ])
+    info = hub.parse_model_info(document)
+    assert [v.primary_name for v in info.variants] == ["m-Q4_K_M.gguf"]
+
+
+@pytest.mark.parametrize("patch", [
+    {"sha": "main"}, {"sha": None}, {"id": "a/../b"}, {"id": 7},
+])
+def test_unusable_identity_is_refused(patch):
+    with pytest.raises(hub.HubError):
+        hub.parse_model_info({**repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")]), **patch})
+    with pytest.raises(hub.HubError):
+        hub.parse_model_info(["pas", "un", "objet"])
+
+
+def test_same_host_redirect_is_followed_and_foreign_one_refused(catalog):
+    transport = tiny_hub()
+    api = "https://huggingface.co/api/models/"
+    transport.overrides[f"{api}qwen/tiny-1b?blobs=true"] = FakeResponse(
+        307, headers={"Location": "/api/models/Qwen/Tiny-1B"},
+    )
+    resolution = resolve("qwen/tiny-1b", catalog, transport)
+    assert resolution.base.repo_id == "Qwen/Tiny-1B"
+    assert f"{api}Qwen/Tiny-1B?blobs=true" in transport.urls()            # la requête garde ?blobs=true
+
+    transport.overrides[f"{api}x/y?blobs=true"] = FakeResponse(
+        302, headers={"Location": "https://evil.example/api/models/x/y"},
+    )
+    with pytest.raises(hub.HubError, match="redirection"):
+        resolve("x/y", catalog, transport)
+    assert not any("evil.example" in url for url in transport.urls())
+
+
+def test_oversized_unreadable_or_failing_api_is_an_error(catalog, monkeypatch):
+    url = "https://huggingface.co/api/models/a/b?blobs=true"
+    transport = tiny_hub()
+    transport.overrides[url] = FakeResponse(200, b"<html>")
+    with pytest.raises(hub.HubError, match="illisible"):
+        resolve("a/b", catalog, transport)
+    transport.overrides[url] = FakeResponse(503)
+    with pytest.raises(hub.HubError, match="HTTP 503"):
+        resolve("a/b", catalog, transport)
+    monkeypatch.setattr(hub, "MAX_API_BYTES", 64)
+    transport.overrides[url] = FakeResponse(200, b"[" + b"1," * 500 + b"1]")
+    with pytest.raises(hub.HubError, match="volumineuse"):
+        resolve("a/b", catalog, transport)
+
+
+# ── De la référence au registre ───────────────────────────────────────────────
+
+def test_resolved_entry_goes_through_license_download_and_registry(catalog, tmp_path):
+    transport = tiny_hub()
+    models = tmp_path / "models"
+    resolution = qs.resolve_hub_model("Qwen/Tiny-1B", catalog, transport=transport)
+    entry = resolution.entry
+
+    assert not qs.license_recorded(catalog, entry, models)
+    qs.record_license(catalog, entry, models, reference="test")
+    assert qs.license_recorded(catalog, entry, models)
+    assert qs.download_model(catalog, entry, models, transport=transport) is True
+    assert (models / "Tiny-1B-Q4_0.gguf").read_bytes() == Q4["_body"]
+    assert f"https://huggingface.co/ggml-org/Tiny-1B-GGUF/resolve/{REVISION}/Tiny-1B-Q4_0.gguf" in transport.urls()
+    assert qs.download_model(catalog, entry, models, transport=transport) is False      # idempotent
+
+    measured = qs.refine_estimate(entry, models)
+    assert measured.resources.estimation_basis == "gguf_header"
+    # (4096 o + KV 24 couches × 2 têtes × 64 × 4 o × 8192 + 1 Gio) × 1,2 → 1,4 Gio.
+    assert measured.resources.initial_vram_gb == 1.4
+    assert qs.refine_estimate(measured, models) is measured
+    assert qs.refine_estimate(catalog.get("qwen3.5-4b-q4_k_m"), models) is catalog.get("qwen3.5-4b-q4_k_m")
+
+    body = qs.registry_entry_for(measured, models, [str(models)], catalogued=False)
+    assert body["id"] == "tiny-1b-q4_0" and body["enabled"] is False and body["vram_gb"] == 1.4
+    assert body["sha256"] == hashlib.sha256(Q4["_body"]).hexdigest()
+    assert body["path"] == str(models / "Tiny-1B-Q4_0.gguf")
+    assert "hors catalogue" in body["description"] and "issu du catalogue" not in body["description"]
+    assert body["llama_params"]["ctx_size"] == 8192
+
+    assert qs.local_hub_reference("tiny-1b-q4_0", models) == "ggml-org/Tiny-1B-GGUF:Tiny-1B-Q4_0.gguf"
+    again = qs.resolve_hub_model(qs.local_hub_reference("tiny-1b-q4_0", models), catalog, transport=transport)
+    assert again.entry == entry
+
+
+def test_refine_estimate_clamps_context_and_survives_a_missing_file(catalog, tmp_path):
+    short = sibling("m-Q4_K_M.gguf", gguf_bytes(4096, context=2048))
+    transport = FakeHub(repo("a/m-GGUF", [short]))
+    entry = qs.resolve_hub_model("a/m-GGUF", catalog, transport=transport).entry
+    assert qs.refine_estimate(entry, tmp_path) is entry                 # rien sur disque : estimation gardée
+    (tmp_path / "m-Q4_K_M.gguf").write_bytes(short["_body"])
+    assert qs.refine_estimate(entry, tmp_path).runtime.defaults.ctx_size == 2048
+
+
+@pytest.mark.parametrize("entry_id", ["../../etc/passwd", "absent", "A/B", ""])
+def test_local_hub_reference_only_reads_a_provenance_manifest(tmp_path, entry_id):
+    (tmp_path / "piege.provenance.json").write_text("{}", encoding="utf-8")
+    assert qs.local_hub_reference("piege", tmp_path) is None            # manifeste sans source
+    assert qs.local_hub_reference(entry_id, tmp_path) is None

@@ -235,6 +235,29 @@ recette du premier token, retour de l'activation provisoire, puis
 `PATCH enabled: true` seulement si la recette a réussi. Un arrêt brutal laisse
 donc le modèle désactivé sur disque.
 
+`setup` et `models pull` acceptent aussi un dépôt Hugging Face
+(`org/nom[:quantisation]`). `gateway/bootstrap/hub.py` le résout en une
+`CatalogEntry` construite à la volée, qui suit ensuite le même chemin que le
+catalogue (acceptation de licence, téléchargeur, `registry_writer`, recette).
+Trois règles y sont tenues :
+
+- **Épinglage au premier usage.** La révision et les SHA-256 viennent de l'API
+  publique au moment du choix ; le téléchargeur les impose. Ils ne sont pas
+  revus, et la CLI le dit. Un dépôt et un fichier déjà présents dans
+  `catalog.yaml` rendent l'entrée revue, avec sa révision.
+- **Pas de tiers choisi d'office.** Un modèle de base sans GGUF est remplacé
+  par la conversion de son éditeur (`org/nom-GGUF`), sinon par celle de
+  `ggml-org` si elle déclare ce modèle de base. Les autres conversions sont
+  listées ; l'opérateur en désigne une.
+- **Rien du Hub n'est cru sur parole.** Identifiant de dépôt, révision, noms de
+  fichiers, empreintes et textes de licence sont validés avant d'entrer dans une
+  URL, un chemin ou l'affichage. Aucun jeton n'est envoyé ; une licence absente
+  ou hors de la table de `catalog.py` devient `other`, non permissive.
+
+Le `vram_gb` d'une telle entrée est estimé d'après la taille du fichier au
+moment du choix, puis recalculé sur l'en-tête du GGUF vérifié
+(`quickstart.refine_estimate`) avant l'enregistrement.
+
 La commande `evaruntime` est un lanceur généré par l'installeur
 (`gateway/deploy/cli-shim-lib.sh`) : il exporte le fichier de configuration du
 service (`EVARUNTIME_ENV_FILE`), le checkout source et la plateforme, puis lance

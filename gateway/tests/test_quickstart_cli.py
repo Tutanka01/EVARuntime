@@ -9,6 +9,7 @@ seule fois et seulement sur le terminal, le refus du mode cluster, l'ordre des
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import io
 import logging
@@ -24,8 +25,10 @@ from typer.testing import CliRunner
 import doctor
 import quickstart_cli as qc
 from bootstrap import catalog as catalog_mod
+from bootstrap import hub
 from bootstrap import quickstart as qs
 from bootstrap import runtime_pins as rp
+from tests.test_bootstrap_hub import BASE, FakeHub, repo, sibling, tiny_hub
 from tests.test_quickstart import GOOD_VERSION, NO_DEVICE, SECRET, FakeGateway, _script, place_release
 
 RAW_KEY = "sk-cle-brute-de-test"
@@ -324,6 +327,162 @@ def test_interactive_license_acceptance_is_recorded(wired, monkeypatch):
     assert wired.references == ["evaruntime : acceptation interactive"]
     assert wired.downloads == [entry.id]
     assert f"PATCH /admin/models/{entry.id}" in wired.gateway.actions()
+
+
+# ── setup : la liste, puis le choix ───────────────────────────────────────────
+
+WIDE = {"COLUMNS": "200"}
+
+
+def ask(args: list[str], answers: str):
+    return CliRunner().invoke(make_app(), args, input=answers, env=WIDE)
+
+
+@pytest.fixture
+def terminal(wired, monkeypatch):
+    """Un opérateur devant son terminal, et un Hub simulé (`wired.hub`) à la place de huggingface.co."""
+    monkeypatch.setattr(qc, "_interactive", lambda: True)
+    wired.hub = tiny_hub()
+
+    def resolve(reference, catalog, *, transport=None):
+        return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, transport=wired.hub))
+    monkeypatch.setattr(qs, "resolve_hub_model", resolve)
+    return wired
+
+
+def test_setup_shows_the_catalogue_before_asking(terminal):
+    catalog = catalog_mod.load_catalog()
+    recommended = qs.recommend_model(catalog, 13.6)
+    result = ask(["setup", "--user", "alice"], "\ny\n")
+
+    assert result.exit_code == 0, result.output
+    listing, _, rest = result.output.partition("Modèle à installer")
+    assert rest, "la question doit suivre la liste"
+    for entry in catalog.entries:
+        assert entry.id in listing
+    assert f"{recommended.id} ★" in listing and "Hugging Face" in listing and "org/nom" in listing
+    assert terminal.downloads == [recommended.id]
+
+
+def test_setup_accepts_a_number_from_the_list(terminal):
+    first = catalog_mod.load_catalog().plannable_entries()[0]
+    result = ask(["setup", "--user", "alice"], "1\ny\n")
+    assert result.exit_code == 0, result.output
+    assert terminal.downloads == [first.id]
+
+
+def test_setup_asks_again_after_a_refused_answer(terminal):
+    catalog = catalog_mod.load_catalog()
+    second = catalog.plannable_entries()[1]
+    result = ask(["setup", "--user", "alice"], f"nexiste-pas\n99\nQwen/Absent\n{second.id}\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "ni un modèle du catalogue" in result.output and "numéro hors liste" in result.output
+    assert "introuvable sur Hugging Face" in result.output
+    assert result.output.count("Modèle à installer") == 4
+    assert terminal.downloads == [second.id]
+
+
+def test_setup_lists_the_catalogue_when_nothing_fits(terminal):
+    terminal.settings.effective_vram_budget_gb = lambda: 0.5
+    result = ask(["setup", "--user", "alice"], "1\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "Aucun modèle permissif du catalogue ne tient" in result.output
+    assert "le chargement peut échouer" in result.output
+    assert len(terminal.downloads) == 1
+
+
+def test_setup_installs_a_hugging_face_model_and_lets_pick_the_quantisation(terminal):
+    result = ask(["setup", "--user", "alice"], "Qwen/Tiny-1B\nQ8_0\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Qwen/Tiny-1B → ggml-org/Tiny-1B-GGUF" in result.output and "Hors catalogue" in result.output
+    assert "Quantisations de ggml-org/Tiny-1B-GGUF" in result.output and "Q4_0 ★" in result.output
+    assert terminal.downloads == ["tiny-1b-q8_0"]
+    assert terminal.references == ["evaruntime : acceptation interactive"]
+    registered = next(
+        body for method, path, body in terminal.gateway.calls if (method, path) == ("POST", "/admin/models")
+    )
+    assert registered["id"] == "tiny-1b-q8_0" and registered["enabled"] is False
+    assert "hors catalogue" in registered["description"]
+    assert "PATCH /admin/models/tiny-1b-q8_0" in terminal.gateway.actions()
+    assert "Modèle      : tiny-1b-q8_0" in result.output
+
+
+def test_named_quantisation_is_not_asked_again(terminal):
+    result = ask(["setup", "--user", "alice"], "Qwen/Tiny-1B:Q8_0\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "Quantisations de" not in result.output
+    assert terminal.downloads == ["tiny-1b-q8_0"]
+
+
+def test_third_party_conversion_is_only_used_when_the_operator_picks_it(terminal):
+    third = repo("unsloth/Tiny-1B-GGUF", [sibling("Tiny-1B-Q4_K_M.gguf")], base="Qwen/Tiny-1B")
+    terminal.hub = FakeHub(BASE, third, search=[{"id": "unsloth/Tiny-1B-GGUF", "tags": ["gguf"]}])
+
+    declined = ask(["setup", "--user", "alice"], "Qwen/Tiny-1B\n0\n1\ny\n")
+    assert declined.exit_code == 0, declined.output
+    assert "non vérifiées par EVARuntime" in declined.output and "1. unsloth/Tiny-1B-GGUF" in declined.output
+    assert terminal.downloads == [catalog_mod.load_catalog().plannable_entries()[0].id]
+
+    terminal.downloads.clear()
+    terminal.license = False
+    accepted = ask(["models", "pull", "Qwen/Tiny-1B"], "1\ny\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert terminal.downloads == ["tiny-1b-q4_k_m"]
+
+    terminal.downloads.clear()
+    scripted = run("models", "pull", "Qwen/Tiny-1B", "--yes")
+    assert scripted.exit_code == 1 and "unsloth/Tiny-1B-GGUF" in scripted.output
+    assert terminal.downloads == []
+
+
+def test_hugging_face_model_without_terminal(terminal, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    result = run("setup", "--model", "Qwen/Tiny-1B", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert terminal.downloads == ["tiny-1b-q4_0"]                   # quantisation par défaut, sans question
+    assert terminal.references == ["evaruntime --yes (licence permissive)"]
+
+    pulled = run("models", "pull", "ggml-org/Tiny-1B-GGUF:Q8_0", "--yes")
+    assert pulled.exit_code == 0, pulled.output
+    assert terminal.downloads == ["tiny-1b-q4_0", "tiny-1b-q8_0"]
+
+
+def test_hugging_face_failures_exit_cleanly_without_terminal(terminal, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    absent = run("setup", "--model", "Qwen/Absent", "--yes", "--user", "alice")
+    assert absent.exit_code == 1 and "introuvable sur Hugging Face" in absent.output
+    malformed = run("models", "pull", "a/b/c/d", "--yes")
+    assert malformed.exit_code == 2 and "référence Hugging Face" in malformed.output
+    assert terminal.downloads == [] and terminal.pins == []
+
+
+def test_yes_never_accepts_an_unreviewed_non_permissive_hub_license(terminal, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    terminal.hub = FakeHub(repo("a/m-GGUF", [sibling("m-Q4_K_M.gguf")], license="tiny-research-1.0"))
+    result = run("models", "pull", "a/m-GGUF", "--yes")
+    assert result.exit_code == 2 and "non permissive" in result.output
+    assert terminal.downloads == [] and terminal.references == []
+
+
+def test_pull_by_id_reuses_the_provenance_of_a_hub_model(terminal, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    monkeypatch.setattr(
+        qs, "local_hub_reference",
+        lambda entry_id, _dir: "ggml-org/Tiny-1B-GGUF:Tiny-1B-Q8_0.gguf" if entry_id == "tiny-1b-q8_0" else None,
+    )
+    result = run("models", "pull", "tiny-1b-q8_0", "--yes")
+    assert result.exit_code == 0, result.output
+    assert terminal.downloads == ["tiny-1b-q8_0"]
+
+
+def test_models_list_shows_registered_models_outside_the_catalogue(wired):
+    wired.gateway = FakeGateway(models=[{"id": "tiny-1b-q8_0", "enabled": True, "vram_gb": 1.4}])
+    result = CliRunner().invoke(make_app(), ["models", "list"], env=WIDE)
+    assert result.exit_code == 0, result.output
+    row = next(line for line in result.output.splitlines() if "tiny-1b-q8_0" in line)
+    assert "hors catalogue" in row and "activé" in row and "1.4 Go" in row
+    assert "models pull org/nom" in result.output
 
 
 # ── Garde-fous de contexte ────────────────────────────────────────────────────

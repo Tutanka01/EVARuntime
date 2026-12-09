@@ -14,24 +14,31 @@ Règles d'interaction
   partir pendant le téléchargement ;
 - sans terminal (stdin non interactif), rien n'est demandé : `--yes` choisit le
   modèle recommandé et n'accepte que les licences permissives ; sinon, code 2 ;
+- dans un terminal, `setup` montre le catalogue avant de demander le modèle ; la
+  réponse est un numéro, un identifiant, ou un dépôt Hugging Face (`org/nom`),
+  résolu par `bootstrap.hub` — une réponse refusée est redemandée ;
 - la clé API brute est écrite UNE fois, sur le terminal seulement (jamais dans
   un journal ni dans une sortie redirigée vers un fichier).
 """
 from __future__ import annotations
 
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, NoReturn, Optional, TypeVar
+from typing import Any, Callable, Iterator, NoReturn, Optional, TypeVar
 
 import typer
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn, TransferSpeedColumn
 from rich.table import Table
 
 from bootstrap import catalog as catalog_mod
+from bootstrap import hub
 from bootstrap import quickstart as qs
 from bootstrap import runtime_pins
 
@@ -47,7 +54,7 @@ runtime_app = typer.Typer(
     no_args_is_help=True,
 )
 models_app = typer.Typer(
-    help="Catalogue de modèles approuvés : lister, télécharger, prouver, activer.",
+    help="Modèles du catalogue approuvé ou d'un dépôt Hugging Face : lister, télécharger, prouver, activer.",
     no_args_is_help=True,
 )
 
@@ -154,14 +161,21 @@ def _load_catalog() -> catalog_mod.Catalog:
         _fail(f"catalogue de modèles illisible : {exc}", 1)
 
 
-def _catalog_entry(catalog: catalog_mod.Catalog, model_id: str) -> catalog_mod.CatalogEntry:
-    entry = catalog.get(model_id)
-    if entry is None:
-        known = ", ".join(e.id for e in catalog.plannable_entries())
-        _fail(f"« {model_id} » n'est pas dans le catalogue. Disponibles : {known}")
-    if not entry.plannable:
-        _fail(" ; ".join(f.message for f in entry.blocking_findings), 1)
-    return entry
+class _ChoiceError(Exception):
+    """Choix de modèle refusé : redemandé dans un terminal, fatal (`code`) sinon."""
+
+    def __init__(self, message: str, code: int = 2, *, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.hint = hint            # complément utile hors terminal, redondant après la liste
+
+    def full(self) -> str:
+        return f"{self} {self.hint}".strip()
+
+
+def _catalogued(catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEntry) -> bool:
+    """False pour une entrée construite depuis Hugging Face (`bootstrap.hub`)."""
+    return catalog.get(entry.id) is not None
 
 
 def _validate_backend(backend: str) -> str:
@@ -341,18 +355,56 @@ def _license_step(
     _step(f"Licence {entry.id}", action)
 
 
-def _download_step(env: _Env, catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEntry) -> None:
-    def action() -> tuple[str, None]:
-        size = (entry.files.total_bytes or 0) / 1e9
-        with console.status(f"Téléchargement de {entry.id} ({size:.2f} Go, SHA-256 vérifié)…"):
+@contextmanager
+def _download_progress(env: _Env, entry: catalog_mod.CatalogEntry) -> Iterator[None]:
+    """
+    Barre d'avancement d'un téléchargement : octets, débit, temps restant.
+
+    L'avancement est relu sur le disque (`qs.downloaded_bytes`) deux fois par
+    seconde ; le téléchargeur n'a rien à publier. Sans terminal, rien n'est tracé.
+    """
+    progress = Progress(
+        TextColumn("  {task.description}"), BarColumn(), DownloadColumn(), TransferSpeedColumn(),
+        TimeRemainingColumn(), console=console, transient=True, disable=not console.is_terminal,
+    )
+    total = entry.files.total_bytes
+    task = progress.add_task(f"{escape(entry.id)} (SHA-256 vérifié)", total=total)
+    done = threading.Event()
+
+    def poll() -> None:
+        while not done.wait(0.5):
+            progress.update(task, completed=qs.downloaded_bytes(entry, env.layout.models_dir))
+
+    watcher = threading.Thread(target=poll, name="download-progress", daemon=True)
+    with progress:
+        watcher.start()
+        try:
+            yield
+        finally:
+            done.set()
+            watcher.join(timeout=2.0)
+
+
+def _download_step(
+    env: _Env, catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEntry,
+) -> catalog_mod.CatalogEntry:
+    """Rend l'entrée à enregistrer : hors catalogue, son estimation est refaite sur l'en-tête du GGUF vérifié."""
+    def action() -> tuple[str, catalog_mod.CatalogEntry]:
+        with _download_progress(env, entry):
             wrote = qs.download_model(catalog, entry, env.layout.models_dir)
         qs.chown_model_files(entry, env.layout.models_dir, env.layout.service_user)
         detail = "téléchargé et vérifié" if wrote else "déjà présent et vérifié"
-        return f"{detail} dans {env.layout.models_dir}", None
-    _step(f"Téléchargement {entry.id}", action)
+        detail += f" dans {env.layout.models_dir}"
+        measured = qs.refine_estimate(entry, env.layout.models_dir)
+        if measured is not entry:
+            detail += f" · ~{measured.resources.initial_vram_gb:g} Go estimés d'après l'en-tête GGUF"
+        return detail, measured
+    return _step(f"Téléchargement {entry.id}", action)
 
 
-def _activation_step(env: _Env, entry: catalog_mod.CatalogEntry, *, skip_smoke: bool) -> qs.Activation:
+def _activation_step(
+    env: _Env, entry: catalog_mod.CatalogEntry, *, skip_smoke: bool, catalogued: bool = True,
+) -> qs.Activation:
     secret = _require_admin_secret(env)
     layout = env.layout
     load_timeout = int(env.settings.model_load_timeout_seconds)
@@ -368,7 +420,9 @@ def _activation_step(env: _Env, entry: catalog_mod.CatalogEntry, *, skip_smoke: 
     )
 
     def action() -> tuple[str, qs.Activation]:
-        body = qs.registry_entry_for(entry, layout.models_dir, env.settings.allowed_model_dirs)
+        body = qs.registry_entry_for(
+            entry, layout.models_dir, env.settings.allowed_model_dirs, catalogued=catalogued,
+        )
         with qs.AdminClient(_gateway_url(env), secret) as client:
             with console.status(f"{entry.id} : enregistrement et recette du premier token…"):
                 activation = qs.activate_model(
@@ -382,34 +436,222 @@ def _activation_step(env: _Env, entry: catalog_mod.CatalogEntry, *, skip_smoke: 
 
 # ── setup ─────────────────────────────────────────────────────────────────────
 
-def _choose_model(
-    env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog,
-    requested: Optional[str], *, backend: str, assume_yes: bool, interactive: bool,
+def _licence_label(entry: catalog_mod.CatalogEntry) -> str:
+    lic = entry.license
+    label = lic.base_model.id
+    if lic.fine_tune.id != lic.base_model.id:
+        label += f"/{lic.fine_tune.id}"
+    return label if lic.permissive else label + " ⚠"
+
+
+def _catalog_table(
+    title: str, catalog: catalog_mod.Catalog, budget: float, recommended: catalog_mod.CatalogEntry | None,
+    *, numbered: bool = False, state: Callable[[catalog_mod.CatalogEntry], str] | None = None,
+) -> tuple[Table, list[catalog_mod.CatalogEntry]]:
+    """Le catalogue pour cet hôte. `numbered` : les entrées téléchargeables reçoivent un numéro, rendu en liste."""
+    table = Table(title=title)
+    columns = ["ID", "Taille", "Mémoire est.", "Licence", "Adapté"]
+    for column in (["#"] if numbered else []) + columns + (["État"] if state else []):
+        table.add_column(column)
+    choices: list[catalog_mod.CatalogEntry] = []
+    for entry in catalog.entries:
+        if entry.plannable:
+            choices.append(entry)
+        size = entry.files.total_bytes
+        row = [
+            entry.id + (" ★" if recommended is not None and entry.id == recommended.id else ""),
+            f"{size / 1e9:.2f} Go" if size else "?",
+            f"{entry.resources.initial_vram_gb:g} Go",
+            _licence_label(entry),
+            "oui" if qs.fits(entry, budget) else "non",
+        ]
+        if numbered:
+            row.insert(0, str(len(choices)) if entry.plannable else "—")
+        if state:
+            row.append(state(entry))
+        table.add_row(*row)
+    return table, choices
+
+
+def _show_resolution(resolution: hub.Resolution) -> None:
+    source, variant = resolution.source, resolution.variant
+    origin = source.repo_id
+    if resolution.converted:
+        origin = f"{resolution.reference.repo_id} → {source.repo_id} (conversion GGUF)"
+    console.print(
+        f"→ Hugging Face : {escape(origin)} · {escape(variant.label)} · {variant.total_bytes / 1e9:.2f} Go",
+        soft_wrap=True,
+    )
+    if resolution.catalogued:
+        console.print(
+            f"  C'est l'entrée {escape(resolution.entry.id)} du catalogue : révision et empreintes revues.",
+            soft_wrap=True,
+        )
+        return
+    _notice(
+        f"  Hors catalogue : révision {source.revision[:12]} et SHA-256 relevés à l'instant sur "
+        "Hugging Face, sans revue par EVARuntime."
+    )
+    others = [v.label for v in source.variants if v is not variant]
+    if others:
+        shown = ", ".join(others[:12]) + (" …" if len(others) > 12 else "")
+        console.print(
+            f"  [dim]Autres quantisations : {escape(shown)} ({escape(source.repo_id)}:NOM)[/dim]", soft_wrap=True,
+        )
+
+
+def _ask_variant(resolution: hub.Resolution, catalog: catalog_mod.Catalog, budget: float) -> hub.Resolution:
+    variants = resolution.source.variants
+    table = Table(title=f"Quantisations de {resolution.source.repo_id}")
+    for column in ("#", "Quantisation", "Taille", "Mémoire est.", "Adapté"):
+        table.add_column(column)
+    for index, variant in enumerate(variants, 1):
+        estimate = hub.rough_estimate_gb(variant.total_bytes)
+        table.add_row(
+            str(index),
+            escape(variant.label) + (" ★" if variant is resolution.variant else ""),
+            f"{variant.total_bytes / 1e9:.2f} Go", f"~{estimate:g} Go",
+            "oui" if estimate <= budget else "non",
+        )
+    console.print(table)
+    while True:
+        answer = typer.prompt("Quantisation (numéro ou nom)", default=resolution.variant.label).strip()
+        if answer.isdigit() and 1 <= int(answer) <= len(variants):
+            answer = variants[int(answer) - 1].label
+        try:
+            return hub.with_variant(resolution, answer, catalog)
+        except hub.HubError as exc:
+            err_console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
+
+
+def _ask_conversion(refusal: hub.NoConversion) -> str:
+    """Le dépôt demandé n'a pas de GGUF de confiance : propose les conversions de tiers, sans en choisir une."""
+    _notice(refusal.summary)
+    console.print("Conversions de tiers déclarées sur Hugging Face, non vérifiées par EVARuntime :", soft_wrap=True)
+    for index, repo_id in enumerate(refusal.candidates, 1):
+        console.print(f"  {index}. {escape(repo_id)}", soft_wrap=True)
+    while True:
+        answer = typer.prompt("Conversion à utiliser (numéro, ou 0 pour choisir un autre modèle)").strip()
+        if answer == "0":
+            raise _ChoiceError("aucune conversion retenue")
+        if answer.isdigit() and 1 <= int(answer) <= len(refusal.candidates):
+            return refusal.candidates[int(answer) - 1]
+        err_console.print(f"[red]Répondez par un numéro de 0 à {len(refusal.candidates)}.[/red]")
+
+
+def _resolve_model(
+    env: _Env, catalog: catalog_mod.Catalog, text: str, *, ask: bool, budget: float | None = None,
 ) -> catalog_mod.CatalogEntry:
-    budget = _budget(env, host)
-    if requested:
-        entry = _catalog_entry(catalog, requested)
-        why = "choisi par --model"
+    """
+    Identifiant du catalogue, modèle hors catalogue déjà téléchargé, ou dépôt Hugging Face.
+
+    `ask` (terminal, sans `--yes`) : un dépôt qui publie plusieurs quantisations
+    les montre et laisse choisir, sauf si la référence en nomme déjà une.
+    """
+    text = text.strip()
+    entry = catalog.get(text)
+    if entry is not None:
+        if not entry.plannable:
+            raise _ChoiceError(" ; ".join(f.message for f in entry.blocking_findings), 1)
+        return entry
+    reference = text if hub.looks_like_reference(text) else qs.local_hub_reference(text, env.layout.models_dir)
+    if reference is None:
+        known = ", ".join(e.id for e in catalog.plannable_entries())
+        raise _ChoiceError(
+            f"« {text} » n'est ni un modèle du catalogue ni un dépôt Hugging Face (org/nom).",
+            hint=f"Catalogue : {known}.",
+        )
+    try:
+        try:
+            with console.status(f"Hugging Face : {escape(reference)}…"):
+                resolution = qs.resolve_hub_model(reference, catalog)
+        except hub.NoConversion as exc:
+            if not ask or not exc.candidates:
+                raise
+            # Un tiers n'est jamais retenu d'office : l'opérateur le désigne lui-même.
+            reference = _ask_conversion(exc)
+            with console.status(f"Hugging Face : {escape(reference)}…"):
+                resolution = qs.resolve_hub_model(reference, catalog)
+        if ask and resolution.reference.selector is None and len(resolution.source.variants) > 1:
+            if budget is None:
+                budget = _budget(env, _detect_host(env))
+            resolution = _ask_variant(resolution, catalog, budget)
+    except hub.HubError as exc:
+        raise _ChoiceError(str(exc), exc.exit_code) from exc
+    _show_resolution(resolution)
+    return resolution.entry
+
+
+def _ask_model(
+    env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog, budget: float,
+    recommended: catalog_mod.CatalogEntry | None, why: str,
+) -> tuple[catalog_mod.CatalogEntry, str]:
+    """Montre le catalogue, puis demande : numéro, identifiant ou dépôt Hugging Face. Redemande après un refus."""
+    table, choices = _catalog_table(
+        f"Modèles proposés — budget {budget:.1f} Go ({host.summary()})", catalog, budget, recommended,
+        numbered=True,
+    )
+    console.print(table)
+    if recommended is not None:
+        console.print(f"★ recommandé — {why}", markup=False, soft_wrap=True)
     else:
-        recommended, why = _recommend(env, host, catalog, backend)
-        if recommended is None:
-            _fail(
-                f"aucun modèle épinglé et permissif du catalogue ne tient dans {budget:.1f} Go : "
-                "choisissez-en un avec --model (evaruntime models list).", 1,
-            )
-        entry = recommended
-        if interactive and not assume_yes:
-            answer = typer.prompt("Modèle à installer", default=recommended.id).strip()
-            if answer != recommended.id:
-                entry, why = _catalog_entry(catalog, answer), "choisi"
+        _notice(f"Aucun modèle permissif du catalogue ne tient dans {budget:.1f} Go.")
+    console.print(
+        "Répondez par un numéro, un identifiant, ou un dépôt Hugging Face : org/nom "
+        "(ex. Qwen/Qwen3.5-0.8B), org/nom:Q8_0 pour une quantisation précise.",
+        markup=False, soft_wrap=True,
+    )
+    while True:
+        answer = typer.prompt("Modèle à installer", default=recommended.id if recommended else None).strip()
+        if recommended is not None and answer == recommended.id:
+            return recommended, why
+        try:
+            if answer.isdigit():
+                if not 1 <= int(answer) <= len(choices):
+                    raise _ChoiceError(f"numéro hors liste : {answer} (1 à {len(choices)})")
+                return choices[int(answer) - 1], "choisi"
+            return _resolve_model(env, catalog, answer, ask=True, budget=budget), "choisi"
+        except _ChoiceError as exc:
+            err_console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
+
+
+def _warn_unless_fits(entry: catalog_mod.CatalogEntry, budget: float) -> None:
     if not qs.fits(entry, budget):
         console.print(
             f"[yellow]⚠ {escape(entry.id)} : ~{entry.resources.initial_vram_gb:g} Go estimés pour "
             f"un budget de {budget:.1f} Go — le chargement peut échouer.[/yellow]", soft_wrap=True,
         )
+
+
+def _choose_model(
+    env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog,
+    requested: Optional[str], *, backend: str, assume_yes: bool, interactive: bool,
+) -> catalog_mod.CatalogEntry:
+    budget = _budget(env, host)
+    ask = interactive and not assume_yes
+    if requested:
+        try:
+            entry = _resolve_model(env, catalog, requested, ask=ask, budget=budget)
+        except _ChoiceError as exc:
+            _fail(exc.full(), exc.code)
+        why = "choisi par --model"
+    else:
+        recommended, why = _recommend(env, host, catalog, backend)
+        if ask:
+            entry, why = _ask_model(env, host, catalog, budget, recommended, why)
+        elif recommended is None:
+            _fail(
+                f"aucun modèle épinglé et permissif du catalogue ne tient dans {budget:.1f} Go : "
+                "choisissez-en un avec --model (evaruntime models list).", 1,
+            )
+        else:
+            entry = recommended
+    _warn_unless_fits(entry, budget)
+    estimate = f"~{entry.resources.initial_vram_gb:g} Go estimés"
+    if entry.resources.estimation_basis == hub.ESTIMATION_ROUGH:
+        estimate += " (d'après la taille du fichier, affiné après téléchargement)"
     console.print(
-        f"→ Modèle : {escape(entry.id)} — ~{entry.resources.initial_vram_gb:g} Go estimés, "
-        f"budget {budget:.1f} Go ({why})", soft_wrap=True,
+        f"→ Modèle : {escape(entry.id)} — {estimate}, budget {budget:.1f} Go ({why})", soft_wrap=True,
     )
     return entry
 
@@ -495,7 +737,9 @@ def setup(
         help="Sans question : modèle recommandé, licences permissives acceptées.",
     ),
     model: Optional[str] = typer.Option(
-        None, "--model", help="Modèle du catalogue à installer (défaut : le plus gros qui tient)."
+        None, "--model",
+        help="Identifiant du catalogue ou dépôt Hugging Face org/nom[:quantisation] "
+             "(défaut : le plus gros du catalogue qui tient).",
     ),
     backend: str = typer.Option(
         runtime_pins.BACKEND_AUTO, "--backend", help="|".join(runtime_pins.BACKEND_CHOICES),
@@ -524,8 +768,6 @@ def setup(
     env = _load_env()
     _require_admin_secret(env)
     catalog = _load_catalog()
-    if model:
-        _catalog_entry(catalog, model)
 
     # 1. Questions d'abord, pour que l'opérateur puisse s'absenter ensuite.
     host = _host_step(env)
@@ -545,8 +787,12 @@ def setup(
     # 2. Le long cours.
     restart = _runtime_step(env, host, backend, keep_current=True)
     _service_step(env, restart)
-    _download_step(env, catalog, entry)
-    activation = _activation_step(env, entry, skip_smoke=skip_smoke)
+    measured = _download_step(env, catalog, entry)
+    if measured is not entry:
+        _warn_unless_fits(measured, _budget(env, host))
+    activation = _activation_step(
+        env, measured, skip_smoke=skip_smoke, catalogued=_catalogued(catalog, entry),
+    )
     writer = _terminal_writer()
     first_user = _user_step(env, username, writer)
     _summary(env, entry.id, activation, username, first_user, writer)
@@ -601,7 +847,7 @@ def runtime_build() -> None:
 
 @models_app.command("list")
 def models_list() -> None:
-    """Catalogue : taille, VRAM estimée, licence, adéquation à cet hôte, état installé/activé."""
+    """Catalogue et modèles installés : taille, mémoire estimée, licence, adéquation à cet hôte, état."""
     env = _load_env()
     catalog = _load_catalog()
     host = _detect_host(env)
@@ -616,36 +862,37 @@ def models_list() -> None:
     except qs.QuickstartError:
         unknown_state = True
 
-    table = Table(title=f"Catalogue EVARuntime — budget {budget:.1f} Go ({host.summary()})")
-    for column in ("ID", "Taille", "VRAM est.", "Licence", "Adapté", "État"):
-        table.add_column(column)
-    for entry in catalog.entries:
-        lic = entry.license
-        licence = lic.base_model.id
-        if lic.fine_tune.id != lic.base_model.id:
-            licence += f"/{lic.fine_tune.id}"
-        if not lic.permissive:
-            licence += " ⚠"
+    def state(entry: catalog_mod.CatalogEntry) -> str:
         if not entry.plannable:
-            state = "non épinglé"
-        elif entry.id in registered:
-            state = "activé" if registered[entry.id].get("enabled") else "désactivé"
-        elif qs.weights_present(entry, env.layout.models_dir):
-            state = "téléchargé"
-        else:
-            state = "?" if unknown_state else "—"
-        size = entry.files.total_bytes
+            return "non épinglé"
+        if entry.id in registered:
+            return "activé" if registered[entry.id].get("enabled") else "désactivé"
+        if qs.weights_present(entry, env.layout.models_dir):
+            return "téléchargé"
+        return "?" if unknown_state else "—"
+
+    table, _choices = _catalog_table(
+        f"Catalogue EVARuntime — budget {budget:.1f} Go ({host.summary()})", catalog, budget, recommended,
+        state=state,
+    )
+    # Modèles enregistrés hors catalogue (dépôt Hugging Face, ou déclarés à la main).
+    for model_id, model in registered.items():
+        if catalog.get(model_id) is not None:
+            continue
+        vram = model.get("vram_gb")
+        known = isinstance(vram, (int, float)) and not isinstance(vram, bool)
         table.add_row(
-            entry.id + (" ★" if recommended is not None and entry.id == recommended.id else ""),
-            f"{size / 1e9:.2f} Go" if size else "?",
-            f"{entry.resources.initial_vram_gb:g} Go",
-            licence,
-            "oui" if qs.fits(entry, budget) else "non",
-            state,
+            escape(model_id), "—", f"{vram:g} Go" if known else "?", "hors catalogue",
+            ("oui" if vram <= budget else "non") if known else "?",
+            "activé" if model.get("enabled") else "désactivé",
         )
     console.print(table)
     if recommended is not None:
         console.print(f"★ recommandé : evaruntime models pull {recommended.id}", markup=False)
+    console.print(
+        "Hors catalogue : evaruntime models pull org/nom[:quantisation] — un dépôt Hugging Face "
+        "(ex. Qwen/Qwen3.5-0.8B).", markup=False, soft_wrap=True,
+    )
     if unknown_state:
         console.print(
             "[dim]Gateway injoignable ou ADMIN_SECRET non configuré : "
@@ -655,7 +902,9 @@ def models_list() -> None:
 
 @models_app.command("pull")
 def models_pull(
-    model_id: str = typer.Argument(..., help="Identifiant du catalogue (evaruntime models list)."),
+    model_id: str = typer.Argument(
+        ..., help="Identifiant du catalogue (evaruntime models list) ou dépôt Hugging Face org/nom[:quantisation].",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accepte sans question une licence PERMISSIVE."),
 ) -> None:
     """Licence, téléchargement vérifié, enregistrement, premier token prouvé, puis activation."""
@@ -663,12 +912,15 @@ def models_pull(
     env = _load_env()
     _require_admin_secret(env)
     catalog = _load_catalog()
-    entry = _catalog_entry(catalog, model_id)
+    try:
+        entry = _resolve_model(env, catalog, model_id, ask=interactive and not yes)
+    except _ChoiceError as exc:
+        _fail(exc.full(), exc.code)
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
     _service_step(env, False)
-    _download_step(env, catalog, entry)
-    activation = _activation_step(env, entry, skip_smoke=False)
+    measured = _download_step(env, catalog, entry)
+    activation = _activation_step(env, measured, skip_smoke=False, catalogued=_catalogued(catalog, entry))
     if activation.state == "enabled":
         console.print(
             f"[green]{escape(entry.id)} est servi.[/green] "

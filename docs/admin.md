@@ -69,11 +69,11 @@ vers `evaruntime`.
 
 | Panneau | Commande | Rôle |
 |---|---|---|
-| Installation | `eva setup [--yes] [--model ID] [--user NOM] [--backend B] [--skip-smoke]` | runtime épinglé, modèle vérifié et prouvé, premier utilisateur et sa clé ; relançable sans risque |
+| Installation | `eva setup [--yes] [--model ID] [--user NOM] [--backend B] [--skip-smoke]` | runtime épinglé, modèle vérifié et prouvé, premier utilisateur et sa clé ; relançable sans risque. Dans un terminal, affiche le catalogue avant de demander le modèle. `ID` : identifiant du catalogue ou dépôt Hugging Face `org/nom[:quantisation]` |
 | | `eva runtime install [--backend B]` | pose le `llama-server` officiel épinglé (taille et SHA-256 vérifiés) ; ne bascule `current` que si la version répond et, hors CPU, si `--list-devices` voit le GPU ; redémarre le service si le runtime a changé |
 | | `eva runtime build` | compile ce même tag sur l'hôte (CUDA, Metal ou CPU), avec les mêmes vérifications ; liste les prérequis manquants. `eva setup` conserve ensuite ce runtime |
-| Modèles | `eva models list` | catalogue approuvé : taille, estimation mémoire, licence, adéquation à l'hôte, état |
-| | `eva models pull ID [--yes]` | licence, téléchargement vérifié, premier token, activation |
+| Modèles | `eva models list` | catalogue approuvé et modèles installés hors catalogue : taille, estimation mémoire, licence, adéquation à l'hôte, état |
+| | `eva models pull ID [--yes]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) |
 | Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |

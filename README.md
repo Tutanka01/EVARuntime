@@ -154,6 +154,7 @@ eva status              # service health, /ready, runtime, live VRAM budget, loa
 eva logs -f             # stream live service logs
 eva models list         # approved catalog: what fits your GPU, what is installed
 eva models pull <ID>    # license check → verified SHA-256 download → first-token proof → enable
+eva models pull Qwen/Qwen3.5-0.8B   # same path for any public Hugging Face repo (org/name[:quant])
 eva add-user <name>     # provision a user (then: eva create-key <name>)
 eva doctor              # full host, secrets, GPU, runtime, ports & TLS preflight
 eva update              # staged upgrade gated by readiness & first-token smoke test

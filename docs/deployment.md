@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.s
 | Option | Effet |
 |---|---|
 | `--yes` | Non interactif : paquets manquants installés, modèle recommandé, licences permissives acceptées. |
-| `--model ID` | Modèle du [catalogue](#modèles-proposés) à installer. |
+| `--model ID` | Modèle à installer : identifiant du [catalogue](#modèles-proposés), ou dépôt Hugging Face `org/nom[:quantisation]` ([hors catalogue](#un-modèle-hors-catalogue-dépôt-hugging-face)). |
 | `--user NOM` | Premier utilisateur à créer (défaut : votre login). |
 | `--ref REF` | Branche ou tag à installer (défaut : `main`). |
 | `--allow-no-gpu` | Linux sans GPU NVIDIA : essai sur CPU seulement. |
@@ -176,10 +176,58 @@ dans le budget** de l'hôte (le plus petit sur CPU). Ce budget est
   4 Go et 10 %. C'est prudent : un Mac 16 Go ne reçoit qu'un modèle de recette.
   Pour relever ce plafond, voir [OOM mémoire unifiée](#oom-mémoire-unifiée-limite-wired).
 
-`eva models list` affiche pour cet hôte la taille, l'estimation, la licence,
-l'adéquation (`Adapté`) et l'état de chaque entrée ; `★` marque la
-recommandation. `eva models pull <ID>` ajoute un modèle plus tard, avec les
-mêmes garanties.
+Dans un terminal, `setup` **affiche ce tableau avant de demander le modèle** :
+taille, estimation, licence et adéquation (`Adapté`) de chaque entrée, `★` sur
+la recommandation. La réponse est Entrée (la recommandation), un numéro de la
+liste, un identifiant, ou un dépôt Hugging Face. Une réponse refusée est
+redemandée ; rien n'est perdu.
+
+`eva models list` affiche le même tableau, avec l'état de chaque entrée et les
+modèles installés hors catalogue. `eva models pull <ID>` ajoute un modèle plus
+tard, avec les mêmes garanties. Pendant un téléchargement, une barre indique les
+octets reçus, le débit et le temps restant.
+
+#### Un modèle hors catalogue (dépôt Hugging Face)
+
+`setup` et `models pull` acceptent aussi un dépôt Hugging Face public :
+
+```bash
+eva setup --model Qwen/Qwen3.5-0.8B          # ou tapez-le à la question « Modèle à installer »
+eva models pull Qwen/Qwen3.5-0.8B:Q8_0       # une quantisation précise
+eva models pull unsloth/Qwen3.5-0.8B-GGUF    # un dépôt GGUF désigné explicitement
+```
+
+| Vous donnez | EVARuntime retient |
+|---|---|
+| un dépôt qui contient des GGUF | ce dépôt |
+| un modèle de base (safetensors) | la conversion de son éditeur (`org/nom-GGUF`), sinon celle de `ggml-org` (mainteneurs de llama.cpp) |
+| un modèle de base sans conversion de ces deux sources | rien d'office : les conversions de tiers sont listées, et vous en désignez une |
+
+Sans quantisation nommée, c'est `Q4_K_M`, sinon la première présente parmi
+`Q4_K_S`, `Q4_0`, `Q5_K_M`, `Q5_K_S`, `Q6_K`, `Q8_0`, `MXFP4`, sinon la plus
+petite. Dans un terminal, les quantisations du dépôt sont affichées et vous
+choisissez.
+
+Ce qui reste garanti, et ce qui ne l'est plus :
+
+- **Intégrité** : la révision (commit) et le SHA-256 de chaque fichier sont
+  relevés sur l'API publique au moment du choix, puis imposés au
+  téléchargement. Personne ne les a revus, contrairement à ceux du catalogue :
+  c'est une confiance au premier usage, et la CLI l'affiche.
+- **Licence** : celle que déclarent les model cards, pour le modèle de base et
+  pour le GGUF. Vous l'acceptez comme pour le catalogue. Une licence absente ou
+  inconnue d'EVARuntime est traitée comme non permissive : `--yes` la refuse.
+- **Preuve** : même enregistrement désactivé, même recette du premier token
+  avant activation.
+- **Mémoire** : estimée d'après la taille du fichier au moment du choix, puis
+  d'après l'en-tête du GGUF une fois téléchargé. Le modèle est enregistré avec
+  un contexte de 8 192 tokens (moins si le modèle en accepte moins) et un slot ;
+  ajustez `llama_params` dans le [registre](#6-registre-des-modèles-modelsyaml)
+  au besoin.
+
+Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de GGUF
+rangé en sous-dossier, pas de projecteur multimodal (texte seul), pas de modèle
+d'embeddings. Dans ces cas, déclarez le modèle à la main.
 
 ### Vérifier avant d'exécuter, figer une version
 
@@ -258,7 +306,7 @@ elle s'exécute sans question.
 | `eva logs -f` | journal du service (`-n 200` pour plus d'historique) |
 | `eva start`, `eva stop`, `eva restart` | pilote le service ; `start` et `restart` attendent `/health` |
 | `eva models list` | catalogue, adéquation à l'hôte, modèles installés et activés |
-| `eva models pull <ID>` | ajoute un modèle : licence, téléchargement, premier token, activation |
+| `eva models pull <ID>` | ajoute un modèle du catalogue ou d'un dépôt Hugging Face (`org/nom[:quantisation]`) : licence, téléchargement, premier token, activation |
 | `eva add-user <nom>`, `eva create-key <nom>` | nouvel utilisateur et sa clé API |
 | `eva doctor` | diagnostic de l'hôte et de la configuration |
 | `eva smoke` | recette du premier token de bout en bout |
@@ -456,10 +504,12 @@ introuvable » et suggère `brew install llama.cpp` : inutile si vous lancez
 un modèle du [catalogue](#modèles-proposés), le vérifient, l'enregistrent et
 prouvent son premier token avant de l'activer. Rien d'autre à faire.
 
-Pour un GGUF hors catalogue, posez-le dans
-`~/Library/Application Support/evaruntime/models/` (la CLI Hugging Face actuelle
-est `hf` ; `huggingface-cli` a été retirée de huggingface_hub v1.0), puis
-déclarez-le comme ci-dessous.
+Pour un modèle hors catalogue publié sur Hugging Face,
+`eva models pull org/nom[:quantisation]` suit le même parcours
+([détails](#un-modèle-hors-catalogue-dépôt-hugging-face)). Pour tout autre GGUF,
+posez-le dans `~/Library/Application Support/evaruntime/models/` (la CLI Hugging
+Face actuelle est `hf` ; `huggingface-cli` a été retirée de huggingface_hub
+v1.0), puis déclarez-le comme ci-dessous.
 
 #### Activer un modèle sur Mac — le double geste obligatoire
 
@@ -1267,8 +1317,11 @@ sudo mv -Tf /opt/llama.cpp/.current-new /opt/llama.cpp/current
 Pour un modèle du [catalogue approuvé](#catalogue-de-modèles-approuvés-amorçage),
 `sudo evaruntime models pull <ID>` fait tout : licence, téléchargement à
 révision figée et SHA-256 vérifié, enregistrement désactivé, premier token
-prouvé, activation (`eva models list` pour choisir). Les téléchargements
-ci-dessous restent la voie libre, pour tout autre GGUF.
+prouvé, activation (`eva models list` pour choisir). La même commande accepte
+un dépôt Hugging Face public, `sudo evaruntime models pull org/nom[:quantisation]`
+([hors catalogue](#un-modèle-hors-catalogue-dépôt-hugging-face)). Les
+téléchargements ci-dessous restent la voie libre, pour tout autre GGUF : dépôt
+privé ou gated, projecteur multimodal, embeddings.
 
 Le gateway supporte plusieurs modèles simultanément. Chaque modèle est un fichier
 `.gguf` indépendant. Télécharger ceux que vous souhaitez proposer, puis les déclarer

@@ -204,6 +204,7 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
 FORBIDDEN_SIBLING_IMPORTS: frozenset[str] = frozenset({
     f"{PACKAGE}.applier",
     f"{PACKAGE}.downloader",
+    f"{PACKAGE}.hub",
     f"{PACKAGE}.inventory",
     f"{PACKAGE}.llmfit",
     f"{PACKAGE}.planner",
