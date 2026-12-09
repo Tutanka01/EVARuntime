@@ -448,6 +448,57 @@ def test_exposed_vram_is_reported_as_the_only_truth():
     assert "TOTAL_VRAM_GB" in message
 
 
+# Lenovo PGX / DGX Spark : sortie réelle de la requête du runtime (8 champs),
+# `memory.used`, `memory.total` et `mig.mode.current` non rapportés.
+NVIDIA_CSV_GB10 = (
+    "0, GPU-4444dddd-0000-0000-0000-000000000000, NVIDIA GB10, [N/A], [N/A], 580.178.04, 12.1, [N/A]\n"
+)
+
+
+def test_unified_memory_gpu_is_a_gpu_backed_by_host_ram():
+    """
+    GB10 : `nvidia-smi` ne rapporte pas `memory.total`. L'hôte n'est pas « sans
+    GPU » pour autant — `setup` y refusait d'installer le runtime.
+    """
+    profile = inventory.collect_hardware(raw=raw_host(
+        machine="aarch64",
+        nvidia=inventory.NvidiaSmiProbe(inventory.NVIDIA_OK, stdout=NVIDIA_CSV_GB10),
+        env={"CUDA_VISIBLE_DEVICES": "0"},
+    ))
+
+    [gpu] = profile.visible_gpus
+    assert gpu.model == "NVIDIA GB10" and gpu.compute_capability == "12.1"
+    assert gpu.vram_total_bytes == profile.ram_total_bytes == 528214596 * 1024
+    assert "gpu_absent" not in codes(profile)
+    assert "RAM de l'hôte" in finding(profile, "gpu_unified_memory").message
+    # La RAM de l'hôte n'est pas une valeur à recopier dans TOTAL_VRAM_GB.
+    assert "vram_exposed_is_authoritative" not in codes(profile)
+    assert inventory.validate_profile_document(profile.to_dict()) == ()
+
+
+def test_unreadable_vram_on_a_multi_gpu_host_is_still_a_faulty_card():
+    """Contrôle : la règle « mémoire unifiée » ne vaut que pour un GPU seul."""
+    csv = NVIDIA_CSV_TWO_L40S.replace(
+        "1, GPU-2222bbbb-0000-0000-0000-000000000000, NVIDIA L40S, 46068",
+        "1, GPU-2222bbbb-0000-0000-0000-000000000000, NVIDIA L40S, [N/A]",
+    )
+    profile = inventory.collect_hardware(raw=raw_host(
+        nvidia=inventory.NvidiaSmiProbe(inventory.NVIDIA_OK, stdout=csv),
+    ))
+    assert [g.index for g in profile.gpus] == [0]
+    assert profile.visible_vram_total_bytes == L40S_BYTES
+    assert "gpu_unified_memory" not in codes(profile)
+
+
+def test_unified_memory_gpu_without_measurable_ram_is_not_invented():
+    profile = inventory.collect_hardware(raw=raw_host(
+        nvidia=inventory.NvidiaSmiProbe(inventory.NVIDIA_OK, stdout=NVIDIA_CSV_GB10),
+        meminfo_text=None, ram_total_bytes=None,
+    ))
+    assert profile.gpus == () and "gpu_absent" in codes(profile)
+    assert "gpu_unified_memory" not in codes(profile)
+
+
 def test_no_vram_finding_when_nothing_is_exposed():
     profile = inventory.collect_hardware(raw=raw_host(env={"CUDA_VISIBLE_DEVICES": ""}))
     assert "vram_exposed_is_authoritative" not in codes(profile)

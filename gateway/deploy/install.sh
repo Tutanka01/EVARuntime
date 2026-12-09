@@ -271,9 +271,10 @@ if [[ "$EFFECTIVE_MODE" != "cluster" ]]; then
     fi
     LLAMA_BIN="${LLAMA_BIN:-/opt/llama.cpp/current/llama-server}"
     if [[ ! -x "$LLAMA_BIN" ]]; then
-        warn "Runtime llama-server encore absent ($LLAMA_BIN)."
-        warn "→ Le socle sera installé, mais /ready restera rouge jusqu'à bootstrap-apply ou « evaruntime setup »."
-        warn "→ /health et les routes d'administration resteront disponibles pour l'amorçage."
+        # Attendu sur une machine neuve : ce script pose le socle, pas le runtime.
+        info "Runtime llama-server pas encore installé ($LLAMA_BIN) : c'est l'étape suivante."
+        info "→ « evaruntime setup » l'installe : binaire officiel vérifié pour ce matériel, sinon compilation locale proposée."
+        info "→ D'ici là /ready reste rouge (jusqu'à « evaruntime setup » ou bootstrap-apply) ; /health et l'administration répondent."
     fi
 fi
 
@@ -424,6 +425,9 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
         info "VRAM mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE (CUDA_VISIBLE_DEVICES=$CUDA_DEVICES_VALUE)."
     else
         warn "VRAM non mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE par défaut, à aligner sur le matériel dans $CONFIG_FILE."
+        if [[ "$GPU_VERDICT" == "detected" ]]; then
+            warn "→ GPU à mémoire unifiée (GB10, Jetson) : nvidia-smi n'y rapporte pas memory.total ; le budget se règle à la main."
+        fi
     fi
 
     # Le rendu vit dans deploy/env-template-lib.sh : il porte les trois

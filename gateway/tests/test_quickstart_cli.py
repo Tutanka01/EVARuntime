@@ -553,6 +553,90 @@ def test_setup_with_explicit_backend_ignores_current(wired, tmp_path):
     assert wired.pins == [rp.BACKEND_METAL]
 
 
+# ── setup : compilation locale proposée quand le binaire officiel est écarté ──
+
+@pytest.fixture
+def buildable(wired, monkeypatch):
+    """Pilote 550, rien dans `current`, chaîne de compilation présente (`wired.builds` trace les appels)."""
+    wired.host = LINUX_OLD_DRIVER
+    wired.builds = []
+    wired.missing = ()
+    monkeypatch.setattr(
+        qs, "build_prerequisites",
+        lambda backend, *, system: qs.BuildPrerequisites(wired.missing, ("-DCMAKE_CUDA_COMPILER=/opt/nvcc",)),
+    )
+
+    def build(root, backend, *, probe, extra_cmake_args=()):
+        wired.builds.append((backend, tuple(extra_cmake_args)))
+        release = root / "releases" / f"{rp.RELEASE_TAG}-{backend}-local"
+        return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
+    monkeypatch.setattr(qs, "build_from_source", build)
+    return wired
+
+
+def test_setup_asks_before_building_then_goes_to_the_first_token(buildable, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: True)
+    entry = _smallest(catalog_mod.load_catalog())
+
+    result = ask(["setup", "--model", entry.id, "--user", "alice"], "y\ny\n")
+
+    assert result.exit_code == 0, result.output
+    question, _, rest = result.output.partition("Compiler llama.cpp")
+    assert "pilote NVIDIA 550" in question, "la raison précède la question"
+    assert "✓ Compilation llama.cpp" in rest and "b13079-cuda-local compilé" in rest
+    assert buildable.builds == [(qs.BUILD_CUDA, ("-DCMAKE_CUDA_COMPILER=/opt/nvcc",))]
+    assert buildable.pins == [] and "✗" not in result.output
+    assert "restart" in buildable.events and buildable.downloads == [entry.id]
+    assert "✓ Premier utilisateur" in result.output
+
+
+def test_setup_build_refusal_changes_nothing(buildable, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: True)
+    entry = _smallest(catalog_mod.load_catalog())
+    result = ask(["setup", "--model", entry.id, "--user", "alice"], "n\n")
+    assert result.exit_code == 1 and "compilation refusée" in result.output
+    assert buildable.builds == [] and buildable.pins == [] and buildable.downloads == []
+    assert buildable.gateway.actions() == []
+
+
+def test_setup_yes_builds_without_asking(buildable):
+    result = run("setup", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert "--yes" in result.output and "✓ Compilation llama.cpp" in result.output
+    assert [backend for backend, _ in buildable.builds] == [qs.BUILD_CUDA]
+
+
+def test_setup_lists_missing_build_prerequisites_before_any_question(buildable, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: True)
+    buildable.missing = ("nvcc (CUDA Toolkit) : sudo apt-get install -y nvidia-cuda-toolkit",)
+    result = ask(["setup", "--user", "alice"], "")
+    assert result.exit_code == 1
+    assert "Prérequis manquants pour une compilation cuda" in result.output and "nvcc" in result.output
+    assert "relancez « evaruntime setup »" in result.output
+    assert "Modèle à installer" not in result.output and buildable.builds == []
+
+
+def test_setup_never_builds_without_consent_or_instead_of_an_explicit_backend(buildable):
+    """Sans terminal ni --yes, et avec un --backend explicite : le refus d'avant, rien de compilé."""
+    entry = _smallest(catalog_mod.load_catalog())
+    buildable.license = True                          # déjà acceptée : sans terminal, rien à demander
+    silent = run("setup", "--model", entry.id, "--user", "alice")
+    explicit = run("setup", "--yes", "--user", "alice", "--backend", rp.BACKEND_CUDA_12)
+    for result in (silent, explicit):
+        assert result.exit_code == 1 and "✗ Runtime" in result.output and "runtime build" in result.output
+    assert buildable.builds == []
+
+
+def test_setup_does_not_offer_a_build_the_host_does_not_need(buildable):
+    """Contrôle : binaire officiel retenu, ou GPU absent (rien à compiler) — aucune compilation."""
+    buildable.host = MAC
+    assert run("setup", "--yes", "--user", "alice").exit_code == 0
+    buildable.host = LINUX_NO_GPU
+    refused = run("setup", "--yes", "--user", "alice")
+    assert refused.exit_code == 1 and "ALLOW_NO_GPU" in refused.output
+    assert buildable.builds == [] and buildable.pins == [rp.BACKEND_METAL]
+
+
 def test_models_list_marks_the_recommendation(wired):
     catalog = catalog_mod.load_catalog()
     recommended = qs.recommend_model(catalog, 13.6)

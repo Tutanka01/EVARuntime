@@ -39,6 +39,7 @@ donc distinguées, avec des codes de constat distincts :
 | Situation                                  | Code                      | Niveau | `backend_candidates` |
 |--------------------------------------------|---------------------------|--------|----------------------|
 | `nvidia-smi` répond, ≥ 1 GPU               | —                         | —      | `cudaXX`, `vulkan`, `cpu` |
+| … un seul GPU, sans `memory.total`         | `gpu_unified_memory`      | info   | `cudaXX`, `vulkan`, `cpu` |
 | `nvidia-smi` absent du PATH                | `gpu_probe_unavailable`   | warn   | `cpu` (+ `metal`)    |
 | `nvidia-smi` répond, 0 GPU                 | `gpu_absent`              | warn   | `cpu` (+ `metal`)    |
 | `nvidia-smi` présent mais échoue/timeout   | `gpu_probe_failed`        | fail   | **vide**             |
@@ -47,6 +48,12 @@ La dernière ligne est le cœur de la règle. Un pilote installé mais cassé n'
 pas un hôte CPU : proposer `cpu` reviendrait à décider à la place de l'opérateur.
 Une liste de candidats VIDE dit honnêtement « je ne sais pas quoi installer » et
 force le résolveur de runtime à refuser plutôt qu'à se rabattre.
+
+GPU à mémoire unifiée (GB10 / DGX Spark, Jetson) : `nvidia-smi` y rend `[N/A]`
+pour `memory.total`, parce que le GPU n'a pas de VRAM propre. Ce n'est pas un
+hôte sans GPU : l'unique GPU entre dans le profil avec la RAM de l'hôte, qui
+EST sa mémoire. La règle ne vaut que pour un GPU seul — sur un hôte multi-GPU,
+une carte sans `memory.total` est une carte en défaut et reste écartée.
 
 VRAM nominale contre VRAM exposée — décision assumée
 -----------------------------------------------------
@@ -411,7 +418,9 @@ def parse_meminfo(text: str) -> tuple[int | None, int | None]:
     return total, available
 
 
-def gpu_device_from_sample(sample: gpu_inventory.GpuVramSample) -> GpuDevice | None:
+def gpu_device_from_sample(
+    sample: gpu_inventory.GpuVramSample, *, unified_memory_bytes: int = 0,
+) -> GpuDevice | None:
     """
     Projette une ligne de la sonde runtime vers le profil §5, ou `None`.
 
@@ -419,17 +428,25 @@ def gpu_device_from_sample(sample: gpu_inventory.GpuVramSample) -> GpuDevice | N
     (`gpu_inventory.parse_nvidia_smi_csv`). `memory.total` est en MiB avec
     `nounits` ; le profil §5 exige des octets, la conversion est faite ici pour
     qu'aucun consommateur n'ait à deviner l'unité. Un GPU dont la VRAM ne se lit
-    pas n'entre pas dans le profil avec une valeur inventée.
+    pas n'entre pas dans le profil avec une valeur inventée — sauf le GPU à
+    mémoire unifiée, dont l'appelant fournit la mémoire (`unified_memory_bytes`,
+    la RAM de l'hôte) : elle n'est utilisée que si `memory.total` est absent.
     """
+    if not sample.name:
+        return None
     memory_mib = sample.memory_total_mb
-    if memory_mib is None or memory_mib <= 0 or not sample.name:
+    if memory_mib is None:
+        vram_total_bytes = int(unified_memory_bytes)
+    else:
+        vram_total_bytes = int(memory_mib * 1024 * 1024)
+    if vram_total_bytes <= 0:
         return None
     return GpuDevice(
         index=sample.index,
         uuid=sample.uuid,
         vendor=VENDOR_NVIDIA,
         model=sample.name,
-        vram_total_bytes=int(memory_mib * 1024 * 1024),
+        vram_total_bytes=vram_total_bytes,
         driver_version=sample.driver_version,
         compute_capability=sample.compute_capability,
     )
@@ -687,7 +704,9 @@ def _probe_disk(raw: RawHost) -> tuple[int, str, list[schema.Finding]]:
     return int(raw.disk_available_bytes), raw.disk_path, findings
 
 
-def _probe_gpus(raw: RawHost) -> tuple[tuple[GpuDevice, ...], bool, list[schema.Finding]]:
+def _probe_gpus(
+    raw: RawHost, ram_total_bytes: int = 0,
+) -> tuple[tuple[GpuDevice, ...], bool, list[schema.Finding]]:
     """
     `(GPU marqués visibles, sonde exploitable, constats)`.
 
@@ -726,7 +745,26 @@ def _probe_gpus(raw: RawHost) -> tuple[tuple[GpuDevice, ...], bool, list[schema.
         return (), True, findings
 
     samples = gpu_inventory.parse_nvidia_smi_csv(probe.stdout)
-    gpus = [device for device in map(gpu_device_from_sample, samples) if device is not None]
+    # Mémoire unifiée : un GPU seul, sans `memory.total` (voir le docstring du module).
+    unified = len(samples) == 1 and samples[0].memory_total_mb is None
+    gpus = [
+        device for device in (
+            gpu_device_from_sample(sample, unified_memory_bytes=ram_total_bytes if unified else 0)
+            for sample in samples
+        ) if device is not None
+    ]
+    if unified and gpus:
+        findings.append(schema.Finding(
+            code="gpu_unified_memory",
+            level="info",
+            message=(
+                f"`nvidia-smi` ne rapporte pas `memory.total` pour {gpus[0].model} : GPU à "
+                f"mémoire unifiée. Sa mémoire est la RAM de l'hôte "
+                f"({ram_total_bytes / 1024**3:.0f} Go), partagée avec le système : "
+                "TOTAL_VRAM_GB doit rester en dessous, en laissant de quoi faire "
+                "tourner l'OS et la gateway."
+            ),
+        ))
     if not gpus:
         findings.append(schema.Finding(
             code="gpu_absent",
@@ -964,9 +1002,12 @@ def collect_hardware(
     disk_bytes, disk_path, disk_findings = _probe_disk(raw)
     findings.extend(disk_findings)
 
-    gpus, conclusive, gpu_findings = _probe_gpus(raw)
+    gpus, conclusive, gpu_findings = _probe_gpus(raw, ram_total)
     findings.extend(gpu_findings)
-    findings.extend(_vram_findings([g for g in gpus if g.visible]))
+    # Mémoire unifiée : la « VRAM exposée » est la RAM de l'hôte, pas une valeur
+    # à recopier telle quelle dans TOTAL_VRAM_GB — le constat dédié le dit déjà.
+    if not any(f.code == "gpu_unified_memory" for f in gpu_findings):
+        findings.extend(_vram_findings([g for g in gpus if g.visible]))
 
     backends, backend_findings = _backend_candidates(arch, raw.system, gpus, conclusive)
     findings.extend(backend_findings)

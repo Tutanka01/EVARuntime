@@ -76,8 +76,8 @@ Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
    affiche la commande exacte (`apt-get`, `dnf` ou `brew`) et demande avant de
    la lancer. Avec un GPU NVIDIA et une glibc plus ancienne que 2.39, il
    prévient que les runtimes CUDA officiels exigent Ubuntu 24.04 ou plus récent
-   et que `setup` renverra vers `evaruntime runtime build`, qui demande le
-   toolkit CUDA (`nvcc`). Il affiche ensuite le plan ; `--dry-run` s'arrête là.
+   et que `setup` proposera de compiler `llama.cpp` sur l'hôte, ce qui demande
+   le toolkit CUDA (`nvcc`). Il affiche ensuite le plan ; `--dry-run` s'arrête là.
 2. **Code source.** Clone superficiel de la référence demandée dans
    `/usr/local/src/evaruntime` (Linux) ou
    `~/Library/Application Support/evaruntime/src` (macOS). Ce checkout reste en
@@ -97,10 +97,15 @@ Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
      llama.cpp, taille et SHA-256 vérifiés avant extraction. Le choix est
      automatique : CUDA 13.5 si le pilote est ≥ 580 et chaque GPU de compute
      capability ≥ 7.5, sinon CUDA 12.8 si le pilote est ≥ 570 (x86_64
-     seulement) ; Metal sur Mac ; CPU si l'absence de GPU est assumée. Avant de
-     basculer `current`, `llama-server --list-devices` doit montrer le GPU
-     (CUDA, Metal ou Vulkan) : un binaire qui ne le verrait pas n'est jamais
-     mis en service ;
+     seulement) ; Metal sur Mac ; CPU si l'absence de GPU est assumée. Un GPU
+     à mémoire unifiée (GB10 / DGX Spark, Lenovo PGX), pour lequel `nvidia-smi`
+     ne rapporte pas `memory.total`, est reconnu comme les autres et reçoit le
+     binaire CUDA 13.5 arm64. Avant de basculer `current`,
+     `llama-server --list-devices` doit montrer le GPU (CUDA, Metal ou
+     Vulkan) : un binaire qui ne le verrait pas n'est jamais mis en service.
+     Si aucun binaire officiel ne peut tourner sur l'hôte (pilote, glibc,
+     architecture), `setup` le dit dès les questions et propose de compiler ce
+     même tag sur place (`y` pour accepter ; `--yes` vaut accord) ;
    - **modèle** : téléchargé depuis Hugging Face à une révision figée,
      SHA-256 vérifié ;
    - **preuve** : le modèle est enregistré *désactivé*, la recette du premier
@@ -254,14 +259,20 @@ lancez-le avec `--ref <REF>`.
 (sur Ubuntu : `sudo ubuntu-drivers install && sudo reboot`), ou ajoutez
 `--allow-no-gpu` pour un essai sur CPU, avec le plus petit modèle.
 
-**Le runtime officiel est refusé.** `setup` s'arrête à l'étape « Runtime
-llama.cpp b13079 » et en donne la raison : pilote NVIDIA sous 570, glibc plus
-ancienne que 2.39 (Ubuntu 22.04, Jetson/JetPack 6), ou architecture sans binaire
-publié — ou un binaire qui ne voit pas le GPU à `llama-server --list-devices`
-(bibliothèques CUDA, pilote). Après une mise à jour du pilote ou de l'OS,
-relancez `eva setup`. Sinon, compilez le même tag sur l'hôte, puis relancez
-`setup` : il garde le runtime compilé tant qu'il passe les mêmes vérifications
-(version, GPU visible) et poursuit avec le modèle et le premier utilisateur.
+**Le runtime officiel est refusé.** Pilote NVIDIA sous 570, glibc plus
+ancienne que 2.39 (Ubuntu 22.04, Jetson/JetPack 6) ou architecture sans binaire
+publié : `setup` en donne la raison avant toute autre question et propose de
+compiler le même tag sur l'hôte. Il vérifie d'abord la chaîne de compilation
+(`git`, `cmake`, compilateur C++, `nvcc` pour CUDA) et liste ce qui manque, avec
+la commande d'installation ; rien n'est compilé sans un `y` — ou `--yes`. Un
+`--backend` explicite n'est jamais remplacé par une compilation, et sans
+terminal ni `--yes` rien n'est demandé : `setup` s'arrête alors à l'étape
+« Runtime llama.cpp b13079 », comme lorsqu'un binaire installé ne voit pas le
+GPU à `llama-server --list-devices` (bibliothèques CUDA, pilote). Après une mise
+à jour du pilote ou de l'OS, relancez `eva setup`. La compilation se lance aussi
+à la main ; `setup` garde ensuite le runtime compilé tant qu'il passe les mêmes
+vérifications (version, GPU visible) et poursuit avec le modèle et le premier
+utilisateur.
 
 ```bash
 eva runtime build             # compile llama.cpp b13079 (CUDA, Metal ou CPU) ; liste ce qui manque
@@ -273,6 +284,14 @@ binaire officiel.
 
 **`nvidia-smi` est présent mais échoue** — le pilote est cassé : réparez-le.
 Aucun repli silencieux vers le CPU n'est fait sur un hôte qui a un GPU.
+
+**GPU à mémoire unifiée (GB10 / DGX Spark, Lenovo PGX, Jetson).** `nvidia-smi`
+n'y rapporte pas `memory.total` : l'installeur ne peut pas mesurer le budget et
+écrit `TOTAL_VRAM_GB=48.0` en le signalant. La mémoire du GPU est la RAM de
+l'hôte, partagée avec le système : réglez `TOTAL_VRAM_GB` à la main dans
+`/etc/llm-gateway/env` (voir « Budget VRAM sur GB10 » dans
+[`architecture.md`](architecture.md)), puis `eva restart`. `setup` reconnaît ce
+GPU et borne sa recommandation par ce budget.
 
 <a id="relancer-la-commande"></a>**Relancer la commande** — sans risque :
 

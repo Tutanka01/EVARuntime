@@ -186,6 +186,17 @@ def test_explicit_metal_on_linux_is_refused():
     assert not choice.ok and "runtime build" in choice.reason
 
 
+def test_only_refusals_a_local_build_lifts_are_buildable():
+    """`setup` propose la compilation sur `buildable` : jamais pour un pilote cassé ou un GPU absent."""
+    assert select(driver_major=550).buildable                      # pilote trop ancien
+    assert select(driver_major=580, glibc=JAMMY).buildable         # Ubuntu 22.04
+    assert select(system="darwin", machine="x86_64", glibc=None).buildable
+    assert not select(driver_major=580).buildable                  # binaire officiel retenu
+    assert select(driver_major=580).ok
+    assert not select(driver_major=None).buildable                 # aucun GPU : rien à compiler
+    assert not select(gpu_probe_failed=True).buildable             # pilote cassé : à réparer
+
+
 def test_unknown_backend_is_refused():
     choice = select(requested="rocm")
     assert not choice.ok and "rocm" in choice.reason
