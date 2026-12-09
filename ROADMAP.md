@@ -323,7 +323,8 @@ et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
     de l'éditeur ou de `ggml-org` seulement, un tiers devant être désigné par
     l'opérateur ; licence des model cards, jamais tenue pour permissive si elle
     est inconnue.
-  - Téléchargement : barre d'avancement (octets, débit, temps restant).
+  - Téléchargements (runtime et modèle) : barre d'avancement (octets, débit,
+    temps restant).
   - Proxy sortant : `DOWNLOAD_PROXY`, sinon le `https_proxy` de l'opérateur,
     par tunnel `CONNECT` (runtime, modèles, API Hugging Face) ; annoncé avant
     de servir.

@@ -262,7 +262,12 @@ def _runtime_step(env: _Env, host: qs.HostFacts, backend: str, *, keep_current: 
         if selection.pin is None:
             raise qs.QuickstartError(selection.reason)
         pin = selection.pin
-        with console.status(f"{pin.release_name} : archives vérifiées ({pin.download_bytes / 1e6:.0f} Mo)…"):
+        root = env.layout.runtime_root
+        measure = partial(qs.staged_bytes, root, qs.staging_names(root))
+        with _download_progress(
+            pin.release_name, pin.download_bytes, measure,
+            then=f"{pin.release_name} : extraction et vérification…",
+        ):
             outcome = qs.install_prebuilt(
                 pin, env.layout.runtime_root, probe=probe, transport=qs.runtime_transport(env.proxy),
             )
@@ -437,25 +442,35 @@ def _license_step(
     _step(f"Licence {entry.id}", action)
 
 
+_PROGRESS_INTERVAL_S = 0.5
+
+
 @contextmanager
-def _download_progress(env: _Env, entry: catalog_mod.CatalogEntry) -> Iterator[None]:
+def _download_progress(
+    label: str, total: int, measure: Callable[[], int], *, then: str = "",
+) -> Iterator[None]:
     """
     Barre d'avancement d'un téléchargement : octets, débit, temps restant.
 
-    L'avancement est relu sur le disque (`qs.downloaded_bytes`) deux fois par
-    seconde ; le téléchargeur n'a rien à publier. Sans terminal, rien n'est tracé.
+    L'avancement est relu sur le disque (`measure`) deux fois par seconde ; le
+    téléchargeur n'a rien à publier. Il ne recule jamais : une archive retirée
+    après extraction ne fait pas repartir la barre. `then` remplace le libellé
+    une fois tout reçu (extraction, vérification). Sans terminal, rien n'est tracé.
     """
     progress = Progress(
         TextColumn("  {task.description}"), BarColumn(), DownloadColumn(), TransferSpeedColumn(),
         TimeRemainingColumn(), console=console, transient=True, disable=not console.is_terminal,
     )
-    total = entry.files.total_bytes
-    task = progress.add_task(f"{escape(entry.id)} (SHA-256 vérifié)", total=total)
+    task = progress.add_task(f"{escape(label)} (SHA-256 vérifié)", total=total)
     done = threading.Event()
 
     def poll() -> None:
-        while not done.wait(0.5):
-            progress.update(task, completed=qs.downloaded_bytes(entry, env.layout.models_dir))
+        completed = 0
+        while not done.wait(_PROGRESS_INTERVAL_S):
+            completed = max(completed, measure())
+            progress.update(task, completed=completed)
+            if then and completed >= total:
+                progress.update(task, description=escape(then))
 
     watcher = threading.Thread(target=poll, name="download-progress", daemon=True)
     with progress:
@@ -472,7 +487,8 @@ def _download_step(
 ) -> catalog_mod.CatalogEntry:
     """Rend l'entrée à enregistrer : hors catalogue, son estimation est refaite sur l'en-tête du GGUF vérifié."""
     def action() -> tuple[str, catalog_mod.CatalogEntry]:
-        with _download_progress(env, entry):
+        measure = partial(qs.downloaded_bytes, entry, env.layout.models_dir)
+        with _download_progress(entry.id, entry.files.total_bytes, measure):
             wrote = qs.download_model(
                 catalog, entry, env.layout.models_dir, transport=qs.model_transport(env.proxy),
             )
