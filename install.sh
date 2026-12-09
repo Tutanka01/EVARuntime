@@ -269,7 +269,7 @@ warn_old_glibc() {
     case "$major$minor" in ""|*[!0-9]*) return 0 ;; esac
     if [ "$major" -ne 2 ] || [ "$minor" -ge 39 ]; then return 0; fi
     warn "glibc $glibc détectée : les runtimes llama.cpp CUDA précompilés sont construits sur Ubuntu 24.04 (glibc 2.39) et ne fonctionneront pas ici." \
-        "« evaruntime setup » renverra vers « evaruntime runtime build » (compilation locale, exige le CUDA toolkit et nvcc)." \
+        "« evaruntime setup » proposera de compiler llama.cpp sur cet hôte (comme « evaruntime runtime build » : exige le CUDA toolkit et nvcc)." \
         "Ubuntu 24.04 ou plus récent est recommandé."
 }
 

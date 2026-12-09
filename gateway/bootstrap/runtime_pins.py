@@ -220,6 +220,11 @@ class Selection:
     def ok(self) -> bool:
         return self.pin is not None
 
+    @property
+    def buildable(self) -> bool:
+        """Refus qu'une compilation locale lève : la raison porte `BUILD_HINT`."""
+        return self.pin is None and BUILD_HINT in self.reason
+
 
 def _refuse(reason: str) -> Selection:
     return Selection(None, reason)

@@ -254,6 +254,70 @@ def _runtime_step(env: _Env, host: qs.HostFacts, backend: str, *, keep_current: 
     return _step(f"Runtime llama.cpp {runtime_pins.RELEASE_TAG}", action)
 
 
+def _build_requirements(host: qs.HostFacts, *, retry: str) -> tuple[str, qs.BuildPrerequisites]:
+    """Backend à compiler pour cet hôte ; s'arrête (code 1) en listant ce qui manque."""
+    backend = qs.build_backend_for(host)
+    prerequisites = qs.build_prerequisites(backend, system=host.system)
+    if prerequisites.missing:
+        console.print(f"Prérequis manquants pour une compilation {backend} :")
+        for line in prerequisites.missing:
+            console.print(f"  • {escape(line)}", soft_wrap=True)
+        _fail(f"installez-les, puis relancez « {retry} »", 1)
+    return backend, prerequisites
+
+
+def _build_step(env: _Env, backend: str, prerequisites: qs.BuildPrerequisites) -> bool:
+    """Compile le tag épinglé pour cet hôte ; True si le service doit redémarrer."""
+    def action() -> tuple[str, bool]:
+        qs.check_floor(int(env.settings.llama_server_min_build))
+        console.print(
+            f"Compilation de llama-server {runtime_pins.RELEASE_TAG} ({backend}) dans "
+            f"{env.layout.runtime_root} — quelques minutes, davantage avec CUDA.", soft_wrap=True,
+        )
+        outcome = qs.build_from_source(
+            env.layout.runtime_root, backend,
+            probe=partial(qs.run_probe, user=env.layout.service_user),
+            extra_cmake_args=prerequisites.cmake_args,
+        )
+        env_changed = qs.publish_runtime_env(env.layout.env_file, env.layout.binary)
+        state = "compilé" if outcome.installed else "déjà en place"
+        return f"{outcome.release.name} {state} · {outcome.version}", outcome.switched or env_changed
+    return _step(f"Compilation llama.cpp {runtime_pins.RELEASE_TAG}", action)
+
+
+def _offer_build(
+    env: _Env, host: qs.HostFacts, backend: str, *, assume_yes: bool, interactive: bool,
+) -> tuple[str, qs.BuildPrerequisites] | None:
+    """
+    Le binaire officiel ne peut pas servir cet hôte (glibc, pilote, architecture) :
+    propose de compiler le même tag sur place. None = parcours ordinaire.
+
+    Posée avec les autres questions, avant le long cours ; les prérequis sont
+    vérifiés avant d'accepter quoi que ce soit. `--yes` vaut accord. Sans terminal
+    ni `--yes`, rien n'est demandé : l'étape runtime échoue avec la raison, comme
+    avec un `--backend` explicite, qui n'est jamais remplacé par autre chose.
+    """
+    if backend != runtime_pins.BACKEND_AUTO or not (assume_yes or interactive):
+        return None
+    selection = qs.select_for_host(host, backend, allow_no_gpu=env.allow_no_gpu)
+    if not selection.buildable:
+        return None
+    probe = partial(qs.run_probe, user=env.layout.service_user)
+    if qs.current_release(env.layout.runtime_root, probe) is not None:
+        return None                                   # déjà compilé : gardé par l'étape runtime
+    _notice(f"Binaire llama.cpp officiel écarté — {selection.reason}")
+    build_backend, prerequisites = _build_requirements(host, retry="evaruntime setup")
+    question = (
+        f"Compiler llama.cpp {runtime_pins.RELEASE_TAG} ({build_backend}) sur cet hôte ? "
+        "Quelques minutes, davantage avec CUDA"
+    )
+    if assume_yes:
+        _notice(f"--yes : llama.cpp {runtime_pins.RELEASE_TAG} ({build_backend}) sera compilé sur cet hôte.")
+    elif not typer.confirm(question, default=False):
+        _fail("compilation refusée : sans runtime, setup s'arrête ici. Rien n'a été modifié.", 1)
+    return build_backend, prerequisites
+
+
 def _service_step(env: _Env, restart: bool) -> None:
     ops = _ops()
 
@@ -734,7 +798,8 @@ def _summary(
 def setup(
     yes: bool = typer.Option(
         False, "--yes", "-y",
-        help="Sans question : modèle recommandé, licences permissives acceptées.",
+        help="Sans question : modèle recommandé, licences permissives acceptées, "
+             "llama.cpp compilé sur l'hôte si le binaire officiel n'y tourne pas.",
     ),
     model: Optional[str] = typer.Option(
         None, "--model",
@@ -771,6 +836,7 @@ def setup(
 
     # 1. Questions d'abord, pour que l'opérateur puisse s'absenter ensuite.
     host = _host_step(env)
+    local_build = _offer_build(env, host, backend, assume_yes=yes, interactive=interactive)
     entry = _choose_model(env, host, catalog, model, backend=backend, assume_yes=yes, interactive=interactive)
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
@@ -785,7 +851,10 @@ def setup(
         _fail(str(exc))
 
     # 2. Le long cours.
-    restart = _runtime_step(env, host, backend, keep_current=True)
+    if local_build is not None:
+        restart = _build_step(env, *local_build)
+    else:
+        restart = _runtime_step(env, host, backend, keep_current=True)
     _service_step(env, restart)
     measured = _download_step(env, catalog, entry)
     if measured is not entry:
@@ -818,29 +887,7 @@ def runtime_build() -> None:
     """Compile llama-server au tag épinglé (CUDA, Metal ou CPU) quand le binaire officiel ne tourne pas."""
     env = _load_env()
     host = _host_step(env)
-    backend = qs.build_backend_for(host)
-    prerequisites = qs.build_prerequisites(backend, system=host.system)
-    if prerequisites.missing:
-        console.print(f"Prérequis manquants pour une compilation {backend} :")
-        for line in prerequisites.missing:
-            console.print(f"  • {escape(line)}", soft_wrap=True)
-        _fail("installez-les, puis relancez « evaruntime runtime build »", 1)
-
-    def action() -> tuple[str, bool]:
-        qs.check_floor(int(env.settings.llama_server_min_build))
-        console.print(
-            f"Compilation de llama-server {runtime_pins.RELEASE_TAG} ({backend}) dans "
-            f"{env.layout.runtime_root} — quelques minutes, davantage avec CUDA.", soft_wrap=True,
-        )
-        outcome = qs.build_from_source(
-            env.layout.runtime_root, backend,
-            probe=partial(qs.run_probe, user=env.layout.service_user),
-            extra_cmake_args=prerequisites.cmake_args,
-        )
-        env_changed = qs.publish_runtime_env(env.layout.env_file, env.layout.binary)
-        state = "compilé" if outcome.installed else "déjà en place"
-        return f"{outcome.release.name} {state} · {outcome.version}", outcome.switched or env_changed
-    _service_step(env, _step(f"Compilation llama.cpp {runtime_pins.RELEASE_TAG}", action))
+    _service_step(env, _build_step(env, *_build_requirements(host, retry="evaruntime runtime build")))
 
 
 # ── models ────────────────────────────────────────────────────────────────────

@@ -260,11 +260,11 @@ def test_install_script_uses_the_shared_renderer() -> None:
     )
 
 
-def test_fresh_install_defers_a_missing_runtime_to_bootstrap_apply() -> None:
-    """Le socle doit pouvoir être posé avant le runtime qu'il va amorcer."""
+def test_fresh_install_defers_a_missing_runtime_to_setup() -> None:
+    """Le socle doit pouvoir être posé avant le runtime qu'il va amorcer, et le dire sans alarmer."""
     text = INSTALL_SH.read_text(encoding="utf-8")
-    assert "Runtime llama-server encore absent" in text
-    assert "jusqu'à bootstrap-apply" in text
+    assert 'info "Runtime llama-server pas encore installé' in text
+    assert "« evaruntime setup » l'installe" in text and "bootstrap-apply" in text
     assert '[[ -x "$LLAMA_BIN" ]] || error' not in text
 
 

@@ -629,6 +629,25 @@ def test_build_backend_for_handles_intel_and_apple_silicon_mac():
     assert qs.build_backend_for(_host(system="linux", machine="x86_64", driver_major=None)) == qs.BUILD_CPU
 
 
+def test_unified_memory_gpu_gets_the_official_arm64_cuda_binary():
+    """Lenovo PGX / GB10 : `nvidia-smi` sans `memory.total` — setup y voyait « aucun GPU NVIDIA »."""
+    from tests.test_bootstrap_inventory import NVIDIA_CSV_GB10, raw_host
+    profile = qs.inventory.collect_hardware(raw=raw_host(
+        machine="aarch64",
+        nvidia=qs.inventory.NvidiaSmiProbe(qs.inventory.NVIDIA_OK, stdout=NVIDIA_CSV_GB10),
+        env={"CUDA_VISIBLE_DEVICES": "0"},
+    ))
+    host = qs.facts_from_profile(profile, system="Linux", glibc=(2, 39))
+
+    assert host.unified_memory and host.driver_major == 580 and host.compute_capabilities == ((12, 1),)
+    assert host.vram_total_bytes == host.ram_total_bytes
+    assert "NVIDIA GB10" in host.summary() and "mémoire unifiée" in host.summary()
+    selection = qs.select_for_host(host, "auto", allow_no_gpu=False)
+    assert selection.ok and (selection.pin.backend, selection.pin.arch) == ("cuda-13.5", "arm64")
+    # Le budget du service borne toujours la recommandation ; la mémoire de l'hôte ne le gonfle pas.
+    assert qs.vram_budget_gb(host, service_budget_gb=43.6, overhead_gb=2.0) == 43.6
+
+
 def test_detect_host_passes_cuda_visible_devices_to_inventory(tmp_path, monkeypatch):
     captured: list[qs.inventory.InventoryOptions] = []
 

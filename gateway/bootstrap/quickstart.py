@@ -190,6 +190,8 @@ class HostFacts:
     gpu_names: tuple[str, ...]
     vram_total_bytes: int
     ram_total_bytes: int
+    # GB10 / DGX Spark, Jetson : pas de VRAM propre, `vram_total_bytes` est la RAM de l'hôte.
+    unified_memory: bool = False
 
     def summary(self) -> str:
         ram = f"{self.ram_total_bytes / _GIB:.0f} Go de RAM"
@@ -197,6 +199,11 @@ class HostFacts:
             return f"macOS {self.machine} · {self.ram_total_bytes / _GIB:.0f} Go de mémoire unifiée"
         if self.gpu_names:
             caps = ", ".join(f"{a}.{b}" for a, b in sorted(set(self.compute_capabilities))) or "?"
+            if self.unified_memory:
+                return (
+                    f"{self.gpu_names[0]} · {self.vram_total_bytes / _GIB:.0f} Go de mémoire "
+                    f"unifiée · pilote {self.driver_major} · CC {caps}"
+                )
             return (
                 f"{len(self.gpu_names)}× {self.gpu_names[0]} · {self.vram_total_bytes / _GIB:.0f} Go "
                 f"de VRAM · pilote {self.driver_major} · CC {caps} · {ram}"
@@ -236,6 +243,7 @@ def facts_from_profile(
         gpu_names=tuple(g.model for g in nvidia),
         vram_total_bytes=sum(g.vram_total_bytes for g in nvidia),
         ram_total_bytes=profile.ram_total_bytes,
+        unified_memory=bool(nvidia) and any(f.code == "gpu_unified_memory" for f in profile.findings),
     )
 
 

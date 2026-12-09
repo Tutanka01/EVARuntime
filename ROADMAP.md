@@ -310,7 +310,9 @@ et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
 - **`evaruntime setup`.**
   - Runtime : `llama-server` officiel épinglé (`b13079`), taille et SHA-256
     vérifiés, sélection CUDA 13.5 / 12.8 / Metal / CPU selon le pilote, la
-    compute capability et la glibc. `runtime build` compile le même tag.
+    compute capability et la glibc. `runtime build` compile le même tag ;
+    `setup` le propose lui-même (`y`, ou `--yes`) quand aucun binaire officiel
+    ne tourne sur l'hôte.
   - Modèle : le plus gros modèle du catalogue approuvé qui tient dans le budget.
     Dans un terminal, le catalogue est affiché avant la question ; la réponse
     est un numéro, un identifiant ou un dépôt Hugging Face, et une réponse
@@ -346,6 +348,12 @@ Corrigé :
   < 2.39, pilote < 570, Jetson), il s'arrêtait à l'étape runtime. Avec
   `--backend auto`, il garde désormais un `current` du tag épinglé qui passe
   encore les vérifications.
+- `COR-035` — sur un GPU à mémoire unifiée (GB10 / DGX Spark, Lenovo PGX),
+  `nvidia-smi` ne rapporte pas `memory.total` et l'inventaire de `setup`
+  écartait le GPU : « aucun GPU NVIDIA détecté » sur un hôte dont le GPU
+  fonctionne. Un GPU seul sans `memory.total` entre désormais dans le profil
+  avec la RAM de l'hôte, et reçoit le binaire CUDA 13.5 arm64 (`doctor` et la
+  sonde d'admission traitaient déjà ce cas).
 - `OPS-015` — après `eva uninstall` sans `--purge`, la configuration conservée
   faisait répondre « déjà installé » à `install.sh`, alors que la commande
   `evaruntime` avait été retirée. Le script reconnaît désormais une installation
@@ -373,6 +381,7 @@ par `TST-004`, plus haut) :
 | `OPS-024` | P3 | Les noms système restent hérités : `llm-gateway.service`, `llmservice`, `/etc/llm-gateway`, `/opt/llm-gateway` | Deux vocabulaires (EVARuntime, llm-gateway) pour un même produit | Migration de noms avec reprise de l'existant, décidée par ADR |
 | `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de GGUF en sous-dossier, pas de projecteur multimodal ni d'embeddings ; contexte fixé à 8 192 tokens et un slot | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
 | `OPS-026` | P2 | Modèle hors catalogue : révision et SHA-256 épinglés au premier usage, sans revue ; une republication en amont sous le même nom de fichier est refusée comme « fichier divergent », sans commande de mise à jour | L'intégrité protège le transport, pas la provenance ; mettre à jour un modèle demande de déplacer le fichier à la main | Révision conservée dans le manifeste et réutilisée, `eva models update` explicite |
+| `OPS-027` | P2 | GPU à mémoire unifiée (GB10, Jetson) : `install.sh` ne mesure pas le budget (`memory.total` absent) et écrit `TOTAL_VRAM_GB=48.0` | Une machine de 120 Go se voit proposer des modèles pour 48 Go tant que la valeur n'est pas réglée à la main | Budget dérivé de la RAM de l'hôte par une règle décidée (part laissée au système), comme sous macOS |
 
 ## 5. Vision produit
 
