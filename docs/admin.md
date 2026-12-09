@@ -5,7 +5,7 @@ des clés API, du registre des modèles, surveillance du système et reporting d
 
 Trois interfaces sont disponibles :
 - **Dashboard** (`/admin/dashboard`) : interface web avec graphiques, tableaux et métriques en temps réel — recommandé pour la surveillance quotidienne
-- **CLI** (`cli.py`) : à utiliser directement sur le serveur, idéal pour la gestion des utilisateurs, des clés et la vérification du registre
+- **CLI** (`evaruntime`, alias `eva`) : sur le serveur, pour le service, les modèles, les utilisateurs, les clés et la maintenance — [référence](#la-commande-evaruntime)
 - **API REST** (`/admin/...`) : accessible depuis le réseau campus uniquement, utile pour l'automatisation et la gestion des modèles à chaud
 
 ---
@@ -41,24 +41,57 @@ curl -fsS http://127.0.0.1:8000/ready | python3 -m json.tool
   leurs ports et leurs mises à jour sont administrés sur chaque nœud.
 
 Ne modifiez pas `CLUSTER_MODE` avec `sed` pour migrer. Utilisez
-`gateway/deploy/update.sh --mode <cible> --allow-mode-change`, qui valide le
+`sudo evaruntime update --mode <cible> --allow-mode-change` (`update.sh`), qui valide le
 profil, choisit l'unité correspondante et sait restaurer le mode précédent.
 
-### Via CLI (sur le serveur)
+### La commande `evaruntime`
+
+L'installeur pose la commande `evaruntime` et son alias court `eva`
+(`/usr/local/bin` sous Linux, `$(brew --prefix)/bin` sous macOS). Elle lit la
+configuration du service (`/etc/llm-gateway/env`, ou `~/.config/evaruntime/env`
+sur Mac) et refuse de tourner si ce fichier est absent ou illisible, plutôt que
+de retomber en silence sur les valeurs par défaut du code. Les exemples de ce
+guide l'emploient sous la forme `eva`.
+
+**Privilèges.**
+
+- **Linux** : `eva` se relance via `sudo` (votre mot de passe peut être
+  demandé, même pour `--help`). Les commandes « Utilisateurs et clés » prennent
+  ensuite l'identité du compte de service `llmservice` avant d'ouvrir la base :
+  elle n'est jamais créée ni modifiée par root.
+- **macOS** : `eva` tourne sous votre compte, propriétaire de l'installation ;
+  seuls `start`, `stop` et `restart` demandent `sudo`, pour launchd.
+
+`python cli.py …` lancé depuis un checkout reste possible en développement (la
+configuration vient alors de `.env`) ; les commandes qui pilotent une
+installation (service, journaux, mise à jour, setup…) le refusent et renvoient
+vers `evaruntime`.
+
+| Panneau | Commande | Rôle |
+|---|---|---|
+| Installation | `eva setup [--yes] [--model ID] [--user NOM] [--backend B] [--skip-smoke]` | runtime épinglé, modèle vérifié et prouvé, premier utilisateur et sa clé ; relançable sans risque |
+| | `eva runtime install [--backend B]` | pose le `llama-server` officiel épinglé (taille et SHA-256 vérifiés) ; ne bascule `current` que si la version répond et, hors CPU, si `--list-devices` voit le GPU ; redémarre le service si le runtime a changé |
+| | `eva runtime build` | compile ce même tag sur l'hôte (CUDA, Metal ou CPU), avec les mêmes vérifications ; liste les prérequis manquants. `eva setup` conserve ensuite ce runtime |
+| Modèles | `eva models list` | catalogue approuvé : taille, estimation mémoire, licence, adéquation à l'hôte, état |
+| | `eva models pull ID [--yes]` | licence, téléchargement vérifié, premier token, activation |
+| Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
+| | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
+| | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
+| Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user` | [§2](#2-gestion-des-utilisateurs) |
+| | `eva create-key`, `list-keys`, `revoke-key` | [§3](#3-gestion-des-clés-api) |
+| | `eva usage-report`, `purge-usage` | [§5](#5-rapports-dusage) |
+| Maintenance | `eva update`, `eva uninstall`, `eva smoke` | lancent `update.sh`, `uninstall.sh`, `smoke_test.sh` ; `--help` affiche l'aide du script |
+| | `eva doctor` | [§8](#8-diagnostic-préflight--doctor) |
+| | `eva version` (ou `eva --version`) | versions de la gateway, du checkout et de `llama-server` |
+| | `eva bootstrap-plan`, `eva bootstrap-apply` | [§9](#9-planificateur-damorçage--bootstrap-plan), [§10](#10-applicateur-damorçage--bootstrap-apply) |
 
 ```bash
-# Toujours depuis le répertoire d'installation
-cd /opt/llm-gateway
-
-# Raccourci pratique à ajouter dans ~/.bashrc :
-alias llmgw='sudo -u llmservice /opt/llm-gateway/venv/bin/python /opt/llm-gateway/cli.py'
-
-# Aide générale
-llmgw --help
-
-# Aide d'une commande spécifique
-llmgw add-user --help
+eva --help              # toutes les commandes, par panneau
+eva add-user --help     # aide d'une commande
 ```
+
+Installation, mise à jour et désinstallation :
+[guide de déploiement](deployment.md#installation-en-une-commande-recommandée).
 
 ### Via API REST (depuis le réseau campus)
 
@@ -89,10 +122,10 @@ export GW="https://llm.eva.univ-pau.fr"
 
 ```bash
 # CLI — minimal
-llmgw add-user alice
+eva add-user alice
 
 # CLI — complet
-llmgw add-user alice \
+eva add-user alice \
   --email alice@univ-pau.fr \
   --rpm 30 \
   --monthly-tokens 500000 \
@@ -124,10 +157,10 @@ curl -s -X POST "$GW/admin/users" \
 
 ```bash
 # CLI — utilisateurs actifs seulement
-llmgw list-users
+eva list-users
 
 # CLI — tous (y compris désactivés)
-llmgw list-users --all
+eva list-users --all
 
 # API REST
 curl -s "$GW/admin/users" \
@@ -169,10 +202,10 @@ invalides dès la prochaine requête. Aucune requête en cours n'est interrompue
 
 ```bash
 # CLI — désactiver
-llmgw disable-user carol
+eva disable-user carol
 
 # CLI — réactiver
-llmgw enable-user carol
+eva enable-user carol
 
 # API REST — désactiver
 curl -s -X PATCH "$GW/admin/users/carol" \
@@ -211,10 +244,10 @@ des rapports.
 
 ```bash
 # CLI — avec confirmation interactive
-llmgw anonymize-user alice
+eva anonymize-user alice
 
 # CLI — non interactif (scripts de fin d'année)
-llmgw anonymize-user alice --yes
+eva anonymize-user alice --yes
 
 # API REST — le verbe DELETE est conservé pour les scripts existants,
 # mais son effet est une anonymisation, décrite dans la réponse.
@@ -248,7 +281,7 @@ Réponse de l'API :
   homonyme fonctionne (cas d'un étudiant qui revient). Le nouveau compte a un
   `id` distinct et ne récupère pas l'historique de l'ancien.
 - **Visibilité.** Un compte anonymisé reste listé par `GET /admin/users` et
-  `llmgw list-users --all`, comme un compte désactivé, avec un `anonymized_at`
+  `eva list-users --all`, comme un compte désactivé, avec un `anonymized_at`
   non nul qui le distingue d'une simple désactivation. Il n'est **jamais** compté
   dans les utilisateurs actifs du dashboard.
 - **Rapports.** `GET /admin/usage` et `GET /admin/usage/summary` continuent
@@ -298,8 +331,8 @@ Réponse de l'API :
 
 ```bash
 # CLI
-llmgw create-key alice --name "these-2025"
-llmgw create-key alice --name "local-dev" --expires "2026-01-01"
+eva create-key alice --name "these-2025"
+eva create-key alice --name "local-dev" --expires "2026-01-01"
 
 # Sortie :
 # ╔══════════════════════════════════════════════════╗
@@ -333,7 +366,7 @@ curl -s -X POST "$GW/admin/users/alice/keys" \
 
 ```bash
 # CLI
-llmgw list-keys alice
+eva list-keys alice
 
 # Sortie :
 # ┌────────────────┬────────────────┬────────┬──────────────────────┬────────────┐
@@ -359,7 +392,7 @@ La révocation est **immédiate** : la prochaine requête avec cette clé reçoi
 ```bash
 # Identifier le préfixe de la clé à révoquer (depuis list-keys)
 # CLI
-llmgw revoke-key llmgw-xK8mPq2R
+eva revoke-key llmgw-xK8mPq2R
 
 # API REST
 curl -s -X DELETE "$GW/admin/keys/llmgw-xK8mPq2R" \
@@ -403,11 +436,11 @@ Le dashboard se rafraîchit automatiquement toutes les **30 secondes**.
 ### Registre des modèles (CLI)
 
 ```bash
-# Affiche la configuration VRAM et tous les modèles du registre
-llmgw status
+# Service et sondes, puis configuration VRAM et tous les modèles du registre
+eva status
 ```
 
-Sortie :
+Sortie (après le bloc « Service » : état, URL, `/health`, `/ready`, runtime) :
 
 ```
 Configuration VRAM
@@ -667,7 +700,7 @@ Utiliser `/ready` pour l'orchestration/supervision (mise en/hors rotation) et
 
 ```bash
 # CLI — résumé du mois courant
-llmgw usage-report --month 2025-03 --summary
+eva usage-report --month 2025-03 --summary
 
 # Sortie :
 # ┌──────────────┬──────────┬───────────────┬────────────────┬─────────────┬─────────────────┐
@@ -687,7 +720,7 @@ curl -s "$GW/admin/usage/summary?from_date=2025-03-01&to_date=2025-03-31" \
 
 ```bash
 # CLI — détail d'un utilisateur sur une période
-llmgw usage-report --user alice --from 2025-03-01 --to 2025-03-07
+eva usage-report --user alice --from 2025-03-01 --to 2025-03-07
 
 # API REST — 100 dernières requêtes
 curl -s "$GW/admin/usage?limit=100" \
@@ -729,7 +762,7 @@ l'espace disque. Utilisez la commande CLI `purge-usage` pour une passe avec
 
 ```bash
 # Supprimer les entrées usage_log de plus de 365 jours + VACUUM
-llmgw purge-usage --older-than-days 365
+eva purge-usage --older-than-days 365
 # → « Purge terminée : N entrée(s) usage_log supprimée(s) (> 365 jours). »
 ```
 
@@ -760,7 +793,7 @@ curl -s "$GW/admin/models" \
 # → liste tous les modèles (registre + état READY/LOADING/UNLOADED)
 
 # Via CLI (registre uniquement, sans état live)
-llmgw status
+eva status
 ```
 
 ### Pré-charger un modèle
@@ -1399,27 +1432,28 @@ Quatre usages :
 ### Usage
 
 ```bash
-# Depuis le répertoire d'installation, avec le venv du service
-cd /opt/llm-gateway
-
 # Diagnostic complet, sortie humaine
-sudo venv/bin/python cli.py doctor
+eva doctor
 
 # Sortie JSON (schéma stable) pour un script de déploiement
-sudo venv/bin/python cli.py doctor --json
+eva doctor --json
 
 # Cibler explicitement des artefacts (utile en staging ou hors installation standard)
-sudo venv/bin/python cli.py doctor \
+eva doctor \
     --env-file /etc/llm-gateway/env \
     --nginx-conf /etc/nginx/sites-available/llm-gateway \
     --systemd-unit /etc/systemd/system/llm-gateway.service
 
 # Vérifier en plus l'intégrité SHA-256 des GGUF — COÛTEUX (lecture intégrale)
-sudo venv/bin/python cli.py doctor --verify-hashes
+eva doctor --verify-hashes
 
 # Traiter les avertissements comme bloquants (recette de mise en production)
-sudo venv/bin/python cli.py doctor --strict
+eva doctor --strict
 ```
+
+Sur macOS, `eva doctor` lance `deploy-macos/doctor-macos.sh` : sortie texte
+seulement, sans option (`--json` y est refusé, code `2`), mêmes codes de sortie
+`0`, `1` et `3`.
 
 | Option | Effet | Défaut |
 |---|---|---|
@@ -1456,7 +1490,7 @@ Dans un script de déploiement, la lecture correcte est donc :
 
 ```bash
 set +e
-sudo venv/bin/python cli.py doctor --json > /tmp/doctor.json
+eva doctor --json > /tmp/doctor.json
 status=$?
 set -e
 case "$status" in
@@ -1697,31 +1731,29 @@ détaillées dans l'[architecture](architecture.md#trois-étapes-et-pourquoi-ell
 ### Usage
 
 ```bash
-# Depuis le répertoire de la gateway, avec le venv du service
-cd /opt/llm-gateway
-
-# Plan complet, sortie humaine — aucun privilège requis
-./venv/bin/python cli.py bootstrap-plan
+# Plan complet, sortie humaine — lecture seule (sous Linux, eva passe par sudo
+# pour lire la configuration du service)
+eva bootstrap-plan
 
 # Plan JSON (schéma versionné) pour un script de déploiement
-./venv/bin/python cli.py bootstrap-plan --json
+eva bootstrap-plan --json
 
 # Cas nominal : runtime épinglé, plancher de sécurité, volume des modèles explicite
-./venv/bin/python cli.py bootstrap-plan \
+eva bootstrap-plan \
     --pin-version b6210 \
     --pin-commit <sha_git_du_tag_b6210> \
     --min-build 6120 \
     --models-dir /models
 
 # Évaluer un llama-server déjà en place (`--version` sera exécuté sur ce binaire)
-./venv/bin/python cli.py bootstrap-plan \
+eva bootstrap-plan \
     --llama-bin /opt/llama.cpp/current/llama-server
 
 # Restreindre le plan à une entrée du catalogue
-./venv/bin/python cli.py bootstrap-plan --model qwen2.5-0.5b-instruct-q4_k_m
+eva bootstrap-plan --model qwen2.5-0.5b-instruct-q4_k_m
 
 # Traiter les avertissements comme bloquants (recette de mise en production)
-./venv/bin/python cli.py bootstrap-plan --strict
+eva bootstrap-plan --strict
 ```
 
 | Option | Effet | Défaut |
@@ -1833,7 +1865,7 @@ n'est caché, seule la séquence est retenue. Pour débloquer, fournir la versio
 épinglée, le commit correspondant et le plancher de sécurité :
 
 ```bash
-./venv/bin/python cli.py bootstrap-plan \
+eva bootstrap-plan \
     --pin-version b6210 --pin-commit <sha_git> --min-build 6120
 ```
 
@@ -1856,7 +1888,7 @@ transformerait le contrôle d'intégrité en théâtre. Deux conséquences à co
 Fournir sa propre matrice se fait avec un fichier YAML :
 
 ```bash
-./venv/bin/python cli.py bootstrap-plan --json \
+eva bootstrap-plan --json \
     --pin-version b6210 --pin-commit <sha_git> --min-build 6120 \
     --runtime-variants /etc/evaruntime/runtime-variants.yaml
 ```
@@ -2123,7 +2155,7 @@ manquants, divergents, chemin de l'attestation et motif en clair.
 ### Sortie JSON
 
 ```bash
-./venv/bin/python cli.py bootstrap-plan --json > /tmp/plan.json
+eva bootstrap-plan --json > /tmp/plan.json
 ```
 
 ```json
@@ -2223,7 +2255,7 @@ humain n'a pas la même valeur de preuve qu'un plan bâti sur une mesure.
 
 ```bash
 set +e
-./venv/bin/python cli.py bootstrap-plan --json > /tmp/plan.json
+eva bootstrap-plan --json > /tmp/plan.json
 status=$?
 set -e
 case "$status" in
@@ -2283,7 +2315,7 @@ protègent deux risques distincts.
 
 ```bash
 # Simule — n'écrit rien, ne télécharge rien, ne charge aucun modèle
-./venv/bin/python cli.py bootstrap-apply /tmp/plan.json \
+eva bootstrap-apply /tmp/plan.json \
     --allowed-root /models --allowed-root /opt/llama.cpp \
     --allowed-root /var/lib/llm-gateway --allowed-root /etc/llm-gateway \
     --models-dir /models --registry /var/lib/llm-gateway/models.yaml \
@@ -2296,7 +2328,7 @@ protègent deux risques distincts.
     --license-reference CHG-2026-081
 
 # Applique réellement — le drapeau est obligatoire et il n'a pas d'équivalent court
-./venv/bin/python cli.py bootstrap-apply /tmp/plan.json --apply \
+eva bootstrap-apply /tmp/plan.json --apply \
     --allowed-root /models --allowed-root /opt/llama.cpp \
     --allowed-root /var/lib/llm-gateway --allowed-root /etc/llm-gateway \
     --models-dir /models --registry /var/lib/llm-gateway/models.yaml \
@@ -2338,7 +2370,7 @@ problème » et « la machine est installée ».
 | `--allowed-root` | Répertoire que l'application a le droit de toucher. **Répétable et obligatoire** : une liste vide n'autorise rien. |
 | `--catalog` | Catalogue de modèles approuvés (défaut : celui du dépôt). |
 | `--models-dir` | Volume où atterrissent les GGUF. Doit être sous `ALLOWED_MODEL_DIRS` du service, sinon refus au câblage (exit 2). |
-| `--registry` | `models.yaml` à écrire. Validé avec l'allowlist **du service** — `ALLOWED_MODEL_DIRS` lu dans `--env-file` — et non avec `--models-dir` seul : une entrée existante hors de `--models-dir` mais autorisée par le service (le registre livré déclare `/models` et `/data/models`) reste valide, et une entrée que la gateway refuserait au redémarrage n'est jamais écrite. **Sans `--env-file`, c'est l'environnement de la CLI** (variables et `.env` du répertoire courant) qui est lu : la garantie ne vaut alors que s'il porte la même valeur que le service — passez `--env-file` en production. `ALLOWED_MODEL_DIRS` vide ou absent, ou contenant un chemin relatif (la CLI et la gateway ne le résoudraient pas depuis le même répertoire) : refus (exit 2). |
+| `--registry` | `models.yaml` à écrire. Validé avec l'allowlist **du service** — `ALLOWED_MODEL_DIRS` lu dans `--env-file` — et non avec `--models-dir` seul : une entrée existante hors de `--models-dir` mais autorisée par le service (le registre livré déclare `/models` et `/data/models`) reste valide, et une entrée que la gateway refuserait au redémarrage n'est jamais écrite. **Sans `--env-file`, c'est l'environnement de la CLI** qui est lu : via la commande `evaruntime`, le fichier du service (`$EVARUNTIME_ENV_FILE`) ; avec `python cli.py` hors installation, les variables et le `.env` du répertoire courant, et la garantie ne vaut alors que s'ils portent la même valeur que le service. `ALLOWED_MODEL_DIRS` vide ou absent, ou contenant un chemin relatif (la CLI et la gateway ne le résoudraient pas depuis le même répertoire) : refus (exit 2). |
 | `--runtime-root` | Racine versionnée où installer les releases de `llama-server`. |
 | `--llama-server-bin` | Binaire à employer pour la calibration ; sinon release installée ou configuration de la gateway. |
 | `--env-file` | EnvironmentFile systemd à relire et durcir. Obligatoire pour poser réellement un runtime ; en production : `/etc/llm-gateway/env`. |
@@ -2512,7 +2544,7 @@ reste à faire ? » et ne périme pas. Les deux sont nécessaires.
 - Créer **une clé par projet** (pas une clé globale par utilisateur), pour pouvoir
   révoquer un accès spécifique sans impacter les autres travaux
 - Fixer une **date d'expiration** pour les accès temporaires (stagiaires, visiteurs)
-- Revoir les accès inactifs chaque début de semestre (`llmgw list-users`)
+- Revoir les accès inactifs chaque début de semestre (`eva list-users`)
 
 ### Politique de gestion des modèles
 

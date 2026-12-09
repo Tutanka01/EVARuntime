@@ -129,9 +129,12 @@ def test_deploy_scripts_route_starts_through_the_helpers() -> None:
     )
     assert "systemctl_restart systemd-journald" in update
     assert "systemctl_restart systemd-journald" in install
-    # install.sh ne démarre pas la gateway (l'opérateur le fait), mais une
-    # réinstallation doit désarmer un start-limit hérité.
+    # install.sh démarre la gateway en mode local (`evaruntime setup` lui parle)
+    # et désarme d'abord un start-limit hérité d'une installation précédente.
     assert "systemctl reset-failed llm-gateway.service" in install
+    assert "if systemctl_restart llm-gateway.service; then" in install, (
+        "install.sh doit démarrer la gateway par le helper, échec fatal (COR-017)."
+    )
 
 
 # ── Invariant 2 : un rollback qui ne redémarre pas est une indisponibilité ────
@@ -267,6 +270,7 @@ ROLLBACK_HARNESS = """
 
     PREVIOUS_MODE="local"
     EFFECTIVE_MODE="${HARNESS_EFFECTIVE_MODE:-local}"
+    GATEWAY_PORT="${HARNESS_GATEWAY_PORT:-8000}"
     CONFIG_FILE="/dev/null"
     CODE_SNAPSHOT="/tmp/code-pre-update-test"
     AFTER="0123456789abcdef"

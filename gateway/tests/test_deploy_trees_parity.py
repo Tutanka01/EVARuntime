@@ -141,8 +141,18 @@ FONCTIONS_PARTAGEES: dict[str, tuple[str, ...]] = {
     "env-template-lib.sh": (
         "deploy_model_dirs_from_registry",
         "deploy_allowed_model_dirs",
+        "deploy_render_fresh_registry",
     ),
     "gpu-preflight-lib.sh": ("deploy_gpu_waiver_declared",),
+    # Garde-fous de suppression et résolution de l'installation réelle : la
+    # liste protégée (PROTECTED_PATHS) et la commande affichée (REMOVE_COMMAND)
+    # sont des variables de plateforme, les fonctions restent identiques.
+    "uninstall.sh": (
+        "normalize_path",
+        "remove_tree",
+        "installed_value",
+        "show_kept",
+    ),
 }
 
 #: Justifications des divergences par nature. Tout fichier commun doit y
@@ -156,7 +166,9 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "couvrent SOURCES_UNIQUES et leurs libs : invariant testé. Les fonctions "
         "exclusives (snapshot/restore Linux vs permissions/static macOS) reflètent "
         "le modèle systemd vs utilisateur courant. Les trois fonctions communes "
-        "de copie restent gardées par FONCTIONS_PARTAGEES."
+        "de copie restent gardées par FONCTIONS_PARTAGEES. macOS installe en plus "
+        "SA copie d'uninstall.sh (deploy_sync_macos_uninstaller), que la copie "
+        "commune depuis deploy/ ne peut pas livrer."
     ),
     "deploy-mode-lib.sh": (
         "Divergence par nature : deploy_validate_mode refuse le cluster sur macOS, "
@@ -185,13 +197,26 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "commun (Python 3.11+, env généré sans écrasement, models.yaml initial, "
         "DB initialisée) doit être répliquée à la main des deux côtés."
     ),
+    "uninstall.sh": (
+        "Gestionnaires de service opposés : systemctl, unités, drop-in journald, "
+        "vhost nginx Debian et compte llmservice côté Linux (root) ; launchctl, "
+        "plist LaunchDaemon et bin Homebrew côté macOS (utilisateur courant + "
+        "sudo). Le contrat commun — confirmation AVANT toute action, état "
+        "EVARuntime conservé sans --purge, seconde confirmation listant les "
+        "chemins de l'installation réelle, modèles, runtime llama.cpp et checkout "
+        "source JAMAIS supprimés, shim retiré seulement s'il est à nous via "
+        "deploy/cli-shim-lib.sh (source unique) — est testé des deux côtés par "
+        "tests/test_deploy_uninstall.py ; les garde-fous sont des fonctions "
+        "partagées (FONCTIONS_PARTAGEES)."
+    ),
     "update.sh": (
-        "La copie Linux est transactionnelle (snapshot de code, venv staged avec "
-        "pip check, attente /ready, rollback, gate smoke test 0/4/5/6, doctor) ; "
-        "la copie macOS est un pipeline simple (backup venv/env, sync, pip in-place, "
-        "bootout/bootstrap). Les invariants transverses (smoke test à source unique "
-        "deploy/, signal SEC-002) sont testés ; toute correction apportée à l'une "
-        "doit être évaluée pour l'autre."
+        "La copie Linux utilise systemd, un venv staged par symlink avec rétention "
+        "de releases, mode cluster et doctor avant/après bascule ; la copie macOS "
+        "utilise launchd (bootout/bootstrap), un snapshot code/static/venv avec "
+        "rollback transactionnel et Homebrew. Les invariants transverses (smoke test "
+        "à source unique deploy/, signal SEC-002, shim `evaruntime` rafraîchi "
+        "seulement après la validation) sont testés ; toute correction apportée à "
+        "l'une doit être évaluée pour l'autre."
     ),
 }
 
@@ -995,3 +1020,234 @@ def test_le_garde_detecte_une_copie_reintroduite(tmp_path: Path) -> None:
     assert copies_reintroduites(faux_macos) == ["smoke_test.sh"], (
         "Le garde ne voit pas une copie réintroduite : il est inerte."
     )
+
+
+# ── Régressions ciblées sur les scripts Linux/macOS ──────────────────────────
+
+
+def test_nginx_remove_site_gere_un_lien_symbolique_relatif(tmp_path: Path) -> None:
+    """Un lien relatif `../sites-available/llm-gateway` doit être reconnu et retiré."""
+    available = tmp_path / "sites-available"
+    enabled = tmp_path / "sites-enabled"
+    available.mkdir()
+    enabled.mkdir()
+    site = available / "llm-gateway"
+    reference = tmp_path / "nginx-site.installed"
+    link = enabled / "llm-gateway"
+    content = "server { listen 443 ssl; }\n"
+    site.write_text(content, encoding="utf-8")
+    reference.write_text(content, encoding="utf-8")
+    link.symlink_to("../sites-available/llm-gateway")
+
+    proc = subprocess.run(
+        [
+            "bash", "-c",
+            f'source "{ARBRE_LINUX / "nginx-lib.sh"}"; nginx_remove_site "$1" "$2" "$3"',
+            "bash", str(site), str(link), str(reference),
+        ],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not site.exists()
+    assert not link.exists() and not link.is_symlink()
+    assert not reference.exists()
+
+
+def test_nginx_install_site_nettoie_un_site_neuf_si_nginx_t_echoue(tmp_path: Path) -> None:
+    """Sur une pose neuve, un échec de `nginx -t` retire lien, site neuf et référence."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_nginx = bin_dir / "nginx"
+    fake_nginx.write_text("#!/bin/sh\necho 'test failed' >&2\nexit 1\n", encoding="utf-8")
+    fake_nginx.chmod(0o755)
+    rendered = tmp_path / "rendered.conf"
+    rendered.write_text("server { listen 443 ssl; }\n", encoding="utf-8")
+    site = tmp_path / "available" / "llm-gateway"
+    link = tmp_path / "enabled" / "llm-gateway"
+    reference = tmp_path / "etc" / "nginx-site.installed"
+    for parent in (site.parent, link.parent, reference.parent):
+        parent.mkdir(parents=True)
+
+    proc = subprocess.run(
+        [
+            "bash", "-c",
+            f'source "{ARBRE_LINUX / "nginx-lib.sh"}"; nginx_install_site "$1" "$2" "$3" "$4"',
+            "bash", str(rendered), str(site), str(link), str(reference),
+        ],
+        capture_output=True, text=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+    )
+    assert proc.returncode == 1
+    assert not link.exists() and not link.is_symlink()
+    assert not site.exists()
+    assert not reference.exists()
+
+
+def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: Path) -> None:
+    """Clés absentes sous `set -euo pipefail`, `EVARUNTIME_HOME`/`ENV_FILE`, `GATEWAY_PORT`, sans sudo."""
+    home = tmp_path / "home"
+    custom_base = tmp_path / "custom"
+    install = custom_base / "gateway"
+    (install / "venv" / "bin").mkdir(parents=True)
+    fake_py = install / "venv" / "bin" / "python"
+    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    (install / "requirements.txt").write_text("x\n", encoding="utf-8")
+    (install / "requirements.lock").write_text("x\n", encoding="utf-8")
+    (custom_base / "logs").mkdir(parents=True)
+    (custom_base / "logs" / "gateway.log").write_text("ok\n", encoding="utf-8")
+    (custom_base / "logs" / "gateway-error.log").write_text("", encoding="utf-8")
+    env_file = tmp_path / "custom.env"
+    # Volontairement SANS ADMIN_SECRET, INTERNAL_API_KEY ni CLUSTER_MODE
+    env_file.write_text("GATEWAY_PORT=9123\n", encoding="utf-8")
+    plist = tmp_path / "com.evaruntime.gateway.plist"
+    plist.write_text("<plist/>\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_log = tmp_path / "curl.log"
+    sudo_log = tmp_path / "sudo.log"
+    for name, body in (
+        ("uname", '[ "$1" = "-m" ] && echo arm64 || echo Darwin'),
+        ("sw_vers", "echo 26.0"),
+        ("brew", f'[ "$1" = "--prefix" ] && echo "{tmp_path / "brew"}" || echo "Homebrew 4.6"'),
+        ("python3", '[ "$1" = "--version" ] && echo "Python 3.12.3" || exit 0'),
+        ("sysctl", "echo 17179869184"),
+        ("system_profiler", "exit 0"),
+        ("launchctl", '[ "$1" = "print" ] && printf "\\tpid = 777\\n" && exit 0; exit 1'),
+        ("sudo", f'echo "$*" >> "{sudo_log}"; exit 99'),
+        ("curl", f'echo "$*" >> "{curl_log}"; exit 0'),
+    ):
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", str(ARBRE_MACOS / "doctor-macos.sh")],
+        capture_output=True, text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(home),
+            "EVARUNTIME_HOME": str(install),
+            "EVARUNTIME_ENV_FILE": str(env_file),
+            "EVARUNE_PLIST_PATH": str(plist),
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "ADMIN_SECRET non configuré" in proc.stdout
+    assert "INTERNAL_API_KEY non configuré" in proc.stdout
+    assert not sudo_log.exists(), "doctor-macos.sh ne doit pas invoquer sudo si launchctl print réussit"
+    curl_calls = curl_log.read_text(encoding="utf-8")
+    assert "http://127.0.0.1:9123/health" in curl_calls
+    assert "http://127.0.0.1:9123/ready" in curl_calls
+
+
+def test_macos_install_dry_run_execute_le_preflight(tmp_path: Path) -> None:
+    """`deploy-macos/install.sh --dry-run` vérifie Homebrew, Python et le shim étranger avant de sortir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    brew_prefix = tmp_path / "brew"
+    (brew_prefix / "bin").mkdir(parents=True)
+    # Shim étranger dans brew/bin/evaruntime
+    (brew_prefix / "bin" / "evaruntime").write_text("#!/bin/sh\necho foreign\n", encoding="utf-8")
+    for name, body in (
+        ("brew", f'[ "$1" = "--prefix" ] && echo "{brew_prefix}" || echo "Homebrew 4.6"'),
+        ("python3", '[ "$1" = "--version" ] && echo "Python 3.10.0" || exit 0'),
+        ("uname", "echo arm64"),
+    ):
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", str(ARBRE_MACOS / "install.sh"), "--mode", "local", "--dry-run"],
+        capture_output=True, text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path / "home"),
+            "EVARUNE_CONFIG_DIR": str(tmp_path / "cfg"),
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Python 3.11+ requis" in proc.stderr
+    assert "n'a pas été écrit par EVARuntime" in proc.stderr
+    assert "2 point(s) bloquant(s)" in proc.stdout
+
+
+def test_macos_update_rollback_sur_echec_pip_et_sort_non_nul(tmp_path: Path) -> None:
+    """Si `pip install` échoue, `deploy-macos/update.sh` restaure code + venv et sort en erreur."""
+    base = tmp_path / "evaruntime"
+    install = base / "gateway"
+    (install / "cluster").mkdir(parents=True)
+    (install / "bootstrap").mkdir(parents=True)
+    (install / "static").mkdir(parents=True)
+    (install / "venv" / "bin").mkdir(parents=True)
+    (install / "main.py").write_text("# version-originale\n", encoding="utf-8")
+    (install / "requirements.txt").write_text("old\n", encoding="utf-8")
+    (install / "requirements.lock").write_text("old\n", encoding="utf-8")
+    (install / "static" / "dashboard.html").write_text("old-ui\n", encoding="utf-8")
+    (install / "venv" / "marker.txt").write_text("old-venv\n", encoding="utf-8")
+    fake_pip = install / "venv" / "bin" / "pip"
+    fake_pip.write_text(
+        f'#!/bin/sh\necho "broken" > "{install}/venv/marker.txt"\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_pip.chmod(0o755)
+
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "ALLOWED_MODEL_DIRS=/tmp\nCORS_ALLOW_ORIGINS=\nLLAMA_SERVER_MIN_BUILD=0\n",
+        encoding="utf-8",
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (
+        ("launchctl", "exit 113"),
+        ("sudo", 'exec "$@"'),
+    ):
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", str(ARBRE_MACOS / "update.sh"), "--no-pull"],
+        capture_output=True, text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path / "home"),
+            "EVARUNTIME_HOME": str(install),
+            "EVARUNTIME_ENV_FILE": str(env_file),
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "ROLLBACK transactionnel" in proc.stdout
+    assert (install / "main.py").read_text(encoding="utf-8") == "# version-originale\n"
+    assert (install / "static" / "dashboard.html").read_text(encoding="utf-8") == "old-ui\n"
+    assert (install / "venv" / "marker.txt").read_text(encoding="utf-8") == "old-venv\n"
+
+
+def test_linux_update_dry_run_tolere_env_illisible(tmp_path: Path) -> None:
+    """Hors root, un env 000/640 illisible ne fait pas planter `deploy/update.sh --dry-run`."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root lit un fichier en 000")
+    env_file = tmp_path / "env"
+    env_file.write_text("CLUSTER_MODE=local\n", encoding="utf-8")
+    env_file.chmod(0o000)
+    try:
+        proc = subprocess.run(
+            ["bash", str(ARBRE_LINUX / "update.sh"), "--dry-run"],
+            capture_output=True, text=True,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(tmp_path),
+                "EVARUNTIME_HOME": str(tmp_path / "opt"),
+                "EVARUNTIME_ENV_FILE": str(env_file),
+            },
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "illisible sans root" in proc.stdout
+    finally:
+        env_file.chmod(0o600)

@@ -3,17 +3,23 @@
 # Testé sur : Ubuntu 22.04 / 24.04
 #
 # Usage :
-#   sudo bash install.sh --mode local    # mono-nœud (défaut)
-#   sudo bash install.sh --mode cluster  # orchestrateur multi-nœuds (opt-in)
-#   bash install.sh --mode cluster --dry-run
+#   sudo bash install.sh --mode local            # mono-nœud (défaut)
+#   sudo bash install.sh --mode local --nginx    # + reverse-proxy HTTPS (opt-in)
+#   sudo bash install.sh --mode cluster          # orchestrateur multi-nœuds (opt-in)
+#   bash install.sh --mode local --dry-run       # préflight seul, sans root
 #
 # Ce script est idempotent : le relancer ne casse pas une installation existante.
+# En mode local, il se termine service DÉMARRÉ et commande `evaruntime` posée :
+# `sudo evaruntime setup` enchaîne ensuite runtime, modèle, clé et premier token.
 
 set -euo pipefail
 IFS=$'\n\t'
 
 # ── Arguments ─────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Checkout d'où l'installation est lancée : inscrit dans le shim (EVARUNTIME_SRC)
+# pour que `evaruntime update` y relance update.sh. Jamais supprimé par uninstall.
+SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=deploy-mode-lib.sh
 source "$SCRIPT_DIR/deploy/deploy-mode-lib.sh"
 # shellcheck source=nginx-lib.sh
@@ -24,10 +30,13 @@ source "$SCRIPT_DIR/deploy/gpu-preflight-lib.sh"
 source "$SCRIPT_DIR/deploy/env-template-lib.sh"
 # shellcheck source=code-layout-lib.sh
 source "$SCRIPT_DIR/deploy/code-layout-lib.sh"
+# shellcheck source=cli-shim-lib.sh
+source "$SCRIPT_DIR/deploy/cli-shim-lib.sh"
 
 usage() {
     cat <<EOF
-Usage: $0 [--mode local|cluster] [--cluster] [--allow-mode-change] [--allow-no-gpu] [--dry-run]
+Usage: $0 [--mode local|cluster] [--cluster] [--allow-mode-change] [--allow-no-gpu]
+          [--nginx] [--dry-run]
 
   --mode local       Gateway mono-nœud (défaut sur une installation neuve).
   --mode cluster     Orchestrateur multi-nœuds; les agents s'installent à part.
@@ -38,10 +47,15 @@ Usage: $0 [--mode local|cluster] [--cluster] [--allow-mode-change] [--allow-no-g
                      lieu de la subir : le choix est inscrit dans
                      $GPU_WAIVER_ENV_KEY du fichier d'environnement généré et
                      remonté par « evaruntime doctor ».
-  --dry-run          Affiche le mode et le plan sans modifier l'hôte.
+  --nginx            Pose aussi le reverse-proxy nginx (opt-in). Un vhost modifié
+                     localement n'est jamais écrasé (version livrée en .new), et
+                     un site qui échoue à « nginx -t » n'est jamais laissé actif.
+  --dry-run          Préflight en lecture seule (commandes, Python, GPU), sans
+                     root et sans rien modifier. Code 1 si un point bloque.
 
 Sans option, install.sh choisit local. Sur une installation existante, indiquez
 toujours le mode existant; aucun changement de mode n'est implicite.
+Interpréteur : PYTHON=/usr/bin/python3.12 (défaut : python3, 3.11+ requis).
 EOF
 }
 
@@ -49,6 +63,7 @@ REQUESTED_MODE="local"
 MODE_WAS_EXPLICIT=false
 ALLOW_MODE_CHANGE=false
 ALLOW_NO_GPU=false
+INSTALL_NGINX=false
 DRY_RUN=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -68,6 +83,7 @@ while [[ $# -gt 0 ]]; do
             REQUESTED_MODE="cluster"; MODE_WAS_EXPLICIT=true; shift ;;
         --allow-mode-change) ALLOW_MODE_CHANGE=true; shift ;;
         --allow-no-gpu) ALLOW_NO_GPU=true; shift ;;
+        --nginx) INSTALL_NGINX=true; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; usage; exit 2 ;;
@@ -82,6 +98,14 @@ NC='\033[0m'
 info()    { echo -e "${GREEN}[INFO]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+
+# Le préflight ne s'arrête pas au premier défaut : il les liste TOUS, pour que
+# l'opérateur corrige en une passe (et que --dry-run serve de check-list).
+PREFLIGHT_BLOCKERS=0
+blocker() {
+    echo -e "${RED}[BLOQUANT]${NC} $*" >&2
+    PREFLIGHT_BLOCKERS=$((PREFLIGHT_BLOCKERS + 1))
+}
 
 # ── Démarrages systemd (COR-017) ──────────────────────────────────────────────
 # Une unité qui a échoué plusieurs fois de suite atteint son start-limit :
@@ -119,7 +143,8 @@ INSTALL_REQUIRED_COMMANDS_LOCAL=(usermod)
 # la sonde et le message de refus vivent dans deploy/gpu-preflight-lib.sh.
 INSTALL_REQUIRED_COMMANDS_GPU=(nvidia-smi)
 # Absentes, ces commandes ne bloquent pas l'installation mais désactivent une
-# fonction : `nginx` (reverse-proxy) et `sqlite3` (armement du timer de backup).
+# fonction : `nginx` (reverse-proxy, exigé seulement avec --nginx) et `sqlite3`
+# (armement du timer de backup).
 INSTALL_OPTIONAL_COMMANDS=(nginx sqlite3)
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -129,10 +154,25 @@ DATA_DIR="${LLM_GATEWAY_DATA_DIR:-/var/lib/llm-gateway}"
 LOG_DIR="${LLM_GATEWAY_LOG_DIR:-/var/log/llm-gateway}"
 MODELS_DIR="${LLM_GATEWAY_MODELS_DIR:-/models}"
 CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-/etc/llm-gateway}"
+# Emplacement de la commande `evaruntime` (et de l'alias `eva`).
+BIN_DIR="${LLM_GATEWAY_BIN_DIR:-/usr/local/bin}"
 SERVICE_USER="llmservice"
 PYTHON="${PYTHON:-python3}"
 CONFIG_FILE="$CONFIG_DIR/env"
-CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE)"
+NGINX_SITE="/etc/nginx/sites-available/llm-gateway"
+NGINX_LINK="/etc/nginx/sites-enabled/llm-gateway"
+# Copie de ce que NOUS avons écrit dans NGINX_SITE : prouve qu'il est intact.
+NGINX_REFERENCE="$CONFIG_DIR/nginx-site.installed"
+
+# Sans root, un env existant (640 root:llmservice) est illisible : --dry-run le
+# dit au lieu de mourir sur l'erreur de lecture. En root, rien ne change.
+CONFIG_UNREADABLE=false
+if [[ -f "$CONFIG_FILE" && ! -r "$CONFIG_FILE" ]]; then
+    CONFIG_UNREADABLE=true
+    CURRENT_MODE=""
+else
+    CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE)"
+fi
 EFFECTIVE_MODE="$REQUESTED_MODE"
 
 if [[ -n "$CURRENT_MODE" ]] && ! deploy_validate_mode "$CURRENT_MODE"; then
@@ -150,12 +190,21 @@ fi
 echo ""
 echo "EVARuntime — préflight installation"
 echo "  Mode demandé : $EFFECTIVE_MODE"
-echo "  Mode existant  : ${CURRENT_MODE:-<aucun>}"
+if [[ "$CONFIG_UNREADABLE" == true ]]; then
+    echo "  Mode existant  : <illisible sans root — non vérifié>"
+else
+    echo "  Mode existant  : ${CURRENT_MODE:-<aucun>}"
+fi
 echo "  Configuration  : $CONFIG_FILE"
 echo "  Conservation   : env, models.yaml, nodes.yaml et secrets existants"
+if [[ "$INSTALL_NGINX" == true ]]; then
+    echo "  nginx          : vhost $NGINX_SITE (--nginx; jamais écrasé s'il a été modifié)"
+else
+    echo "  nginx          : non configuré (opt-in : --nginx)"
+fi
 
 if [[ "$DRY_RUN" == true ]]; then
-    echo "  Action         : aucune (--dry-run)"
+    echo "  Action         : aucune (--dry-run : préflight en lecture seule)"
     if [[ -n "$CURRENT_MODE" && "$CURRENT_MODE" != "$EFFECTIVE_MODE" ]]; then
         echo "  Migration      : $CURRENT_MODE → $EFFECTIVE_MODE; l'exécution exigera --allow-mode-change"
     fi
@@ -169,10 +218,12 @@ if [[ "$DRY_RUN" == true ]]; then
             echo "  GPU            : exigé; sans nvidia-smi le préflight refusera (échappatoire : --allow-no-gpu)"
         fi
     fi
-    exit 0
+    echo ""
+else
+    [[ $EUID -eq 0 ]] || error "Ce script doit être exécuté en root (sudo bash install.sh) — ou avec --dry-run pour le seul préflight."
 fi
 
-[[ $EUID -eq 0 ]] || error "Ce script doit être exécuté en root (sudo bash install.sh)"
+# ── Préflight (lecture seule : rien n'est modifié avant son verdict) ──────────
 
 required=()
 required+=("${INSTALL_REQUIRED_COMMANDS[@]}")
@@ -184,38 +235,91 @@ for command_name in "${required[@]}"; do
     # sans changer la dépendance annoncée.
     [[ "$command_name" == python3 ]] && command_name="$PYTHON"
     command -v "$command_name" &>/dev/null || \
-        error "Préflight : commande requise introuvable : $command_name (cf. docs/deployment.md §1)"
+        blocker "Commande requise introuvable : $command_name (cf. docs/deployment.md §1)"
 done
 [[ -f "$SCRIPT_DIR/requirements.txt" && -f "$SCRIPT_DIR/requirements.lock" ]] || \
-    error "Préflight : requirements.txt/requirements.lock introuvable"
-[[ -f "$SCRIPT_DIR/deploy/llm-gateway.service" ]] || error "Préflight : unité systemd locale introuvable"
+    blocker "requirements.txt/requirements.lock introuvable dans $SCRIPT_DIR"
+[[ -f "$SCRIPT_DIR/deploy/llm-gateway.service" ]] || blocker "Unité systemd locale introuvable"
 if [[ "$EFFECTIVE_MODE" == "cluster" ]]; then
-    [[ -f "$SCRIPT_DIR/deploy/llm-gateway-cluster.service" ]] || error "Préflight : unité systemd orchestrateur introuvable"
-    [[ -f "$SCRIPT_DIR/deploy/nodes.yaml.example" ]] || error "Préflight : template nodes.yaml introuvable"
-else
-    LLAMA_BIN="$(deploy_env_value "$CONFIG_FILE" LLAMA_SERVER_BIN)"
+    [[ -f "$SCRIPT_DIR/deploy/llm-gateway-cluster.service" ]] || blocker "Unité systemd orchestrateur introuvable"
+    [[ -f "$SCRIPT_DIR/deploy/nodes.yaml.example" ]] || blocker "Template nodes.yaml introuvable"
+fi
+
+# Python 3.11+, et de quoi créer un venv : sur Debian/Ubuntu, ensurepip vit
+# dans le paquet pythonX.Y-venv, absent d'une installation minimale — sans lui
+# `python -m venv` échouerait APRÈS la création de l'utilisateur et des dossiers.
+if command -v "$PYTHON" &>/dev/null; then
+    PYTHON_VERSION="$("$PYTHON" --version 2>&1 | cut -d' ' -f2 || true)"
+    PYTHON_MAJOR="$(echo "$PYTHON_VERSION" | cut -d'.' -f1)"
+    PYTHON_MINOR="$(echo "$PYTHON_VERSION" | cut -d'.' -f2)"
+    if ! [[ "$PYTHON_MAJOR" =~ ^[0-9]+$ && "$PYTHON_MINOR" =~ ^[0-9]+$ ]]; then
+        blocker "Version de Python illisible ($PYTHON --version : '${PYTHON_VERSION}')."
+    elif (( PYTHON_MAJOR < 3 || (PYTHON_MAJOR == 3 && PYTHON_MINOR < 11) )); then
+        blocker "Python 3.11+ requis, $PYTHON est en $PYTHON_VERSION. Désignez un interpréteur plus récent, par exemple : sudo PYTHON=/usr/bin/python3.12 bash $0 --mode $EFFECTIVE_MODE"
+    elif ! "$PYTHON" -c 'import ensurepip, venv' &>/dev/null; then
+        blocker "Python $PYTHON_VERSION sans module venv/ensurepip : sudo apt install python${PYTHON_MAJOR}.${PYTHON_MINOR}-venv"
+    else
+        info "Python $PYTHON_VERSION OK ($PYTHON)."
+    fi
+fi
+
+if [[ "$EFFECTIVE_MODE" != "cluster" ]]; then
+    if [[ "$CONFIG_UNREADABLE" == true ]]; then
+        LLAMA_BIN=""
+    else
+        LLAMA_BIN="$(deploy_env_value "$CONFIG_FILE" LLAMA_SERVER_BIN)"
+    fi
     LLAMA_BIN="${LLAMA_BIN:-/opt/llama.cpp/current/llama-server}"
     if [[ ! -x "$LLAMA_BIN" ]]; then
         warn "Runtime llama-server encore absent ($LLAMA_BIN)."
-        warn "→ Le socle sera installé, mais /ready restera rouge jusqu'à bootstrap-apply."
+        warn "→ Le socle sera installé, mais /ready restera rouge jusqu'à bootstrap-apply ou « evaruntime setup »."
         warn "→ /health et les routes d'administration resteront disponibles pour l'amorçage."
-        warn "→ Pour le parcours local direct, compiler llama.cpp avant de relancer ce script."
     fi
 fi
 
 # Verdict GPU (OPS-012). Sans --allow-no-gpu, le refus historique est conservé;
 # la bibliothèque écrit alors la conduite à tenir sur stderr avant de rendre 1.
-GPU_VERDICT="$(deploy_gpu_verdict "$EFFECTIVE_MODE" "$ALLOW_NO_GPU" "${INSTALL_REQUIRED_COMMANDS_GPU[0]}")" || \
-    error "Préflight local : hôte sans GPU, aucune échappatoire demandée (conduite à tenir ci-dessus)."
-if [[ "$GPU_VERDICT" == "waived" ]]; then
-    warn "Hôte SANS GPU, absence assumée par --allow-no-gpu."
-    warn "→ Inscrit dans $CONFIG_FILE ($GPU_WAIVER_ENV_KEY=true) et remonté par « evaruntime doctor »."
-    warn "→ Aucun modèle ne sera offloadé sur GPU; adaptez TOTAL_VRAM_GB et les attentes de latence."
-elif [[ "$ALLOW_NO_GPU" == true && "$GPU_VERDICT" == "detected" ]]; then
-    warn "--allow-no-gpu ignoré : un GPU est bien détecté sur cet hôte."
-elif [[ "$ALLOW_NO_GPU" == true && "$GPU_VERDICT" == "delegated" ]]; then
-    warn "--allow-no-gpu sans objet en mode cluster : l'orchestrateur n'a jamais de GPU local."
+GPU_VERDICT=""
+if GPU_VERDICT="$(deploy_gpu_verdict "$EFFECTIVE_MODE" "$ALLOW_NO_GPU" "${INSTALL_REQUIRED_COMMANDS_GPU[0]}")"; then
+    if [[ "$GPU_VERDICT" == "waived" ]]; then
+        warn "Hôte SANS GPU, absence assumée par --allow-no-gpu."
+        warn "→ Inscrit dans $CONFIG_FILE ($GPU_WAIVER_ENV_KEY=true) et remonté par « evaruntime doctor »."
+        warn "→ Aucun modèle ne sera offloadé sur GPU; adaptez TOTAL_VRAM_GB et les attentes de latence."
+    elif [[ "$ALLOW_NO_GPU" == true && "$GPU_VERDICT" == "detected" ]]; then
+        warn "--allow-no-gpu ignoré : un GPU est bien détecté sur cet hôte."
+    elif [[ "$ALLOW_NO_GPU" == true && "$GPU_VERDICT" == "delegated" ]]; then
+        warn "--allow-no-gpu sans objet en mode cluster : l'orchestrateur n'a jamais de GPU local."
+    fi
+else
+    blocker "Hôte sans GPU NVIDIA, aucune échappatoire demandée (conduite à tenir ci-dessus)."
 fi
+
+# Commande `evaruntime` : un fichier étranger à cet emplacement n'est jamais
+# remplacé — et le laisser en place ferait lancer un binaire inconnu par
+# l'opérateur qui suit nos instructions. Refus AVANT toute modification.
+if deploy_cli_shim_is_foreign "$BIN_DIR"; then
+    blocker "$BIN_DIR/$DEPLOY_CLI_NAME existe et n'a pas été écrit par EVARuntime : retirez-le ou renommez-le, il ne sera jamais écrasé."
+fi
+
+if [[ "$INSTALL_NGINX" == true ]]; then
+    if ! command -v nginx &>/dev/null; then
+        blocker "--nginx demandé mais nginx est introuvable : sudo apt install nginx (ou relancez sans --nginx)."
+    elif [[ ! -d "$(dirname "$NGINX_SITE")" || ! -d "$(dirname "$NGINX_LINK")" ]]; then
+        blocker "--nginx : $(dirname "$NGINX_SITE") ou $(dirname "$NGINX_LINK") absent (nginx hors paquet Debian ?). Posez deploy/nginx.conf à la main."
+    fi
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo ""
+    if (( PREFLIGHT_BLOCKERS > 0 )); then
+        echo "Préflight : $PREFLIGHT_BLOCKERS point(s) bloquant(s) ci-dessus — l'installation serait refusée. Rien n'a été modifié."
+        exit 1
+    fi
+    echo "Préflight validé — rien n'a été modifié (--dry-run)."
+    exit 0
+fi
+(( PREFLIGHT_BLOCKERS == 0 )) || \
+    error "Préflight : $PREFLIGHT_BLOCKERS point(s) bloquant(s) ci-dessus. Rien n'a été modifié."
 info "Préflight validé; installation en mode $EFFECTIVE_MODE."
 
 # ── 1. Création de l'utilisateur système ─────────────────────────────────────
@@ -261,17 +365,7 @@ fi
 
 info "Répertoires créés."
 
-# ── 3. Vérification Python ────────────────────────────────────────────────────
-
-info "Vérification de Python…"
-PYTHON_VERSION=$("$PYTHON" --version 2>&1 | cut -d' ' -f2)
-PYTHON_MAJOR=$(echo "$PYTHON_VERSION" | cut -d'.' -f1)
-PYTHON_MINOR=$(echo "$PYTHON_VERSION" | cut -d'.' -f2)
-
-if [[ "$PYTHON_MAJOR" -lt 3 ]] || [[ "$PYTHON_MAJOR" -eq 3 && "$PYTHON_MINOR" -lt 11 ]]; then
-    error "Python 3.11+ requis. Version trouvée : $PYTHON_VERSION"
-fi
-info "Python $PYTHON_VERSION OK."
+# ── 3. Python : vérifié au préflight (version, venv/ensurepip) ───────────────
 
 # ── 4. Copie du code source ───────────────────────────────────────────────────
 
@@ -313,14 +407,33 @@ CONFIG_FILE="$CONFIG_DIR/env"
 if [[ ! -f "$CONFIG_FILE" ]]; then
     info "Génération de la configuration initiale…"
 
-    INTERNAL_KEY=$(python3 -c "import secrets; print('llmgw-internal-' + secrets.token_urlsafe(32))")
-    ADMIN_SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+    INTERNAL_KEY=$("$PYTHON" -c "import secrets; print('llmgw-internal-' + secrets.token_urlsafe(32))")
+    ADMIN_SECRET=$("$PYTHON" -c "import secrets; print(secrets.token_urlsafe(32))")
+
+    # Budget VRAM MESURÉ au premier rendu seulement (un env existant n'est
+    # jamais réécrit). Sans mesure : 48.0 Go sur le GPU 0, comme avant.
+    TOTAL_VRAM_GB_VALUE="48.0"
+    CUDA_DEVICES_VALUE="0"
+    VRAM_BUDGET=""
+    if [[ "$GPU_VERDICT" == "detected" ]]; then
+        VRAM_BUDGET="$(deploy_gpu_vram_budget "${INSTALL_REQUIRED_COMMANDS_GPU[0]}")" || VRAM_BUDGET=""
+    fi
+    if [[ -n "$VRAM_BUDGET" ]]; then
+        TOTAL_VRAM_GB_VALUE="${VRAM_BUDGET%% *}"
+        CUDA_DEVICES_VALUE="${VRAM_BUDGET#* }"
+        info "VRAM mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE (CUDA_VISIBLE_DEVICES=$CUDA_DEVICES_VALUE)."
+    else
+        warn "VRAM non mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE par défaut, à aligner sur le matériel dans $CONFIG_FILE."
+    fi
 
     # Le rendu vit dans deploy/env-template-lib.sh : il porte les trois
     # durcissements de SEC-002 et il est exerçable en test, hors root.
+    # L'allowlist est dérivée du registre que la gateway lira réellement
+    # (absent sur une installation neuve : le répertoire de modèles seul).
     deploy_render_env_file \
         "$CONFIG_FILE" "$DATA_DIR" "$LOG_DIR" "$CONFIG_DIR" \
-        "$MODELS_DIR" "$SCRIPT_DIR/models.yaml" "$INTERNAL_KEY" "$ADMIN_SECRET"
+        "$MODELS_DIR" "$DATA_DIR/models.yaml" "$INTERNAL_KEY" "$ADMIN_SECRET" \
+        "$TOTAL_VRAM_GB_VALUE" "$CUDA_DEVICES_VALUE"
 
     chmod 640 "$CONFIG_FILE"
     chown root:"$SERVICE_USER" "$CONFIG_FILE"
@@ -397,12 +510,13 @@ elif [[ -z "$CONFIGURED_MODELS_FILE" ]]; then
 fi
 
 if [[ ! -f "$MODELS_FILE" ]]; then
-    info "Installation du registre de modèles initial…"
-    cp "$SCRIPT_DIR/models.yaml" "$MODELS_FILE"
+    # Registre VIDE (deploy/env-template-lib.sh) : un modèle n'y entre qu'après
+    # téléchargement, vérification et premier token (evaruntime setup).
+    info "Création du registre de modèles initial (vide)…"
+    deploy_render_fresh_registry "$MODELS_FILE"
     chmod 640 "$MODELS_FILE"
     chown "$SERVICE_USER:$SERVICE_USER" "$MODELS_FILE"
-    warn "Registre des modèles installé dans $MODELS_FILE"
-    warn "IMPORTANT : vérifiez les chemins 'path' dans ce fichier avant de démarrer."
+    info "Registre des modèles créé : $MODELS_FILE (aucun modèle déclaré)."
 else
     info "Registre de modèles existant conservé : $MODELS_FILE"
 fi
@@ -430,23 +544,46 @@ systemctl enable llm-gateway.service
 systemctl reset-failed llm-gateway.service 2>/dev/null || true
 info "Service systemd installé et activé."
 
-# ── 8. Nginx ──────────────────────────────────────────────────────────────────
+# ── 8. Nginx (opt-in : --nginx) ──────────────────────────────────────────────
+# Sans --nginx, rien n'est écrit sous /etc/nginx : la gateway écoute en local
+# et `evaruntime setup` n'a pas besoin de reverse-proxy. Avec --nginx, voir
+# nginx_install_site : vhost modifié jamais écrasé, site invalide jamais actif.
 
-if command -v nginx &>/dev/null; then
-    info "Configuration nginx…"
+if [[ "$INSTALL_NGINX" == true ]]; then
+    info "Configuration nginx (--nginx)…"
     # HTTP/2 est activé sous la forme que comprend le nginx local (OPS-009) :
     # la conf livrée reste neutre, le script écrit la bonne directive.
-    nginx_render_conf "$SCRIPT_DIR/deploy/nginx.conf" /etc/nginx/sites-available/llm-gateway
-    info "nginx ${NGINX_DETECTED_VERSION:-?} — HTTP/2 : ${NGINX_HTTP2_FORM}"
-    ln -sf /etc/nginx/sites-available/llm-gateway /etc/nginx/sites-enabled/llm-gateway 2>/dev/null || true
-
-    if nginx -t 2>/dev/null; then
-        info "Configuration nginx valide."
+    NGINX_RENDERED="$(mktemp)"
+    trap 'rm -f "${NGINX_RENDERED:-}"' EXIT
+    NGINX_STATUS=0
+    if nginx_render_conf "$SCRIPT_DIR/deploy/nginx.conf" "$NGINX_RENDERED"; then
+        info "nginx ${NGINX_DETECTED_VERSION:-?} — HTTP/2 : ${NGINX_HTTP2_FORM}"
+        nginx_install_site "$NGINX_RENDERED" "$NGINX_SITE" "$NGINX_LINK" "$NGINX_REFERENCE" || NGINX_STATUS=$?
     else
-        warn "Vérifiez la configuration nginx manuellement (certificat TLS peut-être absent)."
+        NGINX_STATUS=1
     fi
+    rm -f "$NGINX_RENDERED"
+    NGINX_RENDERED=""
+    trap - EXIT
+    case "$NGINX_STATUS" in
+        0)
+            if nginx -s reload 2>/dev/null; then
+                info "Site nginx valide, actif et rechargé : $NGINX_SITE"
+            else
+                warn "Site nginx valide et actif, mais nginx n'a pas été rechargé (arrêté ?) : sudo systemctl reload nginx"
+            fi
+            ;;
+        2)
+            warn "Vhost existant conservé ; comparez-le à la version livrée : diff -u $NGINX_SITE $NGINX_SITE.new"
+            ;;
+        *)
+            warn "Site nginx NON activé (sortie de « nginx -t » ci-dessus) : nos changements ont été annulés."
+            warn "→ Certificat attendu par défaut : /etc/ssl/certs/llm-gateway.crt + /etc/ssl/private/llm-gateway.key."
+            warn "→ Posez le certificat TLS (docs/deployment.md §7-8) puis relancez avec --nginx."
+            ;;
+    esac
 else
-    warn "nginx non trouvé — installer manuellement et copier deploy/nginx.conf"
+    info "nginx non configuré (opt-in) : relancez avec --nginx pour poser le reverse-proxy HTTPS."
 fi
 
 # ── 8b. Rotation des logs journald ────────────────────────────────────────────
@@ -493,9 +630,10 @@ info "Installation du timer de sauvegarde SQLite…"
 deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/deploy"
 chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
-          "$INSTALL_DIR/deploy/smoke_test.sh"
+          "$INSTALL_DIR/deploy/smoke_test.sh" "$INSTALL_DIR/deploy/uninstall.sh"
 chmod 640 "$INSTALL_DIR/deploy/deploy-mode-lib.sh" \
           "$INSTALL_DIR/deploy/nginx-lib.sh" \
+          "$INSTALL_DIR/deploy/cli-shim-lib.sh" \
           "$INSTALL_DIR/deploy/runtime-variants.yaml.example"
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.service" /etc/systemd/system/
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.timer"   /etc/systemd/system/
@@ -517,61 +655,88 @@ else
     warn "  sudo systemctl enable --now llm-gateway-backup.timer"
 fi
 
-# ── 10. Résumé ────────────────────────────────────────────────────────────────
+# ── 10. Commande `evaruntime` ────────────────────────────────────────────────
+# Shim POSIX généré (deploy/cli-shim-lib.sh) : il fixe EVARUNTIME_HOME,
+# EVARUNTIME_ENV_FILE, EVARUNTIME_SRC… puis relance via sudo. L'alias `eva`
+# n'est créé que s'il ne masque rien. Un `evaruntime` étranger a déjà été
+# refusé au préflight : ce cas ne peut plus se présenter ici.
+
+info "Installation de la commande evaruntime dans $BIN_DIR…"
+deploy_install_cli_shim "$BIN_DIR" "$INSTALL_DIR" "$CONFIG_FILE" "$SRC_DIR" \
+    linux-systemd "$SERVICE_USER" || \
+    error "Commande evaruntime non installée dans $BIN_DIR (voir ci-dessus)."
+CLI="evaruntime"
+if [[ "$DEPLOY_CLI_ALIAS_READY" == true ]]; then
+    CLI="eva"
+    info "Commandes installées : $BIN_DIR/evaruntime et son alias $BIN_DIR/eva."
+else
+    info "Commande installée : $BIN_DIR/evaruntime (alias eva non créé)."
+fi
+
+# ── 11. Démarrage du service (mode local) ────────────────────────────────────
+# `evaruntime setup` parle à la gateway : elle doit tourner. /health répond
+# sans runtime ni modèle ; /ready reste rouge tant que setup n'a rien prouvé.
+# `restart` et non `start` : une réinstallation charge ainsi le code neuf.
+# En cluster, la topologie et AGENT_SECRET doivent d'abord être renseignés.
+
+if [[ "$EFFECTIVE_MODE" == "local" ]]; then
+    info "Démarrage du service llm-gateway…"
+    if systemctl_restart llm-gateway.service; then
+        info "Service démarré (/health disponible; /ready attend un modèle prouvé)."
+    else
+        error "Le service n'a pas démarré. Diagnostic : sudo journalctl -u llm-gateway -n 100 --no-pager"
+    fi
+fi
+
+# ── 12. Résumé ────────────────────────────────────────────────────────────────
 
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
 echo -e "${GREEN}  Installation terminée !${NC}"
 echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
 echo ""
+echo "  Mode installé : $EFFECTIVE_MODE"
+echo "  Code          : $INSTALL_DIR (checkout source : $SRC_DIR)"
+echo "  Configuration : $CONFIG_FILE"
+echo "  Registre      : $MODELS_FILE"
+echo ""
 echo "  Prochaines étapes :"
 echo ""
-echo "  Mode installé : $EFFECTIVE_MODE"
-echo ""
 if [[ "$EFFECTIVE_MODE" == "local" ]]; then
-    echo "  1. Premier token local :"
-    echo "     Guide : docs/deployment.md, §0 « Déploiement local — premier token »"
+    echo "  1. Runtime llama.cpp, premier modèle, première clé et premier token :"
+    echo "       sudo evaruntime setup"
     echo ""
-    echo "  2. Production épinglée : préparer une matrice runtime :"
-    echo "     sudo install -d -m 0755 /etc/evaruntime"
-    echo "     sudo install -m 0644 $INSTALL_DIR/deploy/runtime-variants.yaml.example \\"
-    echo "       /etc/evaruntime/runtime-variants.yaml"
-    echo "     sudoedit /etc/evaruntime/runtime-variants.yaml"
+    echo "  2. Exploitation courante :"
+    echo "       $CLI status          # service, /health, /ready, runtime, modèles"
+    echo "       $CLI logs -f         # journal du service"
+    echo "       $CLI doctor          # préflight complet de l'hôte"
+    echo "       $CLI uninstall       # désinstallation (données conservées)"
     echo ""
-    echo "     Produire, relire puis appliquer un plan strict bootstrap-plan/bootstrap-apply."
-    echo "     Parcours complet : docs/deployment.md, « Parcours production complet » ."
 else
     echo "  1. Éditer la topologie et installer chaque node-agent séparément :"
-    echo "     sudo nano $(deploy_env_value "$CONFIG_FILE" CLUSTER_NODES_PATH)"
-    echo "     sudo bash node_agent/deploy/install-agent.sh --node-id <id> \\"
-    echo "       --llama-min-build <premier_build_corrige> \\"
-    echo "       --agent-secret-file /root/evaruntime-agent-secret --orchestrator-cidr <IP>/32"
+    echo "       sudoedit $(deploy_env_value "$CONFIG_FILE" CLUSTER_NODES_PATH)"
+    echo "       sudo bash node_agent/deploy/install-agent.sh --node-id <id> \\"
+    echo "         --llama-min-build <premier_build_corrige> \\"
+    echo "         --agent-secret-file /root/evaruntime-agent-secret --orchestrator-cidr <IP>/32"
     echo ""
     echo "  2. Copier les mêmes GGUF, aux mêmes chemins, sur CHAQUE nœud éligible;"
-    echo "     adapter $MODELS_FILE sur l'orchestrateur; configurer AGENT_SECRET et TLS."
+    echo "     déclarer les modèles dans $MODELS_FILE (exemples : gateway/models.yaml du dépôt);"
+    echo "     configurer AGENT_SECRET et TLS :"
+    echo "       sudoedit $CONFIG_FILE"
+    echo "       sudoedit $MODELS_FILE"
+    echo ""
+    echo "  3. Démarrer puis créer le premier utilisateur (la commande passe par sudo) :"
+    echo "       $CLI start && $CLI status"
+    echo "       $CLI add-user alice --email alice@example.com"
+    echo "       $CLI create-key alice --name premiere-cle"
+    echo ""
 fi
-echo "     sudoedit $CONFIG_FILE"
-if [[ "$EFFECTIVE_MODE" == "cluster" ]]; then
-    echo "     sudoedit $MODELS_FILE"
+if [[ "$INSTALL_NGINX" == true ]]; then
+    echo "  HTTPS : vhost $NGINX_SITE — certificat TLS et server_name à fournir"
+    echo "  (défaut : /etc/ssl/certs/llm-gateway.crt et /etc/ssl/private/llm-gateway.key)."
+else
+    echo "  HTTPS plus tard (nginx, opt-in) : sudo apt install nginx, puis"
+    echo "       sudo bash $SCRIPT_DIR/deploy/install.sh --mode $EFFECTIVE_MODE --nginx"
+    echo "  et fournir le certificat TLS (docs/deployment.md §7-8)."
 fi
-echo ""
-echo "  3. Configurer le certificat TLS :"
-echo "     sudo certbot certonly --nginx -d gateway.example.com"
-echo "     sudo nano /etc/nginx/sites-available/llm-gateway  # adapter le domaine"
-echo ""
-echo "  4. Démarrer le service :"
-echo "     sudo systemctl start llm-gateway"
-echo "     sudo systemctl status llm-gateway"
-echo "     sudo journalctl -u llm-gateway -f"
-echo ""
-echo "  5. Créer le premier utilisateur :"
-echo "     cd $INSTALL_DIR"
-echo "     sudo -u $SERVICE_USER ./venv/bin/python cli.py add-user alice --email alice@example.com"
-echo "     sudo -u $SERVICE_USER ./venv/bin/python cli.py create-key alice --name 'these-2025'"
-echo ""
-echo "  6. Tester :"
-echo '     curl -s https://gateway.example.com/v1/chat/completions \'
-echo '       -H "Authorization: Bearer <VOTRE_CLE>" \'
-echo '       -H "Content-Type: application/json" \'
-echo '       -d '"'"'{"model":"llama-3.3-70b-instruct","messages":[{"role":"user","content":"Bonjour !"}]}'"'"
 echo ""

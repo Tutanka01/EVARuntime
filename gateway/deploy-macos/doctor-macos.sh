@@ -2,9 +2,11 @@
 # doctor-macos.sh — Diagnostic préflight pour EVARuntime sur macOS
 #
 # Usage :
-#   bash doctor-macos.sh [--json]
+#   bash doctor-macos.sh
 #
 # Vérifie l'état complet de l'installation et signale les problèmes potentiels.
+# Codes de sortie (mêmes que `evaruntime doctor` sous Linux) : 0 conforme,
+# 1 au moins un contrôle en échec, 2 erreur d'usage, 3 avertissements seulement.
 #
 # IMPORTANT : Le mode cluster n'est PAS supporté sur macOS. Seul le mode local
 #             (mono-nœud) est fonctionnel.
@@ -21,10 +23,12 @@ PASS() { echo -e "  ${GREEN}✓${NC} $*"; }
 FAIL() { echo -e "  ${RED}✗${NC} $*"; errors=$((errors + 1)); }
 WARN() { echo -e "  ${YELLOW}⚠${NC} $*"; warnings=$((warnings + 1)); }
 
-JSON_OUTPUT=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --json) JSON_OUTPUT=true; shift ;;
+        # Annoncée mais jamais implémentée : refusée plutôt qu'ignorée, pour
+        # qu'aucun outil ne prenne la sortie texte pour du JSON.
+        --json) echo "--json n'est pas disponible sur macOS : sortie texte seulement." >&2; exit 2 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "Option inconnue : $1" >&2; exit 2 ;;
     esac
 done
@@ -34,17 +38,23 @@ warnings=0
 
 # ── Configuration macOS ───────────────────────────────────────────────────────
 
-INSTALL_DIR="${EVARUNE_INSTALL_DIR:-$HOME/Library/Application Support/evaruntime/gateway}"
-DATA_DIR="${EVARUNE_DATA_DIR:-$HOME/Library/Application Support/evaruntime/data}"
-LOG_DIR="${EVARUNE_LOG_DIR:-$HOME/Library/Application Support/evaruntime/logs}"
-CONFIG_FILE="$HOME/.config/evaruntime/env"
-MODELS_DIR="${EVARUNE_MODELS_DIR:-$HOME/Library/Application Support/evaruntime/models}"
-PLIST_PATH="/Library/LaunchDaemons/com.evaruntime.gateway.plist"
+INSTALL_DIR="${EVARUNTIME_HOME:-${EVARUNE_INSTALL_DIR:-$HOME/Library/Application Support/evaruntime/gateway}}"
+BASE_DIR="$(dirname "$INSTALL_DIR")"
+DATA_DIR="${EVARUNE_DATA_DIR:-$BASE_DIR/data}"
+LOG_DIR="${EVARUNE_LOG_DIR:-$BASE_DIR/logs}"
+CONFIG_DIR="${EVARUNE_CONFIG_DIR:-$HOME/.config/evaruntime}"
+CONFIG_FILE="${EVARUNTIME_ENV_FILE:-$CONFIG_DIR/env}"
+MODELS_DIR="${EVARUNE_MODELS_DIR:-$BASE_DIR/models}"
+# EVARUNE_PLIST_PATH : chemin alternatif (tests) — défaut LaunchDaemon système.
+PLIST_PATH="${EVARUNE_PLIST_PATH:-/Library/LaunchDaemons/com.evaruntime.gateway.plist}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # shellcheck source=deploy-mode-lib.sh
 source "$SCRIPT_DIR/deploy-macos/deploy-mode-lib.sh"
+
+GATEWAY_PORT="$(deploy_env_value "$CONFIG_FILE" GATEWAY_PORT 2>/dev/null || true)"
+GATEWAY_PORT="${GATEWAY_PORT:-8000}"
 
 # ── Prérequis système ────────────────────────────────────────────────────────
 
@@ -145,34 +155,56 @@ echo "---------"
 
 if [[ -f "$PLIST_PATH" ]]; then
     PASS "Plist launchd présent : $PLIST_PATH"
-    
-    if sudo launchctl list com.evaruntime.gateway &>/dev/null; then
+
+    # Lecture seule : `launchctl print system/<label>` fonctionne sans sudo.
+    # Code 113 = service absent du domaine system (inutile de demander sudo).
+    LAUNCHD_OUT=""
+    LAUNCHD_LOADED=false
+    LAUNCHD_RC=0
+    LAUNCHD_OUT="$(launchctl print system/com.evaruntime.gateway 2>&1)" || LAUNCHD_RC=$?
+    if [[ "$LAUNCHD_RC" -eq 0 ]]; then
+        LAUNCHD_LOADED=true
+    elif [[ "$LAUNCHD_RC" -ne 113 ]] && command -v sudo &>/dev/null; then
+        if LAUNCHD_OUT="$(sudo launchctl list com.evaruntime.gateway 2>/dev/null)"; then
+            LAUNCHD_LOADED=true
+        fi
+    fi
+
+    if [[ "$LAUNCHD_LOADED" == true ]]; then
         PASS "Service chargé dans launchd"
-        
-        # Vérifier si le service est en cours d'exécution
-        SERVICE_PID=$(sudo launchctl list com.evaruntime.gateway | grep PID | grep -oE '\d+' || echo "")
+
+        # Extrait le PID de `launchctl print` (« pid = 4242 ») ou `launchctl list` (« "PID" = 4242; »).
+        SERVICE_PID="$(printf '%s\n' "$LAUNCHD_OUT" | awk '
+            /^[[:space:]]*pid[[:space:]]*=[[:space:]]*[0-9]+/ {
+                gsub(/[^0-9]/, "", $0); print; exit
+            }
+            /"PID"[[:space:]]*=[[:space:]]*[0-9]+/ {
+                gsub(/[^0-9]/, "", $0); print; exit
+            }
+        ')"
         if [[ -n "$SERVICE_PID" && "$SERVICE_PID" != "0" ]]; then
             PASS "Service en cours d'exécution (PID: $SERVICE_PID)"
-            
-            # Tester la réponse HTTP
-            if curl -s --max-time 5 http://127.0.0.1:8000/health &>/dev/null; then
-                PASS "Gateway répond sur /health"
-                
-                if curl -s --max-time 5 http://127.0.0.1:8000/ready &>/dev/null; then
+
+            # Tester la réponse HTTP. `-f` : un statut non-2xx (503 de /ready
+            # tant qu'aucun modèle n'est prouvé) est un échec, pas une réponse.
+            if curl -sf --max-time 5 "http://127.0.0.1:${GATEWAY_PORT}/health" &>/dev/null; then
+                PASS "Gateway répond sur /health (port $GATEWAY_PORT)"
+
+                if curl -sf --max-time 5 "http://127.0.0.1:${GATEWAY_PORT}/ready" &>/dev/null; then
                     PASS "Gateway prête (ready state OK)"
                 else
-                    WARN "Gateway non prête — consultez les logs pour plus de détails"
+                    FAIL "Gateway non prête : /ready ne répond pas en 2xx (installation neuve : evaruntime setup ; sinon logs dans $LOG_DIR)"
                 fi
             else
-                WARN "Gateway ne répond pas sur http://127.0.0.1:8000/health"
+                FAIL "Gateway ne répond pas en 2xx sur http://127.0.0.1:${GATEWAY_PORT}/health"
             fi
         else
             WARN "Service chargé mais pas en cours d'exécution"
-            WARN "→ Démarrer avec : launchctl load $PLIST_PATH"
+            WARN "→ Redémarrer : evaruntime restart (ou sudo launchctl kickstart -k system/com.evaruntime.gateway)"
         fi
     else
         WARN "Plist présent mais service non chargé"
-        WARN "→ Charger avec : launchctl load $PLIST_PATH"
+        WARN "→ Démarrer : evaruntime start (ou sudo launchctl bootstrap system \"$PLIST_PATH\")"
     fi
 else
     WARN "Plist launchd introuvable — le service n'est pas installé"
@@ -227,23 +259,23 @@ if [[ -f "$CONFIG_FILE" ]]; then
         fi
     done
     
-    # Vérifier les secrets
-    ADMIN_SECRET=$(grep "^ADMIN_SECRET=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2-)
+    # Vérifier les secrets (deploy_env_value évite tout échec sous pipefail si une clé manque)
+    ADMIN_SECRET="$(deploy_env_value "$CONFIG_FILE" ADMIN_SECRET 2>/dev/null || true)"
     if [[ -n "$ADMIN_SECRET" && ! "$ADMIN_SECRET" == "CHANGE_ME"* ]]; then
         PASS "ADMIN_SECRET configuré (non par défaut)"
     else
         FAIL "ADMIN_SECRET non configuré ou à la valeur par défaut"
     fi
-    
-    INTERNAL_KEY=$(grep "^INTERNAL_API_KEY=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2-)
+
+    INTERNAL_KEY="$(deploy_env_value "$CONFIG_FILE" INTERNAL_API_KEY 2>/dev/null || true)"
     if [[ -n "$INTERNAL_KEY" && ! "$INTERNAL_KEY" == "CHANGE_ME"* ]]; then
         PASS "INTERNAL_API_KEY configuré (non par défaut)"
     else
         FAIL "INTERNAL_API_KEY non configuré ou à la valeur par défaut"
     fi
-    
+
     # Mode actuel
-    CLUSTER_MODE=$(grep "^CLUSTER_MODE=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2-)
+    CLUSTER_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE 2>/dev/null || true)"
     if [[ -n "$CLUSTER_MODE" ]]; then
         PASS "Mode : $CLUSTER_MODE"
     fi
@@ -257,14 +289,14 @@ echo ""
 echo "7. Modèles"
 echo "---------"
 
-MODELS_CONFIG_PATH=$(grep "^MODELS_CONFIG_PATH=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2- || echo "")
+MODELS_CONFIG_PATH="$(deploy_env_value "$CONFIG_FILE" MODELS_CONFIG_PATH 2>/dev/null || true)"
 if [[ -n "$MODELS_CONFIG_PATH" && -f "$MODELS_CONFIG_PATH" ]]; then
     PASS "Registre des modèles présent : $MODELS_CONFIG_PATH"
     
     # Compter les modèles activés
-    ENABLED_COUNT=$(grep -Ec "^\s*enabled: true" "$MODELS_CONFIG_PATH" 2>/dev/null || echo "0")
-    TOTAL_COUNT=$(grep -Ec "^\s*- id:" "$MODELS_CONFIG_PATH" 2>/dev/null || echo "0")
-    PASS "Modèles dans le registre : $TOTAL_COUNT total, $ENABLED_COUNT activés"
+    ENABLED_COUNT=$(grep -Ec "^\s*enabled: true" "$MODELS_CONFIG_PATH" 2>/dev/null || true)
+    TOTAL_COUNT=$(grep -Ec "^\s*- id:" "$MODELS_CONFIG_PATH" 2>/dev/null || true)
+    PASS "Modèles dans le registre : ${TOTAL_COUNT:-0} total, ${ENABLED_COUNT:-0} activés"
     
     # Vérifier les chemins GGUF
     if [[ -d "$MODELS_DIR" ]]; then
@@ -296,8 +328,10 @@ if [[ -d "$LOG_DIR" ]]; then
         PASS "gateway.log présent (${LOG_SIZE})"
         
         # Vérifier les dernières erreurs
-        ERROR_COUNT=$(grep -c "\[ERROR\]" "$LOG_DIR/gateway-error.log" 2>/dev/null || echo "0")
-        if [[ "$ERROR_COUNT" -gt 0 ]]; then
+        # `grep -c` imprime « 0 » ET sort en 1 sans correspondance : `|| true`,
+        # pas `|| echo 0`, sinon la valeur devient « 0\n0 ».
+        ERROR_COUNT=$(grep -c "\[ERROR\]" "$LOG_DIR/gateway-error.log" 2>/dev/null || true)
+        if [[ "${ERROR_COUNT:-0}" -gt 0 ]]; then
             WARN "$ERROR_COUNT erreur(s) trouvée(s) dans les logs récents"
         fi
     else
@@ -360,6 +394,14 @@ fi
 
 echo ""
 echo "Pour plus de détails, consultez :"
-echo "  - Logs : tail -f $LOG_DIR/gateway.log"
+echo "  - Logs : tail -f \"$LOG_DIR/gateway.log\""
 echo "  - Documentation : docs/deployment.md"
 echo ""
+
+# Code de sortie exploitable (avant : toujours 0, même avec des échecs).
+if [[ "$errors" -gt 0 ]]; then
+    exit 1
+elif [[ "$warnings" -gt 0 ]]; then
+    exit 3
+fi
+exit 0

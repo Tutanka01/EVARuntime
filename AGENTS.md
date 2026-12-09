@@ -39,7 +39,26 @@ count.
 
 ## Repository Map
 
+- `install.sh` (repository root): one-command front door
+  (`curl … | sh`). POSIX `sh`, everything in functions and `main` on the last
+  line, so a truncated download runs nothing. Checks prerequisites, clones the
+  requested `--ref` into a persistent checkout, runs the platform installer,
+  then `evaruntime setup`. A complete installation is left untouched; an
+  incomplete one (env file kept, `evaruntime` command missing) is resumed.
 - `gateway/`: main OpenAI-compatible gateway.
+- `gateway/cli.py`: the `evaruntime` CLI (Typer, help panels). Refuses a
+  missing or unreadable `$EVARUNTIME_ENV_FILE`; database commands drop to the
+  service user when run as root.
+- `gateway/ops.py`: the only module that knows systemd and launchd (start,
+  stop, status, logs, paths of `update.sh`/`uninstall.sh`/`smoke_test.sh`).
+- `gateway/quickstart_cli.py`: `setup`, `runtime install|build` and
+  `models list|pull` commands. Logic lives in `gateway/bootstrap/quickstart.py`
+  (host facts, runtime selection and install, catalog recommendation, model
+  download and the provisional `bootstrap-sync` activation).
+- `gateway/bootstrap/runtime_pins.py`: pinned official `llama.cpp` release
+  (tag, commit, size and SHA-256 of every asset). Change pins only with values
+  read from the upstream release.
+- `gateway/version.py`: product version shown by `evaruntime --version`.
 - `gateway/cluster/`: multi-node orchestration, node scheduling, node client,
   and shared protocol models.
 - `gateway/readiness.py`: structural readiness checks. Consumed by `/ready` and
@@ -48,6 +67,12 @@ count.
   nginx, TLS, systemd). Human and JSON output, stable exit codes.
 - `gateway/deploy/`: systemd, nginx, installer, update script, and example node
   configuration.
+- `gateway/deploy/cli-shim-lib.sh`: writes the generated `evaruntime` launcher
+  and its `eva` alias (marker line, never overwrites a foreign command). Used
+  by both installers and both `update.sh`.
+- `gateway/deploy/uninstall.sh`: Linux uninstaller. Asks before acting, removes
+  only what it owns, keeps data unless `--purge`, never deletes the checkout,
+  the models directory or the `llama.cpp` runtime.
 - `gateway/deploy/smoke_test.sh`: first-token recipe. Gates `update.sh` (Linux
   and macOS) and is runnable standalone during an incident. Single source for
   both platforms, like `llm-gateway-backup.sh`: platform defaults are picked at
@@ -105,8 +130,10 @@ uvicorn main:app --host 127.0.0.1 --port 9443 --reload
 ```
 
 Do not run `gateway/tests` and `node_agent/tests` in one pytest process unless
-you have verified import isolation. Both components intentionally use top-level
-module names such as `config`, `database`, `auth`, and `schemas`.
+you have verified import isolation. Both components use the top-level module
+names `config` and `main`, and the agent imports gateway modules
+(`model_registry`, `server_manager`…) from `gateway/` on `sys.path`; see
+`node_agent/tests/conftest.py`.
 
 ### CI parity
 

@@ -159,3 +159,284 @@ models:
       initial_vram_gb: 1.6
       initial_ram_gb: 1.6
       estimation_basis: "gguf_header"
+
+  # ══ Paliers de service ═══════════════════════════════════════════════════
+  # Les deux entrées ci-dessus prouvent une installation ; elles ne servent
+  # pas une équipe. Les quatre suivantes sont de vrais modèles de
+  # conversation, échelonnés par budget mémoire : `evaruntime setup` retient
+  # le plus gros dont l'estimation tient dans le budget de l'hôte (VRAM, ou
+  # mémoire unifiée sur Apple Silicon).
+  #
+  # Critères communs : Apache-2.0 sur la base ET sur le GGUF, dépôts non
+  # gated, GGUF mono-fichier converti par ggml-org (mainteneurs de llama.cpp ;
+  # ni Qwen ni OpenAI ne publient de GGUF pour ces versions), architecture
+  # (`qwen35`, `gpt-oss`) vérifiée dans les sources du runtime épinglé b13079.
+  # `min_llama_build: 13079` est donc un plancher conservateur, pas le premier
+  # build compatible. Vision et MTP sont publiés à part (`mmproj-*`, `mtp-*`)
+  # et volontairement non retenus : texte seul, comme les entrées d'amorçage.
+  # Qwen4-35B-A3B (2026-12-03) est écarté à dessein : GGUF republié quatre
+  # fois du 4 au 7 décembre, architecture `qwen4exp` dans b13079.
+  #
+  # Épinglage relevé le 2026-12-08 : `sha` et `siblings[].lfs` de
+  # /api/models/<repo>/revision/<sha>?blobs=true, recoupés fichier par
+  # fichier avec `X-Linked-Etag`, `X-Linked-Size` et `X-Repo-Commit` de
+  # `curl -sI …/resolve/<revision>/<fichier>`.
+  #
+  # Estimation, en Gio : (poids + KV + état récurrent + 1,0) × 1,2 — la
+  # structure et la marge de `gguf_meta.estimate_footprint`, affinées ainsi :
+  # - Poids : le fichier entier, y compris `token_embd` que llama.cpp garde en
+  #   RAM — majoration volontaire.
+  # - KV (f16) : ctx_size × couches à cache KV × têtes KV × (dim K + dim V)
+  #   × 2 o. `ctx_size` est le TOTAL que llama-server répartit entre les
+  #   `parallel` slots (kv_unified n'est actif par défaut que si le nombre de
+  #   slots est automatique — aide de --kv-unified et llama-context.cpp à
+  #   b13079 ; la gateway passe --parallel explicitement). Pour `qwen35`, une
+  #   couche sur quatre porte un cache KV ; les autres (Gated DeltaNet)
+  #   portent un état récurrent f32 par slot : 4 o × [(noyau conv − 1)
+  #   × canaux conv + têtes × 128 × 128].
+  # - Runtime : 1,0 Gio et non 768 Mio — les logits d'un ubatch de 512 sur un
+  #   vocabulaire de 200 à 250 k tokens pèsent déjà 0,4 à 0,5 Gio, avant le
+  #   contexte CUDA.
+  # Dimensions lues dans l'en-tête GGUF des fichiers épinglés (requête Range),
+  # recoupées avec le config.json du modèle de base. `initial_ram_gb` reprend
+  # la même valeur : sans GPU, tout est servi depuis la RAM. L'inspection
+  # `gguf_meta` d'un fichier téléchargé donnera un chiffre plus haut : elle ne
+  # connaît ni les couches récurrentes ni le partage du contexte entre slots.
+  # Repère : la gateway n'admet un modèle que si son `vram_gb` tient dans
+  # TOTAL_VRAM_GB − VRAM_OVERHEAD_GB − marge (Linux : − 2 Go − 5 %), soit 5,6
+  # pour une carte 8 Go, 13,2 pour 16 Go, 20,8 pour 24 Go, 43,6 pour 48 Go.
+  # macOS (plafond « wired » à 65 % de la RAM, − 1 Go − 5 %) : 8,5 pour un Mac
+  # 16 Go, 13,25 pour 24 Go, 18,0 pour 32 Go, 20,85 pour 36 Go, 28,45 pour
+  # 48 Go, 37,95 pour 64 Go (44,6 avec iogpu.wired_limit_mb=49152), 57,9 pour
+  # 96 Go.
+
+  # ── Palier ≤ 8 Go ──────────────────────────────────────────────────────────
+  # Qwen3.5-4B (février 2026), le plus récent petit modèle Qwen : hybride
+  # attention / Gated DeltaNet, 8 couches sur 32 à cache KV. Q4_K_M plutôt
+  # que Q8_0 : le Q8_0 (6,9 Gio estimés) sortirait du budget net d'une carte
+  # 8 Go. Estimation : 2,824 poids + 0,500 KV (16384 × 32 Kio) + 0,049 état
+  # récurrent (1 slot × 50,2 Mio) + 1,0 = 4,373 × 1,2 = 5,25 → 5,3 Gio.
+  # Un contexte de 32768 la porterait à 5,85, hors budget 8 Go.
+  - id: "qwen3.5-4b-q4_k_m"
+    family: "qwen3.5"
+    display_name: "Qwen3.5 4B — Q4_K_M"
+    description: >-
+      Petit modèle de conversation et de raisonnement pour les hôtes modestes
+      (carte 8 Go, Mac 16 à 24 Go, CPU). Un seul slot, 16384 tokens de contexte.
+    use_cases: ["chat", "reasoning"]
+    source:
+      provider: "huggingface"
+      repo_id: "ggml-org/Qwen3.5-4B-GGUF"
+      repo_url: "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF"
+      revision: "8d43d974efc48399cb58957ad49c8b26bf5a109c"
+      revision_recorded_on: "2026-12-08"
+      files:
+        - name: "Qwen3.5-4B-Q4_K_M.gguf"
+          role: "weights"
+          sha256: "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"
+          size_bytes: 3032091584
+    license:
+      base_model:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "Qwen/Qwen3.5-4B"
+      fine_tune:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "ggml-org/Qwen3.5-4B-GGUF"
+      usage_terms: null
+      gated: false
+      redistribution_allowed: true
+      operator_acceptance_required: true
+      notes: >-
+        Conversion GGUF par ggml-org, sans réentraînement, sous la licence du
+        modèle de base (fichier LICENSE Apache 2.0 du dépôt Qwen). La mention
+        de licence d'une model card n'est pas une validation juridique.
+    runtime:
+      min_llama_build: 13079
+      capabilities: ["text_generation", "streaming"]
+      requires_mmproj: false
+      defaults:
+        ctx_size: 16384
+        parallel: 1
+        cache_type_k: "f16"
+        cache_type_v: "f16"
+    resources:
+      disk_gb: 2.83
+      initial_vram_gb: 5.3
+      initial_ram_gb: 5.3
+      estimation_basis: "gguf_header"
+
+  # ── Palier 16–24 Go ────────────────────────────────────────────────────────
+  # gpt-oss-20b (OpenAI) : MoE de 32 experts dont 4 actifs, modèle de
+  # raisonnement. MXFP4 est la précision dans laquelle OpenAI a publié les
+  # experts : c'est le format natif, pas une quantisation de plus. Un second
+  # éditeur, pour ne pas dépendre d'une seule famille.
+  # Estimation : 11,278 poids + 1,500 KV (32768 × 48 Kio, les 12 couches à
+  # fenêtre glissante de 128 tokens comptées comme pleines — majoration
+  # volontaire) + 1,0 = 13,778 × 1,2 = 16,53 → 16,6 Gio. 2 slots de 16384.
+  - id: "gpt-oss-20b-mxfp4"
+    family: "gpt-oss"
+    display_name: "gpt-oss 20B — MXFP4"
+    description: >-
+      Modèle de raisonnement MoE pour les cartes 20 à 24 Go et les Mac 32 à
+      36 Go. Deux slots de 16384 tokens.
+    use_cases: ["chat", "reasoning"]
+    source:
+      provider: "huggingface"
+      repo_id: "ggml-org/gpt-oss-20b-GGUF"
+      repo_url: "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF"
+      revision: "41e8a94d15d62070b36cf4553a0250717ecf46b8"
+      revision_recorded_on: "2026-12-08"
+      files:
+        - name: "gpt-oss-20b-MXFP4.gguf"
+          role: "weights"
+          sha256: "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+          size_bytes: 12109566624
+    license:
+      base_model:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "openai/gpt-oss-20b"
+      fine_tune:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "ggml-org/gpt-oss-20b-GGUF"
+      usage_terms: >-
+        Fichier USAGE_POLICY du dépôt openai/gpt-oss-20b : « By using OpenAI
+        gpt-oss-20b, you agree to comply with all applicable law. »
+      gated: false
+      redistribution_allowed: true
+      operator_acceptance_required: true
+      notes: >-
+        Conversion GGUF par ggml-org, sans réentraînement, sous la licence du
+        modèle de base (fichier LICENSE Apache 2.0 du dépôt OpenAI).
+    runtime:
+      min_llama_build: 13079
+      capabilities: ["text_generation", "streaming"]
+      requires_mmproj: false
+      defaults:
+        ctx_size: 32768
+        parallel: 2
+        cache_type_k: "f16"
+        cache_type_v: "f16"
+    resources:
+      disk_gb: 11.28
+      initial_vram_gb: 16.6
+      initial_ram_gb: 16.6
+      estimation_basis: "gguf_header"
+
+  # ── Palier 32 Go ───────────────────────────────────────────────────────────
+  # Qwen3.8-27B (août 2026), dense, même architecture hybride que Qwen3.5 :
+  # 16 couches sur 64 à cache KV. Palier intercalé pour les cartes 32 Go,
+  # l'A100 40 Go et les Mac 48 à 64 Go, où le Q8_0 ci-dessous ne tient pas
+  # (sans relever iogpu.wired_limit_mb sur 64 Go).
+  # Estimation : 18,071 poids + 2,000 KV (32768 × 64 Kio) + 0,292 état
+  # récurrent (2 slots × 149,6 Mio) + 1,0 = 21,363 × 1,2 = 25,64 → 25,7 Gio.
+  # 2 slots de 16384.
+  - id: "qwen3.8-27b-q4_k_m"
+    family: "qwen3.8"
+    display_name: "Qwen3.8 27B — Q4_K_M"
+    description: >-
+      Modèle dense de conversation et de raisonnement pour les cartes 32 à
+      40 Go et les Mac 48 à 64 Go. Deux slots de 16384 tokens.
+    use_cases: ["chat", "reasoning"]
+    source:
+      provider: "huggingface"
+      repo_id: "ggml-org/Qwen3.8-27B-GGUF"
+      repo_url: "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF"
+      revision: "04022f64f79dd60cc01a1916a0021683f6bf5a06"
+      revision_recorded_on: "2026-12-08"
+      files:
+        - name: "Qwen3.8-27B-Q4_K_M.gguf"
+          role: "weights"
+          sha256: "53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb"
+          size_bytes: 19403678976
+    license:
+      base_model:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "Qwen/Qwen3.8-27B"
+      fine_tune:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "ggml-org/Qwen3.8-27B-GGUF"
+      usage_terms: null
+      gated: false
+      redistribution_allowed: true
+      operator_acceptance_required: true
+      notes: >-
+        Conversion GGUF par ggml-org, sans réentraînement, sous la licence du
+        modèle de base (fichier LICENSE Apache 2.0 du dépôt Qwen).
+    runtime:
+      min_llama_build: 13079
+      capabilities: ["text_generation", "streaming"]
+      requires_mmproj: false
+      defaults:
+        ctx_size: 32768
+        parallel: 2
+        cache_type_k: "f16"
+        cache_type_v: "f16"
+    resources:
+      disk_gb: 18.08
+      initial_vram_gb: 25.7
+      initial_ram_gb: 25.7
+      estimation_basis: "gguf_header"
+
+  # ── Palier ≥ 40 Go ─────────────────────────────────────────────────────────
+  # Le même modèle en Q8_0, quasi sans perte, pour les cartes 48 Go (L40S,
+  # RTX 6000) et les Mac 96 Go et plus (ou Mac 64 Go avec iogpu.wired_limit_mb
+  # relevé à ≥ 42 Go). Contexte doublé : 2 slots de 32768.
+  # Estimation : 26,632 poids + 4,000 KV (65536 × 64 Kio) + 0,292 état
+  # récurrent + 1,0 = 31,924 × 1,2 = 38,31 → 38,4 Gio. À 32768 de contexte
+  # (35,9), l'A100 40 Go (budget net 36,0) serait à la limite : il reçoit le
+  # Q4_K_M, sans ambiguïté.
+  - id: "qwen3.8-27b-q8_0"
+    family: "qwen3.8"
+    display_name: "Qwen3.8 27B — Q8_0"
+    description: >-
+      Modèle dense de conversation et de raisonnement en précision quasi
+      complète, pour les cartes 48 Go et plus et les Mac 96 Go et plus (ou
+      64 Go avec plafond Metal relevé). Deux slots de 32768 tokens.
+    use_cases: ["chat", "reasoning"]
+    source:
+      provider: "huggingface"
+      repo_id: "ggml-org/Qwen3.8-27B-GGUF"
+      repo_url: "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF"
+      revision: "04022f64f79dd60cc01a1916a0021683f6bf5a06"
+      revision_recorded_on: "2026-12-08"
+      files:
+        - name: "Qwen3.8-27B-Q8_0.gguf"
+          role: "weights"
+          sha256: "33adc1230e22c8b7acfc075e4fdb0f115ce3d396c1494f7b623dea4d672660d7"
+          size_bytes: 28595758336
+    license:
+      base_model:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "Qwen/Qwen3.8-27B"
+      fine_tune:
+        id: "apache-2.0"
+        url: "https://www.apache.org/licenses/LICENSE-2.0"
+        repo_id: "ggml-org/Qwen3.8-27B-GGUF"
+      usage_terms: null
+      gated: false
+      redistribution_allowed: true
+      operator_acceptance_required: true
+      notes: >-
+        Conversion GGUF par ggml-org, sans réentraînement, sous la licence du
+        modèle de base (fichier LICENSE Apache 2.0 du dépôt Qwen).
+    runtime:
+      min_llama_build: 13079
+      capabilities: ["text_generation", "streaming"]
+      requires_mmproj: false
+      defaults:
+        ctx_size: 65536
+        parallel: 2
+        cache_type_k: "f16"
+        cache_type_v: "f16"
+    resources:
+      disk_gb: 26.64
+      initial_vram_gb: 38.4
+      initial_ram_gb: 38.4
+      estimation_basis: "gguf_header"

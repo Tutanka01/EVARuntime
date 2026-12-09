@@ -71,13 +71,18 @@ deploy_allowed_model_dirs() {
 # ── Rendu du fichier ──────────────────────────────────────────────────────────
 
 # deploy_render_env_file <cible> <data_dir> <log_dir> <config_dir> <models_dir>
-#                        <registre_template> <internal_key> <admin_secret>
+#                        <registre> <internal_key> <admin_secret>
+#                        [total_vram_gb] [cuda_visible_devices]
 #
 # Écrit le fichier d'environnement initial. N'écrase jamais : l'appelant vérifie
-# l'absence du fichier au préalable.
+# l'absence du fichier au préalable. <registre> est celui que la gateway lira :
+# absent sur une installation neuve, l'allowlist se réduit alors au répertoire
+# de modèles. Sans mesure GPU (deploy_gpu_vram_budget), le budget reste celui
+# d'avant : 48.0 Go sur le GPU 0.
 deploy_render_env_file() {
     local target="$1" data_dir="$2" log_dir="$3" config_dir="$4"
     local models_dir="$5" registry="$6" internal_key="$7" admin_secret="$8"
+    local total_vram_gb="${9:-48.0}" cuda_visible_devices="${10:-0}"
     local allowed_dirs
 
     allowed_dirs="$(deploy_allowed_model_dirs "$models_dir" "$registry")"
@@ -102,7 +107,10 @@ BASE_LLAMA_PORT=8081
 MAX_LOADED_MODELS=5
 
 # ── Budget VRAM (adapter à la machine) ───────────────────────────────────────
-TOTAL_VRAM_GB=48.0
+# Posé à l'installation : somme des memory.total (nvidia-smi) des GPU listés
+# dans CUDA_VISIBLE_DEVICES, arrondie par défaut au dixième. 48.0 = aucune
+# mesure (hôte sans GPU ou sonde muette) : à aligner sur le matériel réel.
+TOTAL_VRAM_GB=${total_vram_gb}
 VRAM_OVERHEAD_GB=2.0
 VRAM_SAFETY_MARGIN=0.05
 
@@ -132,8 +140,9 @@ MAX_NEW_TOKENS_PER_REQUEST=0
 # admin (lecture de fichier hors des zones prévues).
 #
 # Valeur posée = le répertoire de modèles créé par install.sh, plus les
-# répertoires déclarés par le registre livré. RESTREIGNEZ-LA dès que vos chemins
-# réels sont fixés : chaque répertoire en trop élargit la surface.
+# répertoires déclarés par le registre déjà en place (aucun sur une installation
+# neuve). RESTREIGNEZ-LA dès que vos chemins réels sont fixés : chaque
+# répertoire en trop élargit la surface.
 #
 # Format : CSV (« /models,/data/models ») ou tableau JSON. VIDE = AUCUNE
 # restriction — ne pas laisser tel quel en production.
@@ -171,7 +180,7 @@ ADMIN_SECRET=${admin_secret}
 GATEWAY_HOST=127.0.0.1
 GATEWAY_PORT=8000
 LLAMA_SERVER_HOST=127.0.0.1
-CUDA_VISIBLE_DEVICES=0
+CUDA_VISIBLE_DEVICES=${cuda_visible_devices}
 
 # ── Rate limiting par défaut ───────────────────────────────────────────────────
 DEFAULT_RPM_LIMIT=20
@@ -186,6 +195,29 @@ CLUSTER_MODE=local
 # CLUSTER_UNLOAD_TIMEOUT=30.0
 # CLUSTER_HEALTH_INTERVAL=10
 # CLUSTER_HEALTH_FAILURES_TO_OFFLINE=3
+EOF
+}
+
+# ── Registre initial ──────────────────────────────────────────────────────────
+
+# deploy_render_fresh_registry <cible>
+#
+# Registre d'une installation NEUVE : aucun modèle. L'exemple du dépôt
+# (gateway/models.yaml, modèles 70B désactivés) n'est plus copié : il
+# n'apprenait rien à l'hôte et élargissait l'allowlist à ses chemins. Un modèle
+# n'y entre qu'après téléchargement, vérification et preuve (evaruntime setup).
+# « models: [] » et non « models: » seul : la gateway refuse une liste nulle.
+# N'écrase jamais : l'appelant vérifie l'absence du fichier au préalable.
+deploy_render_fresh_registry() {
+    local target="$1"
+    cat > "$target" <<'EOF'
+# Registre des modèles — EVARuntime.
+#
+# Vide à l'installation : « evaruntime setup » y ajoute un modèle seulement
+# après l'avoir téléchargé, vérifié et prouvé par un premier token.
+# Exemples commentés de toutes les clés : gateway/models.yaml du dépôt.
+
+models: []
 EOF
 }
 

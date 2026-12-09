@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATEWAY_ROOT = REPO_ROOT / "gateway"
@@ -101,8 +103,10 @@ def test_installation_neuve_recoit_tous_les_artefacts_operateur(tmp_path):
     expected = {
         "llm-gateway-backup.sh",
         "smoke_test.sh",
+        "uninstall.sh",
         "deploy-mode-lib.sh",
         "nginx-lib.sh",
+        "cli-shim-lib.sh",
         "runtime-variants.yaml.example",
     }
     assert {path.name for path in (cible / "deploy").iterdir()} == expected
@@ -168,3 +172,56 @@ def test_layout_refuse_une_cible_dangereuse_ou_identique():
     racine = _layout("deploy_sync_gateway_code", GATEWAY_ROOT, Path("/"))
     assert racine.returncode != 0
     assert "dangereuses ou identiques" in racine.stderr
+
+
+def test_macos_livre_son_propre_desinstalleur_a_cote_des_libs(tmp_path):
+    """`evaruntime uninstall` exécute la copie installée : elle doit être la
+    version launchd (pas celle de deploy/, systemd) et trouver cli-shim-lib.sh."""
+    macos_lib = GATEWAY_ROOT / "deploy-macos" / "code-layout-lib.sh"
+    cible = tmp_path / "gateway"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; deploy_sync_gateway_operational_files "$2" "$3" '
+            '&& deploy_sync_macos_uninstaller "$2" "$3"',
+            "bash",
+            str(macos_lib),
+            str(GATEWAY_ROOT),
+            str(cible),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    installe = cible / "deploy" / "uninstall.sh"
+    assert installe.read_bytes() == (
+        GATEWAY_ROOT / "deploy-macos" / "uninstall.sh"
+    ).read_bytes()
+    assert "launchctl" in installe.read_text(encoding="utf-8")
+    assert (cible / "deploy" / "cli-shim-lib.sh").is_file()
+    assert (cible / "deploy" / "smoke_test.sh").is_file()
+
+
+@pytest.mark.parametrize("arbre", ["deploy", "deploy-macos"])
+def test_les_desinstalleurs_installes_trouvent_leurs_libs(tmp_path, arbre):
+    """La copie installée source cli-shim-lib.sh, nginx-lib.sh (Linux) et
+    deploy-mode-lib.sh depuis son propre répertoire : `--help` le prouve sans
+    rien exécuter (il sort pendant la lecture des options)."""
+    cible = tmp_path / "gateway"
+    script = 'source "$1"; deploy_sync_gateway_operational_files "$2" "$3"'
+    if arbre == "deploy-macos":
+        script += ' && deploy_sync_macos_uninstaller "$2" "$3"'
+    result = subprocess.run(
+        ["bash", "-c", script, "bash",
+         str(GATEWAY_ROOT / arbre / "code-layout-lib.sh"), str(GATEWAY_ROOT), str(cible)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    aide = subprocess.run(
+        ["bash", str(cible / "deploy" / "uninstall.sh"), "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert aide.returncode == 0, aide.stderr
+    assert "--purge" in aide.stdout
+    assert "Jamais supprimés" in aide.stdout

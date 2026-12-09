@@ -106,7 +106,7 @@ deploy_apply_mode() {
     fi
     agent_secret="$(deploy_env_value "$config_file" AGENT_SECRET)"
     if deploy_secret_is_missing "$agent_secret"; then
-        agent_secret="$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")"
+        agent_secret="$("${PYTHON:-python3}" -c "import secrets; print(secrets.token_urlsafe(32))")"
         deploy_set_env_value "$config_file" AGENT_SECRET "$agent_secret"
     fi
 
