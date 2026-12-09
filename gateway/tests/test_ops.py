@@ -19,17 +19,6 @@ import pytest
 
 import ops
 
-SHIM_VARIABLES = (
-    "EVARUNTIME_HOME", "EVARUNTIME_ENV_FILE", "EVARUNTIME_SRC",
-    "EVARUNTIME_PLATFORM", "EVARUNTIME_SERVICE_USER",
-)
-
-
-@pytest.fixture(autouse=True)
-def _no_shim(monkeypatch):
-    for name in SHIM_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
-
 
 def _shim(monkeypatch, platform: str, **overrides: str) -> None:
     values = {
@@ -280,9 +269,6 @@ def test_doctor_macos_argv(tmp_path):
     script.write_text("#!/bin/bash\n", encoding="utf-8")
     context = _context(ops.PLATFORM_MACOS, tmp_path)
     assert ops.doctor_macos_argv(context) == ["bash", str(script)]
-    assert ops.doctor_macos_argv(context, json_output=False) == ["bash", str(script)]
-    with pytest.raises(ops.OpsError, match="--json"):
-        ops.doctor_macos_argv(context, json_output=True)
 
 
 def test_exec_argv_replaces_the_process(monkeypatch, tmp_path):

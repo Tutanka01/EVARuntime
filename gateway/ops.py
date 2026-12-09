@@ -365,10 +365,7 @@ def wait_healthy(
     """Interroge GET /health jusqu'à un 200 ou l'échéance."""
     deadline = time.monotonic() + timeout_s
     while True:
-        if port is None and host is None:
-            probe = http_get("/health")
-        else:
-            probe = http_get("/health", port=port, host=host)
+        probe = http_get("/health", port=port, host=host)
         if probe is not None and probe[0] == 200:
             return True
         remaining = deadline - time.monotonic()
@@ -448,11 +445,7 @@ def smoke_argv(context: InstallContext, args: Sequence[str]) -> list[str]:
     return ["bash", script, *args]
 
 
-def doctor_macos_argv(context: InstallContext, json_output: bool = False) -> list[str]:
-    if json_output:
-        raise OpsError(
-            "doctor-macos.sh produit une sortie texte uniquement : --json n'est pas disponible sur macOS."
-        )
+def doctor_macos_argv(context: InstallContext) -> list[str]:
     if context.src is None:
         raise OpsError(
             "EVARUNTIME_SRC est vide : doctor-macos.sh vit dans le checkout. "

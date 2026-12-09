@@ -44,13 +44,10 @@ def declared_env_file() -> Path | None:
 
 
 def __getattr__(name: str):
-    """Compatibilité paresseuse (`cli.settings`, `cli.db`, `cli.ModelRegistry`)."""
+    """Compatibilité paresseuse (`cli.settings`, `cli.ModelRegistry`)."""
     if name == "settings":
         import config as config_module
         return config_module.settings
-    if name == "db":
-        import database as db_module
-        return db_module
     if name == "ModelRegistry":
         from model_registry import ModelRegistry
         return ModelRegistry
@@ -923,15 +920,13 @@ def doctor(
         context = _install_context()
         _delegate(lambda: ops.doctor_macos_argv(context))
 
-    from pathlib import Path as _Path
-
     doctor_module = _import_doctor()
 
     try:
         options = doctor_module.DoctorOptions(
-            env_file=_Path(env_file) if env_file else None,
-            nginx_conf=_Path(nginx_conf) if nginx_conf else None,
-            systemd_unit=_Path(systemd_unit) if systemd_unit else None,
+            env_file=Path(env_file) if env_file else None,
+            nginx_conf=Path(nginx_conf) if nginx_conf else None,
+            systemd_unit=Path(systemd_unit) if systemd_unit else None,
             verify_hashes=verify_hashes,
         )
         report = _run(doctor_module.run_doctor(options))
@@ -1068,7 +1063,6 @@ def bootstrap_plan(
     4 erreur interne (2 est réservé aux erreurs d'usage de la CLI).
     """
     from datetime import datetime, timezone
-    from pathlib import Path as _Path
 
     from bootstrap import llmfit as _llmfit
     from bootstrap import planner as planner_module
@@ -1132,7 +1126,7 @@ def bootstrap_plan(
             raise typer.Exit(_schema.EXIT_USAGE)
         try:
             variants = (
-                _variants.load_variants(_Path(runtime_variants))
+                _variants.load_variants(Path(runtime_variants))
                 if runtime_variants is not None
                 else _runtime.DEFAULT_VARIANTS
             )
@@ -1152,13 +1146,13 @@ def bootstrap_plan(
     try:
         llmfit_config = _llmfit.LLMfitConfig(
             enabled=not no_llmfit,
-            binary_path=_Path(llmfit_bin) if llmfit_bin else None,
+            binary_path=Path(llmfit_bin) if llmfit_bin else None,
             pin=(
                 _llmfit.LLMfitPin(version=llmfit_version, sha256=llmfit_sha256)
                 if llmfit_version is not None else None
             ),
             timeout_seconds=llmfit_timeout,
-            manual_profile_path=_Path(llmfit_profile) if llmfit_profile else None,
+            manual_profile_path=Path(llmfit_profile) if llmfit_profile else None,
         )
     except _llmfit.LLMfitError as exc:
         console.print(f"[red]Réglage LLMfit refusé :[/red] {exc}")
@@ -1167,12 +1161,12 @@ def bootstrap_plan(
     options = planner_module.PlannerOptions(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         mode=mode,
-        catalog_path=_Path(catalog) if catalog else None,
-        hardware_profile_path=_Path(hardware_profile) if hardware_profile else None,
-        models_dir=_Path(models_dir) if models_dir else planner_module.PlannerOptions.models_dir,
+        catalog_path=Path(catalog) if catalog else None,
+        hardware_profile_path=Path(hardware_profile) if hardware_profile else None,
+        models_dir=Path(models_dir) if models_dir else planner_module.PlannerOptions.models_dir,
         selected_ids=tuple(model) if model else None,
         max_models=max_models,
-        existing_binary=_Path(llama_bin) if llama_bin else None,
+        existing_binary=Path(llama_bin) if llama_bin else None,
         release_policy=release,
         resolver_policy=resolver,
         llmfit_config=llmfit_config,
@@ -1311,8 +1305,6 @@ def bootstrap_apply(
     2 erreur d'usage / câblage incomplet, 3 partiel (dont toute simulation),
     4 erreur interne de l'applicateur.
     """
-    from pathlib import Path as _Path
-
     from bootstrap import applier as applier_module
     from bootstrap import catalog as _catalog
     from bootstrap import downloader as _downloader
@@ -1329,7 +1321,7 @@ def bootstrap_apply(
     _parse_env_file = doctor_module.parse_env_file
     _redact_known_secrets = doctor_module.redact
 
-    service_env_path = _Path(env_file) if env_file else None
+    service_env_path = Path(env_file) if env_file else None
     service_secret_values = (
         _collect_secret_values(None, _parse_env_file(service_env_path))
         if service_env_path is not None
@@ -1363,7 +1355,7 @@ def bootstrap_apply(
     try:
         # Relecture avant le câblage : la configuration runtime est reconstruite
         # depuis CE document validé, jamais depuis une seconde décision.
-        loaded_plan = _execution.load_plan_file(_Path(plan))
+        loaded_plan = _execution.load_plan_file(Path(plan))
     except _execution.PlanRefused as exc:
         console.print("[red]Plan refusé :[/red] " + _safe_message(str(exc)))
         raise typer.Exit(_schema.EXIT_BLOCKED)
@@ -1403,22 +1395,22 @@ def bootstrap_apply(
             production_module=_production,
             writer_module=_writer,
             loaded_plan=loaded_plan,
-            catalog_path=_Path(catalog) if catalog else None,
-            models_dir=_Path(models_dir) if models_dir else None,
-            registry_path=_Path(registry) if registry else None,
+            catalog_path=Path(catalog) if catalog else None,
+            models_dir=Path(models_dir) if models_dir else None,
+            registry_path=Path(registry) if registry else None,
             runtime_version=runtime_version,
             hardware_fingerprint=hardware_fingerprint,
             vram_budget_gb=vram_budget_gb,
-            runtime_root=_Path(runtime_root) if runtime_root else None,
-            llama_server_binary=_Path(llama_server_bin) if llama_server_bin else None,
+            runtime_root=Path(runtime_root) if runtime_root else None,
+            llama_server_binary=Path(llama_server_bin) if llama_server_bin else None,
             calibration_report_dir=(
-                _Path(calibration_report_dir) if calibration_report_dir else None
+                Path(calibration_report_dir) if calibration_report_dir else None
             ),
             calibration_port=calibration_port,
             calibration_load_timeout=calibration_load_timeout,
             base_url=base_url,
             admin_url=admin_url,
-            admin_secret_file=_Path(admin_secret_file) if admin_secret_file else None,
+            admin_secret_file=Path(admin_secret_file) if admin_secret_file else None,
             service_env_path=service_env_path,
             service_settings=service_settings,
             admin_secret_environ=admin_secret_environ,
@@ -1436,7 +1428,7 @@ def bootstrap_apply(
 
     try:
         outcome = _run(applier_module.apply_loaded_plan(
-            loaded_plan, config, mode=mode, allowed_roots=[_Path(r) for r in roots],
+            loaded_plan, config, mode=mode, allowed_roots=[Path(r) for r in roots],
         ))
         if (
             mode is _execution.ExecutionMode.APPLY
@@ -1508,8 +1500,6 @@ def _service_allowed_model_dirs(effective_settings, models_dir, production_modul
     `--models-dir` doit être dedans, sinon chaque GGUF téléchargé produirait
     une entrée que la gateway refuserait.
     """
-    from pathlib import Path
-
     from bootstrap import execution as _execution
 
     declared = tuple(
@@ -1581,8 +1571,6 @@ def _build_applier_config(
     qui ferait croire au câblage. C'est le contrôle de pré-vol de l'applicateur
     qui refusera, en nommant les actions concernées.
     """
-    from pathlib import Path
-
     from bootstrap import calibration as _calibration
     from bootstrap import first_token as _first_token
     from bootstrap import schema as _schema

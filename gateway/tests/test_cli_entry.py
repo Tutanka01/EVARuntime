@@ -25,10 +25,6 @@ import ops
 from version import VERSION
 
 GATEWAY_ROOT = Path(__file__).resolve().parents[1]
-SHIM_VARIABLES = (
-    "EVARUNTIME_HOME", "EVARUNTIME_ENV_FILE", "EVARUNTIME_SRC",
-    "EVARUNTIME_PLATFORM", "EVARUNTIME_SERVICE_USER",
-)
 
 
 class _Exec(Exception):
@@ -37,13 +33,6 @@ class _Exec(Exception):
     def __init__(self, argv):
         super().__init__(argv)
         self.argv = argv
-
-
-@pytest.fixture(autouse=True)
-def _no_shim(monkeypatch):
-    # Un poste où le lanceur est installé ne doit pas changer le résultat.
-    for name in SHIM_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
