@@ -28,14 +28,16 @@ import asyncio
 import getpass
 import hashlib
 import ipaddress
+import json
 import logging
+import math
 import os
 import pwd
 import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -46,7 +48,8 @@ import httpx
 from llama_version import parse_llama_build
 
 from . import catalog as catalog_mod
-from . import downloader, execution, inventory, registry_writer, runtime_installer, schema, service_env
+from . import downloader, execution, gguf_meta, hub, inventory, registry_writer, runtime_installer, schema
+from . import service_env
 from .runtime_pins import (
     BACKEND_CPU,
     BACKEND_CUDA_12,
@@ -112,6 +115,7 @@ MAX_EXTRACTED_BYTES = 8 * _GIB
 MAX_ARCHIVE_ENTRIES = 4096
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{2,64}$")
+_LOCAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 SETUP_KEY_NAME = "evaruntime-setup"
 
 
@@ -854,6 +858,77 @@ def weights_present(entry: catalog_mod.CatalogEntry, models_dir: Path) -> bool:
     return all((models_dir / item.name).is_file() for item in entry.files)
 
 
+# ── Modèles hors catalogue (Hugging Face) ─────────────────────────────────────
+
+def resolve_hub_model(
+    reference: str, catalog: catalog_mod.Catalog, *, transport: Any | None = None,
+) -> hub.Resolution:
+    """`org/nom[:quantisation]` → entrée épinglée à l'instant. Lève `hub.HubError`."""
+    options: dict[str, Any] = {} if transport is None else {"transport": transport}
+    return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, **options))
+
+
+def _weights_name(files: Sequence[Any]) -> str | None:
+    """Le fichier que charge llama-server : le GGUF, ou le premier shard de la série."""
+    names = sorted(str(getattr(f, "name", "")) for f in files if getattr(f, "role", "") != "mmproj")
+    return names[0] if names else None
+
+
+def local_hub_reference(entry_id: str, models_dir: Path) -> str | None:
+    """
+    Référence Hugging Face d'un modèle hors catalogue déjà téléchargé, lue dans son
+    manifeste de provenance : `evaruntime models pull <id>` reste ainsi utilisable.
+    """
+    if not _LOCAL_ID_RE.match(entry_id) or ".." in entry_id:
+        return None
+    try:
+        document = json.loads(downloader.provenance_path(models_dir, entry_id).read_text(encoding="utf-8"))
+        repo_id = document["source"]["repo_id"]
+        names = sorted(f["name"] for f in document["files"] if f.get("role") != "mmproj")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not isinstance(repo_id, str) or not names or not isinstance(names[0], str):
+        return None
+    return f"{repo_id}:{names[0]}"
+
+
+def refine_estimate(entry: catalog_mod.CatalogEntry, models_dir: Path) -> catalog_mod.CatalogEntry:
+    """
+    Hors catalogue : remplace l'estimation grossière par celle de l'en-tête du GGUF vérifié.
+
+    Même structure que le catalogue — (poids + cache KV + 1 Gio) × 1,2 — avec le
+    contexte borné à celui du modèle. En-tête illisible ou cache KV non estimable :
+    l'estimation grossière reste.
+    """
+    if entry.resources.estimation_basis != hub.ESTIMATION_ROUGH:
+        return entry
+    name = _weights_name(tuple(entry.files))
+    defaults = entry.runtime.defaults
+    try:
+        header = gguf_meta.inspect_gguf(models_dir / str(name))
+        ctx_size = min(defaults.ctx_size, header.context_length or defaults.ctx_size)
+        estimate = gguf_meta.estimate_footprint(header, gguf_meta.EstimationInputs(
+            ctx_size=ctx_size, parallel=defaults.parallel,
+            cache_type_k=defaults.cache_type_k, cache_type_v=defaults.cache_type_v,
+            runtime_overhead_bytes=_GIB,
+        ))
+    except (gguf_meta.GgufError, ValueError):
+        return entry
+    if estimate.kv_cache_bytes is None:
+        return entry
+    weights = entry.files.total_bytes or header.file_size
+    total = (weights + estimate.kv_cache_bytes + estimate.runtime_overhead_bytes) * (1 + estimate.safety_margin)
+    estimated_gb = math.ceil(total / _GIB * 10) / 10
+    return replace(
+        entry,
+        runtime=replace(entry.runtime, defaults=replace(defaults, ctx_size=ctx_size)),
+        resources=replace(
+            entry.resources, initial_vram_gb=estimated_gb, initial_ram_gb=estimated_gb,
+            estimation_basis="gguf_header",
+        ),
+    )
+
+
 # ── Modèles : licence et téléchargement ───────────────────────────────────────
 
 def _single_entry_catalog(catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEntry) -> catalog_mod.Catalog:
@@ -935,6 +1010,20 @@ def download_model(
     return result.status == execution.STEP_DONE
 
 
+def downloaded_bytes(entry: catalog_mod.CatalogEntry, models_dir: Path) -> int:
+    """Octets déjà sur disque pour cette entrée (fichiers définitifs ou `.part` en cours) : l'avancement affiché."""
+    total = 0
+    for item in entry.files:
+        final = models_dir / item.name
+        for path in (final, final.with_name(final.name + downloader.PART_SUFFIX)):
+            try:
+                total += path.stat().st_size
+                break
+            except OSError:
+                continue
+    return total
+
+
 def chown_model_files(entry: catalog_mod.CatalogEntry, models_dir: Path, user: str) -> None:
     """Sous Linux (root), rend les poids et leurs preuves au compte du service."""
     if not user or os.geteuid() != 0:
@@ -952,6 +1041,7 @@ def chown_model_files(entry: catalog_mod.CatalogEntry, models_dir: Path, user: s
 
 def registry_entry_for(
     entry: catalog_mod.CatalogEntry, models_dir: Path, allowed_model_dirs: Sequence[str | Path],
+    *, catalogued: bool = True,
 ) -> dict[str, Any]:
     """Corps de POST /admin/models, dérivé du catalogue par `registry_writer` (toujours enabled: false)."""
     roots = tuple(Path(str(p)) for p in allowed_model_dirs if str(p).strip()) or (models_dir,)
@@ -961,6 +1051,12 @@ def registry_entry_for(
         )
     except (registry_writer.RegistryWriterError, execution.ExecutionError) as exc:
         raise QuickstartError(f"entrée de registre impossible pour « {entry.id} » : {exc}") from exc
+    if not catalogued:
+        # `registry_writer` écrit « issu du catalogue » : faux pour une entrée du Hub.
+        body["description"] = (
+            f"{entry.display_name} — hors catalogue EVARuntime "
+            f"({entry.repo_id}@{str(entry.revision)[:12]}), épinglé au téléchargement"
+        )
     body["description"] = str(body.get("description", ""))[:200]
     return body
 

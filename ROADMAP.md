@@ -312,6 +312,16 @@ et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
     vérifiés, sélection CUDA 13.5 / 12.8 / Metal / CPU selon le pilote, la
     compute capability et la glibc. `runtime build` compile le même tag.
   - Modèle : le plus gros modèle du catalogue approuvé qui tient dans le budget.
+    Dans un terminal, le catalogue est affiché avant la question ; la réponse
+    est un numéro, un identifiant ou un dépôt Hugging Face, et une réponse
+    refusée est redemandée.
+  - Modèle hors catalogue : `setup --model` et `models pull` acceptent
+    `org/nom[:quantisation]` (`gateway/bootstrap/hub.py`). Révision et SHA-256
+    relevés au moment du choix puis imposés au téléchargement ; conversion GGUF
+    de l'éditeur ou de `ggml-org` seulement, un tiers devant être désigné par
+    l'opérateur ; licence des model cards, jamais tenue pour permissive si elle
+    est inconnue.
+  - Téléchargement : barre d'avancement (octets, débit, temps restant).
   - Activation : premier token prouvé avant activation, par le protocole
     `bootstrap-sync` de `bootstrap-apply`.
   - Premier utilisateur et sa clé, affichée une seule fois.
@@ -361,6 +371,8 @@ par `TST-004`, plus haut) :
 | `OPS-022` | P3 | Installation Linux en root seulement (pas de mode utilisateur) ; macOS en LaunchDaemon système, sous le compte de l'opérateur | `sudo` indispensable, y compris pour un essai | Mode sans privilèges (unité systemd utilisateur, LaunchAgent) |
 | `OPS-023` | P3 | Pas d'installation hors ligne : il faut GitHub, PyPI, Hugging Face et un Python système | Hôtes isolés non couverts | Paquet autonome (Python embarqué, runtime et modèle) |
 | `OPS-024` | P3 | Les noms système restent hérités : `llm-gateway.service`, `llmservice`, `/etc/llm-gateway`, `/opt/llm-gateway` | Deux vocabulaires (EVARuntime, llm-gateway) pour un même produit | Migration de noms avec reprise de l'existant, décidée par ADR |
+| `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de GGUF en sous-dossier, pas de projecteur multimodal ni d'embeddings ; contexte fixé à 8 192 tokens et un slot | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
+| `OPS-026` | P2 | Modèle hors catalogue : révision et SHA-256 épinglés au premier usage, sans revue ; une republication en amont sous le même nom de fichier est refusée comme « fichier divergent », sans commande de mise à jour | L'intégrité protège le transport, pas la provenance ; mettre à jour un modèle demande de déplacer le fichier à la main | Révision conservée dans le manifeste et réutilisée, `eva models update` explicite |
 
 ## 5. Vision produit
 

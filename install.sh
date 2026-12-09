@@ -31,7 +31,8 @@ Usage : sh install.sh [options]
         curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh -s -- [options]
 
   --yes            Non interactif : accepte les choix par défaut.
-  --model ID       Modèle à installer (transmis à « evaruntime setup »).
+  --model ID       Modèle à installer : identifiant du catalogue ou dépôt Hugging Face
+                   org/nom[:quantisation] (transmis à « evaruntime setup »).
   --user NOM       Premier utilisateur à créer (transmis à « evaruntime setup »).
   --ref REF        Branche ou tag à installer (défaut : main).
   --allow-no-gpu   Linux sans GPU NVIDIA : essai sur CPU seulement.

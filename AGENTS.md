@@ -55,6 +55,11 @@ count.
   `models list|pull` commands. Logic lives in `gateway/bootstrap/quickstart.py`
   (host facts, runtime selection and install, catalog recommendation, model
   download and the provisional `bootstrap-sync` activation).
+- `gateway/bootstrap/hub.py`: resolves a Hugging Face reference
+  (`org/name[:quant]`) into a pinned `CatalogEntry` for `setup` and
+  `models pull`. Sends no token, validates every field returned by the Hub, and
+  never auto-selects a third-party GGUF conversion (publisher, then `ggml-org`,
+  otherwise the operator names one).
 - `gateway/bootstrap/runtime_pins.py`: pinned official `llama.cpp` release
   (tag, commit, size and SHA-256 of every asset). Change pins only with values
   read from the upstream release.

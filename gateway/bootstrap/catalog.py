@@ -115,6 +115,18 @@ _LICENSES: dict[str, bool] = {
     "agpl-3.0": False,
 }
 
+
+def license_id_or_other(raw: str | None) -> str:
+    """
+    Identifiant de licence connu de `_LICENSES`, sinon « other » (non permissive).
+
+    Sert aux entrées construites hors catalogue (`bootstrap.hub`) : une licence
+    que personne n'a revue n'est jamais devinée ni tenue pour permissive.
+    """
+    candidate = (raw or "").strip().lower()
+    return candidate if candidate in _LICENSES else "other"
+
+
 _KNOWN_PROVIDERS: frozenset[str] = frozenset({"huggingface"})
 _KNOWN_ROLES: frozenset[str] = frozenset({"weights", "weights_shard", "mmproj"})
 _KNOWN_CAPABILITIES: frozenset[str] = frozenset({
