@@ -1,4 +1,4 @@
-# Architecture technique — Cluster EVA Inference Gateway
+# Architecture technique — EVARuntime Inference Gateway
 
 > Ce document décrit l’architecture actuellement livrée. Pour les limites
 > connues, l’intégration multi-runtime, les modèles multi-GPU et les jalons à
@@ -14,19 +14,19 @@ aux administrateurs souhaitant comprendre ou modifier le système.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  Réseau UPPA / Internet                                                 │
+│  Réseau privé / Internet                                                │
 │                                                                         │
-│  Clients inférence            Admin (réseau campus uniquement)          │
+│  Clients inférence            Admin (réseau privé uniquement)           │
 │  ┌──────────┐  ┌──────────┐   ┌──────────────────────────────────┐     │
 │  │ Python   │  │ curl     │   │ Navigateur → /admin/dashboard    │     │
 │  │ openai   │  │ LangChain│   │ curl → /admin/models/*           │     │
 │  └────┬─────┘  └────┬─────┘   └────────────────┬─────────────────┘     │
 │       └─────────────┘                           │                       │
-│              │ HTTPS / TLS 1.3                  │ HTTPS (campus only)   │
+│              │ HTTPS / TLS 1.3                  │ HTTPS (LAN privé)     │
 └──────────────┼──────────────────────────────────┼─────────────────────┘
                │                                  │
 ┌──────────────┼──────────────────────────────────┼─────────────────────┐
-│  Cluster EVA — hébergé à l'UPPA (GPU L40S)       │                     │
+│  Hôte EVARuntime (ex. serveur GPU)              │                     │
 │              ▼                                  ▼                     │
 │  ┌──────────────────────────────────────────────────────────────────┐ │
 │  │  nginx  (TLS termination, rate limiting, IP filtering /admin)    │ │
@@ -124,7 +124,7 @@ revient donc à l'état persistant sûr.
 models:
   - id: "llama-3.3-70b-instruct"    # identifiant OpenAI-compatible
     path: "/models/Llama-3.3-70B-Instruct-Q4_K_M.gguf"
-    description: "Modèle principal UPPA"
+    description: "Modèle principal"
     vram_gb: 42.0                    # poids + KV cache à charge nominale
     enabled: true
     capabilities: [text_generation, tool_calls, streaming]
@@ -978,7 +978,7 @@ Internet ──► nginx :443 ──► FastAPI :8000 (127.0.0.1 only)
                                     ──► llama-server :8082 (127.0.0.1 only)
                                     ...
 
-/admin/* : allow 10.0.0.0/8 (campus) + deny all
+/admin/* : allow 10.0.0.0/8 (réseau privé) + deny all
 ```
 
 Tous les llama-server du pool écoutent uniquement sur `127.0.0.1` —

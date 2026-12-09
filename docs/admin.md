@@ -6,7 +6,7 @@ des clés API, du registre des modèles, surveillance du système et reporting d
 Trois interfaces sont disponibles :
 - **Dashboard** (`/admin/dashboard`) : interface web avec graphiques, tableaux et métriques en temps réel — recommandé pour la surveillance quotidienne
 - **CLI** (`evaruntime`, alias `eva`) : sur le serveur, pour le service, les modèles, les utilisateurs, les clés et la maintenance — [référence](#la-commande-evaruntime)
-- **API REST** (`/admin/...`) : accessible depuis le réseau campus uniquement, utile pour l'automatisation et la gestion des modèles à chaud
+- **API REST** (`/admin/...`) : accessible depuis le réseau privé d'administration uniquement, utile pour l'automatisation et la gestion des modèles à chaud
 
 ---
 
@@ -93,11 +93,11 @@ eva add-user --help     # aide d'une commande
 Installation, mise à jour et désinstallation :
 [guide de déploiement](deployment.md#installation-en-une-commande-recommandée).
 
-### Via API REST (depuis le réseau campus)
+### Via API REST (depuis le réseau privé d'administration)
 
 Toutes les routes `/admin/` nécessitent :
 - L'`ADMIN_SECRET` (dans `/etc/llm-gateway/env`) en Bearer token
-- Être sur le réseau campus (filtrage IP nginx)
+- Être sur le réseau privé autorisé (filtrage IP nginx)
 
 > **Fail-closed :** si `ADMIN_SECRET` est vide, laissé à sa valeur d'exemple
 > (`CHANGE_ME_*`) ou plus court que 32 caractères, toutes les routes `/admin/`
@@ -111,7 +111,7 @@ sudo grep ADMIN_SECRET /etc/llm-gateway/env
 
 # L'exporter pour les exemples suivants
 export ADMIN_SECRET="votre_secret_ici"
-export GW="https://llm.eva.univ-pau.fr"
+export GW="https://gateway.example.com"
 ```
 
 ---
@@ -126,7 +126,7 @@ eva add-user alice
 
 # CLI — complet
 eva add-user alice \
-  --email alice@univ-pau.fr \
+  --email alice@example.org \
   --rpm 30 \
   --monthly-tokens 500000 \
   --notes "Doctorante L3i, thèse sur les LLMs"
@@ -137,7 +137,7 @@ curl -s -X POST "$GW/admin/users" \
   -H "Content-Type: application/json" \
   -d '{
     "username": "alice",
-    "email": "alice@univ-pau.fr",
+    "email": "alice@example.org",
     "rpm_limit": 30,
     "monthly_token_limit": 500000,
     "notes": "Doctorante L3i"
@@ -173,9 +173,9 @@ Exemple de sortie CLI :
 ┌────┬──────────────────┬────────────────────────────┬───────┬─────┬────────────┐
 │ ID │ Username         │ Email                      │ Actif │ RPM │ Créé le    │
 ├────┼──────────────────┼────────────────────────────┼───────┼─────┼────────────┤
-│  1 │ alice            │ alice@univ-pau.fr           │ oui   │  30 │ 2025-03-01 │
-│  2 │ bob              │ bob@univ-pau.fr             │ oui   │  20 │ 2025-03-05 │
-│  3 │ carol            │ carol@univ-pau.fr           │ non   │  20 │ 2025-02-10 │
+│  1 │ alice            │ alice@example.org           │ oui   │  30 │ 2025-03-01 │
+│  2 │ bob              │ bob@example.org             │ oui   │  20 │ 2025-03-05 │
+│  3 │ carol            │ carol@example.org           │ non   │  20 │ 2025-02-10 │
 └────┴──────────────────┴────────────────────────────┴───────┴─────┴────────────┘
 ```
 
@@ -411,9 +411,9 @@ ou celui d'une clé déjà révoquée répond `404`.
 ### Dashboard de monitoring (recommandé)
 
 Le gateway embarque un dashboard graphique accessible depuis n'importe quel navigateur
-sur le réseau campus. C'est le point d'entrée recommandé pour la surveillance quotidienne.
+sur le réseau privé autorisé. C'est le point d'entrée recommandé pour la surveillance quotidienne.
 
-**Accès :** `https://llm.eva.univ-pau.fr/admin/dashboard`
+**Accès :** `https://gateway.example.com/admin/dashboard`
 
 Connexion avec l'`ADMIN_SECRET`. Le token est stocké dans `sessionStorage` et détruit
 à la fermeture de l'onglet.
@@ -1247,7 +1247,7 @@ sudo journalctl -u llm-gateway -f --since now
 ## 7. Référence API REST admin
 
 Toutes les routes nécessitent : `Authorization: Bearer <ADMIN_SECRET>`
-Toutes les routes `/admin/*` sont restreintes aux IP campus par nginx.
+Toutes les routes `/admin/*` sont restreintes aux IP du réseau privé par nginx.
 
 ### Interface web
 

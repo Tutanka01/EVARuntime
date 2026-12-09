@@ -1,4 +1,4 @@
-# Observabilité — Cluster EVA Inference Gateway
+# Observabilité — EVARuntime Inference Gateway
 
 Ce document décrit comment superviser la gateway principale (et, en mode cluster,
 les node-agents) : exposition Prometheus, sondes de liveness/readiness, et
@@ -253,7 +253,7 @@ humain/JSON.
 
 `GET /admin/metrics/prometheus` renvoie l'exposition au **format texte Prometheus
 0.0.4**, protégée par `ADMIN_SECRET` (comme toutes les routes `/admin/*`, elle est
-aussi restreinte au réseau campus par nginx).
+aussi restreinte au réseau privé d'administration par nginx).
 
 ```bash
 export ADMIN_SECRET=$(sudo grep ADMIN_SECRET /etc/llm-gateway/env | cut -d= -f2)
@@ -344,7 +344,7 @@ sudo grep ADMIN_SECRET /etc/llm-gateway/env | cut -d= -f2 \
 ```
 
 > **Sécurité :** ne pas exposer `/admin/metrics/prometheus` à Internet. Scraper en
-> `127.0.0.1` (ou via le réseau campus derrière nginx). Ne jamais mettre
+> `127.0.0.1` (ou via le réseau privé d'administration derrière nginx). Ne jamais mettre
 > l'`ADMIN_SECRET` en clair dans un fichier versionné.
 
 Pour une supervision basique sans Prometheus, un simple `curl` périodique de
