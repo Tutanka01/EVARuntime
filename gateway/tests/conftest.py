@@ -29,6 +29,20 @@ os.environ.setdefault("LOG_DIR", str(PROJECT_ROOT / "tests" / "_logs"))
 os.environ.setdefault("MODELS_CONFIG_PATH", str(PROJECT_ROOT / "models.yaml"))
 
 
+#: Variables exportées par le lanceur `evaruntime` (cli-shim-lib.sh).
+SHIM_VARIABLES = (
+    "EVARUNTIME_HOME", "EVARUNTIME_ENV_FILE", "EVARUNTIME_SRC",
+    "EVARUNTIME_PLATFORM", "EVARUNTIME_SERVICE_USER",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_shim(monkeypatch):
+    """Un poste où le lanceur est installé ne doit pas changer le résultat."""
+    for name in SHIM_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _reset_last_used_debounce():
     """

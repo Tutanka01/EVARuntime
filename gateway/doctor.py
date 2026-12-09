@@ -128,6 +128,17 @@ DEFAULT_ENV_FILE = Path("/etc/llm-gateway/env")
 DEFAULT_NGINX_CONF = Path("/etc/nginx/sites-available/llm-gateway")
 DEFAULT_SYSTEMD_UNIT = Path("/etc/systemd/system/llm-gateway.service")
 
+
+def default_env_file() -> Path:
+    """
+    Fichier d'environnement supposé quand l'unité systemd n'en déclare pas :
+    `$EVARUNTIME_ENV_FILE` posé par le lanceur `evaruntime`, sinon le défaut
+    d'installation Linux.
+    """
+    raw = os.environ.get("EVARUNTIME_ENV_FILE", "").strip()
+    return Path(raw) if raw else DEFAULT_ENV_FILE
+
+
 # Noms de variables considérées comme sensibles dans le fichier d'environnement.
 # Sert uniquement à alimenter la rédaction : la valeur n'est jamais affichée.
 _SECRET_NAME_RE = re.compile(
@@ -601,7 +612,7 @@ def check_env_file(
             "config_env_file", "skip", "env_file_not_found",
             "Aucun fichier d'environnement trouvé : la configuration ambiante a "
             f"été utilisée. Passez --env-file si le vôtre n'est pas à "
-            f"{DEFAULT_ENV_FILE}.",
+            f"{default_env_file()}.",
             critical=False,
         )
     if not path.is_file():
@@ -2269,8 +2280,8 @@ def resolve_paths(options: DoctorOptions) -> tuple[Path, Path | None, bool, str 
     L'EnvironmentFile est LU depuis l'unité systemd quand elle est disponible
     plutôt que supposé : c'est la seule source qui dit ce que systemd donnera
     réellement au service. Ordre de priorité :
-    `--env-file` > `EnvironmentFile=` de l'unité > défaut d'installation > `.env`
-    du répertoire courant.
+    `--env-file` > `EnvironmentFile=` de l'unité > `$EVARUNTIME_ENV_FILE` (lanceur
+    `evaruntime`), sinon défaut d'installation > `.env` du répertoire courant.
 
     Retourne (unité, fichier d'env ou None, env explicite, User= de l'unité).
     """
@@ -2285,7 +2296,7 @@ def resolve_paths(options: DoctorOptions) -> tuple[Path, Path | None, bool, str 
     for raw in directives.get("EnvironmentFile", []):
         # systemd accepte le préfixe « - » (fichier optionnel).
         candidates.append(Path(raw.lstrip("-").strip()))
-    candidates.append(DEFAULT_ENV_FILE)
+    candidates.append(default_env_file())
     candidates.append(Path.cwd() / ".env")
     for candidate in candidates:
         if candidate.is_file():

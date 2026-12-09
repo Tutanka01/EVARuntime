@@ -1,36 +1,142 @@
 """
-CLI d'administration — utilisation en ligne de commande sur le serveur.
+`evaruntime` (alias `eva`) — la commande d'exploitation d'EVARuntime.
+
+Installée, elle passe par le lanceur posé par install.sh, qui exporte les
+variables EVARUNTIME_* (fichier d'environnement, installation, plateforme) puis
+lance ce module. En développement, `python cli.py …` fonctionne sans elles :
+la configuration vient alors de `.env` et de l'environnement.
 
 Usage :
-  python cli.py add-user alice --email alice@univ-pau.fr --rpm 30
-  python cli.py create-key alice --name "these-2025"
-  python cli.py revoke-key llmgw-abc12345
-  python cli.py list-users
-  python cli.py anonymize-user alice --yes   # RGPD, irréversible
-  python cli.py usage-report --month 2025-03
-  python cli.py usage-report --from 2025-01-01 --to 2025-03-31
-  python cli.py status
+  evaruntime status
+  evaruntime add-user alice --email alice@univ-pau.fr --rpm 30
+  evaruntime create-key alice --name "these-2025"
+  evaruntime revoke-key llmgw-abc12345
+  evaruntime anonymize-user alice --yes   # RGPD, irréversible
+  evaruntime usage-report --month 2025-03
+  evaruntime logs -f
+  evaruntime update
 """
 from __future__ import annotations
 
 import asyncio
+import os
+import pwd
 import sys
-from typing import Optional
+from pathlib import Path
+from typing import Callable, NoReturn, Optional, Sequence
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
-import database as db
-from config import settings
-from model_registry import ModelRegistry
+import ops
+from version import VERSION
+
+ENV_FILE_VARIABLE = ops.ENV_FILE_VARIABLE
+
+
+def declared_env_file() -> Path | None:
+    """Fichier désigné par `$EVARUNTIME_ENV_FILE`, ou None hors du shim."""
+    raw = os.environ.get(ENV_FILE_VARIABLE, "").strip()
+    return Path(raw) if raw else None
+
+
+def __getattr__(name: str):
+    """Compatibilité paresseuse (`cli.settings`, `cli.ModelRegistry`)."""
+    if name == "settings":
+        import config as config_module
+        return config_module.settings
+    if name == "ModelRegistry":
+        from model_registry import ModelRegistry
+        return ModelRegistry
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+# Panneaux de `--help`. quickstart_cli (setup, models, runtime) emploie les mêmes
+# libellés : les changer ici impose de les changer là-bas.
+PANEL_INSTALL = "Installation"
+PANEL_MODELS = "Modèles"
+PANEL_SERVICE = "Service"
+PANEL_USERS = "Utilisateurs et clés"
+PANEL_MAINTENANCE = "Maintenance"
+_PANEL_ORDER = (PANEL_INSTALL, PANEL_MODELS, PANEL_SERVICE, PANEL_USERS, PANEL_MAINTENANCE)
+
+# Commandes qui ouvrent la base. Lancées en root (le lanceur passe par sudo),
+# elles prennent d'abord l'identité du service : une base, un WAL ou une
+# sauvegarde pré-migration créés par root deviendraient illisibles pour lui.
+DB_COMMANDS = frozenset({
+    "add-user", "list-users", "disable-user", "enable-user", "anonymize-user",
+    "create-key", "list-keys", "revoke-key", "usage-report", "purge-usage",
+})
+
+# Commandes qui ne lisent pas la configuration du service : elles tournent même
+# sans fichier d'environnement lisible. `version` doit marcher sans root ;
+# doctor, update et uninstall sont justement les outils de réparation, et
+# doctor contrôle lui-même ce fichier.
+COMMANDS_WITHOUT_CONFIG = frozenset({
+    "version", "doctor", "start", "stop", "restart", "logs", "update", "uninstall", "smoke",
+})
+
+
+def _is_help_only(cmd, args: Sequence[str]) -> bool:
+    """True uniquement si Typer/Click affichera l'aide et sortira sans exécuter la commande."""
+    if cmd is None:
+        return False
+    subcommands = getattr(cmd, "commands", None)
+    if isinstance(subcommands, dict):
+        if not args:
+            return bool(getattr(cmd, "no_args_is_help", False))
+        if args[0] in ("-h", "--help"):
+            return True
+        sub = subcommands.get(args[0])
+        if sub is not None:
+            return _is_help_only(sub, args[1:])
+        return False
+    value_opts: set[str] = set()
+    for param in getattr(cmd, "params", ()):
+        if getattr(param, "is_flag", None) is False:
+            value_opts.update(getattr(param, "opts", ()))
+            value_opts.update(getattr(param, "secondary_opts", ()))
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            return False
+        if arg in ("-h", "--help"):
+            return True
+        if arg in value_opts:
+            skip_next = True
+    return False
+
+
+class _PanelOrderedGroup(TyperGroup):
+    """Liste les commandes panneau par panneau, quel que soit l'ordre d'enregistrement."""
+
+    def list_commands(self, ctx):
+        rank = {panel: index for index, panel in enumerate(_PANEL_ORDER)}
+        return sorted(
+            super().list_commands(ctx),
+            key=lambda name: rank.get(getattr(self.commands[name], "rich_help_panel", None), len(rank)),
+        )
+
+    def resolve_command(self, ctx, args):
+        cmd_name, cmd, rest = super().resolve_command(ctx, args)
+        ctx.meta["_help_only"] = _is_help_only(cmd, rest)
+        return cmd_name, cmd, rest
+
 
 app = typer.Typer(
-    name="llm-gateway",
-    help="CLI d'administration du LLM Inference Gateway UPPA",
+    name="evaruntime",
+    help="EVARuntime — passerelle d'inférence compatible OpenAI : service, modèles, utilisateurs, maintenance.",
     no_args_is_help=True,
+    add_completion=False,
+    cls=_PanelOrderedGroup,
 )
 console = Console()
+err_console = Console(stderr=True)
 
 
 def _run(coro):
@@ -38,15 +144,181 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _fail(message: str, code: int = 2) -> NoReturn:
+    """Erreur opérateur sur stderr. Code 2 : usage/environnement ; 1 : échec d'opération."""
+    err_console.print(f"[red]Erreur :[/red] {escape(message)}", soft_wrap=True, highlight=False)
+    raise typer.Exit(code)
+
+
+# ── Point d'entrée : version, configuration, identité ─────────────────────────
+
+def _print_version(value: bool) -> None:
+    if value:
+        console.print(f"evaruntime {VERSION}", highlight=False)
+        raise typer.Exit()
+
+
+def _require_env_file(*, dropped_user: str | None = None) -> None:
+    """
+    Refuse (code 2) un `$EVARUNTIME_ENV_FILE` absent ou illisible.
+
+    pydantic-settings ignore en silence un fichier manquant : la commande
+    tournerait avec les valeurs par défaut du code (quotas, base, chemins) au
+    lieu de la configuration du service, sans que personne ne le voie.
+    """
+    path = declared_env_file()
+    if path is None:
+        return
+    # os.path.isfile, pas Path.is_file : sous Python 3.11, ce dernier lève
+    # PermissionError quand /etc/llm-gateway n'est pas traversable.
+    if not os.path.isfile(path):
+        _fail(
+            f"fichier de configuration introuvable : {path} ({ENV_FILE_VARIABLE}). "
+            "Sans lui, la commande tournerait avec les valeurs par défaut du code. "
+            "Relancez install.sh, ou corrigez le lanceur evaruntime."
+        )
+    if not os.access(path, os.R_OK):
+        if dropped_user:
+            _fail(
+                f"fichier de configuration illisible par le compte de service '{dropped_user}' : "
+                f"{path} ({ENV_FILE_VARIABLE}). Vérifiez ses droits (attendu : chmod 640, "
+                f"root:{dropped_user})."
+            )
+        _fail(
+            f"fichier de configuration illisible pour l'utilisateur courant : {path} "
+            f"({ENV_FILE_VARIABLE}). Relancez la commande avec sudo."
+        )
+
+
+def _drop_to_service_user() -> str | None:
+    """Root + `$EVARUNTIME_SERVICE_USER` : prend l'identité du service, définitivement."""
+    user = os.environ.get("EVARUNTIME_SERVICE_USER", "").strip()
+    if not user or os.geteuid() != 0:
+        return None
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        _fail(
+            f"utilisateur de service introuvable : {user} (EVARUNTIME_SERVICE_USER). "
+            "La base appartient à cet utilisateur : relancez install.sh pour le recréer."
+        )
+    # Groupes puis gid tant que l'on est root ; uid en dernier, car après
+    # setuid plus aucun changement de groupe n'est permis.
+    os.initgroups(user, entry.pw_gid)
+    os.setgid(entry.pw_gid)
+    os.setuid(entry.pw_uid)
+    return user
+
+
+@app.callback()
+def _entry(
+    ctx: typer.Context,
+    version: bool = typer.Option(
+        False, "--version", is_eager=True, callback=_print_version,
+        help="Affiche la version et quitte.",
+    ),
+) -> None:
+    command = ctx.invoked_subcommand
+    if command in COMMANDS_WITHOUT_CONFIG or ctx.meta.get("_help_only"):
+        return
+    # Descente de privilèges AVANT le contrôle de lisibilité : un env 0600
+    # root:root passerait sinon en root puis serait ignoré en silence par
+    # config._settings_env_file() une fois sous l'identité du service.
+    dropped_user = _drop_to_service_user() if command in DB_COMMANDS else None
+    _require_env_file(dropped_user=dropped_user)
+
+
+def _load_runtime_config():
+    """
+    Charge `config.settings` à la demande ; en cas de fichier d'environnement
+    invalide, affiche un message sans secret et quitte en code 2.
+    """
+    try:
+        import config as config_module
+        return config_module.settings
+    except Exception as exc:  # noqa: BLE001 — une ValidationError peut citer un secret
+        declared = declared_env_file()
+        source = f" dans {declared}" if declared is not None else ""
+        _fail(
+            f"configuration invalide{source} ({type(exc).__name__}). "
+            "Lancez `evaruntime doctor` pour un diagnostic détaillé (sans secrets)."
+        )
+
+
+def _load_db():
+    """Charge le module `database` après validation de la configuration."""
+    _load_runtime_config()
+    import database as db_module
+    return db_module
+
+
+def _get_model_registry():
+    patched = globals().get("ModelRegistry")
+    if patched is not None:
+        return patched
+    from model_registry import ModelRegistry
+    return ModelRegistry
+
+
+def _import_doctor():
+    """
+    Importe `doctor` sans que `config.Settings()` n'échoue sur un
+    `$EVARUNTIME_ENV_FILE` cassé : `doctor.run_doctor()` le charge et le rédige
+    lui-même.
+    """
+    if "doctor" in sys.modules or "config" in sys.modules:
+        import doctor as doctor_module
+        return doctor_module
+    saved = os.environ.get(ENV_FILE_VARIABLE)
+    if saved:
+        os.environ[ENV_FILE_VARIABLE] = os.devnull
+    try:
+        import doctor as doctor_module
+        return doctor_module
+    finally:
+        if saved:
+            os.environ[ENV_FILE_VARIABLE] = saved
+
+
+def _resolve_llama_server_bin() -> Path:
+    raw = ops.read_env_setting("LLAMA_SERVER_BIN")
+    if raw:
+        return Path(raw)
+    config_module = sys.modules.get("config")
+    if config_module is not None:
+        loaded = getattr(config_module, "settings", None)
+        if loaded is not None:
+            return Path(loaded.llama_server_bin)
+    return ops.DEFAULT_LLAMA_SERVER_BIN
+
+
+def _install_context() -> ops.InstallContext:
+    """Contexte du lanceur, ou sortie 2 avec l'explication."""
+    try:
+        return ops.install_context()
+    except ops.OpsError as exc:
+        _fail(str(exc))
+
+
+def _delegate(build_argv: Callable[[], list[str]], cwd: Path | None = None) -> NoReturn:
+    """Construit la commande déléguée puis s'y substitue ; échec → code 1."""
+    try:
+        ops.exec_argv(build_argv(), cwd=cwd)
+    except ops.OpsError as exc:
+        _fail(str(exc), code=1)
+
+
 # ── Bootstrap DB ──────────────────────────────────────────────────────────────
 
 async def _ensure_db():
-    await db.init_db()
+    db_module = _load_db()
+    await db_module.init_db()
+    return db_module
 
 
 # ── Utilisateurs ──────────────────────────────────────────────────────────────
 
-@app.command("add-user")
+@app.command("add-user", rich_help_panel=PANEL_USERS)
 def add_user(
     username: str = typer.Argument(..., help="Nom d'utilisateur (alphanumérique)"),
     email: Optional[str] = typer.Option(None, "--email", "-e", help="Email institutionnel"),
@@ -56,7 +328,7 @@ def add_user(
 ):
     """Crée un nouvel utilisateur."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         try:
             user = await db.create_user(
                 username=username,
@@ -77,13 +349,13 @@ def add_user(
     _run(_do())
 
 
-@app.command("list-users")
+@app.command("list-users", rich_help_panel=PANEL_USERS)
 def list_users(
     show_inactive: bool = typer.Option(False, "--all", "-a", help="Inclure les utilisateurs désactivés"),
 ):
     """Liste tous les utilisateurs."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         users = await db.list_users()
         if not show_inactive:
             users = [u for u in users if u["is_active"]]
@@ -112,11 +384,11 @@ def list_users(
     _run(_do())
 
 
-@app.command("disable-user")
+@app.command("disable-user", rich_help_panel=PANEL_USERS)
 def disable_user(username: str = typer.Argument(...)):
     """Désactive un utilisateur (toutes ses clés deviennent invalides immédiatement)."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         user = await db.get_user_by_username(username)
         if not user:
             console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
@@ -127,11 +399,11 @@ def disable_user(username: str = typer.Argument(...)):
     _run(_do())
 
 
-@app.command("enable-user")
+@app.command("enable-user", rich_help_panel=PANEL_USERS)
 def enable_user(username: str = typer.Argument(...)):
     """Réactive un utilisateur désactivé."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         user = await db.get_user_by_username(username)
         if not user:
             console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
@@ -142,7 +414,7 @@ def enable_user(username: str = typer.Argument(...)):
     _run(_do())
 
 
-@app.command("anonymize-user")
+@app.command("anonymize-user", rich_help_panel=PANEL_USERS)
 def anonymize_user(
     username: str = typer.Argument(..., help="Nom d'utilisateur à anonymiser"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirmer sans demander"),
@@ -159,7 +431,7 @@ def anonymize_user(
     sous un pseudonyme, la personne n'est plus ré-identifiable.
     """
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         user = await db.get_user_by_username(username)
         if not user:
             console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
@@ -198,18 +470,19 @@ def anonymize_user(
 
 # ── Clés API ──────────────────────────────────────────────────────────────────
 
-@app.command("create-key")
+@app.command("create-key", rich_help_panel=PANEL_USERS)
 def create_key(
     username: str = typer.Argument(..., help="Nom de l'utilisateur"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Nom de la clé (ex: 'these-2025')"),
     expires: Optional[str] = typer.Option(None, "--expires", help="Date d'expiration ISO 8601"),
 ):
     """
-    Génère une nouvelle clé API pour un utilisateur.
+    Génère une clé API pour un utilisateur (affichée une seule fois).
+
     La clé brute est affichée UNE SEULE FOIS — copiez-la maintenant.
     """
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         user = await db.get_user_by_username(username)
         if not user:
             console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
@@ -235,11 +508,11 @@ def create_key(
     _run(_do())
 
 
-@app.command("list-keys")
+@app.command("list-keys", rich_help_panel=PANEL_USERS)
 def list_keys(username: str = typer.Argument(...)):
     """Liste les clés API d'un utilisateur."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         user = await db.get_user_by_username(username)
         if not user:
             console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
@@ -272,13 +545,13 @@ def list_keys(username: str = typer.Argument(...)):
     _run(_do())
 
 
-@app.command("revoke-key")
+@app.command("revoke-key", rich_help_panel=PANEL_USERS)
 def revoke_key(
     key_prefix: str = typer.Argument(..., help="Préfixe de la clé (ex: llmgw-abc12345)"),
 ):
     """Révoque une clé API. Immédiatement effectif."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         ok = await db.revoke_key(key_prefix)
         if ok:
             console.print(f"[yellow]Clé '{key_prefix}' révoquée.[/yellow]")
@@ -291,7 +564,7 @@ def revoke_key(
 
 # ── Rapports d'usage ──────────────────────────────────────────────────────────
 
-@app.command("usage-report")
+@app.command("usage-report", rich_help_panel=PANEL_USERS)
 def usage_report(
     username: Optional[str] = typer.Option(None, "--user", "-u", help="Filtrer par utilisateur"),
     from_date: Optional[str] = typer.Option(None, "--from", help="Date début (ex: 2025-01-01)"),
@@ -301,7 +574,7 @@ def usage_report(
 ):
     """Rapport d'usage (tokens consommés, requêtes, etc.)."""
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
 
         # Convertir --month en --from/--to
         _from = from_date
@@ -381,22 +654,23 @@ def usage_report(
 
 # ── Rétention / purge ─────────────────────────────────────────────────────────
 
-@app.command("purge-usage")
+@app.command("purge-usage", rich_help_panel=PANEL_USERS)
 def purge_usage(
     older_than_days: int = typer.Option(
         ..., "--older-than-days", help="Supprime les entrées usage_log plus anciennes que N jours"
     ),
 ):
     """
-    Purge de rétention MANUELLE du journal d'usage puis VACUUM.
-    À exécuter hors ligne : VACUUM verrouille la base.
+    Purge le journal d'usage ancien puis VACUUM (hors ligne).
+
+    Purge de rétention MANUELLE. À exécuter hors ligne : VACUUM verrouille la base.
     """
     if older_than_days < 0:
         console.print("[red]--older-than-days doit être >= 0.[/red]")
         raise typer.Exit(1)
 
     async def _do():
-        await _ensure_db()
+        db = await _ensure_db()
         deleted = await db.purge_usage_older_than(older_than_days)
         console.print(
             f"[green]Purge terminée :[/green] {deleted} entrée(s) usage_log "
@@ -406,30 +680,110 @@ def purge_usage(
     _run(_do())
 
 
-# ── Statut ────────────────────────────────────────────────────────────────────
+# ── Service ───────────────────────────────────────────────────────────────────
 
-@app.command("status")
-def status():
-    """Affiche le registre des modèles et la configuration VRAM."""
+def _service_action(action: Callable[[], None], done: str) -> None:
+    """Pilote le service puis attend /health : « démarré » doit vouloir dire « répond »."""
+    _install_context()
     try:
-        registry = ModelRegistry(
-            config_path=settings.models_config_path,
-            allowed_model_dirs=settings.allowed_model_dirs if settings.allowed_model_dirs else None,
+        action()
+    except ops.OpsError as exc:
+        _fail(str(exc), code=1)
+    url = ops.gateway_url()
+    console.print(f"Attente de {url}/health…", highlight=False)
+    if not ops.wait_healthy():
+        _fail(f"la gateway ne répond pas sur {url}/health. Journal : evaruntime logs -n 100", code=1)
+    console.print(f"[green]Gateway {done}[/green] — {url}", highlight=False)
+
+
+@app.command("start", rich_help_panel=PANEL_SERVICE)
+def start():
+    """Démarre la gateway et attend qu'elle réponde."""
+    _service_action(ops.service_start, "démarrée")
+
+
+@app.command("stop", rich_help_panel=PANEL_SERVICE)
+def stop():
+    """Arrête la gateway (les modèles chargés sont déchargés)."""
+    _install_context()
+    try:
+        ops.service_stop()
+    except ops.OpsError as exc:
+        _fail(str(exc), code=1)
+    console.print("[yellow]Gateway arrêtée.[/yellow]")
+
+
+@app.command("restart", rich_help_panel=PANEL_SERVICE)
+def restart():
+    """Redémarre la gateway et attend qu'elle réponde."""
+    _service_action(ops.service_restart, "redémarrée")
+
+
+def _describe_health(probe: tuple[int, dict] | None) -> str:
+    if probe is None:
+        return "[red]injoignable[/red]"
+    return "[green]OK[/green]" if probe[0] == 200 else f"[red]HTTP {probe[0]}[/red]"
+
+
+def _describe_ready(probe: tuple[int, dict] | None) -> str:
+    if probe is None:
+        return "[dim]non interrogée[/dim]"
+    code, body = probe
+    if code == 200:
+        return "[green]prête[/green]"
+    # `reason` est un code de contrôle stable du corps public : ni chemin ni secret.
+    reason = body.get("reason") or f"HTTP {code}"
+    return f"[yellow]pas prête[/yellow] ({escape(str(reason))})"
+
+
+def _print_service_overview(cfg) -> None:
+    """Service, sondes /health et /ready, runtime en service — en quelques secondes au pire."""
+    console.print()
+    console.print("[bold cyan]Service[/bold cyan]")
+    try:
+        ops.install_context()
+        state = ops.service_state()
+        colour = "green" if state in ops.ACTIVE_STATES else "red"
+        console.print(f"  État            : [{colour}]{escape(state)}[/{colour}]")
+    except ops.OpsError:
+        console.print("  État            : [dim]non piloté (hors du lanceur evaruntime)[/dim]")
+    url = ops.gateway_url()
+    health = ops.http_get("/health")
+    console.print(f"  URL             : {url}", highlight=False)
+    console.print(f"  /health         : {_describe_health(health)}")
+    # Inutile d'attendre /ready si /health n'a pas répondu.
+    console.print(f"  /ready          : {_describe_ready(ops.http_get('/ready') if health else None)}")
+    console.print(
+        f"  Runtime         : {escape(ops.runtime_in_use(cfg.llama_server_bin))}",
+        highlight=False, soft_wrap=True,
+    )
+
+
+@app.command("status", rich_help_panel=PANEL_SERVICE)
+def status():
+    """État du service, /health, /ready, runtime, configuration VRAM et modèles."""
+    cfg = _load_runtime_config()
+    _print_service_overview(cfg)
+    registry_cls = _get_model_registry()
+    try:
+        registry = registry_cls(
+            config_path=cfg.models_config_path,
+            allowed_model_dirs=cfg.allowed_model_dirs if cfg.allowed_model_dirs else None,
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Erreur registre :[/red] {exc}")
         raise typer.Exit(1)
 
-    budget = settings.effective_vram_budget_gb()
+    budget = cfg.effective_vram_budget_gb()
     console.print()
     console.print("[bold cyan]Configuration VRAM[/bold cyan]")
-    console.print(f"  Total GPU       : {settings.total_vram_gb:.1f} GB")
-    console.print(f"  Overhead        : {settings.vram_overhead_gb:.1f} GB")
-    console.print(f"  Marge sécurité  : {settings.vram_safety_margin * 100:.0f}%")
+    console.print(f"  Total GPU       : {cfg.total_vram_gb:.1f} GB")
+    console.print(f"  Overhead        : {cfg.vram_overhead_gb:.1f} GB")
+    console.print(f"  Marge sécurité  : {cfg.vram_safety_margin * 100:.0f}%")
     console.print(f"  Budget net      : [bold green]{budget:.1f} GB[/bold green]")
-    console.print(f"  Max modèles     : {settings.max_loaded_models}")
-    console.print(f"  Pool de ports   : {settings.base_llama_port}–{settings.base_llama_port + settings.max_loaded_models - 1}")
-    console.print(f"  Idle timeout    : {settings.idle_timeout_seconds}s")
+    console.print(f"  Max modèles     : {cfg.max_loaded_models}")
+    console.print(f"  Pool de ports   : {cfg.base_llama_port}–{cfg.base_llama_port + cfg.max_loaded_models - 1}")
+    console.print(f"  Idle timeout    : {cfg.idle_timeout_seconds}s")
     console.print()
 
     models = registry.list_all()
@@ -451,16 +805,87 @@ def status():
     console.print()
 
 
+@app.command("logs", rich_help_panel=PANEL_SERVICE)
+def logs(
+    follow: bool = typer.Option(False, "--follow", "-f", help="Suivre le journal en continu"),
+    lines: int = typer.Option(100, "--lines", "-n", min=1, help="Nombre de lignes affichées"),
+):
+    """Journal de la gateway (journald, ou fichiers déclarés par le plist launchd)."""
+    context = _install_context()
+    _delegate(lambda: ops.logs_argv(context, follow=follow, lines=lines))
+
+
+# ── Maintenance : scripts délégués et versions ────────────────────────────────
+# Arguments transmis tels quels, `--help` compris : c'est l'aide du script qui
+# s'affiche, la seule qui décrive ses options.
+_PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
+
+
+@app.command(
+    "update", rich_help_panel=PANEL_MAINTENANCE,
+    context_settings=_PASSTHROUGH, add_help_option=False,
+)
+def update(ctx: typer.Context):
+    """Met à jour depuis le checkout git (update.sh ; options : evaruntime update --help)."""
+    context = _install_context()
+    _delegate(lambda: ops.update_argv(context, ctx.args))
+
+
+@app.command(
+    "uninstall", rich_help_panel=PANEL_MAINTENANCE,
+    context_settings=_PASSTHROUGH, add_help_option=False,
+)
+def uninstall(ctx: typer.Context):
+    """Désinstalle EVARuntime (uninstall.sh ; options : evaruntime uninstall --help)."""
+    context = _install_context()
+    # Depuis /, pas depuis l'installation que le script va supprimer.
+    _delegate(lambda: ops.uninstall_argv(context, ctx.args), cwd=Path("/"))
+
+
+@app.command(
+    "smoke", rich_help_panel=PANEL_MAINTENANCE,
+    context_settings=_PASSTHROUGH, add_help_option=False,
+)
+def smoke(ctx: typer.Context):
+    """Recette premier token de bout en bout (smoke_test.sh ; options : evaruntime smoke --help)."""
+    context = _install_context()
+    _delegate(lambda: ops.smoke_argv(context, ctx.args))
+
+
+@app.command("version", rich_help_panel=PANEL_MAINTENANCE)
+def version():
+    """Versions de la gateway, du checkout et de llama-server."""
+    try:
+        context = ops.install_context()
+    except ops.OpsError:
+        context = None
+    # Hors lanceur : le dépôt qui contient ce fichier (checkout de développement).
+    src = context.src if context is not None and context.src is not None else Path(__file__).resolve().parent
+    binary = _resolve_llama_server_bin()
+    console.print(f"EVARuntime      : {VERSION}", highlight=False)
+    commit = ops.checkout_commit(src) or "inconnu"
+    # soft_wrap : un chemin coupé au milieu ne se copie plus.
+    console.print(f"Checkout        : {escape(str(src))} @ {commit}", highlight=False, soft_wrap=True)
+    console.print(f"llama-server    : {escape(ops.llama_server_version(binary))}", highlight=False, soft_wrap=True)
+    console.print(f"Runtime         : {escape(ops.runtime_in_use(binary))}", highlight=False, soft_wrap=True)
+    declared = declared_env_file()
+    if declared is not None and not os.access(declared, os.R_OK):
+        console.print(
+            "[dim]Configuration illisible sans root : chemins par défaut "
+            "(sudo evaruntime version pour ceux du service).[/dim]"
+        )
+
+
 # ── Diagnostic préflight (AUT-012) ────────────────────────────────────────────
 
-@app.command("doctor")
+@app.command("doctor", rich_help_panel=PANEL_MAINTENANCE)
 def doctor(
     json_output: bool = typer.Option(
         False, "--json", help="Rapport JSON (schéma stable) au lieu du texte"
     ),
     env_file: Optional[str] = typer.Option(
         None, "--env-file",
-        help="EnvironmentFile à valider (défaut : EnvironmentFile= de l'unité systemd, sinon /etc/llm-gateway/env)",
+        help="EnvironmentFile à valider (défaut : EnvironmentFile= de l'unité systemd, sinon $EVARUNTIME_ENV_FILE, sinon /etc/llm-gateway/env)",
     ),
     nginx_conf: Optional[str] = typer.Option(
         None, "--nginx-conf",
@@ -484,16 +909,24 @@ def doctor(
     Exit codes : 0 conforme, 1 échec bloquant, 3 avertissements seulement,
     4 erreur interne de doctor (2 est réservé aux erreurs d'usage de la CLI).
     Aucun secret n'apparaît dans le rapport. Détails : docs/admin.md.
+    Sur une installation macOS, délègue à deploy-macos/doctor-macos.sh.
     """
-    from pathlib import Path as _Path
+    if os.environ.get("EVARUNTIME_PLATFORM", "").strip() == ops.PLATFORM_MACOS:
+        if json_output or env_file or nginx_conf or systemd_unit or verify_hashes or strict:
+            _fail(
+                "sur macOS, doctor délègue à doctor-macos.sh, qui produit une sortie texte "
+                "uniquement et n'accepte aucune option (--json, --strict, --env-file, etc.)."
+            )
+        context = _install_context()
+        _delegate(lambda: ops.doctor_macos_argv(context))
 
-    import doctor as doctor_module
+    doctor_module = _import_doctor()
 
     try:
         options = doctor_module.DoctorOptions(
-            env_file=_Path(env_file) if env_file else None,
-            nginx_conf=_Path(nginx_conf) if nginx_conf else None,
-            systemd_unit=_Path(systemd_unit) if systemd_unit else None,
+            env_file=Path(env_file) if env_file else None,
+            nginx_conf=Path(nginx_conf) if nginx_conf else None,
+            systemd_unit=Path(systemd_unit) if systemd_unit else None,
             verify_hashes=verify_hashes,
         )
         report = _run(doctor_module.run_doctor(options))
@@ -517,7 +950,7 @@ def doctor(
 
 # ── Planificateur de bootstrap (AUT-001 → AUT-005, AUT-013) ───────────────────
 
-@app.command("bootstrap-plan")
+@app.command("bootstrap-plan", rich_help_panel=PANEL_MAINTENANCE)
 def bootstrap_plan(
     json_output: bool = typer.Option(
         False, "--json", help="Plan JSON (schéma versionné) au lieu du texte"
@@ -630,7 +1063,6 @@ def bootstrap_plan(
     4 erreur interne (2 est réservé aux erreurs d'usage de la CLI).
     """
     from datetime import datetime, timezone
-    from pathlib import Path as _Path
 
     from bootstrap import llmfit as _llmfit
     from bootstrap import planner as planner_module
@@ -694,7 +1126,7 @@ def bootstrap_plan(
             raise typer.Exit(_schema.EXIT_USAGE)
         try:
             variants = (
-                _variants.load_variants(_Path(runtime_variants))
+                _variants.load_variants(Path(runtime_variants))
                 if runtime_variants is not None
                 else _runtime.DEFAULT_VARIANTS
             )
@@ -714,13 +1146,13 @@ def bootstrap_plan(
     try:
         llmfit_config = _llmfit.LLMfitConfig(
             enabled=not no_llmfit,
-            binary_path=_Path(llmfit_bin) if llmfit_bin else None,
+            binary_path=Path(llmfit_bin) if llmfit_bin else None,
             pin=(
                 _llmfit.LLMfitPin(version=llmfit_version, sha256=llmfit_sha256)
                 if llmfit_version is not None else None
             ),
             timeout_seconds=llmfit_timeout,
-            manual_profile_path=_Path(llmfit_profile) if llmfit_profile else None,
+            manual_profile_path=Path(llmfit_profile) if llmfit_profile else None,
         )
     except _llmfit.LLMfitError as exc:
         console.print(f"[red]Réglage LLMfit refusé :[/red] {exc}")
@@ -729,12 +1161,12 @@ def bootstrap_plan(
     options = planner_module.PlannerOptions(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         mode=mode,
-        catalog_path=_Path(catalog) if catalog else None,
-        hardware_profile_path=_Path(hardware_profile) if hardware_profile else None,
-        models_dir=_Path(models_dir) if models_dir else planner_module.PlannerOptions.models_dir,
+        catalog_path=Path(catalog) if catalog else None,
+        hardware_profile_path=Path(hardware_profile) if hardware_profile else None,
+        models_dir=Path(models_dir) if models_dir else planner_module.PlannerOptions.models_dir,
         selected_ids=tuple(model) if model else None,
         max_models=max_models,
-        existing_binary=_Path(llama_bin) if llama_bin else None,
+        existing_binary=Path(llama_bin) if llama_bin else None,
         release_policy=release,
         resolver_policy=resolver,
         llmfit_config=llmfit_config,
@@ -768,7 +1200,7 @@ def bootstrap_plan(
 
 # ── Applicateur de bootstrap (AUT-006 → AUT-011, AUT-015) ─────────────────────
 
-@app.command("bootstrap-apply")
+@app.command("bootstrap-apply", rich_help_panel=PANEL_MAINTENANCE)
 def bootstrap_apply(
     plan: str = typer.Argument(..., help="Plan JSON produit par `bootstrap-plan --json`"),
     apply_for_real: bool = typer.Option(
@@ -873,8 +1305,6 @@ def bootstrap_apply(
     2 erreur d'usage / câblage incomplet, 3 partiel (dont toute simulation),
     4 erreur interne de l'applicateur.
     """
-    from pathlib import Path as _Path
-
     from bootstrap import applier as applier_module
     from bootstrap import catalog as _catalog
     from bootstrap import downloader as _downloader
@@ -884,13 +1314,14 @@ def bootstrap_apply(
     from bootstrap import registry_writer as _writer
     from bootstrap import schema as _schema
     from bootstrap import service_env as _service_env
-    from doctor import check_env_file as _check_env_file
-    from doctor import collect_secret_values as _collect_secret_values
-    from doctor import load_settings_from_env_file as _load_settings_from_env_file
-    from doctor import parse_env_file as _parse_env_file
-    from doctor import redact as _redact_known_secrets
+    doctor_module = _import_doctor()
+    _check_env_file = doctor_module.check_env_file
+    _collect_secret_values = doctor_module.collect_secret_values
+    _load_settings_from_env_file = doctor_module.load_settings_from_env_file
+    _parse_env_file = doctor_module.parse_env_file
+    _redact_known_secrets = doctor_module.redact
 
-    service_env_path = _Path(env_file) if env_file else None
+    service_env_path = Path(env_file) if env_file else None
     service_secret_values = (
         _collect_secret_values(None, _parse_env_file(service_env_path))
         if service_env_path is not None
@@ -924,7 +1355,7 @@ def bootstrap_apply(
     try:
         # Relecture avant le câblage : la configuration runtime est reconstruite
         # depuis CE document validé, jamais depuis une seconde décision.
-        loaded_plan = _execution.load_plan_file(_Path(plan))
+        loaded_plan = _execution.load_plan_file(Path(plan))
     except _execution.PlanRefused as exc:
         console.print("[red]Plan refusé :[/red] " + _safe_message(str(exc)))
         raise typer.Exit(_schema.EXIT_BLOCKED)
@@ -934,7 +1365,7 @@ def bootstrap_apply(
         else _execution.ExecutionMode.DRY_RUN
     )
 
-    service_settings = settings
+    service_settings = None
     admin_secret_environ = None
     if service_env_path is not None:
         env_check = _check_env_file(service_env_path, explicit=True)
@@ -953,6 +1384,8 @@ def bootstrap_apply(
             )
             raise typer.Exit(_schema.EXIT_USAGE)
         admin_secret_environ = {"ADMIN_SECRET": service_settings.admin_secret}
+    else:
+        service_settings = _load_runtime_config()
 
     try:
         config = _build_applier_config(
@@ -962,22 +1395,22 @@ def bootstrap_apply(
             production_module=_production,
             writer_module=_writer,
             loaded_plan=loaded_plan,
-            catalog_path=_Path(catalog) if catalog else None,
-            models_dir=_Path(models_dir) if models_dir else None,
-            registry_path=_Path(registry) if registry else None,
+            catalog_path=Path(catalog) if catalog else None,
+            models_dir=Path(models_dir) if models_dir else None,
+            registry_path=Path(registry) if registry else None,
             runtime_version=runtime_version,
             hardware_fingerprint=hardware_fingerprint,
             vram_budget_gb=vram_budget_gb,
-            runtime_root=_Path(runtime_root) if runtime_root else None,
-            llama_server_binary=_Path(llama_server_bin) if llama_server_bin else None,
+            runtime_root=Path(runtime_root) if runtime_root else None,
+            llama_server_binary=Path(llama_server_bin) if llama_server_bin else None,
             calibration_report_dir=(
-                _Path(calibration_report_dir) if calibration_report_dir else None
+                Path(calibration_report_dir) if calibration_report_dir else None
             ),
             calibration_port=calibration_port,
             calibration_load_timeout=calibration_load_timeout,
             base_url=base_url,
             admin_url=admin_url,
-            admin_secret_file=_Path(admin_secret_file) if admin_secret_file else None,
+            admin_secret_file=Path(admin_secret_file) if admin_secret_file else None,
             service_env_path=service_env_path,
             service_settings=service_settings,
             admin_secret_environ=admin_secret_environ,
@@ -995,7 +1428,7 @@ def bootstrap_apply(
 
     try:
         outcome = _run(applier_module.apply_loaded_plan(
-            loaded_plan, config, mode=mode, allowed_roots=[_Path(r) for r in roots],
+            loaded_plan, config, mode=mode, allowed_roots=[Path(r) for r in roots],
         ))
         if (
             mode is _execution.ExecutionMode.APPLY
@@ -1067,8 +1500,6 @@ def _service_allowed_model_dirs(effective_settings, models_dir, production_modul
     `--models-dir` doit être dedans, sinon chaque GGUF téléchargé produirait
     une entrée que la gateway refuserait.
     """
-    from pathlib import Path
-
     from bootstrap import execution as _execution
 
     declared = tuple(
@@ -1140,14 +1571,12 @@ def _build_applier_config(
     qui ferait croire au câblage. C'est le contrôle de pré-vol de l'applicateur
     qui refusera, en nommant les actions concernées.
     """
-    from pathlib import Path
-
     from bootstrap import calibration as _calibration
     from bootstrap import first_token as _first_token
     from bootstrap import schema as _schema
     from bootstrap import warmup as _warmup
 
-    effective_settings = service_settings or settings
+    effective_settings = service_settings or _load_runtime_config()
 
     actions = {step.action for step in loaded_plan.steps}
     section_names = {
@@ -1429,5 +1858,18 @@ def _build_applier_config(
     )
 
 
+# ── Commandes d'installation (setup, models, runtime) ────────────────────────
+# Elles s'enregistrent ici, sur `app`, avec les panneaux PANEL_INSTALL et
+# PANEL_MODELS ; `_PanelOrderedGroup` les place en tête de l'aide quel que soit
+# l'ordre d'enregistrement.
+import quickstart_cli  # noqa: E402 — après la définition de `app`, par construction
+
+quickstart_cli.register(app)
+
+
+def main() -> None:
+    app(prog_name="evaruntime")
+
+
 if __name__ == "__main__":
-    app()
+    main()

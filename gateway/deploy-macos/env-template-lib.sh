@@ -35,6 +35,35 @@ deploy_allowed_model_dirs() {
     printf '%s\n' "$result"
 }
 
+# ── Budget mémoire GPU (Apple Silicon) ────────────────────────────────────────
+
+# deploy_macos_gpu_budget_gb
+#
+# TOTAL_VRAM_GB d'une installation neuve, en Go entiers arrondis par défaut.
+# La mémoire est unifiée, mais le GPU ne peut en verrouiller (« wired ») qu'une
+# part : ~65–75 % de la RAM selon la machine (docs/deployment.md, « OOM mémoire
+# unifiée »). Poser la RAM totale laissait le contrôle d'admission promettre
+# plus que Metal ne peut allouer : crash de llama-server au chargement.
+#   - iogpu.wired_limit_mb > 0 : plafond explicite de l'opérateur, retenu tel quel ;
+#   - sinon : 65 % de hw.memsize, borne basse de la plage du défaut système ;
+#   - sysctl muet : 16 Go, valeur prudente à ajuster à la main.
+deploy_macos_gpu_budget_gb() {
+    local wired_mb memsize gb
+    wired_mb="$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || true)"
+    if [[ "$wired_mb" =~ ^[0-9]+$ ]] && (( wired_mb > 0 )); then
+        gb=$(( wired_mb / 1024 ))
+        echo $(( gb > 0 ? gb : 1 ))
+        return 0
+    fi
+    memsize="$(sysctl -n hw.memsize 2>/dev/null || true)"
+    if [[ "$memsize" =~ ^[0-9]+$ ]] && (( memsize > 0 )); then
+        gb=$(( memsize / 1073741824 * 65 / 100 ))
+        echo $(( gb > 0 ? gb : 1 ))
+        return 0
+    fi
+    echo 16
+}
+
 # ── Rendu du fichier ──────────────────────────────────────────────────────────
 
 deploy_render_env_file() {
@@ -47,10 +76,9 @@ deploy_render_env_file() {
     # Déterminer le chemin llama-server : Homebrew sur Apple Silicon
     local llama_bin="${LLAMA_BIN:-/opt/homebrew/bin/llama-server}"
     
-    # Estimer la RAM unifiée du Mac Studio (en GB)
-    local total_ram_gb
-    total_ram_gb=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.0f", $1 / 1073741824}')
-    total_ram_gb="${total_ram_gb:-64}"  # fallback si sysctl échoue
+    # Budget GPU : plafond « wired » de Metal, pas la RAM totale.
+    local gpu_budget_gb
+    gpu_budget_gb="$(deploy_macos_gpu_budget_gb)"
 
     cat > "$target" <<EOF
 # EVARuntime — Configuration macOS
@@ -69,12 +97,15 @@ BASE_LLAMA_PORT=8081
 MAX_LOADED_MODELS=5
 
 # ── Budget mémoire unifiée (Apple Silicon) ────────────────────────────────────
-# RAM totale détectée : ${total_ram_gb} GB
-# Sur Apple Silicon, la mémoire est unifiée (CPU + GPU partagent le même pool).
-# Réserver ~10% pour le système et les processus macOS.
-TOTAL_VRAM_GB=${total_ram_gb}
-VRAM_OVERHEAD_GB=4.0
-VRAM_SAFETY_MARGIN=0.10
+# Mémoire que le GPU peut verrouiller : iogpu.wired_limit_mb s'il est posé,
+# sinon 65 % de la RAM (le défaut système est ~65–75 %). Pas la RAM totale :
+# au-delà du plafond « wired », llama-server échoue au chargement. Après un
+# « sudo sysctl iogpu.wired_limit_mb=… », alignez cette valeur à la main.
+# La RAM système étant déjà exclue de TOTAL_VRAM_GB, l'overhead et la marge
+# restent modestes (1 Go + 5 %) pour ne pas empiler les abattements.
+TOTAL_VRAM_GB=${gpu_budget_gb}
+VRAM_OVERHEAD_GB=1.0
+VRAM_SAFETY_MARGIN=0.05
 
 # ── Modèle par défaut (vide = premier modèle activé du registre) ─────────────
 DEFAULT_MODEL_ID=
@@ -127,6 +158,29 @@ CLUSTER_MODE=local
 # CLUSTER_UNLOAD_TIMEOUT=30.0
 # CLUSTER_HEALTH_INTERVAL=10
 # CLUSTER_HEALTH_FAILURES_TO_OFFLINE=3
+EOF
+}
+
+# ── Registre initial ──────────────────────────────────────────────────────────
+
+# deploy_render_fresh_registry <cible>
+#
+# Registre d'une installation NEUVE : aucun modèle. L'exemple du dépôt
+# (gateway/models.yaml, modèles 70B désactivés) n'est plus copié : il
+# n'apprenait rien à l'hôte et élargissait l'allowlist à ses chemins. Un modèle
+# n'y entre qu'après téléchargement, vérification et preuve (evaruntime setup).
+# « models: [] » et non « models: » seul : la gateway refuse une liste nulle.
+# N'écrase jamais : l'appelant vérifie l'absence du fichier au préalable.
+deploy_render_fresh_registry() {
+    local target="$1"
+    cat > "$target" <<'EOF'
+# Registre des modèles — EVARuntime.
+#
+# Vide à l'installation : « evaruntime setup » y ajoute un modèle seulement
+# après l'avoir téléchargé, vérifié et prouvé par un premier token.
+# Exemples commentés de toutes les clés : gateway/models.yaml du dépôt.
+
+models: []
 EOF
 }
 

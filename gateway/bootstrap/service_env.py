@@ -97,7 +97,15 @@ def harden_runtime_environment(
     published = Path(binary)
     if not published.is_absolute():
         raise ServiceEnvError("LLAMA_SERVER_BIN doit être un chemin absolu")
-    if any(character.isspace() or ord(character) < 32 for character in str(published)):
+    # Espace intérieur admis : la racine macOS est « ~/Library/Application Support/… ».
+    # Tout autre blanc, un caractère de contrôle, un blanc de bord (rogné par le
+    # parseur) ou « # » (commentaire en ligne d'un .env) reste refusé.
+    text = str(published)
+    if (
+        text != text.strip()
+        or "#" in text
+        or any((character.isspace() and character != " ") or ord(character) < 32 for character in text)
+    ):
         raise ServiceEnvError("LLAMA_SERVER_BIN contient un caractère non sûr")
     if not isinstance(min_build, int) or isinstance(min_build, bool) or min_build <= 0:
         raise ServiceEnvError(

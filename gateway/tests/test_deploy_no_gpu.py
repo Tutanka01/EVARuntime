@@ -155,21 +155,24 @@ def test_update_respects_the_persisted_cpu_only_waiver() -> None:
 
 
 @pytest.mark.parametrize(
-    "extra_args, expected",
+    "extra_args, expected, returncode",
     [
-        ([], "GPU            : exigé"),
-        (["--allow-no-gpu"], "absence ASSUMÉE"),
+        ([], "GPU            : exigé", 1),
+        (["--allow-no-gpu"], "absence ASSUMÉE", 0),
     ],
     ids=["sans-option", "avec-option"],
 )
-def test_dry_run_announces_the_gpu_decision(extra_args, expected) -> None:
-    """`--dry-run` exécute réellement le script et doit annoncer la décision."""
-    result = subprocess.run(
-        ["bash", str(INSTALL_SH), "--mode", "local", "--dry-run", *extra_args],
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
+def test_dry_run_announces_the_gpu_decision(tmp_path, extra_args, expected, returncode) -> None:
+    """`--dry-run` exécute réellement le préflight, hors root, sur un hôte factice
+    SANS nvidia-smi : il annonce la décision et sort en 1 sur un bloquant."""
+    from tests.test_deploy_platform_layer import fake_linux_host, run_install
+
+    env, _ = fake_linux_host(tmp_path, gpu=False)
+    result = run_install(env, "--mode", "local", "--dry-run", *extra_args)
+    assert result.returncode == returncode, result.stdout + result.stderr
     assert expected in result.stdout, result.stdout
+    if returncode:
+        assert "nvidia-smi introuvable" in result.stderr
 
 
 def test_env_key_is_the_same_on_both_sides() -> None:
@@ -339,3 +342,36 @@ def test_doctor_reads_the_waiver_from_the_environment_file(tmp_path: Path) -> No
         check=True, capture_output=True, text=True,
     )
     assert gpu_waiver_declared(doctor.parse_env_file(env_file)) is False
+
+
+def test_refusal_hint_mentions_modern_driver_not_535() -> None:
+    """Les runtimes épinglés exigent un pilote >= 570 : plus d'indice nvidia-driver-535."""
+    stderr = run_verdict("local", "false", ABSENT_PROBE).stderr
+    assert "535" not in stderr
+    assert "570" in stderr
+    assert "ubuntu-drivers install" in stderr
+
+
+@pytest.mark.parametrize(
+    "bad_output",
+    [
+        "0, 46068, extra",
+        "0",
+        "0, 0",
+        "0, 50",
+    ],
+    ids=["too-many-fields", "missing-memory", "zero-memory", "sub-tenth-gib"],
+)
+def test_vram_budget_rejects_malformed_or_zero_rows(tmp_path: Path, bad_output: str) -> None:
+    """`deploy_gpu_vram_budget` rejette NF != 2 et tout total <= 0 (ou arrondi à 0.0)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    probe = bin_dir / "fake-smi"
+    probe.write_text(f"#!/bin/sh\ncat <<'EOF'\n{bad_output}\nEOF\n", encoding="utf-8")
+    probe.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", f'source "{GPU_LIB}"; deploy_gpu_vram_budget "{probe}"'],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""

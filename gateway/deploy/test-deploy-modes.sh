@@ -9,10 +9,22 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evaruntime-deploy-test.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 mkdir -p "$TMP_DIR/etc"
 mkdir -p "$TMP_DIR/bin"
-for command_name in git systemctl nvidia-smi; do
+for command_name in git systemctl nvidia-smi useradd usermod; do
     printf '#!/usr/bin/env bash\necho invoked >> "%s"\nexit 99\n' "$TMP_DIR/host-command-invoked" > "$TMP_DIR/bin/$command_name"
     chmod +x "$TMP_DIR/bin/$command_name"
 done
+# Préflight --dry-run vérifie Python 3.11+ et venv/ensurepip : on le simule pour
+# rester indépendant du Python système du runner (ex. CI sans python3-venv) tout
+# en interdisant toute autre invocation de python3 en --dry-run.
+cat > "$TMP_DIR/bin/python3" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+    --version) echo "Python 3.12.0"; exit 0 ;;
+    "-c import ensurepip, venv") exit 0 ;;
+    *) echo "python3:\$*" >> "$TMP_DIR/host-command-invoked"; exit 99 ;;
+esac
+EOF
+chmod +x "$TMP_DIR/bin/python3"
 
 run_install() {
     PATH="$TMP_DIR/bin:$PATH" \
@@ -21,6 +33,7 @@ run_install() {
     LLM_GATEWAY_DATA_DIR="$TMP_DIR/data" \
     LLM_GATEWAY_LOG_DIR="$TMP_DIR/log" \
     LLM_GATEWAY_MODELS_DIR="$TMP_DIR/models" \
+    LLM_GATEWAY_BIN_DIR="$TMP_DIR/usr-bin" \
         bash "$DEPLOY_DIR/install.sh" "$@"
 }
 

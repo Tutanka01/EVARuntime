@@ -41,6 +41,7 @@ from proxy import (
 from rate_limiter import check_rate_limit
 from readiness import caller_is_privileged, evaluate_readiness
 from request_context import REQUEST_ID_HEADER, resolve_request_id, set_request_id
+from version import VERSION
 
 # Alias conservé pour les intégrations et tests qui instrumentaient l'ancien
 # point d'entrée de l'attestation du GGUF principal. Le comportement inclut
@@ -334,7 +335,7 @@ app = FastAPI(
         "Compatible API OpenAI. Multi-modèles avec gestion VRAM automatique. "
         "Accès réservé aux membres authentifiés."
     ),
-    version="2.0.0",
+    version=VERSION,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,

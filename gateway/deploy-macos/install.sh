@@ -12,6 +12,8 @@
 #   bash install.sh --dry-run       # affiche le plan sans modifier le système
 #
 # Ce script est idempotent : le relancer ne casse pas une installation existante.
+# Il pose la commande `evaruntime` (et l'alias `eva`) dans $(brew --prefix)/bin :
+# `evaruntime setup` enchaîne ensuite runtime, modèle, clé et premier token.
 #
 # IMPORTANT : Le mode cluster n'est PAS supporté sur macOS. Seul le mode local
 # (mono-nœud) est fonctionnel. Toute tentative d'installer en mode cluster échouera.
@@ -21,6 +23,8 @@ IFS=$'\n\t'
 
 # ── Arguments ─────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Checkout d'où l'installation est lancée : inscrit dans le shim (EVARUNTIME_SRC).
+SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=deploy-mode-lib.sh
 source "$SCRIPT_DIR/deploy-macos/deploy-mode-lib.sh"
 # shellcheck source=gpu-preflight-lib.sh
@@ -29,6 +33,9 @@ source "$SCRIPT_DIR/deploy-macos/gpu-preflight-lib.sh"
 source "$SCRIPT_DIR/deploy-macos/env-template-lib.sh"
 # shellcheck source=code-layout-lib.sh
 source "$SCRIPT_DIR/deploy-macos/code-layout-lib.sh"
+# Source unique Linux/macOS (deploy/) : génération du shim `evaruntime`.
+# shellcheck source=../deploy/cli-shim-lib.sh
+source "$SCRIPT_DIR/deploy/cli-shim-lib.sh"
 
 usage() {
     cat <<EOF
@@ -75,7 +82,15 @@ NC='\033[0m'
 
 info()    { echo -e "${GREEN}[INFO]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+
+# Le préflight ne s'arrête pas au premier défaut : il les liste TOUS, pour que
+# l'opérateur corrige en une passe (et que --dry-run serve de check-list).
+PREFLIGHT_BLOCKERS=0
+blocker() {
+    echo -e "${RED}[BLOQUANT]${NC} $*" >&2
+    PREFLIGHT_BLOCKERS=$((PREFLIGHT_BLOCKERS + 1))
+}
 
 # ── Configuration macOS ───────────────────────────────────────────────────────
 
@@ -84,10 +99,11 @@ DATA_DIR="${EVARUNE_DATA_DIR:-$HOME/Library/Application Support/evaruntime/data}
 LOG_DIR="${EVARUNE_LOG_DIR:-$HOME/Library/Application Support/evaruntime/logs}"
 CONFIG_DIR="${EVARUNE_CONFIG_DIR:-$HOME/.config/evaruntime}"
 MODELS_DIR="${EVARUNE_MODELS_DIR:-$HOME/Library/Application Support/evaruntime/models}"
+PLIST_PATH="${EVARUNE_PLIST_PATH:-/Library/LaunchDaemons/com.evaruntime.gateway.plist}"
 SERVICE_USER="$(whoami)"  # macOS : on utilise l'utilisateur courant
 PYTHON="${PYTHON:-python3}"
 CONFIG_FILE="$CONFIG_DIR/env"
-CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE)"
+CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE 2>/dev/null || true)"
 EFFECTIVE_MODE="$REQUESTED_MODE"
 USER_NAME="$(whoami)"
 GROUP_NAME="$(id -gn)"
@@ -109,46 +125,57 @@ echo "  Configuration  : $CONFIG_FILE"
 echo "  Conservation   : env, models.yaml et secrets existants"
 
 if [[ "$DRY_RUN" == true ]]; then
-    echo "  Action         : aucune (--dry-run)"
+    echo "  Action         : aucune (--dry-run : préflight en lecture seule)"
     if [[ -n "$CURRENT_MODE" && "$CURRENT_MODE" != "$EFFECTIVE_MODE" ]]; then
         echo "  Migration      : $CURRENT_MODE → $EFFECTIVE_MODE; l'exécution exigera --mode $CURRENT_MODE"
     fi
-    exit 0
+    echo ""
 fi
 
-# ── Prérequis Homebrew ────────────────────────────────────────────────────────
+# ── Préflight (lecture seule : rien n'est modifié avant son verdict) ──────────
 
+# Prérequis Homebrew
+BREW_OK=false
 info "Vérification des prérequis Homebrew…"
-if ! command -v brew &>/dev/null; then
-    error "Homebrew est requis mais introuvable. Installez-le depuis https://brew.sh"
+if command -v brew &>/dev/null; then
+    BREW_OK=true
+    info "Homebrew OK : $(brew --version | head -n1)"
+else
+    blocker "Homebrew est requis mais introuvable. Installez-le depuis https://brew.sh"
 fi
-info "Homebrew OK : $(brew --version | head -n1)"
 
-# ── Prérequis Python ──────────────────────────────────────────────────────────
-
+# Prérequis Python
 info "Vérification de Python…"
-PYTHON_VERSION=$("$PYTHON" --version 2>&1 | cut -d' ' -f2)
-PYTHON_MAJOR=$(echo "$PYTHON_VERSION" | cut -d'.' -f1)
-PYTHON_MINOR=$(echo "$PYTHON_VERSION" | cut -d'.' -f2)
-
-if [[ "$PYTHON_MAJOR" -lt 3 ]] || [[ "$PYTHON_MAJOR" -eq 3 && "$PYTHON_MINOR" -lt 11 ]]; then
-    error "Python 3.11+ requis. Version trouvée : $PYTHON_VERSION"
+if command -v "$PYTHON" &>/dev/null; then
+    PYTHON_VERSION="$("$PYTHON" --version 2>&1 | cut -d' ' -f2 || true)"
+    PYTHON_MAJOR="$(echo "$PYTHON_VERSION" | cut -d'.' -f1)"
+    PYTHON_MINOR="$(echo "$PYTHON_VERSION" | cut -d'.' -f2)"
+    if ! [[ "$PYTHON_MAJOR" =~ ^[0-9]+$ && "$PYTHON_MINOR" =~ ^[0-9]+$ ]]; then
+        blocker "Version de Python illisible ($PYTHON --version : '${PYTHON_VERSION}')."
+    elif (( PYTHON_MAJOR < 3 || (PYTHON_MAJOR == 3 && PYTHON_MINOR < 11) )); then
+        blocker "Python 3.11+ requis, $PYTHON est en $PYTHON_VERSION. Désignez un interpréteur récent : PYTHON=\"\$(brew --prefix)/bin/python3.12\" bash \"$0\""
+    elif ! "$PYTHON" -c 'import ensurepip, venv' &>/dev/null; then
+        blocker "Python $PYTHON_VERSION sans module venv/ensurepip : installez python@3.12 via Homebrew."
+    else
+        info "Python $PYTHON_VERSION OK."
+    fi
+else
+    blocker "Interpréteur Python introuvable : $PYTHON (installez-le via Homebrew : brew install python@3.12)"
 fi
-info "Python $PYTHON_VERSION OK."
 
-# ── Prérequis llama-server ────────────────────────────────────────────────────
+# Prérequis llama-server (non bloquant : installé ensuite par `evaruntime setup`)
+LLAMA_BIN="$(deploy_env_value "$CONFIG_FILE" LLAMA_SERVER_BIN 2>/dev/null || true)"
+if [[ -z "$LLAMA_BIN" && "$BREW_OK" == true ]]; then
+    LLAMA_BIN="$(brew --prefix 2>/dev/null)/bin/llama-server"
+fi
 
-LLAMA_BIN="$(deploy_env_value "$CONFIG_FILE" LLAMA_SERVER_BIN)"
-LLAMA_BIN="${LLAMA_BIN:-$(brew --prefix 2>/dev/null)/bin/llama-server}"
-
-if [[ ! -x "$LLAMA_BIN" ]]; then
-    warn "llama-server introuvable à $LLAMA_BIN."
-    warn "→ Installez-le avec : brew install llama.cpp"
+if [[ -z "$LLAMA_BIN" || ! -x "$LLAMA_BIN" ]]; then
+    warn "llama-server introuvable (${LLAMA_BIN:-non défini})."
+    warn "→ Installez-le avec « evaruntime setup » ou « brew install llama.cpp »."
     warn "→ Le socle sera installé, mais /ready restera rouge jusqu'à ce que le binaire soit disponible."
 fi
 
-# ── Préflight GPU Metal ───────────────────────────────────────────────────────
-
+# Préflight GPU Metal
 GPU_VERDICT="$(deploy_gpu_verdict "$EFFECTIVE_MODE" "")" || true
 if [[ "$GPU_VERDICT" == "metal-detected" ]]; then
     info "GPU Apple Silicon détecté (Metal) — accélération GPU activée."
@@ -156,6 +183,27 @@ else
     warn "Accélération GPU non détectée ($GPU_VERDICT). Les performances seront limitées au CPU."
 fi
 
+# Commande `evaruntime` : un fichier étranger dans le bin Homebrew n'est jamais
+# remplacé — refus AVANT toute modification plutôt qu'une installation sans commande.
+BIN_DIR=""
+if [[ "$BREW_OK" == true ]]; then
+    BIN_DIR="$(brew --prefix)/bin"
+    if deploy_cli_shim_is_foreign "$BIN_DIR"; then
+        blocker "$BIN_DIR/$DEPLOY_CLI_NAME existe et n'a pas été écrit par EVARuntime : retirez-le ou renommez-le, il ne sera jamais écrasé."
+    fi
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo ""
+    if (( PREFLIGHT_BLOCKERS > 0 )); then
+        echo "Préflight : $PREFLIGHT_BLOCKERS point(s) bloquant(s) ci-dessus — l'installation serait refusée. Rien n'a été modifié."
+        exit 1
+    fi
+    echo "Préflight validé — rien n'a été modifié (--dry-run)."
+    exit 0
+fi
+(( PREFLIGHT_BLOCKERS == 0 )) || \
+    error "Préflight : $PREFLIGHT_BLOCKERS point(s) bloquant(s) ci-dessus. Rien n'a été modifié."
 info "Préflight validé; installation en mode $EFFECTIVE_MODE."
 
 # ── 1. Création des répertoires ───────────────────────────────────────────────
@@ -175,14 +223,12 @@ info "Copie du code source vers ${INSTALL_DIR}…"
 deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"
 
 # Fichiers statiques (dashboard admin servi par /admin/dashboard)
-if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
-fi
+deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
 
-# Fichiers opérationnels (backup, smoke test, etc.)
+# Fichiers opérationnels (backup, smoke test, désinstalleur macOS, etc.)
 info "Copie des fichiers opérationnels…"
 deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"
+deploy_sync_macos_uninstaller "$SCRIPT_DIR" "$INSTALL_DIR"
 
 deploy_set_file_permissions "$INSTALL_DIR"
 
@@ -204,12 +250,15 @@ CONFIG_FILE="$CONFIG_DIR/env"
 if [[ ! -f "$CONFIG_FILE" ]]; then
     info "Génération de la configuration initiale…"
 
-    INTERNAL_KEY=$(python3 -c "import secrets; print('llmgw-internal-' + secrets.token_urlsafe(32))")
-    ADMIN_SECRET=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+    INTERNAL_KEY=$("$PYTHON" -c "import secrets; print('llmgw-internal-' + secrets.token_urlsafe(32))")
+    ADMIN_SECRET=$("$PYTHON" -c "import secrets; print(secrets.token_urlsafe(32))")
 
+    # Allowlist dérivée du registre que la gateway lira réellement (absent sur
+    # une installation neuve : le répertoire de modèles seul).
     deploy_render_env_file \
         "$CONFIG_FILE" "$DATA_DIR" "$LOG_DIR" "$CONFIG_DIR" \
-        "$MODELS_DIR" "$SCRIPT_DIR/models.yaml" "$INTERNAL_KEY" "$ADMIN_SECRET"
+        "$MODELS_DIR" "$DATA_DIR/models.yaml" "$INTERNAL_KEY" "$ADMIN_SECRET"
+    info "Budget GPU : TOTAL_VRAM_GB=$(deploy_env_value "$CONFIG_FILE" TOTAL_VRAM_GB 2>/dev/null || true) (plafond Metal « wired », pas la RAM totale)."
 
     chmod 600 "$CONFIG_FILE"
 
@@ -218,7 +267,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     # journal, un `tee` ou l'historique de console, alors que le fichier est
     # protégé (chmod 600). Même arbitrage que deploy/install.sh.
     warn "ADMIN_SECRET généré dans $CONFIG_FILE (chmod 600)."
-    warn "Le lire avec : grep '^ADMIN_SECRET=' $CONFIG_FILE"
+    warn "Le lire avec : grep '^ADMIN_SECRET=' \"$CONFIG_FILE\""
 else
     info "Configuration existante conservée : $CONFIG_FILE"
 fi
@@ -234,23 +283,54 @@ fi
 
 # ── 5. Registre des modèles (models.yaml) ─────────────────────────────────────
 
-CONFIGURED_MODELS_FILE="$(deploy_env_value "$CONFIG_FILE" MODELS_CONFIG_PATH)"
+CONFIGURED_MODELS_FILE="$(deploy_env_value "$CONFIG_FILE" MODELS_CONFIG_PATH 2>/dev/null || true)"
 MODELS_FILE="${CONFIGURED_MODELS_FILE:-$DATA_DIR/models.yaml}"
 
 if [[ ! -f "$MODELS_FILE" ]]; then
-    info "Installation du registre de modèles initial…"
-    cp "$SCRIPT_DIR/models.yaml" "$MODELS_FILE"
+    # Registre VIDE (même contrat que deploy/install.sh) : un modèle n'y entre
+    # qu'après téléchargement, vérification et premier token (evaruntime setup).
+    info "Création du registre de modèles initial (vide)…"
+    deploy_render_fresh_registry "$MODELS_FILE"
     chmod 640 "$MODELS_FILE"
-    warn "Registre des modèles installé dans $MODELS_FILE"
-    warn "IMPORTANT : vérifiez les chemins 'path' dans ce fichier avant de démarrer."
+    info "Registre des modèles créé : $MODELS_FILE (aucun modèle déclaré)."
 else
     info "Registre de modèles existant conservé : $MODELS_FILE"
 fi
 
-# ── 6. Service launchd ────────────────────────────────────────────────────────
+# ── 6. Initialisation de la DB (AVANT démarrage du LaunchDaemon) ──────────────
+
+info "Initialisation de la base de données…"
+(
+    cd "$INSTALL_DIR" && \
+        DB_PATH="$DATA_DIR/gateway.db" \
+        "$INSTALL_DIR/venv/bin/python" -c "
+import asyncio, sys
+sys.path.insert(0, '.')
+import database
+asyncio.run(database.init_db())
+print('DB initialisée.')
+"
+)
+
+# ── 7. Commande `evaruntime` ─────────────────────────────────────────────────
+# Shim POSIX généré (deploy/cli-shim-lib.sh, source unique) dans le bin
+# Homebrew, inscriptible sans sudo. Pas d'escalade dans le shim sur macOS :
+# seules les actions launchd passent par sudo, à l'intérieur de la commande.
+
+info "Installation de la commande evaruntime dans $BIN_DIR…"
+deploy_install_cli_shim "$BIN_DIR" "$INSTALL_DIR" "$CONFIG_FILE" "$SRC_DIR" macos-launchd "" || \
+    error "Commande evaruntime non installée dans $BIN_DIR (voir ci-dessus)."
+CLI="evaruntime"
+if [[ "$DEPLOY_CLI_ALIAS_READY" == true ]]; then
+    CLI="eva"
+    info "Commandes installées : $BIN_DIR/evaruntime et son alias $BIN_DIR/eva."
+else
+    info "Commande installée : $BIN_DIR/evaruntime (alias eva non créé)."
+fi
+
+# ── 8. Service launchd (idempotent : bootout si déjà chargé, puis bootstrap) ──
 
 info "Installation du service launchd…"
-PLIST_DIR="/Library/LaunchDaemons"
 
 # Copier le template plist et substituer les variables
 info "Génération du plist launchd…"
@@ -260,66 +340,64 @@ sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" \
     -e "s|@USER_NAME@|$USER_NAME|g" \
     -e "s|@GROUP_NAME@|$GROUP_NAME|g" \
     "$SCRIPT_DIR/deploy-macos/com.evaruntime.gateway.plist" \
-    | sudo tee "$PLIST_DIR/com.evaruntime.gateway.plist" >/dev/null
+    | sudo tee "$PLIST_PATH" >/dev/null
+sudo chown root:wheel "$PLIST_PATH"
+sudo chmod 644 "$PLIST_PATH"
+
+# Décharger d'abord si le service existe déjà dans le domaine system (réinstallation)
+if launchctl print system/com.evaruntime.gateway &>/dev/null || \
+        sudo launchctl list com.evaruntime.gateway &>/dev/null; then
+    info "Déchargement de l'instance launchd existante…"
+    sudo launchctl bootout system/com.evaruntime.gateway 2>/dev/null || \
+        sudo launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    sleep 1
+fi
 
 # Charger le service dans launchd (nécessite sudo pour LaunchDaemons)
-if sudo launchctl load "$PLIST_DIR/com.evaruntime.gateway.plist" 2>&1 | grep -q "failed"; then
-    error "Échec du chargement du service launchd. Vérifiez les permissions et les logs.";
+if ! sudo launchctl bootstrap system "$PLIST_PATH" 2>/dev/null; then
+    warn "Échec de launchctl bootstrap. Tentative avec launchctl load…"
+    if ! sudo launchctl load "$PLIST_PATH"; then
+        error "Échec du chargement du service launchd. Vérifiez les permissions et les logs dans \"$LOG_DIR\"."
+    fi
 fi
 info "Service launchd installé et chargé."
 
-# ── 7. Nginx (optionnel) ─────────────────────────────────────────────────────
+# ── 9. Nginx (optionnel) ─────────────────────────────────────────────────────
 
 if command -v nginx &>/dev/null; then
     info "nginx détecté — configuration optionnelle disponible."
     warn "Pour activer nginx comme reverse-proxy :"
-    warn "  1. Copier gateway/deploy-macos/nginx.conf.macOS dans /opt/homebrew/etc/nginx/servers/"
+    warn "  1. Copier gateway/deploy-macos/nginx.conf.macOS dans $(brew --prefix)/etc/nginx/servers/"
     warn "  2. Modifier les chemins de certificat TLS si nécessaire"
     warn "  3. Recharger : brew services restart nginx"
 else
     info "nginx non installé — la gateway est accessible directement sur http://127.0.0.1:8000"
 fi
 
-# ── 8. Initialisation de la DB ────────────────────────────────────────────────
-
-info "Initialisation de la base de données…"
-cd "$INSTALL_DIR" && \
-    DB_PATH="$DATA_DIR/gateway.db" \
-    "$INSTALL_DIR/venv/bin/python" -c "
-import asyncio, sys
-sys.path.insert(0, '.')
-import database
-asyncio.run(database.init_db())
-print('DB initialisée.')
-"
-
-# ── 9. Résumé ────────────────────────────────────────────────────────────────
+# ── 10. Résumé ───────────────────────────────────────────────────────────────
 
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
 echo -e "${GREEN}  Installation terminée !${NC}"
 echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
 echo ""
-echo "  Prochaines étapes :"
-echo ""
 echo "  Mode installé : $EFFECTIVE_MODE"
-echo "  Installé dans : $INSTALL_DIR"
+echo "  Installé dans : $INSTALL_DIR (checkout source : $SRC_DIR)"
 echo "  Configuration : $CONFIG_FILE"
 echo "  Registre      : $MODELS_FILE"
 echo ""
-echo "  1. Vérifier le service :"
-echo "     launchctl list com.evaruntime.gateway"
-echo "     tail -f $LOG_DIR/gateway.log"
+echo "  Prochaines étapes :"
 echo ""
-echo "  2. Tester la gateway :"
-echo "     curl http://127.0.0.1:8000/health"
+echo "  1. Runtime llama.cpp (Metal), premier modèle, première clé et premier token :"
+echo "       evaruntime setup"
 echo ""
-echo "  3. Accéder au dashboard admin :"
-echo "     open http://127.0.0.1:8000/admin/dashboard"
+echo "  2. Exploitation courante :"
+echo "       $CLI status          # service, /health, /ready, runtime, modèles"
+echo "       $CLI logs -f         # journaux du service"
+echo "       $CLI doctor          # diagnostic de l'installation"
+echo "       $CLI uninstall       # désinstallation (données et modèles conservés)"
 echo ""
-if [[ "$EFFECTIVE_MODE" == "local" ]]; then
-    echo "  4. Charger un modèle (après avoir placé les GGUF dans $MODELS_DIR) :"
-    echo "     curl -X POST http://127.0.0.1:8000/admin/models/{id}/load \\"
-    echo "       -H 'Authorization: Bearer <VOTRE_CLE>'  # depuis $CONFIG_FILE"
-fi
+echo "  HTTPS plus tard (nginx, opt-in) : brew install nginx, puis"
+echo "       bash \"$SCRIPT_DIR/deploy-macos/update.sh\" --nginx"
+echo "  et activer la recette TLS commentée de deploy-macos/nginx.conf.macOS."
 echo ""

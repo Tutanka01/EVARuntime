@@ -4,10 +4,16 @@ Ce document couvre uniquement la compilation et l'installation du binaire
 `llama-server` sur un Mac à puce Apple Silicon. Le déploiement EVARuntime est
 décrit dans [`deployment.md`](deployment.md), section « Déploiement macOS ».
 
-Deux voies existent :
+Par défaut, rien de tout cela n'est nécessaire : `evaruntime setup` (ou
+`evaruntime runtime install`) pose le binaire Metal officiel de llama.cpp au
+build épinglé par EVARuntime, taille et SHA-256 vérifiés, sous
+`~/Library/Application Support/evaruntime/llama.cpp/current/llama-server`, et y
+pointe `LLAMA_SERVER_BIN`. `evaruntime runtime build` compile ce même tag sur le
+Mac. Les voies ci-dessous servent à employer un **autre** build :
 
 | Voie | À qui elle convient | Limite principale |
 |---|---|---|
+| Binaire épinglé (`evaruntime setup`) | Défaut | Build choisi par la version d'EVARuntime |
 | [Homebrew](#voie-homebrew-brew-install-llamacpp) | Test rapide, station de développement | Version imposée par la formule, backend Metal parfois absent du bottle, plancher supply-chain non maîtrisé |
 | [Depuis les sources](#voie-recommandée--build-depuis-les-sources) | Production (**recommandée**) | Temps de compilation (~5–15 min) |
 

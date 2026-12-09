@@ -18,7 +18,10 @@
 # armé, sans quoi aucune sauvegarde ne tourne jusqu'au prochain reboot.
 #
 # Il ne régénère jamais un secret existant et ne remplace jamais nodes.yaml.
-# Pour mettre à jour aussi nginx : ajouter --nginx en argument.
+# Pour mettre à jour aussi nginx : ajouter --nginx en argument (un vhost
+# modifié localement n'est jamais écrasé : la version livrée va dans .new).
+# La commande `evaruntime` (shim) et l'alias `eva` sont rafraîchis une fois la
+# version validée seulement : un rollback laisse le shim précédent en place.
 #
 # ── Gate de validation (COR-006) ─────────────────────────────────────────────
 # Une version n'est conservée que si elle SERT réellement, pas seulement si elle
@@ -105,6 +108,8 @@ source "$SCRIPT_DIR/deploy/env-template-lib.sh"
 source "$SCRIPT_DIR/deploy/gpu-preflight-lib.sh"
 # shellcheck source=code-layout-lib.sh
 source "$SCRIPT_DIR/deploy/code-layout-lib.sh"
+# shellcheck source=cli-shim-lib.sh
+source "$SCRIPT_DIR/deploy/cli-shim-lib.sh"
 
 usage() {
     cat <<EOF
@@ -115,6 +120,9 @@ Usage: $0 [--mode local|cluster] [--cluster] [--allow-mode-change] [--nginx] [--
 Sans --mode, le mode présent dans /etc/llm-gateway/env est conservé (local si
 la clé est absente). --cluster reste un alias de --mode cluster.
 Une migration exige --allow-mode-change. --dry-run ne modifie ni le dépôt ni l'hôte.
+--nginx rafraîchit aussi le vhost nginx, sauf s'il a été modifié localement
+(version livrée écrite dans <vhost>.new) ; jamais laissé actif si « nginx -t »
+échoue.
 
 Validation de la version déployée (COR-006) :
   --smoke-base-url URL   Chemin public exercé par la recette du premier token.
@@ -191,6 +199,7 @@ done
 
 SMOKE_TEST_SCRIPT="$SCRIPT_DIR/deploy/smoke_test.sh"
 NGINX_SITE="/etc/nginx/sites-available/llm-gateway"
+NGINX_LINK="/etc/nginx/sites-enabled/llm-gateway"
 
 # Répertoires
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
@@ -205,21 +214,38 @@ UPDATE_REQUIRED_COMMANDS_SMOKE=(python3)
 # Absentes, ces commandes désactivent une fonction sans bloquer la mise à jour.
 UPDATE_OPTIONAL_COMMANDS=(nginx sqlite3)
 
-INSTALL_DIR="${LLM_GATEWAY_INSTALL_DIR:-/opt/llm-gateway}"
+INSTALL_DIR="${EVARUNTIME_HOME:-${LLM_GATEWAY_INSTALL_DIR:-/opt/llm-gateway}}"
 DATA_DIR="${LLM_GATEWAY_DATA_DIR:-/var/lib/llm-gateway}"
-CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-/etc/llm-gateway}"
+CONFIG_FILE="${EVARUNTIME_ENV_FILE:-${LLM_GATEWAY_CONFIG_DIR:-/etc/llm-gateway}/env}"
+CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-$(dirname "$CONFIG_FILE")}"
 DB_PATH="$DATA_DIR/gateway.db"
 BACKUP_DIR="$DATA_DIR/backups"
 SERVICE_USER="llmservice"
-CONFIG_FILE="$CONFIG_DIR/env"
+# Copie de ce que NOUS avons écrit dans NGINX_SITE (cf. nginx_install_site).
+NGINX_REFERENCE="$CONFIG_DIR/nginx-site.installed"
+# Emplacement de la commande `evaruntime` (même défaut qu'install.sh).
+BIN_DIR="${LLM_GATEWAY_BIN_DIR:-/usr/local/bin}"
 # Rétention des venvs de release (OPS-010) : la release active + la précédente,
 # pour qu'un retour arrière manuel reste possible. Les plus anciennes sont
 # purgées une fois la version validée. Voir deploy/venv-retention-lib.sh.
 VENV_KEEP_RELEASES="${EVA_GATEWAY_VENV_KEEP:-2}"
 [[ "$VENV_KEEP_RELEASES" =~ ^[1-9][0-9]*$ ]] || \
     error "EVA_GATEWAY_VENV_KEEP doit être un entier >= 1 (reçu : '$VENV_KEEP_RELEASES')."
-CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE)"
-EFFECTIVE_MODE="$(deploy_select_mode "$CONFIG_FILE" "$REQUESTED_MODE")" || exit 1
+
+# Sans root, un env existant (640 root:llmservice) est illisible : --dry-run le
+# dit au lieu de mourir sur l'erreur de lecture. En root, rien ne change.
+CONFIG_UNREADABLE=false
+GATEWAY_PORT="8000"
+if [[ -f "$CONFIG_FILE" && ! -r "$CONFIG_FILE" ]]; then
+    CONFIG_UNREADABLE=true
+    CURRENT_MODE=""
+    EFFECTIVE_MODE="${REQUESTED_MODE:-local}"
+else
+    CURRENT_MODE="$(deploy_env_value "$CONFIG_FILE" CLUSTER_MODE)"
+    EFFECTIVE_MODE="$(deploy_select_mode "$CONFIG_FILE" "$REQUESTED_MODE")" || exit 1
+    GATEWAY_PORT="$(deploy_env_value "$CONFIG_FILE" GATEWAY_PORT)"
+    GATEWAY_PORT="${GATEWAY_PORT:-8000}"
+fi
 PREVIOUS_MODE="${CURRENT_MODE:-local}"
 
 if [[ -n "$CURRENT_MODE" && "$CURRENT_MODE" != "$EFFECTIVE_MODE" && "$ALLOW_MODE_CHANGE" != true && "$DRY_RUN" != true ]]; then
@@ -229,7 +255,11 @@ fi
 echo ""
 echo "EVARuntime — préflight mise à jour"
 echo "  Mode demandé : ${REQUESTED_MODE:-<auto>}"
-echo "  Mode existant  : ${CURRENT_MODE:-<absent; local par défaut>}"
+if [[ "$CONFIG_UNREADABLE" == true ]]; then
+    echo "  Mode existant  : <illisible sans root — non vérifié>"
+else
+    echo "  Mode existant  : ${CURRENT_MODE:-<absent; local par défaut>}"
+fi
 echo "  Mode effectif  : $EFFECTIVE_MODE"
 echo "  Conservation   : env, models.yaml, nodes.yaml, secrets, DB et GGUF"
 if [[ "$RUN_SMOKE_TEST" == true ]]; then
@@ -329,7 +359,9 @@ if [[ -z "$configured_models_file" || "$configured_models_file" == "$legacy_mode
         if [[ -f "$legacy_models_file" ]]; then
             cp "$legacy_models_file" "$MODELS_FILE"
         else
-            cp "$SCRIPT_DIR/models.yaml" "$MODELS_FILE"
+            # Même registre initial qu'install.sh : VIDE. L'exemple du dépôt
+            # déclare des chemins hors de l'allowlist d'une installation neuve.
+            deploy_render_fresh_registry "$MODELS_FILE"
         fi
     fi
     chown "$SERVICE_USER:$SERVICE_USER" "$MODELS_FILE"
@@ -484,6 +516,20 @@ run_smoke_test() {
     return "$rc"
 }
 
+# Commande `evaruntime` : rafraîchie seulement quand la nouvelle version RESTE
+# déployée. Plus tôt, un rollback laisserait un shim neuf lancer l'ancien
+# cli.py, qui ignore la descente vers le compte de service : les commandes de
+# base tourneraient en root. Jamais fatal : un `evaruntime` étranger est laissé
+# en place.
+refresh_cli_shim() {
+    if deploy_install_cli_shim "$BIN_DIR" "$INSTALL_DIR" "$CONFIG_FILE" "$REPO_DIR" \
+            linux-systemd "$SERVICE_USER"; then
+        info "Commande evaruntime rafraîchie ($BIN_DIR/evaruntime)."
+    else
+        warn "Commande evaruntime NON rafraîchie (voir ci-dessus) — la mise à jour continue."
+    fi
+}
+
 # Restauration de la version précédente après un redémarrage. Extraite pour être
 # partagée par les deux causes de rollback post-bascule : readiness jamais
 # atteinte, et recette du premier token en échec. Ne rend jamais la main.
@@ -506,7 +552,7 @@ rollback_deployed_release() {
             service_down "Rollback du mode $EFFECTIVE_MODE → $PREVIOUS_MODE : démarrage refusé par systemd."
         for attempt in $(seq 1 20); do
             sleep 2
-            if curl -sf http://127.0.0.1:8000/ready > /dev/null 2>&1; then
+            if curl -sf "http://127.0.0.1:${GATEWAY_PORT:-8000}/ready" > /dev/null 2>&1; then
                 error "Migration de mode échouée; le mode $PREVIOUS_MODE a été restauré et le service est sain."
             fi
         done
@@ -527,7 +573,7 @@ rollback_deployed_release() {
     ROLLBACK_OK=false
     for attempt in $(seq 1 20); do
         sleep 2
-        if curl -sf http://127.0.0.1:8000/ready > /dev/null 2>&1; then
+        if curl -sf "http://127.0.0.1:${GATEWAY_PORT:-8000}/ready" > /dev/null 2>&1; then
             ROLLBACK_OK=true
             break
         fi
@@ -556,19 +602,27 @@ echo ""
 section "1/5  Mise à jour du dépôt git"
 cd "$REPO_DIR"
 
-BEFORE=$(git rev-parse HEAD)
-if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+BEFORE=$(git -c safe.directory="$REPO_DIR" rev-parse HEAD)
+if [[ -n "$(git -c safe.directory="$REPO_DIR" status --porcelain --untracked-files=normal)" ]]; then
     error "Checkout Git modifié : committez ou stash-ez les changements avant la mise à jour."
 fi
-git pull --ff-only
-AFTER=$(git rev-parse HEAD)
+if git -c safe.directory="$REPO_DIR" symbolic-ref -q HEAD >/dev/null; then
+    git -c safe.directory="$REPO_DIR" pull --ff-only
+else
+    # Checkout figé sur un tag ou un commit (ex. `install.sh --ref <tag>`) : il
+    # n'y a pas de branche à suivre, `git pull` échouerait. On déploie exactement
+    # la version extraite ; l'opérateur choisit la suivante explicitement.
+    info "Checkout figé sur ${BEFORE:0:8} (aucune branche suivie) : déploiement de cette version, sans git pull."
+    info "→ Pour changer de version : git -C $REPO_DIR fetch --depth 1 origin tag <tag> && git -C $REPO_DIR checkout <tag>"
+fi
+AFTER=$(git -c safe.directory="$REPO_DIR" rev-parse HEAD)
 
 if [[ "$BEFORE" == "$AFTER" ]]; then
     warn "Aucune nouvelle version disponible (HEAD = ${AFTER:0:8})."
     warn "Le déploiement continue quand même (dépendances ou static peut-être modifiés)."
 else
     info "Mise à jour : ${BEFORE:0:8} → ${AFTER:0:8}"
-    git log --oneline "$BEFORE".."$AFTER"
+    git -c safe.directory="$REPO_DIR" log --oneline "$BEFORE".."$AFTER"
 fi
 
 # Snapshot du code réellement déployé. Le rollback ne modifie jamais le
@@ -662,15 +716,30 @@ info "Mode $EFFECTIVE_MODE activé."
 if [[ "$UPDATE_NGINX" == true ]]; then
     section "4b. Mise à jour nginx"
     if command -v nginx &>/dev/null; then
-        # Même rendu conditionnel qu'à l'installation (OPS-009).
-        nginx_render_conf "$SCRIPT_DIR/deploy/nginx.conf" /etc/nginx/sites-available/llm-gateway
-        info "nginx ${NGINX_DETECTED_VERSION:-?} — HTTP/2 : ${NGINX_HTTP2_FORM}"
-        if nginx -t 2>/dev/null; then
-            nginx -s reload
-            info "nginx rechargé."
+        # Même rendu conditionnel (OPS-009) et même règle qu'à l'installation :
+        # un vhost modifié localement n'est jamais écrasé, et un site qui échoue
+        # à `nginx -t` n'est jamais laissé actif. Non fatal : la gateway n'en
+        # dépend pas, la mise à jour continue.
+        NGINX_RENDERED="$(mktemp)"
+        NGINX_STATUS=0
+        if nginx_render_conf "$SCRIPT_DIR/deploy/nginx.conf" "$NGINX_RENDERED"; then
+            info "nginx ${NGINX_DETECTED_VERSION:-?} — HTTP/2 : ${NGINX_HTTP2_FORM}"
+            nginx_install_site "$NGINX_RENDERED" "$NGINX_SITE" "$NGINX_LINK" "$NGINX_REFERENCE" || NGINX_STATUS=$?
         else
-            warn "Erreur de configuration nginx — rechargement annulé. Vérifiez manuellement."
+            NGINX_STATUS=1
         fi
+        rm -f "$NGINX_RENDERED"
+        case "$NGINX_STATUS" in
+            0)
+                if nginx -s reload; then
+                    info "nginx rechargé."
+                else
+                    warn "Configuration valide mais rechargement nginx en échec : sudo systemctl reload nginx"
+                fi
+                ;;
+            2) warn "Vhost modifié localement conservé ; version livrée : $NGINX_SITE.new" ;;
+            *) warn "nginx -t en échec (sortie ci-dessus) : nos changements nginx sont annulés, rien n'est rechargé." ;;
+        esac
     else
         warn "nginx non trouvé — ignoré."
     fi
@@ -724,9 +793,11 @@ BACKUP_TIMER_STATE="$(systemctl is-enabled llm-gateway-backup.timer 2>/dev/null 
 deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/deploy"
 chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
-          "$INSTALL_DIR/deploy/smoke_test.sh"
+          "$INSTALL_DIR/deploy/smoke_test.sh" "$INSTALL_DIR/deploy/uninstall.sh"
 chmod 640 "$INSTALL_DIR/deploy/deploy-mode-lib.sh" \
           "$INSTALL_DIR/deploy/nginx-lib.sh" \
+          "$INSTALL_DIR/deploy/cli-shim-lib.sh" \
+          "$INSTALL_DIR/deploy/uninstall-lib.sh" \
           "$INSTALL_DIR/deploy/runtime-variants.yaml.example"
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.service" /etc/systemd/system/
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.timer"   /etc/systemd/system/
@@ -821,7 +892,7 @@ HEALTHY=false
 for i in $(seq 1 20); do
     sleep 2
     echo -n "."
-    if curl -sf http://127.0.0.1:8000/ready > /dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:${GATEWAY_PORT:-8000}/ready" > /dev/null 2>&1; then
         HEALTHY=true
         break
     fi
@@ -832,7 +903,7 @@ TRANSACTION_ARMED=false
 trap - ERR
 
 if [[ "$HEALTHY" == true ]]; then
-    HEALTH=$(curl -s http://127.0.0.1:8000/ready)
+    HEALTH=$(curl -s "http://127.0.0.1:${GATEWAY_PORT}/ready")
     info "Service prêt : $HEALTH"
 else
     # ── Rollback automatique ──────────────────────────────────────────────────
@@ -871,6 +942,7 @@ else
             # sur le code. Un rollback serait une réaction disproportionnée, mais
             # un compte résiduel doit rester bruyant et non nul.
             warn "La version ${AFTER:0:8} est fonctionnelle et RESTE déployée."
+            refresh_cli_shim
             error "Identité de smoke test résiduelle : retirez-la immédiatement (voir le rapport ci-dessus)."
             ;;
         6)
@@ -878,6 +950,7 @@ else
             # modèle de smoke test échoue. Le rollback serait disproportionné,
             # mais le modèle résiduel doit rester bruyant et non nul.
             warn "La version ${AFTER:0:8} est fonctionnelle et RESTE déployée."
+            refresh_cli_shim
             error "Modèle de smoke test résiduel (déchargement en échec) : retirez-le à la main (voir le rapport ci-dessus)."
             ;;
         *)
@@ -898,6 +971,11 @@ if ! run_doctor "$INSTALL_DIR/venv/bin/python" "après bascule"; then
     warn "doctor signale un écart sur l'hôte basculé — à traiter, sans rollback :"
     warn "  la version déployée a passé la recette du premier token."
 fi
+
+# ── Commande evaruntime (version validée) ────────────────────────────────────
+
+section "Commande evaruntime"
+refresh_cli_shim
 
 # ── Rétention des venvs de release (OPS-010) ─────────────────────────────────
 # Ici seulement : la version a PROUVÉ qu'elle sert, donc la release précédente
@@ -941,14 +1019,14 @@ echo -e "${GREEN}═════════════════════
 echo -e "${GREEN}  Mise à jour terminée  ($(date '+%Y-%m-%d %H:%M:%S'))${NC}"
 echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
 echo ""
-echo "  Version déployée : $(git -C "$REPO_DIR" log -1 --format='%h  %s  (%cr)')"
+echo "  Version déployée : $(git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" log -1 --format='%h  %s  (%cr)')"
 echo "  Mode déployé    : $EFFECTIVE_MODE"
 echo ""
 echo "  Commandes utiles :"
 echo "    sudo journalctl -u llm-gateway -f          # logs en temps réel"
 echo "    sudo systemctl status llm-gateway          # état du service"
-echo "    curl http://127.0.0.1:8000/health          # santé de l'API"
-echo "    curl http://127.0.0.1:8000/ready           # readiness structurelle (COR-005)"
+echo "    curl http://127.0.0.1:${GATEWAY_PORT}/health          # santé de l'API"
+echo "    curl http://127.0.0.1:${GATEWAY_PORT}/ready           # readiness structurelle (COR-005)"
 echo "    sudo bash $INSTALL_DIR/deploy/smoke_test.sh"
 echo "                                               # recette du premier token à la demande"
 echo "    $INSTALL_DIR/venv/bin/python $INSTALL_DIR/cli.py doctor --env-file $CONFIG_FILE"

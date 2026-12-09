@@ -74,3 +74,141 @@ nginx_render_conf() {
 
     NGINX_DETECTED_VERSION="$version"
 }
+
+# ── Vhost opt-in : jamais écrasé, jamais laissé actif s'il est invalide ──────
+#
+# Un vhost reverse-proxy se personnalise TOUJOURS (server_name, certificats) :
+# le réécrire à l'aveugle effaçait le travail de l'exploitant, et l'activer
+# sans le valider pouvait empêcher nginx de redémarrer. Ces fonctions tiennent
+# une copie de référence de ce que NOUS avons écrit : c'est elle qui prouve
+# qu'un vhost présent est à nous et intact.
+
+# Contenus identiques (fichiers texte, comparés sans dépendance externe).
+_nginx_same_content() {
+    [[ -f "$1" && -f "$2" ]] || return 1
+    [[ "$(< "$1")" == "$(< "$2")" ]]
+}
+
+# Copie atomique dans le répertoire cible, en 0644.
+_nginx_put_file() {
+    local src="$1" dst="$2" tmp
+    tmp="$(mktemp "$dst.tmp.XXXXXX")" || return 1
+    cp "$src" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+}
+
+# Chemin canonique d'un fichier ou d'un lien symbolique (y compris relatif).
+_nginx_resolve_path() {
+    local path="$1" dir base target
+    if [[ -L "$path" ]]; then
+        target="$(readlink "$path")" || return 1
+        if [[ "$target" != /* ]]; then
+            target="$(dirname "$path")/$target"
+        fi
+        path="$target"
+    fi
+    dir="$(cd "$(dirname "$path")" 2>/dev/null && pwd -P)" || return 1
+    base="$(basename "$path")"
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+# nginx_install_site <conf_rendue> <site> <lien_actif> <référence>
+#
+#   <conf_rendue>  sortie de nginx_render_conf
+#   <site>         /etc/nginx/sites-available/llm-gateway
+#   <lien_actif>   /etc/nginx/sites-enabled/llm-gateway
+#   <référence>    copie de ce que nous avons écrit (/etc/llm-gateway/…)
+#
+# Retour :
+#   0  site à jour et actif, `nginx -t` valide : l'appelant peut recharger ;
+#   1  `nginx -t` en échec : sa sortie est affichée sur stderr et NOS
+#      changements sont défaits (lien retiré s'il vient d'être créé, version
+#      précédente remise, ou site neuf retiré) — aucun site invalide n'est
+#      laissé actif par nous ;
+#   2  vhost modifié localement (ou d'origine inconnue) : conservé tel quel,
+#      la version livrée est écrite à côté, dans <site>.new.
+nginx_install_site() {
+    local rendered="$1" site="$2" link="$3" reference="$4"
+    local previous="" created_link=false created_site=false output
+
+    if [[ -f "$site" && ! -L "$site" ]]; then
+        if _nginx_same_content "$site" "$rendered"; then
+            # Déjà identique à ce que nous écririons : il est donc à nous.
+            _nginx_put_file "$site" "$reference" || return 1
+        elif _nginx_same_content "$site" "$reference"; then
+            previous="$(mktemp "$reference.previous.XXXXXX")" || return 1
+            cp "$site" "$previous"
+            _nginx_put_file "$rendered" "$site" || { rm -f "$previous"; return 1; }
+            if ! _nginx_put_file "$rendered" "$reference"; then
+                _nginx_put_file "$previous" "$site" || true
+                rm -f "$previous"
+                return 1
+            fi
+        else
+            _nginx_put_file "$rendered" "$site.new" || return 1
+            echo "$site a été modifié localement : conservé tel quel." >&2
+            echo "Version livrée écrite dans $site.new — comparez : diff -u $site $site.new" >&2
+            return 2
+        fi
+    elif [[ -e "$site" || -L "$site" ]]; then
+        echo "$site n'est pas un fichier ordinaire : laissé tel quel, rien n'est activé." >&2
+        return 2
+    else
+        _nginx_put_file "$rendered" "$site" || return 1
+        if ! _nginx_put_file "$rendered" "$reference"; then
+            rm -f "$site"
+            return 1
+        fi
+        created_site=true
+    fi
+
+    if [[ ! -e "$link" && ! -L "$link" ]]; then
+        ln -s "$site" "$link"
+        created_link=true
+    fi
+
+    if output="$(nginx -t 2>&1)"; then
+        [[ -z "$previous" ]] || rm -f "$previous"
+        return 0
+    fi
+
+    printf 'nginx -t a échoué :\n%s\n' "$output" >&2
+    if [[ "$created_link" == true ]]; then
+        rm -f "$link"
+        echo "Site désactivé ($link retiré) : nginx n'est pas laissé sur une configuration invalide." >&2
+    fi
+    if [[ -n "$previous" ]]; then
+        _nginx_put_file "$previous" "$site"
+        _nginx_put_file "$previous" "$reference"
+        rm -f "$previous"
+        echo "Version précédente de $site remise en place." >&2
+    elif [[ "$created_site" == true ]]; then
+        rm -f "$site" "$reference"
+        echo "Site neuf $site retiré suite à l'échec de nginx -t." >&2
+    fi
+    return 1
+}
+
+# nginx_remove_site <site> <lien_actif> <référence>
+#
+# Retire le vhost SEULEMENT s'il est à nous et intact (identique à la
+# référence). Retour : 0 retiré ou absent ; 2 conservé (modifié localement, ou
+# installé avant la copie de référence) — signalé sur stderr.
+nginx_remove_site() {
+    local site="$1" link="$2" reference="$3"
+    if [[ -e "$site" || -L "$site" ]]; then
+        if [[ -L "$site" || ! -f "$site" ]] || ! _nginx_same_content "$site" "$reference"; then
+            echo "$site modifié localement ou d'origine inconnue : conservé (retirez-le à la main)." >&2
+            return 2
+        fi
+    fi
+    if [[ -L "$link" ]]; then
+        local link_target site_canon link_canon
+        link_target="$(readlink "$link" 2>/dev/null || true)"
+        site_canon="$(_nginx_resolve_path "$site" 2>/dev/null || true)"
+        link_canon="$(_nginx_resolve_path "$link" 2>/dev/null || true)"
+        if [[ "$link_target" == "$site" || ( -n "$site_canon" && "$link_canon" == "$site_canon" ) ]]; then
+            rm -f "$link"
+        fi
+    fi
+    rm -f "$site" "$site.new" "$reference"
+}

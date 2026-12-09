@@ -109,7 +109,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Répertoire de configuration par défaut, selon la plateforme qui EXÉCUTE le
 # script (table « Architecture macOS vs Linux », docs/deployment.md).
-# LLM_GATEWAY_CONFIG_DIR, puis --env-file, restent prioritaires.
+# Priorité croissante : défaut plateforme, LLM_GATEWAY_CONFIG_DIR,
+# EVARUNTIME_ENV_FILE (exporté par la commande `evaruntime`), puis --env-file.
 # macOS : HOME peut manquer (job launchd). Il n'est lu que s'il est défini — sous
 # `set -u`, « $HOME » nu ferait échouer le script même quand une surcharge rend
 # le défaut inutile ; l'absence n'est signalée que si le défaut sert vraiment.
@@ -117,7 +118,9 @@ case "$(uname -s 2>/dev/null || true)" in
     Darwin) DEFAULT_CONFIG_DIR="${HOME:+$HOME/.config/evaruntime}" ;;
     *)      DEFAULT_CONFIG_DIR="/etc/llm-gateway" ;;
 esac
-if [[ -n "$DEFAULT_CONFIG_DIR" ]]; then
+if [[ -n "${EVARUNTIME_ENV_FILE:-}" ]]; then
+    DEFAULT_ENV_HELP="$EVARUNTIME_ENV_FILE, via EVARUNTIME_ENV_FILE"
+elif [[ -n "$DEFAULT_CONFIG_DIR" ]]; then
     DEFAULT_ENV_HELP="$DEFAULT_CONFIG_DIR/env"
 else
     DEFAULT_ENV_HELP="\$HOME/.config/evaruntime/env — HOME non défini"
@@ -148,6 +151,9 @@ Options :
                            Sans cette option, un TTFT lent est une ALERTE et ne
                            provoque jamais de rollback (§11).
   --load-timeout SEC       Attente du chargement explicite (défaut : 330)
+  --no-unload              Ne décharge pas le modèle en fin de recette (quand
+                           l'appelant gère lui-même le déchargement, par ex.
+                           activation provisoire bootstrap-sync)
   --stream-timeout SEC     Durée totale maximale du stream (défaut : 120)
   --ready-timeout SEC      Attente de /health et /ready (défaut : 20)
   --connect-timeout SEC    Établissement de connexion (défaut : 10)
@@ -171,6 +177,8 @@ BASE_URL=""
 ADMIN_URL=""
 CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
 ENV_FILE="${CONFIG_DIR:+$CONFIG_DIR/env}"
+# Le shim `evaruntime` désigne le fichier EXACT de l'installation.
+[[ -z "${EVARUNTIME_ENV_FILE:-}" ]] || ENV_FILE="$EVARUNTIME_ENV_FILE"
 ADMIN_SECRET_FILE=""
 MODEL_ID="${SMOKE_TEST_MODEL:-}"
 PROMPT="Answer with a single word: OK"
@@ -178,6 +186,7 @@ MAX_TOKENS=16
 TTFT_THRESHOLD_MS=0
 FAIL_ON_TTFT=false
 LOAD_TIMEOUT=330
+NO_UNLOAD=false
 STREAM_TIMEOUT=120
 READY_TIMEOUT=20
 CONNECT_TIMEOUT=10
@@ -202,6 +211,7 @@ while [[ $# -gt 0 ]]; do
         --ttft-threshold-ms)  require_uint  "$1" "${2:-}"; TTFT_THRESHOLD_MS="$2"; shift 2 ;;
         --fail-on-ttft)       FAIL_ON_TTFT=true; shift ;;
         --load-timeout)       require_uint  "$1" "${2:-}"; LOAD_TIMEOUT="$2"; shift 2 ;;
+        --no-unload)          NO_UNLOAD=true; shift ;;
         --stream-timeout)     require_uint  "$1" "${2:-}"; STREAM_TIMEOUT="$2"; shift 2 ;;
         --ready-timeout)      require_uint  "$1" "${2:-}"; READY_TIMEOUT="$2"; shift 2 ;;
         --connect-timeout)    require_uint  "$1" "${2:-}"; CONNECT_TIMEOUT="$2"; shift 2 ;;
@@ -290,7 +300,7 @@ KEY_PREFIX=""
 # ET par le trap (pour couvrir une interruption ou une sortie imprévue).
 unload_model() {
     [[ "$MODEL_LOADED" == true ]] || return 0
-    [[ "$DONT_UNLOAD" == true ]] && return 0
+    [[ "$DONT_UNLOAD" == true || "$NO_UNLOAD" == true ]] && return 0
     MODEL_LOADED=false
 
     local restore_errexit=false code
@@ -1024,7 +1034,11 @@ else
         finish "$EXIT_GENERATION"
     fi
     MODEL_LOADED=true
-    info "Modèle chargé et prêt."
+    if [[ "$NO_UNLOAD" == true ]]; then
+        info "Modèle chargé et prêt (ne sera pas déchargé : --no-unload)."
+    else
+        info "Modèle chargé et prêt."
+    fi
 fi
 
 # ── 6. Génération streamée sur le chemin public ───────────────────────────────

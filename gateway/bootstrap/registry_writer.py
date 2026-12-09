@@ -990,12 +990,22 @@ def _append_entry_text(document: _Document, entry: Mapping[str, Any], stamp: str
     """
     if not document.exists or not document.text.strip():
         return _NEW_FILE_HEADER + _render_entry_block(entry, 2, stamp)
+    texte = document.text
+    if document.data.get("models") == []:
+        # `models: []` — registre neuf posé par install.sh, ou dernier modèle
+        # retiré par l'API admin. Un bloc ajouté sous une liste en ligne donne
+        # un YAML invalide : on rouvre la clé avec l'utilitaire de l'API admin,
+        # qui conserve le commentaire de fin de ligne.
+        try:
+            texte = model_registry._set_models_key(texte, vide=False)
+        except model_registry.RegistryWriteRefused as exc:
+            raise RegistryWriterError(str(exc)) from exc
     # Le bloc ajouté prend la fin de ligne du fichier : un registre CRLF ne doit
     # pas devenir un fichier aux fins de ligne mélangées.
-    premiere = _YAML_EOL_RE.search(document.text)
+    premiere = _YAML_EOL_RE.search(texte)
     eol = premiere.group(0) if premiere is not None else "\n"
-    base = document.text if _YAML_EOL_AT_END_RE.search(document.text) else document.text + eol
-    bloc = _render_entry_block(entry, _list_indent(document.text), stamp)
+    base = texte if _YAML_EOL_AT_END_RE.search(texte) else texte + eol
+    bloc = _render_entry_block(entry, _list_indent(texte), stamp)
     return base + (bloc.replace("\n", eol) if eol != "\n" else bloc)
 
 

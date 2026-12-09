@@ -1,144 +1,227 @@
 #!/usr/bin/env bash
-# uninstall.sh — Désinstallation propre d'EVARuntime sur macOS
+# uninstall.sh — Désinstallation d'EVARuntime sur macOS
 #
 # Usage :
-#   bash uninstall.sh [--keep-data] [--keep-config] [--force]
+#   bash uninstall.sh            # demande confirmation, conserve données et modèles
+#   bash uninstall.sh --yes      # sans question (automatisation)
+#   bash uninstall.sh --purge    # supprime AUSSI configuration, données, journaux
 #
-# Options :
-#   --keep-data     Conserve les modèles GGUF et la base de données
-#   --keep-config   Conserve le fichier de configuration (secrets inclus)
-#   --force         Supprime tout sans confirmation interactive
+# Installé sous ~/Library/Application Support/evaruntime/gateway/deploy/ (copie
+# qu'exécute `evaruntime uninstall`) ; exécutable aussi depuis le checkout.
 #
-# IMPORTANT : Le mode cluster n'est PAS supporté sur macOS. Seul le mode local
-#             (mono-nœud) est fonctionnel.
+# La confirmation précède TOUTE action — y compris l'arrêt du service : un
+# refus ne modifie rien. Retire le service launchd, le code et le venv, la
+# commande `evaruntime` et l'alias `eva` S'ILS SONT À NOUS. Conserve par défaut
+# l'état propre à EVARuntime : configuration (secrets), base et registre,
+# journaux, sauvegardes de mise à jour ; --purge les supprime après une SECONDE
+# confirmation qui liste les chemins (--yes vaut pour les deux).
+#
+# Ne supprime JAMAIS, même avec --purge : les modèles GGUF, le runtime
+# llama.cpp ni le checkout source. Leurs chemins, leur taille et la commande
+# pour les supprimer soi-même sont affichés à la fin.
+#
+# Chemins : ceux de l'installation réelle — EVARUNTIME_HOME et
+# EVARUNTIME_ENV_FILE (posés par `evaruntime`, sinon relus dans le shim), puis
+# DB_PATH, LOG_DIR et MODELS_CONFIG_PATH lus dans ce fichier d'environnement ;
+# à défaut, ceux d'install.sh.
+#
+# Options historiques acceptées : --force (= --yes) ; --keep-data et
+# --keep-config sont désormais le comportement par défaut.
 
 set -euo pipefail
 IFS=$'\n\t'
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# cli-shim-lib.sh et uninstall-lib.sh sont des sources uniques (deploy/) :
+# livrées à côté de la copie installée, dans ../deploy/ depuis le checkout.
+SHARED_LIB_DIR="$SELF_DIR"
+[[ -f "$SHARED_LIB_DIR/cli-shim-lib.sh" ]] || SHARED_LIB_DIR="$SELF_DIR/../deploy"
+# shellcheck source=../deploy/cli-shim-lib.sh
+source "$SHARED_LIB_DIR/cli-shim-lib.sh"
+# normalize_path, remove_tree, installed_value, show_kept, confirm.
+# shellcheck source=../deploy/uninstall-lib.sh
+source "$SHARED_LIB_DIR/uninstall-lib.sh"
+# deploy_env_value : lit une clé sans sourcer l'env (qui contient des secrets).
+# Présente à côté de la copie installée comme dans deploy-macos/.
+# shellcheck source=deploy-mode-lib.sh
+source "$SELF_DIR/deploy-mode-lib.sh"
+
+usage() {
+    cat <<EOF
+Usage: bash $0 [--yes] [--purge]
+
+  --yes     Ne pose aucune question (vaut aussi pour la confirmation de --purge).
+  --purge   Supprime AUSSI la configuration et les secrets, la base et le
+            registre, les journaux et les sauvegardes de mise à jour.
+            Seconde confirmation, chemins listés.
+
+Jamais supprimés, même avec --purge : les modèles GGUF, le runtime llama.cpp et
+le checkout source (chemins et commande de suppression affichés à la fin).
+EOF
+}
+
+ASSUME_YES=false
+PURGE=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --yes|-y|--force) ASSUME_YES=true; shift ;;
+        --purge) PURGE=true; shift ;;
+        --keep-data|--keep-config) shift ;;   # comportement par défaut désormais
+        -h|--help) usage; exit 0 ;;
+        *) echo "Option inconnue : $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-info()    { echo -e "${GREEN}[INFO]${NC} $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
-
-KEEP_DATA=false
-KEEP_CONFIG=false
-FORCE=false
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --keep-data) KEEP_DATA=true; shift ;;
-        --keep-config) KEEP_CONFIG=true; shift ;;
-        --force) FORCE=true; shift ;;
-        *) echo "Option inconnue : $1" >&2; exit 2 ;;
-    esac
-done
+info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ── Configuration macOS ───────────────────────────────────────────────────────
+# Les surcharges EVARUNE_*_DIR sont celles d'install.sh : elles ne servent que
+# si l'installation réelle est inconnue.
 
-INSTALL_DIR="${EVARUNE_INSTALL_DIR:-$HOME/Library/Application Support/evaruntime/gateway}"
-DATA_DIR="${EVARUNE_DATA_DIR:-$HOME/Library/Application Support/evaruntime/data}"
-LOG_DIR="${EVARUNE_LOG_DIR:-$HOME/Library/Application Support/evaruntime/logs}"
-CONFIG_FILE="$HOME/.config/evaruntime/env"
-MODELS_DIR="${EVARUNE_MODELS_DIR:-$HOME/Library/Application Support/evaruntime/models}"
-PLIST_PATH="/Library/LaunchDaemons/com.evaruntime.gateway.plist"
+ROOT_DIR="$HOME/Library/Application Support/evaruntime"
+BIN_DIR=""
+if command -v brew &>/dev/null; then
+    BIN_DIR="$(brew --prefix 2>/dev/null)/bin"
+fi
+INSTALL_DIR="$(installed_value EVARUNTIME_HOME)"
+INSTALL_DIR="${INSTALL_DIR:-${EVARUNE_INSTALL_DIR:-$ROOT_DIR/gateway}}"
+ENV_FILE="$(installed_value EVARUNTIME_ENV_FILE)"
+ENV_FILE="${ENV_FILE:-${EVARUNE_CONFIG_DIR:-$HOME/.config/evaruntime}/env}"
+CONFIG_DIR="$(dirname "$ENV_FILE")"
+# État du service : tel que l'env le déclare, sinon défauts d'install.sh.
+DB_PATH="$(deploy_env_value "$ENV_FILE" DB_PATH)"
+DATA_DIR="${EVARUNE_DATA_DIR:-$ROOT_DIR/data}"
+[[ -z "$DB_PATH" ]] || DATA_DIR="$(dirname "$DB_PATH")"
+LOG_DIR="$(deploy_env_value "$ENV_FILE" LOG_DIR)"
+LOG_DIR="${LOG_DIR:-${EVARUNE_LOG_DIR:-$ROOT_DIR/logs}}"
+REGISTRY="$(deploy_env_value "$ENV_FILE" MODELS_CONFIG_PATH)"
+BACKUP_DIR="$ROOT_DIR/backup"
+# Jamais supprimés : un EVARUNE_MODELS_DIR peut désigner un répertoire de
+# l'utilisateur, llama.cpp peut contenir ses propres builds.
+MODELS_DIR="${EVARUNE_MODELS_DIR:-$ROOT_DIR/models}"
+LLAMA_DIR="$ROOT_DIR/llama.cpp"
+REMOVE_COMMAND="rm -rf --"
+# EVARUNE_PLIST_PATH : chemin alternatif (tests) — défaut LaunchDaemon système.
+PLIST_PATH="${EVARUNE_PLIST_PATH:-/Library/LaunchDaemons/com.evaruntime.gateway.plist}"
+LABEL="com.evaruntime.gateway"
+PROTECTED_PATHS=("$HOME" "$HOME/Library" "$HOME/Library/Application Support" "$HOME/.config"
+                 /Applications /Library /System /Users /opt /opt/homebrew /usr /usr/local
+                 /private /tmp /var)
 
-# ── Arrêt du service ──────────────────────────────────────────────────────────
-
-info "Arrêt du service…"
-if sudo launchctl list com.evaruntime.gateway &>/dev/null; then
-    if sudo launchctl bootout system/com.evaruntime.gateway 2>&1 | grep -q failed && sudo launchctl unload "$PLIST_PATH" 2>&1 | grep -q "failed"; then
-        error "Échec de l'arrêt du service launchd. Vérifiez les permissions et les logs."
-    else
-        info "Service arrêté."
-    fi
-else
-    info "Service déjà arrêté (ou jamais installé)."
+# Checkout source : celui qu'a inscrit le shim, sinon celui d'où l'on s'exécute.
+SRC_DIR="$(installed_value EVARUNTIME_SRC)"
+if [[ -z "$SRC_DIR" && -d "$SELF_DIR/../../.git" ]]; then
+    SRC_DIR="$(cd "$SELF_DIR/../.." && pwd)"
 fi
 
-# ── Suppression du plist launchd ──────────────────────────────────────────────
+# Ce que --purge supprime : l'état propre à EVARuntime, rien d'autre.
+PURGE_PATHS=("$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$BACKUP_DIR")
+PURGE_LABELS=("configuration et secrets" "base et registre" "journaux"
+              "sauvegardes de mise à jour")
+# Registre déclaré hors du répertoire de données : son fichier seul.
+if [[ -n "$REGISTRY" && "$REGISTRY" != "$DATA_DIR"/* ]]; then
+    PURGE_PATHS+=("$REGISTRY")
+    PURGE_LABELS+=("registre des modèles")
+fi
+
+# Le répertoire courant peut être le répertoire d'installation : il va disparaître.
+cd /
+
+# ── Plan, puis confirmation AVANT toute action ───────────────────────────────
+
+echo ""
+echo "EVARuntime — désinstallation (macOS)"
+echo "  Retiré :"
+echo "    - service launchd $LABEL ($PLIST_PATH, via sudo)"
+echo "    - code et environnement Python : $INSTALL_DIR"
+if [[ -n "$BIN_DIR" ]]; then
+    echo "    - commande $BIN_DIR/$DEPLOY_CLI_NAME et alias $DEPLOY_CLI_ALIAS (s'ils sont à EVARuntime)"
+fi
+if [[ "$PURGE" == true ]]; then
+    echo "  Supprimé AUSSI (--purge) : voir la seconde confirmation."
+else
+    echo "  Conservé (--purge pour supprimer) :"
+    for i in "${!PURGE_PATHS[@]}"; do
+        echo "    - ${PURGE_LABELS[$i]} : ${PURGE_PATHS[$i]}"
+    done
+fi
+echo "  Jamais supprimé, même avec --purge :"
+echo "    - modèles GGUF : $MODELS_DIR"
+echo "    - runtime llama.cpp : $LLAMA_DIR"
+echo "    - checkout source : ${SRC_DIR:-<inconnu>}"
+echo ""
+
+confirm "Désinstaller EVARuntime ?" || { echo "Annulé : rien n'a été modifié."; exit 1; }
+
+if [[ "$PURGE" == true ]]; then
+    echo ""
+    echo "--purge supprimera DÉFINITIVEMENT :"
+    for i in "${!PURGE_PATHS[@]}"; do
+        echo "    ${PURGE_PATHS[$i]}   (${PURGE_LABELS[$i]})"
+    done
+    echo "  Conservés : $MODELS_DIR, $LLAMA_DIR et le checkout source."
+    confirm "Supprimer définitivement ces données ?" || { echo "Annulé : rien n'a été modifié."; exit 1; }
+fi
+
+# ── 1. Service launchd ────────────────────────────────────────────────────────
 
 if [[ -f "$PLIST_PATH" ]]; then
-    sudo rm -f "$PLIST_PATH"
-    info "Plist launchd supprimé."
-else
-    info "Plist launchd introuvable (déjà supprimé)."
-fi
-
-# ── Suppression des fichiers ──────────────────────────────────────────────────
-
-echo ""
-info "Répertoire d'installation : $INSTALL_DIR"
-info "Données : $DATA_DIR"
-info "Logs : $LOG_DIR"
-info "Configuration : $CONFIG_FILE"
-info "Modèles : $MODELS_DIR"
-echo ""
-
-if [[ "$FORCE" != true ]]; then
-    read -r -p "Continuer la désinstallation ? (o/N) " answer
-    case "$answer" in
-        [oO][kK]|[oO]) ;;
-        *) echo "Annulation."; exit 0 ;;
-    esac
-fi
-
-# Supprimer le venv et le code
-if [[ -d "$INSTALL_DIR" ]]; then
-    rm -rf "$INSTALL_DIR"
-    info "Répertoire d'installation supprimé."
-fi
-
-# Supprimer les logs
-if [[ -d "$LOG_DIR" && "$KEEP_DATA" != true ]]; then
-    rm -rf "$LOG_DIR"
-    info "Logs supprimés."
-fi
-
-# Supprimer la base de données (sauf --keep-data)
-if [[ -d "$DATA_DIR" && "$KEEP_DATA" != true ]]; then
-    rm -rf "$DATA_DIR"
-    info "Base de données supprimée."
-fi
-
-# Supprimer les modèles (sauf --keep-data)
-if [[ -d "$MODELS_DIR" && "$KEEP_DATA" != true ]]; then
-    rm -rf "$MODELS_DIR"
-    info "Modèles GGUF supprimés."
-fi
-
-# Supprimer la configuration (sauf --keep-config)
-if [[ -f "$CONFIG_FILE" && "$KEEP_CONFIG" != true ]]; then
-    rm -f "$CONFIG_FILE"
-    rmdir "$(dirname "$CONFIG_FILE")" 2>/dev/null || true
-    info "Configuration supprimée."
-fi
-
-# Supprimer le répertoire racine s'il est vide
-ROOT_DIR="${EVARUNE_DATA_DIR:-$HOME/Library/Application Support/evaruntime}"
-if [[ -d "$ROOT_DIR" ]]; then
-    remaining=$(ls -A "$ROOT_DIR" 2>/dev/null)
-    if [[ -z "$remaining" ]]; then
-        rm -rf "$ROOT_DIR"
-        info "Répertoire racine evaruntime supprimé."
+    info "Arrêt du service (sudo)…"
+    if sudo launchctl print "system/$LABEL" &>/dev/null; then
+        sudo launchctl bootout "system/$LABEL" 2>/dev/null || \
+            warn "launchctl bootout a échoué : le service tourne peut-être encore (sudo launchctl print system/$LABEL)."
     fi
+    sudo rm -f "$PLIST_PATH"
+    info "Service launchd arrêté et plist retiré."
+else
+    info "Aucun service launchd installé."
+fi
+
+# ── 2. Commande evaruntime / eva ──────────────────────────────────────────────
+
+if [[ -n "$BIN_DIR" ]]; then
+    deploy_remove_cli_shim "$BIN_DIR"
+    info "Commande evaruntime traitée (seuls nos fichiers sont retirés)."
+else
+    warn "Homebrew introuvable : commande evaruntime non vérifiée."
+fi
+
+# ── 3. Code et venv ───────────────────────────────────────────────────────────
+
+remove_tree "$INSTALL_DIR" || true
+
+# ── 4. Données (--purge seulement) ────────────────────────────────────────────
+
+if [[ "$PURGE" == true ]]; then
+    for path in "${PURGE_PATHS[@]}"; do
+        remove_tree "$path" || true
+    done
+    # Racine supprimée seulement si vide (le checkout source y vit souvent).
+    rmdir "$ROOT_DIR" 2>/dev/null || true
 fi
 
 # ── Résumé ────────────────────────────────────────────────────────────────────
 
 echo ""
-echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
-echo -e "${GREEN}  Désinstallation terminée !${NC}"
-echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
-echo ""
-
-if [[ "$KEEP_DATA" == true ]]; then
-    warn "Les données ont été conservées dans $DATA_DIR"
+echo -e "${GREEN}EVARuntime désinstallé.${NC}"
+if [[ "$PURGE" != true ]]; then
+    echo "  Conservé (une réinstallation le réutilise) :"
+    for path in "${PURGE_PATHS[@]}"; do
+        echo "    $path"
+    done
+    echo "  Pour les supprimer plus tard (la commande evaruntime est retirée) :"
+    printf '    env EVARUNTIME_ENV_FILE=%q bash %q --purge\n' \
+        "$ENV_FILE" "${SRC_DIR:-<checkout>}/gateway/deploy-macos/uninstall.sh"
 fi
-if [[ "$KEEP_CONFIG" == true ]]; then
-    warn "La configuration a été conservée dans $CONFIG_FILE"
-fi
+echo "  Jamais supprimés par ce script :"
+show_kept "modèles GGUF" "$MODELS_DIR"
+show_kept "runtime llama.cpp" "$LLAMA_DIR"
+show_kept "checkout source" "$SRC_DIR"
 echo ""

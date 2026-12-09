@@ -1,7 +1,7 @@
 # EVARuntime — feuille de route et plan de référence
 
 > Document public de direction et de priorisation.
-> Dernière mise à jour : 9 septembre 2026.
+> Dernière mise à jour : 8 décembre 2026.
 >
 > Ce document rassemble la vision produit, les résultats de l’audit du dépôt,
 > les limites connues, l’architecture cible et le plan de travail. Il ne
@@ -67,6 +67,8 @@ et la qualité des releases.
 - SQLite WAL, migrations versionnées et anonymisation des utilisateurs ;
 - subprocesses `llama-server` possédés par le gateway ;
 - readiness structurelle centralisée par `gateway/readiness.py` ;
+- installation en une commande et commande d'exploitation `evaruntime` (`eva`),
+  sur Linux et macOS ;
 - `doctor`, bootstrap plan/apply, smoke test et runbooks de déploiement ;
 - mode cluster avec scheduler, health checks, réconciliation et failover ;
 - dépendances verrouillées, audit CVE et tests d’invariants nombreux.
@@ -119,7 +121,7 @@ polling `GET /agent/operations/{id}`, unload non confirmé exposé 503 avec éta
 | `CLU-005` ✅ | P0 | Le timeout cluster fixe est inférieur aux chargements de certains modèles | L’orchestrateur abandonne alors que l’agent continue, créant des doublons | `operation_id`, progression et deadline négociée |
 | `CFG-001` ✅ | P0 | VRAM, ports, quotas et timeouts peuvent prendre des valeurs incohérentes | Échecs tardifs et interprétation accidentelle d’un quota négatif | Validation de bornes et invariants croisés au démarrage |
 | `SEC-006` | P0 production | Le data-plane cluster reconstruit des URLs HTTP | Sur un réseau partagé ou non maîtrisé, prompts et secret interne peuvent transiter en clair | En développement, HTTP autorisé uniquement sur un LAN privé avec firewall limité à l'orchestrateur et avertissement explicite ; en production, profil fail-closed sans data-plane chiffré (proxy HTTPS, mTLS ou WireGuard) |
-| `TST-004` | P0 | La recette sur vrai runtime/GPU/GGUF/nginx n’est pas archivée | Le chemin installé jusqu’au premier token reste une hypothèse | Rapport reproductible signé par environnement |
+| `TST-004` | P0 | La recette sur vrai runtime/GPU/GGUF/nginx n’est pas archivée ; le parcours `install.sh` → `evaruntime setup` n’a tourné que contre des faux (`nvidia-smi`, archives, gateway) | Le chemin installé jusqu’au premier token reste une hypothèse | Rapport reproductible signé par environnement, dont l’installation en une commande sur Ubuntu 24.04 + NVIDIA et sur Mac Apple Silicon |
 | `TST-005` | P0 | Les tests cluster utilisent surtout des fakes in-process | Les sockets, délais, streams, pannes et processus réels ne sont pas prouvés | E2E avec vrais agents/processus et injections de panne |
 | `REG-001` ✅ | P1 | Le parseur YAML accepte des types invalides ou trop permissifs | Le contrat YAML diffère du contrat admin | Schémas stricts et erreurs identiques |
 | `REG-002` ✅ | P1 | `vision` n’exige pas structurellement un projector | Une configuration apparemment valide échoue à la première image | `vision` exige `mmproj` et son intégrité |
@@ -283,6 +285,82 @@ Reste ouvert, constaté pendant ce travail :
 `OBS-002` reste ouvert et précisé : le chemin non streamé n'écrit toujours
 aucune ligne d'usage quand le backend répond 502 ou 504, contrairement au
 chemin streaming.
+
+### Installation en une commande (8 décembre 2026)
+
+Livré (comportement décrit dans
+[`docs/deployment.md`](docs/deployment.md#installation-en-une-commande-recommandée)
+et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
+
+- **`install.sh` à la racine.** Script POSIX lancé par `curl … | sh`. Il
+  vérifie les prérequis avant toute modification et propose d'installer ce qui
+  manque. Il clone la référence demandée (`--ref`, défaut `main`) dans un
+  checkout conservé, lance l'installeur de la plateforme, puis
+  `evaruntime setup`. Relancé, il ne touche pas une installation complète et
+  reprend une installation incomplète (configuration présente, commande
+  `evaruntime` absente).
+- **Commande `evaruntime` (alias `eva`).** Lanceur généré par l'installeur.
+  - Sous Linux, il se relance via `sudo` ; les commandes qui ouvrent la base
+    prennent l'identité `llmservice`.
+  - Il pilote systemd ou launchd (`gateway/ops.py`) et lance `update`,
+    `uninstall` et `smoke`.
+  - `update.sh` le rafraîchit ; `uninstall.sh` (nouveau sous Linux) ne retire
+    que ce qui lui appartient et conserve les données sauf `--purge` ; il ne
+    supprime jamais le répertoire des modèles ni le runtime `llama.cpp`.
+- **`evaruntime setup`.**
+  - Runtime : `llama-server` officiel épinglé (`b13079`), taille et SHA-256
+    vérifiés, sélection CUDA 13.5 / 12.8 / Metal / CPU selon le pilote, la
+    compute capability et la glibc. `runtime build` compile le même tag.
+  - Modèle : le plus gros modèle du catalogue approuvé qui tient dans le budget.
+  - Activation : premier token prouvé avant activation, par le protocole
+    `bootstrap-sync` de `bootstrap-apply`.
+  - Premier utilisateur et sa clé, affichée une seule fois.
+  - `models list` et `models pull` donnent les mêmes garanties pour la suite.
+- **Installeurs de plateforme.**
+  - Le service est démarré en fin d'installation, sur un registre vide.
+  - `TOTAL_VRAM_GB` est mesuré.
+  - nginx devient opt-in (`--nginx`). Un vhost modifié localement n'est jamais
+    écrasé, et un site invalide n'est jamais laissé actif.
+
+Corrigé :
+
+- `COR-032` — la CLI lisait `.env` dans le répertoire courant et ignorait en
+  silence l'EnvironmentFile du service : quotas, base et chemins par défaut du
+  code. `config.py` lit désormais `$EVARUNTIME_ENV_FILE`, et la CLI refuse un
+  fichier absent ou illisible (code 2).
+- `COR-033` — l'éditeur de registre produisait un YAML invalide en ajoutant une
+  entrée à `models: []`, la forme même du registre neuf. Il rouvre désormais la
+  clé avant d'ajouter l'entrée.
+- `COR-034` — `setup` resélectionnait toujours le binaire officiel, même après
+  un `runtime build` réussi : sur un hôte où ce binaire est refusé (glibc
+  < 2.39, pilote < 570, Jetson), il s'arrêtait à l'étape runtime. Avec
+  `--backend auto`, il garde désormais un `current` du tag épinglé qui passe
+  encore les vérifications.
+- `OPS-015` — après `eva uninstall` sans `--purge`, la configuration conservée
+  faisait répondre « déjà installé » à `install.sh`, alors que la commande
+  `evaruntime` avait été retirée. Le script reconnaît désormais une installation
+  inachevée (configuration sans commande `evaruntime`) et la reprend.
+- macOS :
+  - `TOTAL_VRAM_GB` valait la RAM totale. Il vaut désormais le plafond « wired »
+    de Metal : `iogpu.wired_limit_mb`, sinon 65 % de la RAM.
+  - `doctor-macos.sh` a les mêmes codes de sortie que `doctor`, et refuse
+    `--json`, annoncé mais jamais implémenté.
+
+Reste ouvert, constaté pendant ce travail (la preuve sur matériel réel est suivie
+par `TST-004`, plus haut) :
+
+| ID | Priorité | Constat | Conséquence | Acceptation minimale |
+|---|:---:|---|---|---|
+| `OPS-014` | P1 | Aucun tag de release : `install.sh` suit `main` par défaut et `--ref` n'a rien de stable à viser | Deux installations du même jour peuvent différer ; pas d'artefact signé à vérifier | Tags versionnés, `install.sh` servi depuis le tag, somme de contrôle publiée |
+| `OPS-016` | P2 | macOS : `update.sh` ne fait ni `git pull` ni retour arrière ; il n'a pas de `--help`, donc `eva update --help` échoue | Une mise à jour ratée sur Mac se répare à la main | Parité avec le gate et le rollback de l'`update.sh` Linux |
+| `OPS-017` | P2 | macOS : l'installeur exige encore `brew install llama.cpp` dans son aide et avertit s'il manque, et son `--dry-run` ne vérifie aucun prérequis | Message contradictoire avec `setup`, qui pose le runtime épinglé | Texte et avertissement retirés ; `--dry-run` qui contrôle les prérequis comme sous Linux |
+| `OPS-018` | P2 | macOS : le budget prudent (65 % de la RAM, moins 4 Go et 10 %) ne correspond pas aux commentaires du catalogue (« Mac 16 Go » pour le 4B, « Mac 24 Go » pour gpt-oss, « Mac 36 Go » pour le 27B) | Un Mac 16 Go ne se voit proposer qu'un modèle de recette | Commentaires alignés sur la règle, ou budget mesuré (`recommendedMaxWorkingSetSize`) |
+| `OPS-019` | P2 | Deux diagnostics : `doctor` (Python) sous Linux, `doctor-macos.sh` sous macOS. Le message de `evaruntime doctor` sur Mac annonce encore que le script accepte `--json`, qu'il refuse désormais | Vérifications et sorties divergentes selon la plateforme | Un seul `doctor`, avec sortie JSON sur les deux plateformes |
+| `OPS-020` | P2 | La gateway n'écoute que sur `127.0.0.1` ; exposer le service passe par `install.sh --nginx` et des éditions manuelles du vhost | Mise en réseau moins guidée que l'installation | Commande dédiée (`eva expose`) : nom DNS, certificat, vhost, vérification |
+| `OPS-021` | P3 | `setup` enregistre l'estimation mémoire du catalogue, sans calibration (seul `bootstrap-apply` calibre) | `vram_gb` approximatif pour l'admission | `eva models calibrate`, ou calibration intégrée à `setup` |
+| `OPS-022` | P3 | Installation Linux en root seulement (pas de mode utilisateur) ; macOS en LaunchDaemon système, sous le compte de l'opérateur | `sudo` indispensable, y compris pour un essai | Mode sans privilèges (unité systemd utilisateur, LaunchAgent) |
+| `OPS-023` | P3 | Pas d'installation hors ligne : il faut GitHub, PyPI, Hugging Face et un Python système | Hôtes isolés non couverts | Paquet autonome (Python embarqué, runtime et modèle) |
+| `OPS-024` | P3 | Les noms système restent hérités : `llm-gateway.service`, `llmservice`, `/etc/llm-gateway`, `/opt/llm-gateway` | Deux vocabulaires (EVARuntime, llm-gateway) pour un même produit | Migration de noms avec reprise de l'existant, décidée par ADR |
 
 ## 5. Vision produit
 
@@ -644,7 +722,9 @@ que le 23 novembre 2026 : voir « Audit performance et qualité » en section 4.
 ### R1 — preuve terrain et cluster qualifié
 
 Exécuter TST-004/TST-005 ; la première tranche de mesure matérielle par UUID
-(`GPU-002`) est livrée. Pour le data-plane,
+(`GPU-002`) est livrée. TST-004 couvre aussi le parcours `install.sh` →
+`evaruntime setup`, jamais exécuté sur du matériel réel (section 4,
+« Installation en une commande »). Pour le data-plane,
 autoriser le développement sur LAN privé filtré avec un avertissement clair,
 mais rendre le chiffrement obligatoire et fail-closed dans le profil de
 production. Versionner le protocole et séparer les erreurs de capacité,

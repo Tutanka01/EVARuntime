@@ -574,6 +574,29 @@ def test_un_registre_absent_est_cree_avec_son_entete(atelier):
     model_registry.ModelRegistry(cible, allowed_model_dirs=[str(atelier["models_dir"])])
 
 
+def test_un_registre_vide_en_ligne_recoit_l_entree(atelier):
+    """
+    `models: []` est l'état d'une installation neuve (install.sh) et celui que
+    laisse l'API admin après le dernier retrait. Ajouter un bloc sous la liste en
+    ligne produisait un YAML invalide, refusé à la relecture : l'amorçage
+    échouait sur tout hôte neuf.
+    """
+    atelier["registry"].write_text(
+        "# Registre d'exploitation\nmodels: []  # rempli par evaruntime setup\n",
+        encoding="utf-8",
+    )
+    change = rw.write_model_entry(_config(atelier), MODEL_ID, mode=ex.ExecutionMode.APPLY)
+
+    assert change.status == ex.STEP_DONE
+    texte = atelier["registry"].read_text(encoding="utf-8")
+    assert texte.startswith("# Registre d'exploitation\nmodels:  # rempli par evaruntime setup\n")
+    document = yaml.safe_load(texte)
+    assert [entree["id"] for entree in document["models"]] == [MODEL_ID]
+    model_registry.ModelRegistry(
+        atelier["registry"], allowed_model_dirs=[str(atelier["models_dir"])]
+    )
+
+
 def test_une_mise_en_page_qui_empeche_l_ajout_sur_est_refusee(atelier):
     """
     L'ajout en fin de fichier n'est sûr QUE parce que le résultat est reparsé.

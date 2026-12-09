@@ -7,44 +7,366 @@ GPU local et pilote des node-agents installés séparément.
 
 | Votre besoin | Commencez ici |
 |---|---|
-| Premier token sur Linux avec GPU NVIDIA | [Déploiement local — premier token](#déploiement-local--premier-token-linux) |
-| Installation sur Mac Apple Silicon | [Déploiement macOS](#déploiement-macos-apple-silicon) |
+| Installer sur Linux (GPU NVIDIA) ou sur un Mac Apple Silicon | [Installation en une commande](#installation-en-une-commande-recommandée) |
+| Exploiter une installation au quotidien | [La commande `eva`](#au-quotidien--la-commande-eva) |
+| Installer pas à pas, avec votre propre runtime ou vos GGUF | [Installation manuelle (avancée)](#installation-manuelle-avancée) |
 | Référence complète d'un hôte de production | [Table des matières](#table-des-matières) |
 | Plusieurs nœuds GPU | [Section 13](#13-déploiement-multi-nœuds-optionnel--avancé) |
 | Mettre à jour une installation existante | [Section 11](#11-mise-à-jour) |
 | Retrouver une variable d'environnement | [Section 18](#18-référence-de-configuration-variables-denvironnement) |
 
-## Déploiement macOS (Apple Silicon)
+## Installation en une commande (recommandée)
+
+Une commande amène un hôte neuf jusqu'au premier token. Ensuite, tout
+s'exploite avec une seule commande, `evaruntime` (alias court `eva`).
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh
+```
+
+À la fin, la gateway tourne en service, un modèle a produit un premier token
+en streaming, et la clé API de votre premier utilisateur s'affiche **une seule
+fois** dans le terminal.
+
+### Prérequis
+
+| | Linux | macOS |
+|---|---|---|
+| Matériel | x86_64 ou aarch64 avec GPU NVIDIA et son pilote (`nvidia-smi` doit répondre) | Mac Apple Silicon (arm64) |
+| Système | systemd. Les binaires CUDA officiels exigent glibc ≥ 2.39 (Ubuntu 24.04) | macOS 14+ |
+| Compte | un utilisateur avec `sudo` (ou root) | votre session, **pas** root : `sudo` est demandé quand il le faut |
+| Logiciels | `git` et un Python ≥ 3.11 avec `venv` **du système** (`/usr/bin` ou `/usr/local/bin` ; un interpréteur conda, pyenv ou uv du `PATH` n'est jamais retenu) : s'ils manquent, le script propose de les installer (`apt-get` ou `dnf` ; sur Ubuntu 22.04, `python3.11 python3.11-venv`) | Homebrew ([brew.sh](https://brew.sh)) ; `git` et Python ≥ 3.11 proposés via `brew` s'ils manquent |
+| Réseau | HTTPS sortant vers `github.com` (code, runtime) et `huggingface.co` (modèles) | idem |
+| Disque | ~4 Go libres sous `/opt/llama.cpp` pour un runtime CUDA, plus la taille du modèle sous `/models` | la taille du modèle |
+
+Sans GPU NVIDIA, `--allow-no-gpu` permet un essai sur CPU. Pilote trop ancien
+ou Ubuntu 22.04 : voir [Dépannage](#dépannage-de-linstallation) ; avec un GPU
+NVIDIA et une glibc plus ancienne que 2.39, le script le signale dès ses
+vérifications.
+
+### La commande et ses options
+
+```bash
+# Interactif : le script pose ses questions dans le terminal
+curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh
+
+# Sans aucune question : modèle recommandé, premier utilisateur « alice »
+curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh -s -- --yes --user alice
+```
+
+| Option | Effet |
+|---|---|
+| `--yes` | Non interactif : paquets manquants installés, modèle recommandé, licences permissives acceptées. |
+| `--model ID` | Modèle du [catalogue](#modèles-proposés) à installer. |
+| `--user NOM` | Premier utilisateur à créer (défaut : votre login). |
+| `--ref REF` | Branche ou tag à installer (défaut : `main`). |
+| `--allow-no-gpu` | Linux sans GPU NVIDIA : essai sur CPU seulement. |
+| `--no-setup` | Installe le service sans lancer `evaruntime setup`. |
+| `--dry-run` | Vérifie les prérequis et affiche le plan, sans rien modifier ni demander root. |
+
+Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
+`EVARUNTIME_REPO` (dépôt Git ou chemin local), `EVARUNTIME_SRC_DIR`
+(répertoire du checkout, chemin absolu).
+
+### Ce qui se passe
+
+1. **Vérifications, avant toute modification.** Plateforme, installation
+   existante ([relance](#relancer-la-commande)), GPU NVIDIA sous Linux ou
+   Homebrew sous macOS, `git` et Python. S'il manque un paquet, le script
+   affiche la commande exacte (`apt-get`, `dnf` ou `brew`) et demande avant de
+   la lancer. Avec un GPU NVIDIA et une glibc plus ancienne que 2.39, il
+   prévient que les runtimes CUDA officiels exigent Ubuntu 24.04 ou plus récent
+   et que `setup` renverra vers `evaruntime runtime build`, qui demande le
+   toolkit CUDA (`nvcc`). Il affiche ensuite le plan ; `--dry-run` s'arrête là.
+2. **Code source.** Clone superficiel de la référence demandée dans
+   `/usr/local/src/evaruntime` (Linux) ou
+   `~/Library/Application Support/evaruntime/src` (macOS). Ce checkout reste en
+   place : `eva update` repart de lui.
+3. **Service.** L'installeur de la plateforme
+   (`gateway/deploy/install.sh --mode local` ou
+   `gateway/deploy-macos/install.sh --mode local`) pose le code et son
+   environnement Python, génère la configuration et ses secrets (jamais
+   affichés), mesure le budget mémoire GPU, crée un registre de modèles vide,
+   installe la commande `evaruntime` et démarre le service. `/health` répond ;
+   `/ready` reste rouge tant qu'aucun modèle n'est prouvé. nginx n'est pas
+   configuré ([HTTPS plus tard](#exposer-la-gateway-en-https)).
+4. **`evaruntime setup`.** Les questions d'abord (modèle, licence, premier
+   utilisateur), puis tout le reste sans intervention, une ligne ✓ ou ✗ par
+   étape :
+   - **runtime `llama.cpp` épinglé `b13079`** : binaire officiel du projet
+     llama.cpp, taille et SHA-256 vérifiés avant extraction. Le choix est
+     automatique : CUDA 13.5 si le pilote est ≥ 580 et chaque GPU de compute
+     capability ≥ 7.5, sinon CUDA 12.8 si le pilote est ≥ 570 (x86_64
+     seulement) ; Metal sur Mac ; CPU si l'absence de GPU est assumée. Avant de
+     basculer `current`, `llama-server --list-devices` doit montrer le GPU
+     (CUDA, Metal ou Vulkan) : un binaire qui ne le verrait pas n'est jamais
+     mis en service ;
+   - **modèle** : téléchargé depuis Hugging Face à une révision figée,
+     SHA-256 vérifié ;
+   - **preuve** : le modèle est enregistré *désactivé*, la recette du premier
+     token (`smoke_test.sh`) le charge et génère, puis il est activé. Un modèle
+     dont le premier token n'est pas prouvé n'est jamais servi ;
+   - **premier utilisateur** et sa clé API, affichée une seule fois.
+
+Le script n'exécute rien tant qu'il n'est pas entièrement téléchargé : un
+transfert interrompu ne lance aucune étape.
+
+### Ce que vous obtenez
+
+```text
+EVARuntime est prêt.
+  Modèle      : qwen3.5-4b-q4_k_m
+  URL de base : http://127.0.0.1:8000/v1
+  Utilisateur : alice
+
+Dans votre shell :
+  export OPENAI_BASE_URL=http://127.0.0.1:8000/v1
+  # clé API affichée UNE SEULE FOIS — copiez-la maintenant
+  export OPENAI_API_KEY=llmgw-…
+
+Premier token en streaming :
+  curl -N "$OPENAI_BASE_URL/chat/completions" \
+    -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" \
+    -d '{"model": "qwen3.5-4b-q4_k_m", "stream": true, "messages": [{"role": "user", "content": "Bonjour !"}]}'
+```
+
+Le modèle et le nom dépendent de vos réponses. Collez les deux `export` puis le
+`curl` : les tokens arrivent en streaming. La clé n'est écrite que sur le
+terminal ; sans terminal, aucune clé n'est émise et
+`eva create-key <nom>` en crée une.
+
+| | Linux | macOS |
+|---|---|---|
+| Commande | `/usr/local/bin/evaruntime` et `eva` | `$(brew --prefix)/bin/evaruntime` et `eva` |
+| Service | `llm-gateway.service` (systemd), compte `llmservice` | `com.evaruntime.gateway` (LaunchDaemon), sous votre compte |
+| Configuration et secrets | `/etc/llm-gateway/env` | `~/.config/evaruntime/env` |
+| Code installé | `/opt/llm-gateway` | `~/Library/Application Support/evaruntime/gateway` |
+| Checkout source | `/usr/local/src/evaruntime` | `~/Library/Application Support/evaruntime/src` |
+| Runtime | `/opt/llama.cpp/current/llama-server` | `~/Library/Application Support/evaruntime/llama.cpp/current/llama-server` |
+| Modèles | `/models` | `~/Library/Application Support/evaruntime/models` |
+| Base, registre | `/var/lib/llm-gateway` | `~/Library/Application Support/evaruntime/data` |
+| Journaux | `eva logs` (journald) | `eva logs` (`…/evaruntime/logs/gateway*.log`) |
+
+La gateway écoute sur `127.0.0.1:8000` seulement. L'alias `eva` n'est créé que
+s'il ne masque aucune commande existante ; sinon, utilisez `evaruntime`.
+
+### Modèles proposés
+
+`setup` ne télécharge que des modèles du catalogue approuvé
+(`gateway/bootstrap/catalog.yaml`) : révision et SHA-256 épinglés, licence
+affichée et acceptée avant tout téléchargement. Tous sont sous Apache-2.0.
+
+| ID | Fichier | Mémoire estimée | Contexte |
+|---|---:|---:|---|
+| `smollm2-360m-instruct-q8_0` | 0,39 Go | 1,6 Go | recette d'installation |
+| `qwen2.5-0.5b-instruct-q4_k_m` | 0,49 Go | 1,6 Go | recette d'installation |
+| `qwen3.5-4b-q4_k_m` | 3,03 Go | 5,3 Go | 1 slot × 16 384 tokens |
+| `gpt-oss-20b-mxfp4` | 12,11 Go | 16,6 Go | 2 slots × 16 384 tokens |
+| `qwen3.8-27b-q4_k_m` | 19,40 Go | 25,7 Go | 2 slots × 16 384 tokens |
+| `qwen3.8-27b-q8_0` | 28,60 Go | 38,4 Go | 2 slots × 32 768 tokens |
+
+Sans `--model`, `setup` recommande le **plus gros modèle dont l'estimation tient
+dans le budget** de l'hôte (le plus petit sur CPU). Ce budget est
+`TOTAL_VRAM_GB`, moins `VRAM_OVERHEAD_GB` et `VRAM_SAFETY_MARGIN` :
+
+- Linux : somme des `memory.total` de `nvidia-smi` (48 Go si la mesure échoue :
+  l'installeur le signale), moins 2 Go et 5 % — soit 5,6 Go pour une carte
+  8 Go, 20,8 pour 24 Go, 43,6 pour 48 Go ;
+- macOS : `iogpu.wired_limit_mb` s'il est réglé, sinon 65 % de la RAM, moins
+  4 Go et 10 %. C'est prudent : un Mac 16 Go ne reçoit qu'un modèle de recette.
+  Pour relever ce plafond, voir [OOM mémoire unifiée](#oom-mémoire-unifiée-limite-wired).
+
+`eva models list` affiche pour cet hôte la taille, l'estimation, la licence,
+l'adéquation (`Adapté`) et l'état de chaque entrée ; `★` marque la
+recommandation. `eva models pull <ID>` ajoute un modèle plus tard, avec les
+mêmes garanties.
+
+### Vérifier avant d'exécuter, figer une version
+
+```bash
+# Le plan seul, sans rien modifier
+curl -fsSL https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh | sh -s -- --dry-run
+
+# Chemin prudent : télécharger, lire, puis exécuter
+curl -fsSLo install.sh https://raw.githubusercontent.com/Tutanka01/EVARuntime/main/install.sh
+less install.sh
+sh install.sh
+```
+
+Sans `--ref`, l'installation suit `main`. `--ref` accepte une branche ou un
+tag ; sur un tag, `eva update` redéploie exactement cette version, sans
+`git pull`. Pour lire le script de la même version que le code installé,
+téléchargez-le depuis cette référence
+(`https://raw.githubusercontent.com/Tutanka01/EVARuntime/<REF>/install.sh`) et
+lancez-le avec `--ref <REF>`.
+
+### Dépannage de l'installation
+
+**« Aucun pilote NVIDIA détecté »** — installez le pilote puis redémarrez
+(sur Ubuntu : `sudo ubuntu-drivers install && sudo reboot`), ou ajoutez
+`--allow-no-gpu` pour un essai sur CPU, avec le plus petit modèle.
+
+**Le runtime officiel est refusé.** `setup` s'arrête à l'étape « Runtime
+llama.cpp b13079 » et en donne la raison : pilote NVIDIA sous 570, glibc plus
+ancienne que 2.39 (Ubuntu 22.04, Jetson/JetPack 6), ou architecture sans binaire
+publié — ou un binaire qui ne voit pas le GPU à `llama-server --list-devices`
+(bibliothèques CUDA, pilote). Après une mise à jour du pilote ou de l'OS,
+relancez `eva setup`. Sinon, compilez le même tag sur l'hôte, puis relancez
+`setup` : il garde le runtime compilé tant qu'il passe les mêmes vérifications
+(version, GPU visible) et poursuit avec le modèle et le premier utilisateur.
+
+```bash
+eva runtime build             # compile llama.cpp b13079 (CUDA, Metal ou CPU) ; liste ce qui manque
+eva setup                     # runtime compilé conservé, puis modèle, premier token, utilisateur
+```
+
+`eva runtime install` et `eva setup --backend …` resélectionnent, eux, le
+binaire officiel.
+
+**`nvidia-smi` est présent mais échoue** — le pilote est cassé : réparez-le.
+Aucun repli silencieux vers le CPU n'est fait sur un hôte qui a un GPU.
+
+<a id="relancer-la-commande"></a>**Relancer la commande** — sans risque :
+
+- installation complète (configuration et commande `evaruntime` présentes) : le
+  script ne change rien, sort en code `0` et indique les deux suites possibles,
+  `sudo evaruntime setup` (reprend un `setup` interrompu, en sautant les étapes
+  terminées) et `sudo evaruntime update` ;
+- installation incomplète (configuration présente, commande `evaruntime`
+  absente — transfert interrompu, ou `eva uninstall` sans `--purge`) : le
+  script la reprend, installeur de la plateforme puis `setup`, sur la
+  configuration et les secrets conservés.
+
+**`setup` s'est arrêté** — corrigez la cause affichée et relancez `eva setup`.
+Ce qui est fait est sauté : runtime déjà en place, modèle présent et vérifié,
+utilisateur existant (aucune nouvelle clé ; `eva create-key <nom>`).
+
+**La recette du premier token échoue** — le modèle reste enregistré mais
+désactivé, et la fin de la sortie de la recette s'affiche. Diagnostic :
+`eva logs -n 200` et `eva doctor` ; une fois corrigé, `eva models pull <ID>`
+prouve et active le modèle.
+
+**Pas de terminal** (provisioning automatisé) — sans `--yes`, l'étape `setup`
+n'est pas lancée et le résumé affiche la commande à exécuter ; avec `--yes`,
+elle s'exécute sans question.
+
+### Au quotidien : la commande `eva`
+
+| Commande | Rôle |
+|---|---|
+| `eva status` | service, `/health`, `/ready`, runtime, budget mémoire et registre |
+| `eva logs -f` | journal du service (`-n 200` pour plus d'historique) |
+| `eva start`, `eva stop`, `eva restart` | pilote le service ; `start` et `restart` attendent `/health` |
+| `eva models list` | catalogue, adéquation à l'hôte, modèles installés et activés |
+| `eva models pull <ID>` | ajoute un modèle : licence, téléchargement, premier token, activation |
+| `eva add-user <nom>`, `eva create-key <nom>` | nouvel utilisateur et sa clé API |
+| `eva doctor` | diagnostic de l'hôte et de la configuration |
+| `eva smoke` | recette du premier token de bout en bout |
+| `eva update` | mise à jour depuis le checkout |
+| `eva uninstall` | désinstallation |
+| `eva version` | versions de la gateway, du checkout et de `llama-server` |
+
+Sous Linux, `eva` se relance via `sudo` (votre mot de passe peut être demandé)
+et les commandes qui ouvrent la base prennent l'identité `llmservice`. Sous
+macOS, `eva` tourne sous votre compte et ne demande `sudo` que pour piloter
+launchd. `eva --help` liste toutes les commandes ; référence complète :
+[guide administrateur](admin.md#la-commande-evaruntime).
+
+### Mettre à jour et désinstaller
+
+```bash
+eva update               # met à jour depuis le checkout (options : eva update --help sous Linux)
+eva uninstall            # demande confirmation ; conserve configuration, base, modèles et runtime
+eva uninstall --purge    # supprime aussi l'état d'EVARuntime, après une seconde confirmation
+```
+
+- **Linux** : `eva update` lance `gateway/deploy/update.sh` depuis le checkout :
+  `git pull --ff-only` (sauf checkout figé sur un tag), `doctor`, redémarrage,
+  `/ready`, recette du premier token, et retour automatique à la version
+  précédente en cas d'échec ([§11](#11-mise-à-jour)).
+- **macOS** : `eva update` redéploie le checkout tel qu'il est — **pas de
+  `git pull`, pas de retour arrière automatique**. Mettez d'abord le checkout à
+  jour : `git -C "$HOME/Library/Application Support/evaruntime/src" pull --ff-only`.
+- `eva uninstall` retire le service, le code installé et la commande
+  `evaruntime`. `--purge` supprime en plus l'état propre à EVARuntime :
+  configuration et secrets, données (base, registre, sauvegardes), journaux et,
+  sous Linux, le compte `llmservice`. Les chemins sont lus dans l'installation
+  réelle.
+- Même avec `--purge`, le répertoire des modèles, le runtime llama.cpp et le
+  checkout source ne sont **jamais** supprimés : le script affiche leurs chemins
+  et la commande pour les retirer à la main.
+
+### Exposer la gateway en HTTPS
+
+La gateway n'écoute qu'en local. Pour des clients sur d'autres machines,
+posez nginx devant elle, avec un certificat TLS pour votre nom DNS
+([§7](#7-certificat-tls)).
+
+**Linux** :
+
+```bash
+sudo apt install nginx
+sudo install -m 0644 <certificat.pem> /etc/ssl/certs/llm-gateway.crt
+sudo install -m 0600 <cle-privee.pem> /etc/ssl/private/llm-gateway.key
+sudo bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode local --nginx
+sudoedit /etc/nginx/sites-available/llm-gateway    # server_name, plages IP de /admin/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Relancer l'installeur est sans risque : configuration, registre et secrets
+sont conservés. Un vhost modifié localement n'est jamais écrasé (la version
+livrée va dans `llm-gateway.new`), et un site qui échoue à `nginx -t` n'est
+jamais laissé actif : l'installeur affiche alors la commande d'activation.
+Détails : [§8](#8-configuration-nginx) et [§16](#16-durcissement-nginx-anti-slowloris-et-concurrence).
+
+**macOS** : `brew install nginx`, puis `eva update --nginx` dépose
+`deploy-macos/nginx.conf.macOS` dans `$(brew --prefix)/etc/nginx/servers/` s'il
+n'y a pas déjà de vhost ; activez ensuite la recette TLS commentée en fin de
+fichier ([reverse-proxy optionnel](#reverse-proxy-optionnel-nginx--homebrew)).
+
+## Installation manuelle (avancée)
+
+Les deux parcours ci-dessous posent la même installation pas à pas, depuis un
+checkout que vous choisissez : utiles pour comprendre chaque pièce, pour
+apporter votre propre build `llama-server` ou vos propres GGUF, ou quand la
+[commande en une ligne](#installation-en-une-commande-recommandée) ne convient
+pas. Les installeurs se terminent service démarré et commande `evaruntime`
+posée ; `evaruntime setup` reste le moyen le plus court d'atteindre le premier
+token. Le checkout d'où vous lancez l'installeur est inscrit dans la commande
+`evaruntime` : `eva update` repart de lui, ne le placez pas dans `/tmp`.
+
+### Déploiement macOS (Apple Silicon)
 
 > **Note importante** : Le mode cluster n'est PAS supporté sur macOS. Seul le mode local (mono-nœud) est fonctionnel.
 
 EVARuntime peut être déployé sur Mac avec puce Apple Silicon (M2/M3/M4). L'installation utilise `launchd` au lieu de `systemd` et `Homebrew` pour les dépendances.
 
-### Prérequis
+#### Prérequis
 
 - **macOS 14+ (Sonoma)** minimum sur un Mac avec puce Apple Silicon — c'est le plancher affirmé par l'en-tête de `gateway/deploy-macos/install.sh` ; le déploiement de référence validé tourne sous **macOS 26** sur Mac Studio M2 Ultra
-- **Homebrew** installé ([https://brew.sh](https://brew.sh))
-- **llama.cpp** avec support Metal. Deux voies, détaillées dans le
-  [guide de compilation macOS](build-llama-cpp-macos.md) :
-  - voie rapide : `brew install llama.cpp` (versions potentiellement décalées, backend Metal parfois absent du bottle) ;
-  - voie recommandée en production : compilation depuis les sources, publication versionnée derrière un lien `current`.
+- **Homebrew** installé ([https://brew.sh](https://brew.sh)) et Python 3.11+
+- **llama.cpp** : rien à préparer. `evaruntime setup` (ou
+  `evaruntime runtime install`) pose le binaire Metal officiel épinglé sous
+  `~/Library/Application Support/evaruntime/llama.cpp/current/llama-server` et y
+  pointe `LLAMA_SERVER_BIN`. Pour employer votre propre build (Homebrew ou
+  compilation), voir le [guide de compilation macOS](build-llama-cpp-macos.md).
 
-Le binaire `llama-server` doit être accessible dans votre `$PATH`. Homebrew l'installe généralement dans `/opt/homebrew/bin/llama-server`.
-
-### Architecture macOS vs Linux
+#### Architecture macOS vs Linux
 
 | Composant | Linux (Ubuntu) | macOS |
 |-----------|---------------|-------|
 | Gestionnaire de service | systemd (`systemctl`) | launchd (`launchctl`) |
+| Commande d'exploitation | `/usr/local/bin/evaruntime` (+ `eva`) | `$(brew --prefix)/bin/evaruntime` (+ `eva`) |
 | Répertoire d'installation | `/opt/llm-gateway` | `~/Library/Application Support/evaruntime/gateway` |
 | Données | `/var/lib/llm-gateway` | `~/Library/Application Support/evaruntime/data` |
 | Logs | `/var/log/llm-gateway` | `~/Library/Application Support/evaruntime/logs` |
 | Configuration | `/etc/llm-gateway/env` | `~/.config/evaruntime/env` |
 | Modèles | `/models` | `~/Library/Application Support/evaruntime/models` |
+| Runtime llama.cpp | `/opt/llama.cpp` | `~/Library/Application Support/evaruntime/llama.cpp` |
 | GPU | CUDA (NVIDIA) | Metal (Apple Silicon natif) |
-| Reverse-proxy | nginx (systemd) | nginx (Homebrew, optionnel) |
+| Reverse-proxy | nginx (systemd, opt-in `--nginx`) | nginx (Homebrew, optionnel) |
 
-#### Parité des deux arborescences (issue #29)
+##### Parité des deux arborescences (issue #29)
 
 `gateway/deploy/` **fait foi** pour toute partie commune : un correctif appliqué
 à un fichier présent dans les deux arbres doit être répliqué dans
@@ -74,7 +396,7 @@ et `~/Library/Application Support/evaruntime/…`, sinon `/etc/llm-gateway/env` 
 bash "$HOME/Library/Application Support/evaruntime/gateway/deploy/smoke_test.sh"
 ```
 
-Pour les six fichiers encore présents dans les deux arbres, le garde maintient
+Pour les sept fichiers encore présents dans les deux arbres, le garde maintient
 un manifeste à deux politiques : **fonctions partagées** (libs divergentes par
 nature dont les fonctions communes restent comparées) et **divergence
 déclarée** (`install.sh`, `update.sh`, … — justification écrite dans le
@@ -104,56 +426,55 @@ positif de mutation réinjecte les défauts d'origine de la copie macOS (timeout
 court, `$request` brut, « Connection "upgrade" ») et prouve que le garde les
 voit.
 
-### Installation rapide
+#### Installation depuis un checkout
 
 ```bash
-cd gateway/deploy-macos
+git clone https://github.com/Tutanka01/EVARuntime.git "$HOME/src/EVARuntime"
+cd "$HOME/src/EVARuntime/gateway/deploy-macos"
 
-# 1. Vérifier le plan d'installation (dry-run)
+# 1. Afficher le plan (sans vérifier les prérequis ni modifier l'hôte)
 bash install.sh --dry-run
 
-# 2. Lancer l'installation (SEUL mode supporté sur macOS)
+# 2. Installer (SEUL mode supporté sur macOS) : service chargé, commande evaruntime posée
 bash install.sh --mode local
 
-# 3. Vérifier l'état de l'installation
-bash doctor-macos.sh
+# 3. Runtime Metal épinglé, premier modèle, premier utilisateur et sa clé
+evaruntime setup
+
+# 4. Diagnostic
+evaruntime doctor
 ```
 
-### Obtenir un premier modèle
+Le checkout est inscrit dans la commande `evaruntime` : gardez-le en place,
+`eva update` repart de lui. L'installeur avertit encore « llama-server
+introuvable » et suggère `brew install llama.cpp` : inutile si vous lancez
+`evaruntime setup`, qui pose le runtime épinglé.
 
-L'installateur crée le répertoire des modèles mais ne télécharge aucun GGUF.
-Posez un premier modèle léger dans `~/Library/Application Support/evaruntime/models/`.
-Exemple avec Qwen2.5 0.5B (~400 Mo, même recette que le parcours Linux) :
+#### Obtenir un premier modèle
 
-```bash
-# CLI Hugging Face. La commande historique `huggingface-cli` a été retirée de
-# huggingface_hub v1.0 : la commande actuelle est `hf`.
-python3 -m pip install --upgrade huggingface-hub
+`evaruntime setup`, puis `eva models pull <ID>` pour les suivants, téléchargent
+un modèle du [catalogue](#modèles-proposés), le vérifient, l'enregistrent et
+prouvent son premier token avant de l'activer. Rien d'autre à faire.
 
-hf download Qwen/Qwen2.5-0.5B-Instruct-GGUF \
-  --include '*q4_k_m*' \
-  --local-dir "$HOME/Library/Application Support/evaruntime/models/qwen2.5-0.5b"
+Pour un GGUF hors catalogue, posez-le dans
+`~/Library/Application Support/evaruntime/models/` (la CLI Hugging Face actuelle
+est `hf` ; `huggingface-cli` a été retirée de huggingface_hub v1.0), puis
+déclarez-le comme ci-dessous.
 
-find "$HOME/Library/Application Support/evaruntime/models/qwen2.5-0.5b" -name '*.gguf' -print
-```
+#### Activer un modèle sur Mac — le double geste obligatoire
 
-Le fichier attendu est
-`qwen2.5-0.5b-instruct-q4_k_m.gguf`. Notez le chemin complet affiché par
-`find` : c'est celui du registre à l'étape suivante.
-
-### Activer un modèle sur Mac — le double geste obligatoire
-
-Sur macOS, rendre un modèle disponible exige **deux modifications cohérentes**,
-sinon la gateway **refuse de démarrer** (validation fail-closed documentée au
+Un modèle déclaré à la main exige **deux modifications cohérentes**, sinon la
+gateway **refuse de démarrer** (validation fail-closed documentée au
 [§5](#les-trois-durcissements-posés-par-linstallateur)) :
 
 1. **Le registre** — `~/Library/Application Support/evaruntime/data/models.yaml`
-   est livré avec les chemins Linux d'origine (`/models/…`), tous désactivés.
-   Éditez une entrée pour pointer vers votre GGUF et l'activer :
+   est vide à l'installation (`models: []`). Remplacez la liste vide par votre
+   entrée :
 
    ```yaml
-     - id: "qwen2.5-0.5b-instruct-q4_k_m"
-       path: "/Users/<user>/Library/Application Support/evaruntime/models/qwen2.5-0.5b/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+   models:
+     - id: "mon-modele-q4_k_m"
+       path: "/Users/<user>/Library/Application Support/evaruntime/models/mon-modele-q4_k_m.gguf"
        vram_gb: 1.0
        enabled: true
        capabilities: [text_generation, streaming]
@@ -166,17 +487,11 @@ sinon la gateway **refuse de démarrer** (validation fail-closed documentée au
 
 2. **L'allowlist** — chaque entrée du registre (activée ou non) doit résider
    dans un répertoire listé par `ALLOWED_MODEL_DIRS` du fichier
-   `~/.config/evaruntime/env`. À l'installation, cette clé est dérivée
-   **automatiquement du registre livré** par le template macOS
-   (`gateway/deploy-macos/env-template-lib.sh`,
-   `deploy_model_dirs_from_registry`) : elle contient donc le répertoire des
-   modèles standard plus les parents des chemins `/models/…` du registre
-   d'origine.
-
-   Conséquence pratique :
+   `~/.config/evaruntime/env`. Une installation neuve n'y inscrit que le
+   répertoire des modèles standard :
 
    - GGUF posé dans `~/Library/Application Support/evaruntime/models/` → rien à
-     faire, ce répertoire est déjà dans l'allowlist ;
+     faire ;
    - GGUF posé **ailleurs** (disque externe, dossier personnel…) → ajouter le
      répertoire parent **à la main** dans `~/.config/evaruntime/env`, sinon le
      démarrage échoue :
@@ -185,17 +500,17 @@ sinon la gateway **refuse de démarrer** (validation fail-closed documentée au
      ALLOWED_MODEL_DIRS=/Users/<user>/Library/Application Support/evaruntime/models,/Volumes/inference/gguf
      ```
 
-Après ces deux gestes, validez avant de redémarrer :
+Après ces deux gestes, validez, redémarrez, puis prouvez le premier token :
 
 ```bash
-bash gateway/deploy-macos/doctor-macos.sh
-sudo launchctl kickstart -k system/com.evaruntime.gateway
-curl -fsS http://127.0.0.1:8000/health && curl -i http://127.0.0.1:8000/ready
+evaruntime doctor
+evaruntime restart
+evaruntime smoke --model mon-modele-q4_k_m
 ```
 
-### Commandes disponibles
+#### Commandes disponibles
 
-#### install.sh — Installation complète
+##### install.sh — Installation complète
 
 ```bash
 bash gateway/deploy-macos/install.sh --mode local [--dry-run]
@@ -203,31 +518,51 @@ bash gateway/deploy-macos/install.sh --mode local [--dry-run]
 
 **Options :**
 - `--mode local` : Gateway mono-nœud (SEUL mode supporté sur macOS)
-- `--dry-run` : Affiche le plan sans modifier le système
+- `--dry-run` : Affiche le plan sans modifier le système (les prérequis ne sont
+  vérifiés que par l'exécution réelle, ou par `install.sh --dry-run` à la racine
+  du dépôt)
+
+Fin d'installation : service chargé dans launchd (il démarre aussitôt),
+registre vide, `TOTAL_VRAM_GB` dérivé du plafond « wired » de Metal
+(`iogpu.wired_limit_mb` s'il est réglé, sinon 65 % de la RAM), commande
+`evaruntime` et alias `eva` posés dans `$(brew --prefix)/bin`.
 
 > **Note** : Le mode cluster n'est PAS supporté sur macOS. Toute tentative d'installer en mode cluster échouera.
 
-#### update.sh — Mise à jour transactionnelle
+##### update.sh — Mise à jour
 
 ```bash
-bash gateway/deploy-macos/update.sh [--nginx]
+eva update [--nginx]          # équivaut à : bash <checkout>/gateway/deploy-macos/update.sh [--nginx]
 ```
+
+Le script redéploie le checkout **tel qu'il est** : il ne fait pas de
+`git pull` (lancez `git -C <checkout> pull --ff-only` avant) et ne revient pas
+en arrière automatiquement. Il sauvegarde le venv et la configuration dans
+`~/Library/Application Support/evaruntime/backup/` (trois dernières
+sauvegardes), synchronise le code, rafraîchit la commande `evaruntime`,
+redémarre le service, attend `/ready` puis lance la recette du premier token ;
+un échec de la recette est signalé, la version reste déployée.
 
 La mise à jour préserve :
 - `~/.config/evaruntime/env` (hors clés de mode explicitement demandées)
 - `~/Library/Application Support/evaruntime/data/gateway.db` (base de données)
 - `~/Library/Application Support/evaruntime/models/` (modèles GGUF)
 
-#### Reverse-proxy optionnel (nginx — Homebrew)
+##### Reverse-proxy optionnel (nginx — Homebrew)
 
 La gateway écoute en clair sur `127.0.0.1:8000` ; pour la mettre derrière nginx
 (port 80, HTTPS local, poste partagé) :
 
 ```bash
 brew install nginx
-cp gateway/deploy-macos/nginx.conf.macOS /opt/homebrew/etc/nginx/servers/llm-gateway
-brew services restart nginx
+eva update --nginx
 ```
+
+`--nginx` dépose `deploy-macos/nginx.conf.macOS` dans
+`$(brew --prefix)/etc/nginx/servers/llm-gateway` seulement si aucun vhost n'y
+existe ; un vhost présent et différent est conservé, la version livrée étant
+écrite dans `~/.config/evaruntime/nginx-llm-gateway.conf.new`. Si `nginx -t`
+échoue, le vhost déposé est aussitôt retiré.
 
 La copie macOS réplique les invariants du conf de référence
 (`gateway/deploy/nginx.conf`, [§8](#8-configuration-nginx) et
@@ -245,26 +580,40 @@ RFC1918 du réseau campus), chemins Homebrew
 est gardée par `tests/test_deploy_trees_parity.py` (paires sémantiques) :
 toute divergence de timeout ou de rédaction entre les deux confs échoue en CI.
 
-#### uninstall.sh — Désinstallation propre
+##### uninstall.sh — Désinstallation propre
 
 ```bash
-bash gateway/deploy-macos/uninstall.sh [--keep-data] [--keep-config] [--force]
+eva uninstall [--yes] [--purge]   # équivaut à : bash gateway/deploy-macos/uninstall.sh
 ```
 
-**Options :**
-- `--keep-data` : Conserve les modèles GGUF et la base de données
-- `--keep-config` : Conserve le fichier de configuration (secrets inclus)
-- `--force` : Supprime tout sans confirmation interactive
+Le script affiche ce qu'il va retirer et **demande confirmation avant toute
+action**, arrêt du service compris : un refus ne modifie rien. Il retire le
+service launchd, le code et son venv, la commande `evaruntime` et l'alias `eva`
+s'ils sont à EVARuntime. Il conserve la configuration (secrets), la base, les
+journaux et les sauvegardes. Les modèles GGUF, le runtime llama.cpp et le
+checkout source ne sont jamais supprimés, même avec `--purge` : leurs chemins
+sont affichés avec la commande pour les retirer à la main.
 
-#### doctor-macos.sh — Diagnostic complet
+**Options :**
+- `--yes` : aucune question (vaut aussi pour la confirmation de `--purge`)
+- `--purge` : supprime **aussi** configuration, base, registre, sauvegardes et
+  journaux, après une seconde confirmation qui liste les chemins
+
+Les anciennes options sont acceptées : `--force` vaut `--yes` ; `--keep-data`
+et `--keep-config` décrivent désormais le comportement par défaut.
+
+##### doctor-macos.sh — Diagnostic complet
 
 ```bash
-bash gateway/deploy-macos/doctor-macos.sh [--json]
+eva doctor                     # équivaut à : bash gateway/deploy-macos/doctor-macos.sh
 ```
 
 Vérifie l'état complet de l'installation et signale les problèmes potentiels.
+Codes de sortie, les mêmes que `evaruntime doctor` sous Linux : `0` conforme,
+`1` au moins un contrôle en échec, `2` erreur d'usage, `3` avertissements
+seulement. Sortie texte seulement : `--json` est refusé (code `2`).
 
-#### Variables d'override des chemins
+##### Variables d'override des chemins
 
 Les scripts macOS lisent des variables d'environnement optionnelles pour
 déplacer les répertoires standards. Exportez-les **avant** d'invoquer le script
@@ -281,30 +630,34 @@ exécutions produit des installations divergentes.
 
 Une variable liée au runtime lui-même : `LLAMA_BIN` désigne le chemin de
 `llama-server` écrit dans le fichier env **au moment où `install.sh` génère la
-configuration initiale** (défaut `/opt/homebrew/bin/llama-server`). Après
-installation, c'est la clé `LLAMA_SERVER_BIN` du fichier
-`~/.config/evaruntime/env` qui fait foi ; pour pointer vers un build compilé
-depuis les sources, voir le [guide de compilation
+configuration initiale** (défaut `$(brew --prefix)/bin/llama-server`). C'est
+ensuite la clé `LLAMA_SERVER_BIN` du fichier `~/.config/evaruntime/env` qui
+fait foi : `evaruntime setup` et `evaruntime runtime install` la pointent sur
+`~/Library/Application Support/evaruntime/llama.cpp/current/llama-server`. Pour
+pointer vers un build compilé depuis les sources, voir le [guide de compilation
 macOS](build-llama-cpp-macos.md).
 
-### Gestion du service
+#### Gestion du service
 
-Le service est géré automatiquement par `install.sh` et `update.sh`. Les commandes manuelles sont réservées au dépannage.
+Le service est géré automatiquement par `install.sh` et `update.sh`. Au
+quotidien, passez par `eva`, qui demande `sudo` pour launchd :
 
 ```bash
-# Arrêter le service
-sudo launchctl unload /Library/LaunchDaemons/com.evaruntime.gateway.plist
-
-# Redémarrer
-sudo launchctl load /Library/LaunchDaemons/com.evaruntime.gateway.plist
-
-# Vérifier l'état
-launchctl list com.evaruntime.gateway
+eva status     # état launchd, /health, /ready, runtime, registre
+eva stop       # sudo launchctl bootout system/com.evaruntime.gateway
+eva start      # sudo launchctl bootstrap system /Library/LaunchDaemons/com.evaruntime.gateway.plist
+eva restart    # sudo launchctl kickstart -k system/com.evaruntime.gateway
 ```
 
-### Consulter les logs
+`start` et `restart` attendent que `/health` réponde. `stop` passe par
+`bootout` : le plist pose `KeepAlive=true`, un processus simplement tué
+serait relancé aussitôt.
+
+#### Consulter les logs
 
 ```bash
+eva logs -f    # suit gateway.log et gateway-error.log (fichiers déclarés par le plist)
+
 # Logs en temps réel
 tail -f "$HOME/Library/Application Support/evaruntime/logs/gateway.log"
 
@@ -318,9 +671,9 @@ tail -f "$HOME/Library/Application Support/evaruntime/logs/gateway-error.log"
 > doubles autour de `$HOME` fonctionnent, ou sans guillemets si vous acceptez
 > d'échapper l'espace.
 
-### Dépannage macOS
+#### Dépannage macOS
 
-#### Metal est-il réellement utilisé ?
+##### Metal est-il réellement utilisé ?
 
 Un modèle peut tourner sur CPU sans aucune erreur — seul le débit s'effondre
 (bottle Homebrew sans backend Metal, shader non compilé, couches non offlées).
@@ -338,7 +691,7 @@ Metal n'est pas actif. Diagnostic complet, comparaison CPU/GPU et correction :
 [guide de compilation macOS](build-llama-cpp-macos.md), section
 « Vérifier que Metal est réellement utilisé ».
 
-#### OOM mémoire unifiée (limite wired)
+##### OOM mémoire unifiée (limite wired)
 
 Sur Apple Silicon, macOS plafonne la mémoire que le GPU peut verrouiller
 (« wired ») à environ 65–75 % de la RAM unifiée selon la machine. Symptôme
@@ -364,13 +717,16 @@ mémoire après changement.
 
 Deuxième cause fréquente côté gateway : le budget d'admission
 (`TOTAL_VRAM_GB`, `VRAM_OVERHEAD_GB`, `VRAM_SAFETY_MARGIN` dans
-`~/.config/evaruntime/env`) dépasse ce que le plafond wired autorise. Le
-template macOS pose `TOTAL_VRAM_GB` à la RAM totale détectée : tant que ce
-budget n'est pas recalibré sur le plafond réel, alignez-le manuellement sur la
-valeur utilisable (`recommendedMaxWorkingSetSize` des logs). Réduire
+`~/.config/evaruntime/env`) dépasse ce que le plafond wired autorise. Une
+installation neuve pose `TOTAL_VRAM_GB` à `iogpu.wired_limit_mb` s'il est réglé,
+sinon à 65 % de la RAM (borne basse du défaut système), et ne le recalcule
+jamais ensuite. Après un `sudo sysctl iogpu.wired_limit_mb=…`, alignez
+`TOTAL_VRAM_GB` à la main sur le nouveau plafond (ou sur
+`recommendedMaxWorkingSetSize` des logs), puis `eva restart` ;
+`eva models list` recalcule alors les modèles adaptés. Réduire
 `ctx_size`/`parallel` dans `models.yaml` reste le premier levier.
 
-#### Port 8000 occupé
+##### Port 8000 occupé
 
 macOS n'embarque pas `ss` : utilisez `lsof`.
 
@@ -382,7 +738,7 @@ lsof -i :8000 -n -P
 kill <PID>          # processus parasite, puis relancer le service
 ```
 
-#### Service launchd en boucle de redémarrage
+##### Service launchd en boucle de redémarrage
 
 Le plist pose `KeepAlive=true` : dès que le processus meurt, launchd le
 relance. Un défaut au démarrage (allowlist, registre invalide, secret manquant)
@@ -399,17 +755,20 @@ Corrigez la cause affichée (voir aussi
 [doctor-macos.sh](#doctor-macossh--diagnostic-complet)), puis relancez :
 
 ```bash
-sudo launchctl kickstart -k system/com.evaruntime.gateway
+eva restart    # ou : sudo launchctl kickstart -k system/com.evaruntime.gateway
 ```
 
-## Déploiement local — premier token (Linux)
+### Déploiement local — premier token (Linux)
 
 Ce parcours s'applique à une machine Linux équipée d'au moins un GPU NVIDIA :
-la gateway et `llama-server` tournent sur le même hôte. Il permet de vérifier
-un premier token local avant d'ajouter un certificat TLS, un reverse proxy ou
-un déploiement multi-nœuds. Le parcours de production épinglé de
-[§4](#parcours-production-complet--mode-local) reste utile ensuite ; il ne
-remplace pas cette première installation.
+la gateway et `llama-server` tournent sur le même hôte. Il pose chaque pièce à
+la main — votre propre build de `llama.cpp`, un modèle déclaré à la main — et
+atteint le même état que la [commande en une
+ligne](#installation-en-une-commande-recommandée). Deux raccourcis existent :
+`sudo evaruntime runtime install` remplace l'étape 3 par le binaire officiel
+épinglé, `sudo evaruntime models pull <ID>` remplace l'étape 5 pour un modèle
+du catalogue. Le parcours de production épinglé de
+[§4](#parcours-production-complet--mode-local) reste utile ensuite.
 
 Les chemins ne changent pas d'une étape à l'autre :
 
@@ -422,7 +781,7 @@ Les chemins ne changent pas d'une étape à l'autre :
 | Configuration | `/etc/llm-gateway/env` |
 | Registre actif | `/var/lib/llm-gateway/models.yaml` |
 
-### Étape 1 — vérifier le GPU et le compilateur CUDA
+#### Étape 1 — vérifier le GPU et le compilateur CUDA
 
 ```bash
 uname -m
@@ -437,13 +796,13 @@ provenir du toolkit CUDA compatible avec leur pilote. La [section 2](#2-installa
 calcule ensuite l'architecture CUDA à transmettre à CMake : ne la fixez pas à
 une valeur propre à un autre GPU.
 
-### Étape 2 — préparer les dépendances et le checkout
+#### Étape 2 — préparer les dépendances et le checkout
 
    ```bash
    sudo apt update
    sudo apt install -y \
      build-essential cmake ninja-build git libcurl4-openssl-dev \
-     python3 python3-venv python3-pip nginx sqlite3
+     python3 python3-venv python3-pip sqlite3
 
    sudo install -d -m 0755 /opt/src
    sudo chown "$USER":"$(id -gn)" /opt/src
@@ -456,11 +815,13 @@ une valeur propre à un autre GPU.
    git clone https://github.com/Tutanka01/EVARuntime.git /opt/src/EVARuntime
    ```
 
-### Étape 3 — compiler `llama.cpp` avant d’installer la gateway
+#### Étape 3 — compiler `llama.cpp` avant d’installer la gateway
 
 `install.sh` installe la gateway, mais ne télécharge ni ne compile
-`llama-server`. Ne passez pas à l’étape suivante tant que le dernier `test`
-ci-dessous ne réussit pas.
+`llama-server`. Si vous n'avez pas besoin de votre propre build, sautez cette
+étape : après l'étape 4, `sudo evaruntime runtime install` pose le binaire
+officiel épinglé (`b13079`, SHA-256 vérifié). Sinon, ne passez pas à l’étape
+suivante tant que le dernier `test` ci-dessous ne réussit pas.
 
 ```bash
 export CUDACXX="$(command -v nvcc)"
@@ -497,25 +858,27 @@ test -x /opt/llama.cpp/current/llama-server
 La [section 2](#2-installation-de-llamacpp) détaille les cas de build avancés,
 mais cette étape suffit pour l’installation locale initiale.
 
-### Étape 4 — installer le socle gateway
+#### Étape 4 — installer le socle gateway
 
-L'installateur crée le service et ses secrets, mais ne démarre pas encore la
-gateway :
+L'installateur crée le service et ses secrets, mesure `TOTAL_VRAM_GB`, crée un
+registre vide, pose la commande `evaruntime` (alias `eva`) et démarre la
+gateway : `/health` répond, `/ready` attend un modèle prouvé.
 
    ```bash
    export EVA_SRC=/opt/src/EVARuntime
    bash "$EVA_SRC/gateway/deploy/install.sh" --mode local --dry-run
    sudo -E bash "$EVA_SRC/gateway/deploy/install.sh" --mode local
 
-   sudo systemctl is-enabled llm-gateway
-   sudo test -x /opt/llama.cpp/current/llama-server
-   sudo test -f /etc/llm-gateway/env
-   sudo test -f /var/lib/llm-gateway/models.yaml
+   sudo evaruntime status
    ```
 
-### Étape 5 — télécharger un petit modèle de recette
+#### Étape 5 — télécharger un petit modèle de recette
 
-Déclarez uniquement ce modèle comme activé pour le premier test :
+Raccourci : `sudo evaruntime models pull qwen2.5-0.5b-instruct-q4_k_m`
+télécharge ce modèle du catalogue, le vérifie, l'enregistre et prouve son
+premier token avant de l'activer — les étapes 5 et 6 en une commande.
+
+À la main, déclarez uniquement ce modèle comme activé pour le premier test :
 
    ```bash
    sudo python3 -m venv /opt/src/hf-venv
@@ -534,10 +897,11 @@ Déclarez uniquement ce modèle comme activé pour le premier test :
    sudo find /models/qwen2.5-0.5b -maxdepth 1 -type f -name '*.gguf' -print
    ```
 
-   Ouvrez `/etc/llm-gateway/env` avec `sudoedit`. Renseignez
-   `TOTAL_VRAM_GB` avec la valeur `memory.total` du GPU choisi ; si le pilote
-   affiche `N/A`, utilisez la capacité annoncée par le constructeur. Vérifiez
-   ensuite :
+   Ouvrez `/etc/llm-gateway/env` avec `sudoedit`. `install.sh` y a écrit
+   `TOTAL_VRAM_GB` (somme des `memory.total` des GPU, en Gio) et
+   `CUDA_VISIBLE_DEVICES` (ces mêmes GPU) ; si la mesure a échoué (pilote qui
+   affiche `N/A`), il a laissé 48.0 et l'a signalé : mettez la capacité
+   annoncée par le constructeur. Vérifiez ensuite :
 
    ```ini
    LLAMA_SERVER_BIN=/opt/llama.cpp/current/llama-server
@@ -574,23 +938,19 @@ Déclarez uniquement ce modèle comme activé pour le premier test :
          threads_http: 2
    ```
 
-### Étape 6 — démarrer et prouver le premier token
+#### Étape 6 — démarrer et prouver le premier token
 
    ```bash
-   sudo systemctl start llm-gateway
-   curl -fsS http://127.0.0.1:8000/health
+   sudo evaruntime restart          # relit env et registre, attend /health
    curl -i http://127.0.0.1:8000/ready
 
-   sudo bash /opt/llm-gateway/deploy/smoke_test.sh \
-     --admin-url http://127.0.0.1:8000 \
-     --base-url http://127.0.0.1:8000 \
-     --model qwen2.5-0.5b-instruct-q4_k_m
+   sudo evaruntime smoke --model qwen2.5-0.5b-instruct-q4_k_m
    ```
 
 `/ready` contrôle la structure ; seul `smoke_test.sh` charge le GGUF et prouve
 le premier token SSE. Ajoutez TLS/nginx uniquement après ce succès local.
 
-### Première requête authentifiée
+#### Première requête authentifiée
 
 `smoke_test.sh` a prouvé un premier token avec une **identité éphémère**,
 créée puis retirée par la recette. Pour un usage réel, créez un utilisateur et
@@ -607,19 +967,17 @@ le chemin local direct `http://127.0.0.1:8000`.
 >   envoie dans `Authorization: Bearer …`. Utiliser `ADMIN_SECRET` sur
 >   `/v1/chat/completions` est rejeté en `401`.
 
-La CLI s'invoque depuis le répertoire d'installation, avec le compte de
-service `llmservice` — le même chemin que celui affiché par `install.sh` :
+La commande `evaruntime` passe par `sudo` puis prend l'identité du compte de
+service `llmservice` avant d'ouvrir la base :
 
 ```bash
-cd /opt/llm-gateway
-
 # 1. Créer un utilisateur (remplacez <username>, ex. : alice)
-sudo -u llmservice ./venv/bin/python cli.py add-user <username>
+sudo evaruntime add-user <username>
 
 # 2. Créer une clé API pour cet utilisateur.
 #    La clé brute (llmgw-…) n'est affichée QU'UNE SEULE FOIS ; le serveur
 #    n'en conserve que l'empreinte SHA-256. Copiez-la immédiatement.
-sudo -u llmservice ./venv/bin/python cli.py create-key <username> --name local
+sudo evaruntime create-key <username> --name local
 ```
 
 ```bash
@@ -661,7 +1019,11 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ## Table des matières
 
-0. [Déploiement local — premier token](#déploiement-local--premier-token-linux)
+- [Installation en une commande (recommandée)](#installation-en-une-commande-recommandée)
+- [Installation manuelle (avancée)](#installation-manuelle-avancée) :
+  [macOS](#déploiement-macos-apple-silicon),
+  [Linux, premier token](#déploiement-local--premier-token-linux)
+
 1. [Prérequis](#1-prérequis)
 2. [Installation de llama.cpp](#2-installation-de-llamacpp)
 3. [Téléchargement des modèles](#3-téléchargement-des-modèles)
@@ -689,11 +1051,11 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 | Composant | Version minimale | Notes |
 |-----------|-----------------|-------|
-| Ubuntu | 22.04 LTS | 24.04 aussi supporté |
+| Ubuntu | 22.04 LTS | 24.04 aussi supporté. Le runtime CUDA officiel posé par `evaruntime setup` exige glibc ≥ 2.39, donc Ubuntu 24.04 ; ailleurs, `evaruntime runtime build` |
 | Python | 3.11+ | `python3 --version` |
-| CUDA toolkit | 12.x | Mode local et chaque node-agent; inutile sur l'orchestrateur cluster |
-| Pilotes NVIDIA | 535+ | `nvidia-smi` sur les hôtes d'inférence, pas sur l'orchestrateur |
-| nginx | 1.18+ | `apt install nginx`. La conf livrée est valide de 1.18 à 1.29 ; **HTTP/2 est activé automatiquement** par `install.sh`/`update.sh` dans la forme qu'accepte la version installée — [§8](#8-configuration-nginx) |
+| CUDA toolkit | 12.x | Seulement pour compiler `llama-server` (build manuel ou `evaruntime runtime build`) en mode local et sur chaque node-agent ; inutile avec le runtime officiel et sur l'orchestrateur cluster |
+| Pilotes NVIDIA | 535+ | `nvidia-smi` sur les hôtes d'inférence, pas sur l'orchestrateur. Runtime officiel : 570+ (CUDA 12.8), 580+ et compute capability ≥ 7.5 (CUDA 13.5) |
+| nginx | 1.18+ | Optionnel (`install.sh --nginx`). `apt install nginx`. La conf livrée est valide de 1.18 à 1.29 ; **HTTP/2 est activé automatiquement** par `install.sh`/`update.sh` dans la forme qu'accepte la version installée — [§8](#8-configuration-nginx) |
 | Espace disque | 100 GB+ sur nœud GPU | À dimensionner sur la somme des GGUF activés (le seul profil MiniMax pèse ~248 GB). L'orchestrateur ne stocke que code, DB et registre |
 | RAM hôte | 64 GB+ sur nœud GPU (128 GB = hôte de référence) | **Dépend des modèles activés** : un modèle `cpu_moe: true` garde ses experts FFN en RAM hôte. Table de dimensionnement en [§15](#15-durcissement-systemd-et-profils-mémoire). 4 GB suffisent sur l'orchestrateur cluster |
 
@@ -756,14 +1118,17 @@ sudo apt install python3.11 python3.11-venv python3.11-dev
 
 ### Planifier avant d'installer
 
-Trois couches, volontairement séparées. Deux écrivent, mais pas au même moment
-ni avec la même autorité :
+`evaruntime setup` est le parcours court : runtime épinglé par EVARuntime,
+modèle du catalogue, premier token prouvé, sans plan à relire. Les trois couches
+ci-dessous restent la voie où vous épinglez et relisez tout vous-même (matrice
+runtime, calibration, seuil TTFT). Elles sont volontairement séparées ; deux
+écrivent, mais pas au même moment ni avec la même autorité :
 
 | Couche | Commande | Privilèges | Effet sur l'hôte |
 |---|---|---|---|
-| Planification | `python cli.py bootstrap-plan` | aucun | **aucun** — produit un document |
-| Installation du socle | `bash gateway/deploy/install.sh` | `root` | utilisateur système, venv, systemd, nginx, secrets |
-| Application relue | `python cli.py bootstrap-apply … --apply` | `root` sur le parcours supporté | runtime, modèles, registre, preuves et raccord de l'EnvironmentFile |
+| Planification | `evaruntime bootstrap-plan` | lecture seule | **aucun** — produit un document |
+| Installation du socle | `bash gateway/deploy/install.sh` | `root` | utilisateur système, venv, systemd, secrets, commande `evaruntime` (nginx avec `--nginx`) |
+| Application relue | `evaruntime bootstrap-apply … --apply` | `root` sur le parcours supporté | runtime, modèles, registre, preuves et raccord de l'EnvironmentFile |
 
 `install.sh` reste la seule voie supportée pour poser le **service**. Sur une
 machine neuve il accepte que `llama-server` soit encore absent : `/health` et
@@ -782,10 +1147,9 @@ qu'une machine ne soit touchée, et il dit *pourquoi* chaque choix a été fait 
 là où un installeur ne dit que ce qu'il a fait.
 
 ```bash
-# Sur l'hôte cible, après installation du socle (§4). Le compte de service peut
-# lire le venv et le catalogue sans recevoir de privilège système supplémentaire.
-cd /opt/llm-gateway
-sudo -u llmservice ./venv/bin/python cli.py bootstrap-plan --models-dir /models
+# Sur l'hôte cible, après installation du socle (§4). La planification ne fait
+# que lire ; `evaruntime` passe par sudo pour lire la configuration du service.
+sudo evaruntime bootstrap-plan --models-dir /models
 ```
 
 Sans `--pin-version`/`--pin-commit`, le plan sort **bloqué** et ne propose aucune
@@ -807,7 +1171,7 @@ sudo install -m 0644 \
 sudoedit /etc/evaruntime/runtime-variants.yaml
 # relever les vraies empreintes — le fichier refuse de se charger tant que les
 # marqueurs REMPLACER y figurent
-sudo -u llmservice ./venv/bin/python cli.py bootstrap-plan --json --strict \
+sudo evaruntime bootstrap-plan --json --strict \
     --pin-version b6210 --pin-commit <sha_git> --min-build 6120 \
     --runtime-variants /etc/evaruntime/runtime-variants.yaml \
     --models-dir /models > /tmp/plan.json
@@ -833,9 +1197,16 @@ automatisé et copiable se trouve en [§4](#parcours-production-complet--mode-lo
 
 ## 2. Installation de llama.cpp
 
-Cette procédure compile `llama-server` depuis les sources avec le toolkit CUDA
-et l'architecture détectés sur l'hôte. Elle publie ensuite le binaire sous le
-chemin atomique lu par la gateway.
+Sur une installation posée par `install.sh`, le chemin court est
+`sudo evaruntime runtime install` : binaire officiel épinglé (`b13079`), taille
+et SHA-256 vérifiés, publié sous `/opt/llama.cpp/releases/` derrière le lien
+`current`. Quand ce binaire ne peut pas tourner (pilote, glibc, architecture),
+`sudo evaruntime runtime build` compile le même tag sur l'hôte et le publie au
+même endroit.
+
+La procédure ci-dessous compile `llama-server` à la main, au commit de votre
+choix, avec le toolkit CUDA et l'architecture détectés sur l'hôte. Elle publie
+ensuite le binaire sous le chemin atomique lu par la gateway.
 
 ```bash
 # Dépendances de compilation
@@ -892,6 +1263,12 @@ sudo mv -Tf /opt/llama.cpp/.current-new /opt/llama.cpp/current
 ---
 
 ## 3. Téléchargement des modèles
+
+Pour un modèle du [catalogue approuvé](#catalogue-de-modèles-approuvés-amorçage),
+`sudo evaruntime models pull <ID>` fait tout : licence, téléchargement à
+révision figée et SHA-256 vérifié, enregistrement désactivé, premier token
+prouvé, activation (`eva models list` pour choisir). Les téléchargements
+ci-dessous restent la voie libre, pour tout autre GGUF.
 
 Le gateway supporte plusieurs modèles simultanément. Chaque modèle est un fichier
 `.gguf` indépendant. Télécharger ceux que vous souhaitez proposer, puis les déclarer
@@ -1064,28 +1441,40 @@ calibration par chargement réel remplace par des pics observés — voir
 
 | Mode | Quand l'utiliser | Hôte gateway | Nœuds GPU |
 |------|-------------------|--------------|-----------|
-| `local` | un serveur GPU autonome | gateway + nginx + SQLite + `llama-server` | aucun agent |
-| `cluster` | plusieurs serveurs GPU | orchestrateur + nginx + SQLite, sans accès GPU | un `node_agent` par serveur |
+| `local` | un serveur GPU autonome | gateway + SQLite + `llama-server` (+ nginx avec `--nginx`) | aucun agent |
+| `cluster` | plusieurs serveurs GPU | orchestrateur + SQLite, sans accès GPU (+ nginx avec `--nginx`) | un `node_agent` par serveur |
 
-Le mode local est le seul défaut implicite d'une installation neuve. En
-production, toujours écrire le mode dans la commande et commencer par le plan
-non destructif :
+Le mode local est le seul défaut implicite d'une installation neuve ; c'est
+aussi celui que pose la [commande en une
+ligne](#installation-en-une-commande-recommandée). En production, toujours
+écrire le mode dans la commande et commencer par le plan non destructif. Clonez
+dans un répertoire **durable** : l'installeur inscrit ce checkout dans la
+commande `evaruntime`, et `eva update` repart de lui.
 
 ```bash
-# Cloner le projet
-git clone https://github.com/Tutanka01/EVARuntime.git /tmp/llm-gateway-src
+# Cloner le projet (checkout conservé)
+sudo git clone https://github.com/Tutanka01/EVARuntime.git /usr/local/src/evaruntime
 
 # Parcours A — mono-nœud
-bash /tmp/llm-gateway-src/gateway/deploy/install.sh --mode local --dry-run
-sudo bash /tmp/llm-gateway-src/gateway/deploy/install.sh --mode local
+bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode local --dry-run
+sudo bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode local
 
 # Parcours B — orchestrateur multi-nœuds
-bash /tmp/llm-gateway-src/gateway/deploy/install.sh --mode cluster --dry-run
-sudo bash /tmp/llm-gateway-src/gateway/deploy/install.sh --mode cluster
+bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode cluster --dry-run
+sudo bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode cluster
 ```
 
-`--cluster` reste accepté comme alias de compatibilité. `--dry-run` ne requiert
-pas root et n'exécute ni écriture, ni `pip`, ni `git`, ni `systemctl`.
+| Option | Effet |
+|---|---|
+| `--mode local\|cluster` | mode à installer (`--cluster` reste accepté comme alias) |
+| `--allow-mode-change` | autorise le changement de mode d'une installation existante |
+| `--allow-no-gpu` | mode local sans GPU NVIDIA (voir ci-dessous) |
+| `--nginx` | pose aussi le vhost nginx ([§8](#8-configuration-nginx)) ; sans elle, rien n'est écrit sous `/etc/nginx` |
+| `--dry-run` | préflight complet, en lecture seule |
+
+`--dry-run` ne requiert pas root et n'exécute ni écriture, ni `pip`, ni `git`,
+ni `systemctl` : il liste **tous** les points bloquants en une passe et sort en
+code `1` s'il y en a un.
 
 #### Installer en mode local sur un hôte sans GPU — `--allow-no-gpu`
 
@@ -1135,14 +1524,24 @@ Le script effectue automatiquement :
 4. Copie du code source (`gateway`, `cluster/` et `bootstrap/` avec son
    catalogue) et création du virtualenv Python
 5. Installation des dépendances Python
-6. **Génération automatique des secrets** (`INTERNAL_API_KEY`, `ADMIN_SECRET`) dans `/etc/llm-gateway/env`
-7. Copie du registre dans `/var/lib/llm-gateway/models.yaml` (writable par le
-   service pour les mutations admin atomiques; les secrets restent sous `/etc`)
+6. **Génération automatique des secrets** (`INTERNAL_API_KEY`, `ADMIN_SECRET`)
+   dans `/etc/llm-gateway/env`, avec `TOTAL_VRAM_GB` mesuré (somme des
+   `memory.total` de `nvidia-smi`, en Gio ; 48.0 et un avertissement si la
+   mesure échoue) et `CUDA_VISIBLE_DEVICES` sur tous les GPU
+7. Création d'un registre **vide** (`models: []`) dans
+   `/var/lib/llm-gateway/models.yaml` (writable par le service pour les
+   mutations admin atomiques; les secrets restent sous `/etc`)
 8. Enregistrement du service systemd et activation
 9. Initialisation de la base de données SQLite
+10. Installation de la commande `/usr/local/bin/evaruntime` et de son alias
+    `eva` (si aucun `eva` n'existe déjà)
+11. En mode local, démarrage du service : `/health` répond, `/ready` attend un
+    modèle prouvé. En cluster, le service est activé mais pas démarré : la
+    topologie et `AGENT_SECRET` doivent d'abord être renseignés
 
-À la fin du script, les prochaines étapes sont affichées. Les secrets générés ne
-le sont pas, pour ne pas finir dans un journal de provisioning.
+À la fin du script, les prochaines étapes sont affichées — en mode local,
+`sudo evaruntime setup`. Les secrets générés ne le sont pas, pour ne pas finir
+dans un journal de provisioning.
 
 > **Important :** lire l'`ADMIN_SECRET` dans le fichier protégé :
 > `sudo grep '^ADMIN_SECRET=' /etc/llm-gateway/env`.
@@ -1169,9 +1568,9 @@ empreinte d'exemple.
    sudo bash /opt/src/EVARuntime/gateway/deploy/install.sh --mode local
    ```
 
-   Une installation neuve livre un registre dont tous les modèles sont
-   désactivés. `/health` peut donc démarrer avant les artefacts ; `/ready` reste
-   non prêt tant que le runtime et un modèle n'ont pas été prouvés.
+   Une installation neuve livre un registre vide et démarre le service :
+   `/health` répond avant les artefacts ; `/ready` reste non prêt tant que le
+   runtime et un modèle n'ont pas été prouvés.
 
 2. Épingler l'archive runtime et produire un plan strict :
 
@@ -1182,8 +1581,7 @@ empreinte d'exemple.
      /etc/evaruntime/runtime-variants.yaml
    sudoedit /etc/evaruntime/runtime-variants.yaml
 
-   cd /opt/llm-gateway
-   sudo -u llmservice ./venv/bin/python cli.py bootstrap-plan --json --strict \
+   sudo evaruntime bootstrap-plan --json --strict \
      --pin-version <bNNNNN> \
      --pin-commit <sha_git_du_tag> \
      --min-build <premier_build_corrige> \
@@ -1198,10 +1596,11 @@ empreinte d'exemple.
    dette implicite de production.
 
 3. Configurer TLS et nginx ([§7](#7-certificat-tls),
-   [§8](#8-configuration-nginx)), puis démarrer le mono-worker :
+   [§8](#8-configuration-nginx) : relancer `install.sh --mode local --nginx`),
+   puis vérifier le mono-worker déjà démarré :
 
    ```bash
-   sudo systemctl start llm-gateway
+   sudo evaruntime status
    curl -fsS http://127.0.0.1:8000/health
    ```
 
@@ -1231,11 +1630,11 @@ empreinte d'exemple.
    )
 
    # Simulation : aucune mutation ; le code 3 est attendu par contrat.
-   sudo ./venv/bin/python cli.py bootstrap-apply \
+   sudo evaruntime bootstrap-apply \
      /tmp/evaruntime-plan.json "${BOOTSTRAP_ARGS[@]}"
 
    # Application réelle et rapport archivable, sans secret sur argv/stdout.
-   sudo ./venv/bin/python cli.py bootstrap-apply \
+   sudo evaruntime bootstrap-apply \
      /tmp/evaruntime-plan.json --apply --json "${BOOTSTRAP_ARGS[@]}" \
      > /tmp/evaruntime-install-report.json
    ```
@@ -1257,12 +1656,10 @@ empreinte d'exemple.
    sudo install -o root -g llmservice -m 0640 \
      /tmp/evaruntime-install-report.json \
      /var/lib/llm-gateway/evaruntime-install-report.json
-   sudo systemctl restart llm-gateway
+   sudo evaruntime restart
 
-   sudo /opt/llm-gateway/venv/bin/python /opt/llm-gateway/cli.py doctor \
-     --env-file /etc/llm-gateway/env --strict
-   sudo bash /opt/llm-gateway/deploy/smoke_test.sh \
-     --base-url https://<fqdn-production> --json
+   sudo evaruntime doctor --strict
+   sudo evaruntime smoke --base-url https://<fqdn-production> --json
    ```
 
 Le rapport JSON, le fichier `runtime-variants.yaml`, la révision Git déployée et
@@ -1313,12 +1710,14 @@ Deux pièges d'exploitation :
 # Chemin vers le fichier YAML listant tous les modèles disponibles
 MODELS_CONFIG_PATH=/var/lib/llm-gateway/models.yaml
 
-# Lien atomique publié par bootstrap-apply. Ne pointez pas le service vers une
-# release horodatée : `current` est le contrat de bascule et de rollback.
+# Lien atomique publié par setup, runtime install/build et bootstrap-apply. Ne
+# pointez pas le service vers une release horodatée : `current` est le contrat
+# de bascule et de rollback.
 LLAMA_SERVER_BIN=/opt/llama.cpp/current/llama-server
 
 # ── Budget VRAM ────────────────────────────────────────────────────────────────
-# Renseigner la capacité réellement disponible sur l'hôte.
+# Mesuré par install.sh (somme des memory.total de nvidia-smi ; 48.0 si la
+# mesure échoue). À corriger si une partie de la VRAM est réservée à autre chose.
 TOTAL_VRAM_GB=48.0
 VRAM_OVERHEAD_GB=2.0        # réservé pour le contexte CUDA et le framework
 VRAM_SAFETY_MARGIN=0.05     # 5% de marge de sécurité supplémentaire
@@ -1546,12 +1945,15 @@ huggingface-cli download bartowski/Qwen2.5-32B-Instruct-GGUF \
 sudoedit /var/lib/llm-gateway/models.yaml
 
 # 3. Redémarrer
-sudo systemctl restart llm-gateway
+sudo evaruntime restart
 
-# 4. Vérifier que le modèle est bien détecté
-cd /opt/llm-gateway
-sudo -u llmservice ./venv/bin/python cli.py status
+# 4. Vérifier que le modèle est bien détecté, puis prouver son premier token
+sudo evaruntime status
+sudo evaruntime smoke --model <id>
 ```
+
+Pour un modèle du catalogue approuvé, `sudo evaruntime models pull <ID>`
+remplace ces quatre étapes et n'active le modèle qu'après son premier token.
 
 > **Alternative API REST :** Les modèles peuvent aussi être enregistrés à chaud
 > via `POST /admin/models` sans redémarrer le service (voir le guide administrateur).
@@ -1586,6 +1988,22 @@ de votre PKI.
 ---
 
 ## 8. Configuration nginx
+
+La gateway écoute sur `127.0.0.1:8000` seulement : nginx est le seul accès
+distant. Il est **opt-in** : `install.sh` ne touche à `/etc/nginx` qu'avec
+`--nginx`. Installez nginx et le certificat (§7), puis relancez l'installeur
+— configuration, registre et secrets sont conservés :
+
+```bash
+sudo apt install nginx
+sudo bash /usr/local/src/evaruntime/gateway/deploy/install.sh --mode local --nginx
+```
+
+Il pose `/etc/nginx/sites-available/llm-gateway` et l'active si `nginx -t`
+passe ; sinon le fichier reste posé mais désactivé, et le script affiche la
+commande d'activation. Un vhost déjà modifié localement n'est jamais écrasé
+(voir [Mettre à jour la configuration nginx](#mettre-à-jour-la-configuration-nginx)).
+Adaptez ensuite le vhost :
 
 ```bash
 # Adapter le nom de domaine dans la config
@@ -1648,8 +2066,11 @@ un warning de dépréciation à chaque reload finit par masquer les vrais.
 
 ### Démarrer le service
 
+En mode local, `install.sh` a déjà démarré le service. Pour le (re)démarrer
+après une modification de configuration :
+
 ```bash
-sudo systemctl start llm-gateway
+sudo evaruntime restart        # reset-failed + restart, puis attend /health (90 s au plus)
 sudo systemctl status llm-gateway
 ```
 
@@ -1670,23 +2091,29 @@ readiness structurelle. Pour prouver qu'un token sort réellement du chemin
 public, lancer la recette du premier token :
 
 ```bash
-sudo bash /opt/llm-gateway/deploy/smoke_test.sh --base-url https://gateway.example.com
+sudo evaruntime smoke --base-url https://gateway.example.com
 ```
 
 Elle crée une identité éphémère, charge le modèle, génère, vérifie le log
 d'usage puis retire l'identité. Détails, options et exit codes :
 [Recette du premier token](#recette-du-premier-token-smoke_testsh).
 
-### Vérifier le registre des modèles (CLI)
+### Vérifier le service et le registre des modèles (CLI)
 
 ```bash
-cd /opt/llm-gateway
-sudo -u llmservice ./venv/bin/python cli.py status
+sudo evaruntime status
 ```
 
-Sortie attendue :
+Sortie attendue (exemple, valeurs de votre hôte) :
 
 ```
+Service
+  État            : active
+  URL             : http://127.0.0.1:8000
+  /health         : OK
+  /ready          : prête
+  Runtime         : /opt/llama.cpp/releases/b13079-cuda-13.5
+
 Configuration VRAM
   Total GPU       : 48.0 GB
   Overhead        : 2.0 GB
@@ -1737,9 +2164,8 @@ curl -H "Authorization: Bearer $ADMIN_SECRET" \
 
 ```bash
 # Créer d'abord un utilisateur et une clé
-cd /opt/llm-gateway
-sudo -u llmservice ./venv/bin/python cli.py add-user test --email test@example.com
-sudo -u llmservice ./venv/bin/python cli.py create-key test --name "test"
+sudo evaruntime add-user test --email test@example.com
+sudo evaruntime create-key test --name "test"
 # → Copier la clé affichée : llmgw-XXXX...
 
 # Tester (le modèle 70B va charger, attendre ~60-90s à la première requête)
@@ -1882,19 +2308,29 @@ curl -s "$GW/admin/metrics/llama" \
 
 ### Mettre à jour le code de la gateway
 
+`sudo evaruntime update [options]` lance `gateway/deploy/update.sh` depuis le
+checkout inscrit dans la commande (`/usr/local/src/evaruntime` pour une
+installation en une commande) ; `sudo evaruntime update --help` affiche ses
+options. Les deux formes sont équivalentes :
+
 ```bash
 # Charger d'abord le script de mise à jour de la release visée. Un script bash
 # déjà en cours conserve son ancienne version même si son propre git pull réussit.
-git pull --ff-only
+sudo git -C /usr/local/src/evaruntime pull --ff-only
 
 # Conserve automatiquement le mode installé
-bash gateway/deploy/update.sh --dry-run
-sudo bash gateway/deploy/update.sh
+sudo evaruntime update --dry-run
+sudo evaruntime update
 
-# Équivalents explicites
-sudo bash gateway/deploy/update.sh --mode local
-sudo bash gateway/deploy/update.sh --mode cluster
+# Équivalents explicites, depuis le checkout
+sudo bash /usr/local/src/evaruntime/gateway/deploy/update.sh --mode local
+sudo bash /usr/local/src/evaruntime/gateway/deploy/update.sh --mode cluster
 ```
+
+Checkout figé sur un tag (installation `--ref <tag>`) : il n'y a pas de branche
+à suivre, le script déploie exactement la version extraite, sans `git pull`, et
+affiche la commande pour en changer :
+`git -C <checkout> fetch --depth 1 origin tag <tag> && git -C <checkout> checkout <tag>`.
 
 En cluster, cette commande met à jour **l'orchestrateur uniquement**. Exécuter
 ensuite `node_agent/deploy/update-agent.sh` sur chaque nœud GPU; aucun code n'est
@@ -1907,7 +2343,8 @@ comme garde-fou contre une révision arrivée entre la vérification et l'exécu
 
 Ce que fait le script :
 
-1. Refuse un checkout sale puis exécute `git pull --ff-only`
+1. Refuse un checkout sale puis exécute `git pull --ff-only` (rien sur un
+   checkout figé)
 2. Synchronise les modules racine, `cluster/`, `bootstrap/` avec son catalogue,
    les contraintes `requirements.txt` et le `requirements.lock` vérifié vers
    `/opt/llm-gateway/`
@@ -1930,6 +2367,7 @@ Ce que fait le script :
     readiness ou la recette échoue
 13. **Purge les venvs de release excédentaires** une fois la version validée, en
     conservant l'actif et le précédent (voir ci-dessous)
+14. Rafraîchit la commande `evaruntime` et son alias `eva`
 
 > **Conservation :** les secrets, `nodes.yaml`, le contenu du registre, la DB et
 > les GGUF ne sont jamais remplacés. Le script ne modifie dans `env` que les clés
@@ -2035,24 +2473,25 @@ Séquence exécutée :
 
 ```bash
 # Défauts : gateway en direct, modèle dérivé de la configuration
-sudo bash /opt/llm-gateway/deploy/smoke_test.sh
+sudo evaruntime smoke
 
 # Exercer le vrai chemin client, TLS et non-buffering nginx compris
-sudo bash /opt/llm-gateway/deploy/smoke_test.sh \
+sudo evaruntime smoke \
      --base-url https://gateway.example.com \
      --model llama-3.1-8b-instruct \
      --ttft-threshold-ms 5000
 
 # Rapport machine
-sudo bash /opt/llm-gateway/deploy/smoke_test.sh --json
+sudo evaruntime smoke --json
 ```
 
-> Le script est copié dans `/opt/llm-gateway/deploy/` par `install.sh` et
-> `update.sh`. Sur une machine issue d'une ancienne version, le lancer depuis le
-> checkout : `sudo bash gateway/deploy/smoke_test.sh`. Sur macOS, le même script
-> (source unique) est installé dans
-> `~/Library/Application Support/evaruntime/gateway/deploy/` et lit par défaut
-> `~/.config/evaruntime/env` : le lancer sans `sudo`.
+> `evaruntime smoke` lance `/opt/llm-gateway/deploy/smoke_test.sh` (copié par
+> `install.sh` et `update.sh`) avec le fichier de configuration du service ;
+> `sudo evaruntime smoke --help` liste toutes ses options. Sur une machine issue
+> d'une ancienne version, sans commande `evaruntime`, le lancer depuis le
+> checkout : `sudo bash gateway/deploy/smoke_test.sh`. Sur macOS, `eva smoke`
+> lance le même script (source unique), installé dans
+> `~/Library/Application Support/evaruntime/gateway/deploy/`, sous votre compte.
 
 ##### Recette opt-in avec un vrai petit GGUF
 
@@ -2191,14 +2630,13 @@ exercé, seuil, alerte ou gate) avant toute modification.
    régression applicative d'un incident d'hôte :
 
    ```bash
-   sudo bash /opt/llm-gateway/deploy/smoke_test.sh --json
+   sudo evaruntime smoke --json
    ```
 
 3. Exécuter le préflight complet, qui ne demande aucun service en marche :
 
    ```bash
-   /opt/llm-gateway/venv/bin/python /opt/llm-gateway/cli.py doctor \
-       --env-file /etc/llm-gateway/env \
+   sudo evaruntime doctor \
        --nginx-conf /etc/nginx/sites-available/llm-gateway \
        --systemd-unit /etc/systemd/system/llm-gateway.service
    ```
@@ -2210,7 +2648,7 @@ exercé, seuil, alerte ou gate) avant toute modification.
 
 4. Consulter les journaux de la tentative :
    `sudo journalctl -u llm-gateway --since "30 min ago"`.
-5. Corriger, puis relancer `sudo bash gateway/deploy/update.sh`.
+5. Corriger, puis relancer `sudo evaruntime update`.
 
 Cas particuliers :
 
@@ -2281,16 +2719,26 @@ Prévoyez la mise à jour sur une fenêtre où cette restauration est possible.
 
 ### Mettre à jour la configuration nginx
 
-Par défaut, `update.sh` ne touche pas au site nginx. L'option `--nginx` le
-**réécrit entièrement depuis le template livré** : `server_name`, chemins de
-certificats et adaptations locales sont remplacés. Sur un site personnalisé,
-comparez d'abord et reportez à la main ce que vous voulez garder :
+Par défaut, `update.sh` ne touche pas au site nginx. Avec `--nginx`
+(`sudo evaruntime update --nginx`), il compare le vhost en place à la copie de
+référence de ce qu'il a lui-même écrit
+(`/etc/llm-gateway/nginx-site.installed`) :
+
+- vhost intact (ou absent) → remplacé par la version livrée, puis `nginx -t` et
+  rechargement ;
+- vhost **modifié localement** (`server_name`, certificats, ajouts…) → conservé
+  tel quel ; la version livrée est écrite à côté, dans
+  `/etc/nginx/sites-available/llm-gateway.new`, à reporter à la main ;
+- `nginx -t` en échec → les changements sont défaits (version précédente remise,
+  lien retiré s'il venait d'être créé) : aucun site invalide n'est laissé actif.
 
 ```bash
-diff /etc/nginx/sites-available/llm-gateway gateway/deploy/nginx.conf
+diff -u /etc/nginx/sites-available/llm-gateway /etc/nginx/sites-available/llm-gateway.new
 sudoedit /etc/nginx/sites-available/llm-gateway
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+`install.sh --nginx` applique la même règle.
 
 ### Comportements à vérifier avant une mise à jour
 
@@ -2324,6 +2772,16 @@ du tableau.
 
 ### Mettre à jour llama.cpp
 
+Runtime posé par `evaruntime setup` : son build est épinglé par la version
+d'EVARuntime, et `evaruntime update` ne le change pas. Après une mise à jour qui
+apporte un nouvel épinglage (`sudo evaruntime version` affiche le build en
+service), `sudo evaruntime runtime install` pose le nouveau binaire (ou
+`sudo evaruntime runtime build` le compile), bascule `current` et redémarre le
+service ; l'ancienne release reste sous `/opt/llama.cpp/releases/`. Prouvez
+ensuite le premier token : `sudo evaruntime smoke`.
+
+Build manuel :
+
 ```bash
 cd /opt/llama.cpp-src
 sudo git pull --ff-only
@@ -2337,9 +2795,8 @@ sudo mv -Tf /opt/llama.cpp/.current-new /opt/llama.cpp/current
 
 # Mettre LLAMA_SERVER_MIN_BUILD au premier build corrigé connu, puis valider.
 sudoedit /etc/llm-gateway/env
-sudo systemctl restart llm-gateway
-sudo /opt/llm-gateway/venv/bin/python /opt/llm-gateway/cli.py doctor \
-  --env-file /etc/llm-gateway/env --strict
+sudo evaruntime restart
+sudo evaruntime doctor --strict
 ```
 
 #### Politique de version (mitigation supply-chain)
@@ -2443,14 +2900,15 @@ curl -s -X PATCH "https://gateway.example.com/admin/models/llama-3.1-8b-instruct
 ### Le service ne démarre pas
 
 ```bash
-sudo journalctl -u llm-gateway -n 50 --no-pager
+sudo evaruntime logs -n 50       # équivaut à : sudo journalctl -u llm-gateway -n 50 --no-pager
+sudo evaruntime doctor           # préflight complet, sans service en marche
 ```
 
 Causes fréquentes :
 
 | Symptôme dans les logs | Cause | Solution |
 |------------------------|-------|----------|
-| `ModuleNotFoundError` | venv corrompu | `sudo bash deploy/install.sh` |
+| `ModuleNotFoundError` | venv corrompu | `sudo bash <checkout>/gateway/deploy/install.sh --mode local` |
 | `FileNotFoundError: models.yaml` | Registre absent | Vérifier `MODELS_CONFIG_PATH` dans `/etc/llm-gateway/env` |
 | `Permission denied` sur `/models/` | Droits incorrects | `sudo chown -R root:llmservice /models && chmod -R 750 /models` |
 | `Address already in use` | Port 8000 occupé | `sudo ss -tlnp \| grep 8000` |
@@ -2472,7 +2930,7 @@ Causes fréquentes :
 |----------|-------|----------|
 | `CUDA error: out of memory` | Modèle trop grand pour le budget VRAM | Réduire `ctx_size` ou `parallel` dans `models.yaml` |
 | `failed to load model` | Chemin incorrect | Vérifier `path` dans `models.yaml` |
-| `llama-server: command not found` | llama.cpp non installé | Refaire l'étape 2 |
+| `llama-server: command not found` | llama.cpp non installé | `sudo evaruntime runtime install`, ou [§2](#2-installation-de-llamacpp) |
 | Timeout après 180s | Modèle trop lent à charger | Augmenter `MODEL_LOAD_TIMEOUT_SECONDS=300` dans `env` |
 | `Port already in use` | Deux modèles sur le même port | Vérifier `BASE_LLAMA_PORT` et `MAX_LOADED_MODELS` |
 | `smoke_test.sh` ou `curl` échoue sur `127.0.0.1` alors que le service répond | `curl` passe par le proxy défini dans `http_proxy` | `export NO_PROXY=127.0.0.1,localhost` avant de relancer. La gateway elle-même ignore ces variables. |
