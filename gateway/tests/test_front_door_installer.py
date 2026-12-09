@@ -520,3 +520,90 @@ def test_curl_pipe_sh_depuis_un_terminal_sur_macos(tmp_path, shell):
     assert "evaruntime setup <terminal" in calls
     assert not any(call.startswith("sudo ") for call in calls)
     assert (host.home / "Library" / "Application Support" / "evaruntime" / "src" / ".git").is_dir()
+
+
+# ── Bannière d'accueil et gestion des couleurs ───────────────────────────────
+
+def _run_on_pty(shell: str, env: dict[str, str], *args: str) -> tuple[int, str]:
+    """Lance `install.sh` avec stdout connecté à un vrai pty (pour `[ -t 1 ]`)."""
+    try:
+        master, slave = pty.openpty()
+    except OSError as exc:  # pragma: no cover - environnement sans pty
+        pytest.skip(f"pty indisponible : {exc}")
+    chunks: list[bytes] = []
+
+    def _collect() -> None:
+        try:
+            while data := os.read(master, 4096):
+                chunks.append(data)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=_collect, daemon=True)
+    reader.start()
+    proc = subprocess.Popen(
+        [shell, str(FRONT_DOOR), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    os.close(slave)
+    try:
+        _, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:  # pragma: no cover - filet de sécurité
+            proc.kill()
+            proc.communicate()
+        reader.join(timeout=5)
+        os.close(master)
+    return proc.returncode, b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def test_banniere_affichee_sans_echappement_hors_tty_et_absente_sous_help(tmp_path, shell):
+    """La bannière tient en 80 colonnes, reste brute hors TTY et n'encombre pas --help."""
+    host = macos_host(tmp_path)
+    host.python("python3.12", directory=host.brew_bin)
+
+    dry = host.run(shell, "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "Sovereign LLM Control Plane" in dry.stdout
+    assert "█████╗" in dry.stdout
+    assert "\x1b" not in dry.stdout
+    banner_lines = [
+        line
+        for line in dry.stdout.splitlines()
+        if "██" in line or "╚═" in line or "Sovereign LLM Control Plane" in line
+    ]
+    assert len(banner_lines) == 7
+    assert all(len(line) <= 78 for line in banner_lines)
+
+    help_proc = host.run(shell, "--help")
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "Usage :" in help_proc.stdout  # contrôle positif
+    assert "Sovereign LLM Control Plane" not in help_proc.stdout
+
+
+def test_banniere_couleurs_sur_tty_et_respect_no_color(tmp_path, shell):
+    """TrueColor, repli 256 couleurs et respect de NO_COLOR sur un vrai terminal."""
+    host = macos_host(tmp_path)
+    host.python("python3.12", directory=host.brew_bin)
+    base_env = host.environ()
+
+    rc_tc, out_tc = _run_on_pty(shell, {**base_env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}, "--dry-run")
+    assert rc_tc == 0, out_tc
+    assert "\x1b[38;2;25;245;168m" in out_tc
+    assert "\x1b[38;2;168;85;247m" in out_tc
+
+    rc_256, out_256 = _run_on_pty(shell, {**base_env, "TERM": "xterm-256color"}, "--dry-run")
+    assert rc_256 == 0, out_256
+    assert "\x1b[38;5;49m" in out_256
+    assert "\x1b[38;5;135m" in out_256
+
+    rc_nc, out_nc = _run_on_pty(
+        shell, {**base_env, "TERM": "xterm-256color", "COLORTERM": "truecolor", "NO_COLOR": "1"}, "--dry-run"
+    )
+    assert rc_nc == 0, out_nc
+    assert "Sovereign LLM Control Plane" in out_nc  # contrôle positif
+    assert "\x1b" not in out_nc
