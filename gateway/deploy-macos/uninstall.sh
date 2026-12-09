@@ -32,15 +32,15 @@ set -euo pipefail
 IFS=$'\n\t'
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# cli-shim-lib.sh est une source unique (deploy/) : livrée à côté de la copie
-# installée, dans ../deploy/ depuis le checkout.
-if [[ -f "$SELF_DIR/cli-shim-lib.sh" ]]; then
-    # shellcheck source=../deploy/cli-shim-lib.sh
-    source "$SELF_DIR/cli-shim-lib.sh"
-else
-    # shellcheck source=../deploy/cli-shim-lib.sh
-    source "$SELF_DIR/../deploy/cli-shim-lib.sh"
-fi
+# cli-shim-lib.sh et uninstall-lib.sh sont des sources uniques (deploy/) :
+# livrées à côté de la copie installée, dans ../deploy/ depuis le checkout.
+SHARED_LIB_DIR="$SELF_DIR"
+[[ -f "$SHARED_LIB_DIR/cli-shim-lib.sh" ]] || SHARED_LIB_DIR="$SELF_DIR/../deploy"
+# shellcheck source=../deploy/cli-shim-lib.sh
+source "$SHARED_LIB_DIR/cli-shim-lib.sh"
+# normalize_path, remove_tree, installed_value, show_kept, confirm.
+# shellcheck source=../deploy/uninstall-lib.sh
+source "$SHARED_LIB_DIR/uninstall-lib.sh"
 # deploy_env_value : lit une clé sans sourcer l'env (qui contient des secrets).
 # Présente à côté de la copie installée comme dans deploy-macos/.
 # shellcheck source=deploy-mode-lib.sh
@@ -80,86 +80,6 @@ NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
-
-# ── Garde-fous et chemins de l'installation réelle ───────────────────────────
-# Fonctions identiques dans deploy/uninstall.sh (parité testée).
-
-# normalize_path <chemin> : écrit le chemin absolu sans « / » répété ni final
-# (« /opt/ » et « //opt » deviennent « /opt »). Échoue sur un chemin relatif
-# ou qui contient une composante « . » ou « .. » : sa cible serait devinée.
-normalize_path() {
-    local rest="$1" part="" out=""
-    [[ "$rest" == /* ]] || return 1
-    while [[ -n "$rest" ]]; do
-        rest="${rest#/}"
-        part="${rest%%/*}"
-        rest="${rest#"$part"}"
-        case "$part" in
-            "") ;;
-            .|..) return 1 ;;
-            *) out="$out/$part" ;;
-        esac
-    done
-    printf '%s\n' "${out:-/}"
-}
-
-# remove_tree <chemin> : supprime le chemin normalisé, jamais s'il est ambigu,
-# a moins de deux composantes, figure dans PROTECTED_PATHS, ou contient le
-# checkout source.
-remove_tree() {
-    local target src protected
-    target="$(normalize_path "$1")" || {
-        warn "Suppression refusée : chemin relatif ou ambigu « $1 »."
-        return 1
-    }
-    case "$target" in
-        /*/*) ;;
-        *) warn "Suppression refusée : chemin trop proche de la racine « $target »."; return 1 ;;
-    esac
-    for protected in "${PROTECTED_PATHS[@]}"; do
-        if [[ "$target" == "$(normalize_path "$protected")" ]]; then
-            warn "Suppression refusée : chemin protégé « $target »."
-            return 1
-        fi
-    done
-    if [[ -n "$SRC_DIR" ]]; then
-        src="$(normalize_path "$SRC_DIR")" || {
-            warn "Checkout source « $SRC_DIR » ambigu : $target conservé."
-            return 1
-        }
-        case "$src/" in
-            "$target"/*)
-                warn "$target contient le checkout source $SRC_DIR : conservé."
-                return 1 ;;
-        esac
-    fi
-    [[ -e "$target" || -L "$target" ]] || return 0
-    rm -rf -- "$target"
-    info "Supprimé : $target"
-}
-
-# installed_value <VARIABLE> : valeur de l'installation réelle, exportée par le
-# shim (`evaruntime uninstall`) ou, à défaut, relue dans le shim lui-même (un
-# appel direct via sudo ne transmet pas l'environnement).
-installed_value() {
-    local value="${!1:-}"
-    if [[ -z "$value" && -n "$BIN_DIR" ]]; then
-        value="$(deploy_cli_shim_value "$BIN_DIR/$DEPLOY_CLI_NAME" "$1")"
-    fi
-    printf '%s\n' "$value"
-}
-
-# show_kept <libellé> <chemin> : répertoire que ce script ne supprime jamais.
-# Affiche sa taille et la commande exacte pour le supprimer soi-même.
-show_kept() {
-    local label="$1" dir="$2" size=""
-    [[ -e "$dir" ]] || return 0
-    if command -v du &>/dev/null; then
-        size="$(du -sh -- "$dir" 2>/dev/null | awk '{print $1}' || true)"
-    fi
-    echo "    - $label : $dir${size:+ ($size)}"
-    printf '      pour le supprimer : %s %q\n' "$REMOVE_COMMAND" "$dir"
-}
 
 # ── Configuration macOS ───────────────────────────────────────────────────────
 # Les surcharges EVARUNE_*_DIR sont celles d'install.sh : elles ne servent que
@@ -237,19 +157,6 @@ echo "    - modèles GGUF : $MODELS_DIR"
 echo "    - runtime llama.cpp : $LLAMA_DIR"
 echo "    - checkout source : ${SRC_DIR:-<inconnu>}"
 echo ""
-
-# confirm <question> : vrai seulement sur une réponse explicite. Une entrée
-# fermée (pas de terminal, pipe vide) vaut refus.
-confirm() {
-    local answer=""
-    [[ "$ASSUME_YES" == true ]] && return 0
-    printf '%s [o/N] ' "$1"
-    IFS= read -r answer || answer=""
-    case "$answer" in
-        o|O|oui|Oui|OUI|y|Y|yes|Yes|YES) return 0 ;;
-        *) return 1 ;;
-    esac
-}
 
 confirm "Désinstaller EVARuntime ?" || { echo "Annulé : rien n'a été modifié."; exit 1; }
 

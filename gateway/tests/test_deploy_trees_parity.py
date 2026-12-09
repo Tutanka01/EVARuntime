@@ -144,15 +144,6 @@ FONCTIONS_PARTAGEES: dict[str, tuple[str, ...]] = {
         "deploy_render_fresh_registry",
     ),
     "gpu-preflight-lib.sh": ("deploy_gpu_waiver_declared",),
-    # Garde-fous de suppression et résolution de l'installation réelle : la
-    # liste protégée (PROTECTED_PATHS) et la commande affichée (REMOVE_COMMAND)
-    # sont des variables de plateforme, les fonctions restent identiques.
-    "uninstall.sh": (
-        "normalize_path",
-        "remove_tree",
-        "installed_value",
-        "show_kept",
-    ),
 }
 
 #: Justifications des divergences par nature. Tout fichier commun doit y
@@ -161,8 +152,9 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
     "code-layout-lib.sh": (
         "Les listes _DEPLOY_OPERATIONAL_FILES diffèrent par nature : l'installation "
         "Linux livre aussi nginx-lib.sh et l'exemple de variantes runtime, tandis "
-        "que macOS ne livre que les scripts à source unique et la lib qu'ils "
-        "sourcent (les libs macOS restent sourcées depuis le repo). Les deux listes "
+        "que macOS ne livre que les scripts à source unique, la lib qu'ils sourcent "
+        "et les libs de son désinstalleur (cli-shim-lib.sh, uninstall-lib.sh) ; les "
+        "libs macOS restent sourcées depuis le repo. Les deux listes "
         "couvrent SOURCES_UNIQUES et leurs libs : invariant testé. Les fonctions "
         "exclusives (snapshot/restore Linux vs permissions/static macOS) reflètent "
         "le modèle systemd vs utilisateur courant. Les trois fonctions communes "
@@ -206,8 +198,8 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "chemins de l'installation réelle, modèles, runtime llama.cpp et checkout "
         "source JAMAIS supprimés, shim retiré seulement s'il est à nous via "
         "deploy/cli-shim-lib.sh (source unique) — est testé des deux côtés par "
-        "tests/test_deploy_uninstall.py ; les garde-fous sont des fonctions "
-        "partagées (FONCTIONS_PARTAGEES)."
+        "tests/test_deploy_uninstall.py ; les garde-fous de suppression vivent "
+        "dans deploy/uninstall-lib.sh (source unique, sourcée des deux côtés)."
     ),
     "update.sh": (
         "La copie Linux utilise systemd, un venv staged par symlink avec rétention "

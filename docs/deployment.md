@@ -396,7 +396,7 @@ et `~/Library/Application Support/evaruntime/…`, sinon `/etc/llm-gateway/env` 
 bash "$HOME/Library/Application Support/evaruntime/gateway/deploy/smoke_test.sh"
 ```
 
-Pour les six fichiers encore présents dans les deux arbres, le garde maintient
+Pour les sept fichiers encore présents dans les deux arbres, le garde maintient
 un manifeste à deux politiques : **fonctions partagées** (libs divergentes par
 nature dont les fonctions communes restent comparées) et **divergence
 déclarée** (`install.sh`, `update.sh`, … — justification écrite dans le

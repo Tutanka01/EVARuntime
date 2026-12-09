@@ -430,19 +430,29 @@ def test_macos_keeps_a_foreign_evaruntime(macos_host):
     assert (paths["bin"] / "evaruntime").read_text(encoding="utf-8") == "#!/bin/sh\necho other\n"
 
 
-# ── Garde-fous de suppression (fonctions communes aux deux désinstalleurs) ───
+# ── Garde-fous de suppression (deploy/uninstall-lib.sh, source unique) ──────
 
-def _guard_functions(script: Path) -> str:
+UNINSTALL_LIB = DEPLOY / "uninstall-lib.sh"
+GUARD_FUNCTIONS = ("normalize_path", "remove_tree", "installed_value", "show_kept", "confirm")
+
+
+def _defines(text: str, name: str) -> bool:
+    return re.search(rf"^{name}\(\) \{{$", text, re.M) is not None
+
+
+@pytest.mark.parametrize("script", [LINUX_UNINSTALL, MACOS_UNINSTALL], ids=["linux", "macos"])
+def test_uninstallers_source_the_guards_instead_of_copying_them(script):
+    """Une copie locale masquerait silencieusement la source unique."""
+    lib = UNINSTALL_LIB.read_text(encoding="utf-8")
+    # Contrôle positif : la recherche voit bien les définitions de la lib.
+    assert all(_defines(lib, name) for name in GUARD_FUNCTIONS)
     text = script.read_text(encoding="utf-8")
-    bodies = []
-    for name in ("normalize_path", "remove_tree"):
-        match = re.search(rf"^{name}\(\) \{{$\n.*?^\}}$", text, re.M | re.S)
-        assert match, f"{script}: {name}() introuvable"
-        bodies.append(match.group(0))
-    return "\n".join(bodies)
+    assert re.search(r'^source "\$\w+/uninstall-lib\.sh"$', text, re.M), f"{script}: lib non sourcée"
+    copies = [name for name in GUARD_FUNCTIONS if _defines(text, name)]
+    assert not copies, f"{script}: copies locales {copies}"
 
 
-def _remove_tree(script: Path, tmp_path: Path, target: str, src: str = ""):
+def _remove_tree(tmp_path: Path, target: str, src: str = ""):
     """
     remove_tree isolé : `rm` est une fonction qui journalise au lieu de
     supprimer. Rien ne peut donc toucher l'hôte, même si un garde cédait sur
@@ -452,48 +462,45 @@ def _remove_tree(script: Path, tmp_path: Path, target: str, src: str = ""):
         "set -euo pipefail\n"
         'warn() { echo "WARN $*"; }\ninfo() { echo "INFO $*"; }\n'
         'rm() { echo "RM $*"; }\n'
-        + _guard_functions(script) + "\n"
+        'source "$3"\n'
         'PROTECTED_PATHS=(/opt /usr/local /var/lib "$HOME" "$HOME/.config")\n'
         'SRC_DIR="$2"\n'
         'remove_tree "$1"\n'
     )
     env = {"PATH": str(sandbox_bin(tmp_path)), "HOME": str(tmp_path / "home")}
-    return subprocess.run([BASH, "-c", harness, "bash", target, src],
+    return subprocess.run([BASH, "-c", harness, "bash", target, src, str(UNINSTALL_LIB)],
                           capture_output=True, text=True, env=env, timeout=30)
 
 
-@pytest.mark.parametrize("script", [LINUX_UNINSTALL, MACOS_UNINSTALL], ids=["linux", "macos"])
 @pytest.mark.parametrize("target", [
     "/opt/", "//opt", "/opt//", "/usr//local/", "/var/lib/", "/", "//", "",
     "relative/dir", "/srv/eva/../..", "/srv/./eva",
 ])
-def test_remove_tree_refuses_disguised_protected_or_ambiguous_paths(tmp_path, script, target):
-    result = _remove_tree(script, tmp_path, target)
+def test_remove_tree_refuses_disguised_protected_or_ambiguous_paths(tmp_path, target):
+    result = _remove_tree(tmp_path, target)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "RM" not in result.stdout, f"« {target} » aurait été supprimé"
     assert "Suppression refusée" in result.stdout
 
 
-@pytest.mark.parametrize("script", [LINUX_UNINSTALL, MACOS_UNINSTALL], ids=["linux", "macos"])
-def test_remove_tree_normalizes_home_and_checkout_before_comparing(tmp_path, script):
+def test_remove_tree_normalizes_home_and_checkout_before_comparing(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     # $HOME écrit avec « / » final ou doublé reste protégé.
     for disguised in (f"{home}/", f"{home}//", f"{tmp_path}//home"):
-        result = _remove_tree(script, tmp_path, disguised)
+        result = _remove_tree(tmp_path, disguised)
         assert "RM" not in result.stdout, disguised
     # Parent du checkout, écrit autrement que le checkout lui-même.
     (tmp_path / "parent" / "src").mkdir(parents=True)
-    result = _remove_tree(script, tmp_path, f"{tmp_path}//parent/", src=f"{tmp_path}/parent//src/")
+    result = _remove_tree(tmp_path, f"{tmp_path}//parent/", src=f"{tmp_path}/parent//src/")
     assert "RM" not in result.stdout
     assert "contient le checkout source" in result.stdout
 
 
-@pytest.mark.parametrize("script", [LINUX_UNINSTALL, MACOS_UNINSTALL], ids=["linux", "macos"])
-def test_remove_tree_deletes_the_normalized_path(tmp_path, script):
+def test_remove_tree_deletes_the_normalized_path(tmp_path):
     """Contrôle positif : un chemin légitime est bien supprimé, sous sa forme normalisée."""
     victim = tmp_path / "eva" / "state"
     victim.mkdir(parents=True)
-    result = _remove_tree(script, tmp_path, f"{tmp_path}//eva/state/")
+    result = _remove_tree(tmp_path, f"{tmp_path}//eva/state/")
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"RM -rf -- {victim}\n" in result.stdout

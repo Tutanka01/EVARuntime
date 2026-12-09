@@ -107,6 +107,7 @@ def test_installation_neuve_recoit_tous_les_artefacts_operateur(tmp_path):
         "deploy-mode-lib.sh",
         "nginx-lib.sh",
         "cli-shim-lib.sh",
+        "uninstall-lib.sh",
         "runtime-variants.yaml.example",
     }
     assert {path.name for path in (cible / "deploy").iterdir()} == expected
@@ -176,7 +177,7 @@ def test_layout_refuse_une_cible_dangereuse_ou_identique():
 
 def test_macos_livre_son_propre_desinstalleur_a_cote_des_libs(tmp_path):
     """`evaruntime uninstall` exécute la copie installée : elle doit être la
-    version launchd (pas celle de deploy/, systemd) et trouver cli-shim-lib.sh."""
+    version launchd (pas celle de deploy/, systemd) et trouver ses libs."""
     macos_lib = GATEWAY_ROOT / "deploy-macos" / "code-layout-lib.sh"
     cible = tmp_path / "gateway"
     result = subprocess.run(
@@ -200,12 +201,13 @@ def test_macos_livre_son_propre_desinstalleur_a_cote_des_libs(tmp_path):
     ).read_bytes()
     assert "launchctl" in installe.read_text(encoding="utf-8")
     assert (cible / "deploy" / "cli-shim-lib.sh").is_file()
+    assert (cible / "deploy" / "uninstall-lib.sh").is_file()
     assert (cible / "deploy" / "smoke_test.sh").is_file()
 
 
 @pytest.mark.parametrize("arbre", ["deploy", "deploy-macos"])
 def test_les_desinstalleurs_installes_trouvent_leurs_libs(tmp_path, arbre):
-    """La copie installée source cli-shim-lib.sh, nginx-lib.sh (Linux) et
+    """La copie installée source cli-shim-lib.sh, uninstall-lib.sh, nginx-lib.sh (Linux) et
     deploy-mode-lib.sh depuis son propre répertoire : `--help` le prouve sans
     rien exécuter (il sort pendant la lecture des options)."""
     cible = tmp_path / "gateway"

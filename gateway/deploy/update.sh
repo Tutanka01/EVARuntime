@@ -797,6 +797,7 @@ chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
 chmod 640 "$INSTALL_DIR/deploy/deploy-mode-lib.sh" \
           "$INSTALL_DIR/deploy/nginx-lib.sh" \
           "$INSTALL_DIR/deploy/cli-shim-lib.sh" \
+          "$INSTALL_DIR/deploy/uninstall-lib.sh" \
           "$INSTALL_DIR/deploy/runtime-variants.yaml.example"
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.service" /etc/systemd/system/
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.timer"   /etc/systemd/system/

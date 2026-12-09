@@ -73,6 +73,11 @@ count.
 - `gateway/deploy/uninstall.sh`: Linux uninstaller. Asks before acting, removes
   only what it owns, keeps data unless `--purge`, never deletes the checkout,
   the models directory or the `llama.cpp` runtime.
+- `gateway/deploy/uninstall-lib.sh`: deletion guards and helpers shared by both
+  uninstallers (`normalize_path`, `remove_tree`, `installed_value`,
+  `show_kept`, `confirm`). Single source, shipped next to the installed copies;
+  never copy these functions back into an `uninstall.sh` (guarded by
+  `tests/test_deploy_uninstall.py`).
 - `gateway/deploy/smoke_test.sh`: first-token recipe. Gates `update.sh` (Linux
   and macOS) and is runnable standalone during an incident. Single source for
   both platforms, like `llm-gateway-backup.sh`: platform defaults are picked at
