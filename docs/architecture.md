@@ -148,10 +148,12 @@ Les champs `mmproj_path` et `mmproj_sha256` sont obligatoires quand `vision` est
 présent dans `capabilities`. Le registre refuse sinon de démarrer. Le projecteur
 est attesté avant chaque chargement, puis transmis à llama-server via `--mmproj`.
 
-### Speculative decoding MTP
+### Speculative decoding
 
-Un bloc optionnel `speculative:` active le **Multi-Token Prediction** (MTP) sur les
-modèles dont la tête MTP est intégrée au GGUF (DeepSeek-V3, GLM, etc.) :
+Un bloc optionnel `speculative:` active le décodage spéculatif : `mtp` (tête intégrée
+au GGUF), `draft` (modèle draft séparé), ou `ngram-mod` / `ngram-simple` /
+`ngram-cache` (n-grammes du contexte, sans modèle). Le détail des champs est dans
+`docs/admin.md`.
 
 ```yaml
   - id: "deepseek-v3-mtp"
@@ -159,23 +161,33 @@ modèles dont la tête MTP est intégrée au GGUF (DeepSeek-V3, GLM, etc.) :
     vram_gb: 42.0
     capabilities: [text_generation, streaming]
     speculative:
-      type: mtp        # seul type supporté actuellement
+      type: mtp
       draft_max: 16    # --spec-draft-n-max : nb de tokens draftés
-      draft_min: 0     # --spec-draft-n-min (optionnel)
-      draft_p_min: 0.0 # --spec-draft-p-min, proba min greedy (optionnel)
 ```
 
-`build_llama_cmd` traduit ce bloc en flags `--spec-type draft-mtp --spec-draft-n-max …`.
-**Invariant VRAM :** la tête MTP est dans le même GGUF, donc MTP **n'ajoute pas de
-VRAM** — `vram_gb` reste l'empreinte du modèle seul, et la logique de capacité/éviction
-est inchangée. Absent, le bloc ne produit aucun flag : comportement strictement
-identique à avant (rétrocompatible).
+`build_llama_cmd` délègue à `_speculative_args()`, qui traduit chaque type vers ses
+propres flags llama-server : `--spec-draft-*` ne règle que les méthodes à modèle
+draft, chaque famille n-gramme a ses flags (`--spec-ngram-mod-*`,
+`--spec-ngram-simple-*`). `SPEC_TUNABLE_FIELDS` (model_registry) liste les réglages
+qui ont un effet par type ; un réglage sans effet est refusé, à l'identique par le
+registre et par le schéma admin (`speculative_inert_fields_error`, source unique).
+
+**Invariant VRAM :** `mtp` et `ngram-*` n'ajoutent **pas de VRAM** — `vram_gb` reste
+l'empreinte du modèle seul. Avec `draft`, `vram_gb` doit inclure le modèle draft.
+Absent, le bloc ne produit aucun flag.
+
+**Compatibilité avec le llama-server épinglé :** `tests/fixtures/llama_server_flags.json`
+fige la sortie `--help` du binaire de `bootstrap/runtime_pins.py`
+(`scripts/snapshot_llama_server_flags.py`). `tests/test_llama_server_flags_pinned.py`
+y confronte chaque commande émise (tous les champs, tous les types, tous les presets
+de `tuning.py`) et l'aperçu de la console admin : un flag retiré ou renommé par
+llama.cpp échoue en CI au lieu d'empêcher le modèle de démarrer. Monter le pin sans
+régénérer le snapshot fait échouer le test.
 
 **Local et cluster :** la définition transite vers les `node_agent` sous forme de dict
 (`to_dict()` → `LoadRequest.model` → `_parse_entry`), donc le bloc `speculative` est
-re-validé et appliqué à l'identique sur les nodes — aucun changement de protocole. Le
-binaire `llama-server` de chaque node doit supporter `--spec-type` (vérifier avec
-`llama-server --help | grep spec`).
+re-validé et appliqué à l'identique sur les nodes — aucun changement de protocole.
+Chaque node doit exécuter la même version de llama-server que le pin.
 
 ### Validation à la charge
 
