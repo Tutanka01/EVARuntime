@@ -82,6 +82,13 @@ IFS=$'\n\t'
 # par python quelle que soit la locale de l'opérateur.
 export LC_ALL=C
 
+# La recette cible la gateway locale (127.0.0.1 / vhost local) et transmet
+# ADMIN_SECRET ainsi qu'une clé API éphémère : un proxy HTTP d'environnement
+# (proxy campus/entreprise) ne doit JAMAIS intercepter ces appels (503 Squid
+# sur loopback + fuite potentielle de secret, même principe que trust_env=False
+# côté gateway/ops.py et gateway/proxy.py).
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -388,9 +395,10 @@ ANON_CONF="$TMP_DIR/anon.curl"
 ADMIN_CONF="$TMP_DIR/admin.curl"
 USER_CONF="$TMP_DIR/user.curl"
 
-: > "$ANON_CONF"
+printf 'noproxy = "*"\n' > "$ANON_CONF"
 # `printf` builtin : la valeur n'apparaît jamais dans la table des processus.
-printf 'header = "Authorization: Bearer %s"\n' "$ADMIN_SECRET" > "$ADMIN_CONF"
+# `noproxy = "*"` bloque aussi un éventuel ~/.curlrc qui définirait un proxy.
+printf 'noproxy = "*"\nheader = "Authorization: Bearer %s"\n' "$ADMIN_SECRET" > "$ADMIN_CONF"
 chmod 600 "$ADMIN_CONF"
 ADMIN_SECRET=""
 unset ADMIN_SECRET
@@ -1004,7 +1012,7 @@ if [[ ! "$SMOKE_KEY" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
     fail "La clé émise contient des caractères incompatibles avec un fichier de configuration curl."
     finish "$EXIT_IDENTITY"
 fi
-printf 'header = "Authorization: Bearer %s"\n' "$SMOKE_KEY" > "$USER_CONF"
+printf 'noproxy = "*"\nheader = "Authorization: Bearer %s"\n' "$SMOKE_KEY" > "$USER_CONF"
 chmod 600 "$USER_CONF"
 SMOKE_KEY=""
 unset SMOKE_KEY

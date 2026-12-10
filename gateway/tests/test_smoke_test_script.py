@@ -1255,3 +1255,62 @@ def test_update_installe_la_recette_a_cote_du_service():
     source = UPDATE_SCRIPT.read_text(encoding="utf-8")
     assert 'source "$SCRIPT_DIR/deploy/code-layout-lib.sh"' in source
     assert 'deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"' in source
+
+
+def test_smoke_test_bypasses_environment_http_proxy(tmp_path: Path):
+    """
+    Régression proxy campus : un http_proxy/https_proxy d'environnement ne doit
+    jamais détourner les sondes curl vers 127.0.0.1 (503 Squid + fuite de secret).
+    """
+    capture_file = tmp_path / "curl_capture.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/bin/sh\n"
+        f'cap="{capture_file}"\n'
+        'printf "ENV_HTTP=%s\\nENV_HTTPS=%s\\nENV_ALL=%s\\n" '
+        '"${http_proxy:-}${HTTP_PROXY:-}" '
+        '"${https_proxy:-}${HTTPS_PROXY:-}" '
+        '"${all_proxy:-}${ALL_PROXY:-}" > "$cap"\n'
+        'prev=""\n'
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = "--config" ] && [ -r "$a" ]; then\n'
+        '    cat "$a" >> "$cap"\n'
+        '  fi\n'
+        '  prev="$a"\n'
+        'done\n'
+        'printf "503"\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "CLUSTER_MODE=local\nGATEWAY_PORT=8000\nADMIN_SECRET=super-secret-token-value-123456\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["http_proxy"] = "http://proxy.campus.invalid:3128"
+    env["https_proxy"] = "http://proxy.campus.invalid:3128"
+    env["HTTP_PROXY"] = "http://proxy.campus.invalid:3128"
+    env["HTTPS_PROXY"] = "http://proxy.campus.invalid:3128"
+    env["ALL_PROXY"] = "http://proxy.campus.invalid:3128"
+
+    subprocess.run(
+        [
+            "bash", str(SMOKE_SCRIPT),
+            "--env-file", str(env_file),
+            "--base-url", "http://127.0.0.1:8000",
+            "--admin-url", "http://127.0.0.1:8000",
+        ],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    captured = capture_file.read_text(encoding="utf-8")
+    assert "ENV_HTTP=\n" in captured
+    assert "ENV_HTTPS=\n" in captured
+    assert "ENV_ALL=\n" in captured
+    assert 'noproxy = "*"' in captured
+
