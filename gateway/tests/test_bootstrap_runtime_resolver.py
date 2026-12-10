@@ -17,11 +17,13 @@ aveugles.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import inspect
 import io
 import json
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -1178,9 +1180,19 @@ _URL_ARCHIVE ="https://releases.example.com/llama-server-b6800-cpu.tar.gz"
 
 
 def _archive_bytes(contenu: bytes = b"#!/bin/false\nfaux llama-server\n") -> bytes:
-    """Archive plausible : le binaire, un objet partagé, une licence."""
+    """
+    Archive plausible : le binaire, un objet partagé, une licence.
+
+    Octets reproductibles (`mtime=0`) : l'en-tête gzip porte sinon l'heure de
+    construction, et deux appels de part et d'autre d'un changement de seconde
+    ne rendent plus la même empreinte — l'archive « conforme » était alors
+    refusée par le contrôle d'intégrité, une fois de temps en temps.
+    """
     tampon = io.BytesIO()
-    with tarfile.open(fileobj=tampon, mode="w:gz") as tar:
+    with (
+        gzip.GzipFile(fileobj=tampon, mode="wb", mtime=0) as flux,
+        tarfile.open(fileobj=flux, mode="w") as tar,
+    ):
         for nom, data, mode in (
             ("llama-server", contenu, 0o755),
             ("libggml.so.0", b"faux objet partage", 0o644),
@@ -1191,6 +1203,15 @@ def _archive_bytes(contenu: bytes = b"#!/bin/false\nfaux llama-server\n") -> byt
             info.mode = mode
             tar.addfile(info, io.BytesIO(data))
     return tampon.getvalue()
+
+
+def test_archive_de_test_est_reproductible(monkeypatch):
+    """Deux constructions à des secondes différentes rendent les mêmes octets."""
+    horloge = iter(range(1_800_000_000, 1_800_001_000))
+    monkeypatch.setattr(time, "time", lambda: float(next(horloge)))
+
+    assert _archive_bytes() == _archive_bytes()
+    assert _archive_bytes() != _archive_bytes(b"charge utile substituee")
 
 
 class _TransportInjecte:
