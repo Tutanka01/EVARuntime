@@ -1030,6 +1030,13 @@ curl -s -X PATCH "$GW/admin/models/llama-3.3-70b-instruct" \
 | `threads` | int | 8 | Threads CPU pour le calcul |
 | `threads_http` | int | 4 | Threads HTTP de llama-server |
 | `cpu_moe` | bool | false | **MoE uniquement** — déporte les experts FFN sur RAM CPU |
+| `n_cpu_moe` | int \| null | null | **MoE** — experts des N **premières** couches sur CPU (`--n-cpu-moe N`) ; exclusif avec `cpu_moe` |
+| `kv_unified` | bool | false | KV cache partagé entre slots (`--kv-unified`) |
+| `jinja` | bool | false | Force `--jinja`. Jinja est **déjà actif par défaut** dans le llama-server épinglé : `false` ne le désactive pas |
+| `reasoning_format` | str \| null | null | `auto`, `deepseek` ou `none` (`--reasoning-format`) ; null = défaut llama-server (`auto`) |
+| `slot_prompt_similarity` | float \| null | null | Réutilisation de slot de prompt cache, [0, 1] (`--slot-prompt-similarity`) |
+| `no_mmap` | bool | false | Chargement sans mmap (`--load-mode none` ; l'ancien `--no-mmap` n'existe plus) |
+| `temp`, `top_p`, `top_k`, `min_p`, `presence_penalty` | nombre \| null | null | Défauts de sampling côté serveur (`--temp`, `--top-p`…), surchargés par la requête cliente |
 
 > **`cpu_moe: true`** est indispensable pour les modèles MoE (Mixtral, Qwen-MoE, MiniMax…)
 > quand les experts ne tiennent pas en VRAM. Sans ce flag, llama-server alloue tous les
@@ -1037,36 +1044,54 @@ curl -s -X PATCH "$GW/admin/models/llama-3.3-70b-instruct" \
 > doit correspondre à l'utilisation **avec** `cpu_moe` (uniquement les couches attention +
 > embeddings restent en GPU).
 
-#### Speculative decoding MTP (`speculative`) — YAML uniquement
+#### Speculative decoding (`speculative`)
 
-Le bloc `speculative` active le **Multi-Token Prediction** (tête intégrée au GGUF,
-sans modèle draft séparé). Il se déclare **par édition manuelle de `models.yaml`** —
-il n'est pas encore exposé via l'API admin (pas de champ `speculative` dans le corps
-POST/PATCH). Après édition, redémarrer le gateway (le registre relit `models.yaml` au
-démarrage) ; le modèle sera lancé avec les nouveaux flags `--spec-*` à son prochain
-chargement (au besoin `POST /admin/models/{id}/unload` puis `/load`).
+Le bloc `speculative` accélère le décodage. Il se déclare dans `models.yaml` ou via
+l'API admin (champ `speculative` de `POST /admin/models` et `PATCH /admin/models/{id}`,
+`null` pour le retirer) et s'applique au **prochain chargement** du modèle.
+
+| `type` | Principe | VRAM en plus |
+|--------|----------|--------------|
+| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM…) | aucune |
+| `draft` | Petit modèle GGUF séparé de la même famille (`draft_path`) | celle du draft |
+| `ngram-mod` | N-grammes du contexte ; config de référence de llama.cpp, idéale code et agents | aucune |
+| `ngram-simple` | N-grammes du contexte, version simple | aucune |
+| `ngram-cache` | Cache de n-grammes, **aucun réglage** (8 tokens draftés par étape) | aucune |
+
+**Chaque type n'accepte que les réglages qui ont un effet** sur llama-server. Un
+réglage sans effet pour le type (par ex. `draft_max` avec `ngram-cache`) est refusé
+en 422 au lieu d'être ignoré en silence :
+
+| Champ | Défaut | `mtp` / `draft` | `ngram-mod` | `ngram-simple` |
+|-------|--------|-----------------|-------------|----------------|
+| `draft_max` | 16 | `--spec-draft-n-max` | `--spec-ngram-mod-n-max` (≤ 1024) | — |
+| `draft_min` | 0 | `--spec-draft-n-min` | `--spec-ngram-mod-n-min` | — |
+| `draft_p_min` | 0.0 | `--spec-draft-p-min` | — | — |
+| `ngram_n` | null | — | `--spec-ngram-mod-n-match` (≤ 1024) | `--spec-ngram-simple-size-n` (≤ 1024) |
+| `ngram_m` | null | — | — | `--spec-ngram-simple-size-m` (≤ 1024) |
+
+Spécifiques à `draft` : `draft_path` (obligatoire, dans `ALLOWED_MODEL_DIRS`),
+`draft_sha256` (attestation fail-closed, recommandée) et `draft_gpu_layers`
+(`--spec-draft-ngl`, défaut 999). La gateway émet `--spec-type draft-simple` :
+sans lui, llama-server charge le draft **mais ne drafte jamais**.
 
 ```yaml
-    speculative:
-      type: mtp        # seul type supporté
-      draft_max: 16    # --spec-draft-n-max : nb de tokens draftés (défaut 16)
-      draft_min: 0     # --spec-draft-n-min (optionnel, défaut 0)
-      draft_p_min: 0.0 # --spec-draft-p-min (optionnel, défaut 0.0)
+    speculative:              # code et agents, 0 VRAM (preset « Vitesse Max »)
+      type: ngram-mod
+      ngram_n: 24             # --spec-ngram-mod-n-match
+      draft_min: 48           # --spec-ngram-mod-n-min
+      draft_max: 64           # --spec-ngram-mod-n-max
 ```
 
-| Champ | Type | Défaut | Description |
-|-------|------|--------|-------------|
-| `type` | str | `mtp` | Type de speculative (seul `mtp` supporté) |
-| `draft_max` | int | 16 | Nb de tokens draftés par étape (`--spec-draft-n-max`) |
-| `draft_min` | int | 0 | Minimum de draft tokens (`--spec-draft-n-min`) |
-| `draft_p_min` | float | 0.0 | Proba min d'acceptation greedy (`--spec-draft-p-min`) |
-
-> **VRAM inchangée** : la tête MTP est dans le même GGUF, donc `vram_gb` reste
-> l'empreinte du modèle seul (aucun second modèle à charger).
-> **Prérequis** : le binaire `llama-server` doit supporter `--spec-type`
-> (vérifier avec `llama-server --help | grep spec`). En cluster, c'est le binaire
-> de chaque **node** qui doit le supporter. Le bloc `speculative` est visible dans
-> `GET /admin/status` une fois le modèle chargé.
+> **VRAM** : `mtp` et `ngram-*` n'ajoutent rien. Avec `draft`, inclure l'empreinte
+> du modèle draft dans `vram_gb`.
+> **Compatibilité llama.cpp** : la correspondance ci-dessus est celle du
+> llama-server épinglé (`gateway/bootstrap/runtime_pins.py`). Les anciens flags
+> `--draft-max`, `--draft-min`, `--spec-ngram-size-n/-m` et `--no-mmap` en ont été
+> retirés et font échouer le démarrage ; le test
+> `tests/test_llama_server_flags_pinned.py` vérifie chaque commande émise contre la
+> sortie `--help` du binaire épinglé. En cluster, chaque **node** doit exécuter la
+> même version. Le bloc `speculative` est visible dans `GET /admin/status`.
 
 ### Ce qu'une mutation admin fait à `models.yaml` (COR-020)
 
