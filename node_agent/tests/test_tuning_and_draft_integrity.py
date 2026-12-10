@@ -5,7 +5,7 @@ speculative decoding (`ngram-*`, `draft` + `draft_sha256`).
 Couvre :
   1. Validation bout-en-bout d'une `LoadRequest` portant les nouveaux champs
      `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `n_cpu_moe`) et
-     `speculative` (`ngram-cache` et `draft` avec `draft_path` + `draft_sha256`),
+     `speculative` (`ngram-simple` et `draft` avec `draft_path` + `draft_sha256`),
      ainsi que la sensibilité de `deployment_digest` à chaque champ de tuning.
   2. Refus fail-closed (HTTP 422) sur `speculative.type == "draft"` lorsque
      `draft_path` manque (champ absent ou fichier inexistant) ou lorsque
@@ -51,10 +51,7 @@ def _base_tuned_model_dict(model_id: str, gguf_path: Path) -> dict:
             "n_cpu_moe": 12,
         },
         "speculative": {
-            "type": "ngram-cache",
-            "draft_max": 16,
-            "draft_min": 2,
-            "draft_p_min": 0.2,
+            "type": "ngram-simple",
             "ngram_n": 12,
             "ngram_m": 48,
         },
@@ -105,7 +102,7 @@ def real_files_state(monkeypatch) -> "main._AgentState":
 
 
 class TestExtendedTuningLoadAndDigest:
-    def test_load_request_with_extended_llama_params_and_ngram_cache_passes(
+    def test_load_request_with_extended_llama_params_and_ngram_simple_passes(
         self, real_files_state, tmp_path
     ):
         gguf, _ = _make_gguf(tmp_path / "qwen-tuned.gguf", b"poids-modele-principal")
@@ -140,7 +137,7 @@ class TestExtendedTuningLoadAndDigest:
         assert loaded_model.llama_params.reasoning_format == "deepseek"
         assert loaded_model.llama_params.n_cpu_moe == 12
         assert loaded_model.speculative is not None
-        assert loaded_model.speculative.type == "ngram-cache"
+        assert loaded_model.speculative.type == "ngram-simple"
         assert loaded_model.speculative.ngram_n == 12
         assert loaded_model.speculative.ngram_m == 48
 

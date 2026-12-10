@@ -160,8 +160,9 @@ def test_tuning_presets_suggest_partial_or_full_cpu_moe_when_oversized():
     # Doit choisir un offload partiel n_cpu_moe avant cpu_moe=True
     assert bal_lp.n_cpu_moe is not None
     assert bal_lp.cpu_moe is False
-    # Sans MTP, max_speed propose ngram-cache
-    assert presets[1]["speculative"]["type"] == "ngram-cache"
+    # Sans MTP, max_speed propose la config de référence llama.cpp (--spec-default)
+    spd = SpeculativeParams(**presets[1]["speculative"])
+    assert (spd.type, spd.ngram_n, spd.draft_min, spd.draft_max) == ("ngram-mod", 24, 48, 64)
 
 
 # ── 3. Endpoints /admin/models/inspect, /admin/models/files, /admin/system/hardware

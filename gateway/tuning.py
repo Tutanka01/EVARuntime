@@ -323,19 +323,20 @@ def build_tuning_presets(
         }
         spd_spec_label = "MTP intégré (draft_max=16)"
     else:
+        # Configuration de référence de llama.cpp (--spec-default) : ngram-mod,
+        # lookup de 24 tokens, drafts de 48 à 64 tokens.
         spd_spec = {
-            "type": "ngram-cache",
-            "draft_max": 16,
-            "draft_min": 0,
+            "type": "ngram-mod",
+            "draft_max": 64,
+            "draft_min": 48,
             "draft_p_min": 0.0,
-            "ngram_n": 12,
-            "ngram_m": 48,
+            "ngram_n": 24,
         }
-        spd_spec_label = "Speculative n-gram-cache (0 VRAM, idéal code/agents)"
+        spd_spec_label = "Speculative ngram-mod (0 VRAM, idéal code/agents)"
     spd_warnings = list(moe_warnings)
     if hw.unified_memory and not header.has_mtp and weights_gb >= 12.0:
         spd_warnings.append(
-            "Astuce DGX Spark / GB10 : remplacez ngram-cache par un petit modèle Draft "
+            "Astuce DGX Spark / GB10 : remplacez ngram-mod par un petit modèle Draft "
             "de la même famille pour un gain maximal sur génération libre."
         )
     if spd_vram > hw.budget_net_gb:

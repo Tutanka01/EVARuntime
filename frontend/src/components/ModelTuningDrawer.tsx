@@ -15,7 +15,12 @@ import {
   Layers,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { buildLlamaCommandPreview, mergeLlamaParams } from "../lib/llamaCmd";
+import {
+  buildLlamaCommandPreview,
+  mergeLlamaParams,
+  SPEC_DRAFT_DEFAULTS,
+  SPEC_TUNABLES,
+} from "../lib/llamaCmd";
 import { formatGb } from "../lib/format";
 import {
   ALL_CAPABILITIES,
@@ -85,20 +90,28 @@ function cleanSpeculative(
   }
 ): SpeculativeParams | null {
   if (mode === "disabled") return null;
+  // Seuls les réglages qui ont un effet pour ce type sont transmis ; les autres
+  // repartent à leur défaut (la gateway refuse un réglage sans effet).
+  const tunable = SPEC_TUNABLES[mode];
   const base: SpeculativeParams = {
     type: mode,
-    draft_max: Math.max(1, Math.trunc(raw.draft_max)),
-    draft_min: Math.max(0, Math.trunc(raw.draft_min)),
-    draft_p_min: Math.min(1, Math.max(0, Number(raw.draft_p_min) || 0)),
+    draft_max: tunable.draft_max
+      ? Math.max(1, Math.trunc(raw.draft_max))
+      : SPEC_DRAFT_DEFAULTS.draft_max,
+    draft_min: tunable.draft_min
+      ? Math.max(0, Math.trunc(raw.draft_min))
+      : SPEC_DRAFT_DEFAULTS.draft_min,
+    draft_p_min: tunable.draft_p_min
+      ? Math.min(1, Math.max(0, Number(raw.draft_p_min) || 0))
+      : SPEC_DRAFT_DEFAULTS.draft_p_min,
   };
   if (mode === "draft") {
     base.draft_path = raw.draft_path.trim() || null;
     base.draft_sha256 = raw.draft_sha256.trim() || null;
     base.draft_gpu_layers = toIntOrNull(raw.draft_gpu_layers);
-  } else if (mode.startsWith("ngram-")) {
-    base.ngram_n = toIntOrNull(raw.ngram_n);
-    base.ngram_m = toIntOrNull(raw.ngram_m);
   }
+  if (tunable.ngram_n) base.ngram_n = toIntOrNull(raw.ngram_n);
+  if (tunable.ngram_m) base.ngram_m = toIntOrNull(raw.ngram_m);
   return base;
 }
 
@@ -1123,7 +1136,7 @@ export function ModelTuningDrawer({
                       checked={llamaParams.jinja}
                       onChange={(e) => updateLlama("jinja", e.target.checked)}
                     />
-                    <span>jinja (--jinja)</span>
+                    <span>jinja (force --jinja, déjà actif par défaut)</span>
                   </label>
                   <label className="flex items-center gap-2 text-xs cursor-pointer">
                     <input
@@ -1131,7 +1144,7 @@ export function ModelTuningDrawer({
                       checked={llamaParams.no_mmap}
                       onChange={(e) => updateLlama("no_mmap", e.target.checked)}
                     />
-                    <span>no_mmap (--no-mmap)</span>
+                    <span>no_mmap (--load-mode none)</span>
                   </label>
                 </div>
 
@@ -1319,10 +1332,10 @@ export function ModelTuningDrawer({
                       [
                         { id: "disabled", label: "Désactivé", hint: "Décodage standard" },
                         { id: "mtp", label: "MTP (intégré)", hint: "0 VRAM en plus, tête GGUF" },
-                        { id: "draft", label: "Modèle Draft (GGUF)", hint: "--model-draft séparé" },
-                        { id: "ngram-cache", label: "N-gram Cache", hint: "Idéal code & agents" },
+                        { id: "draft", label: "Modèle Draft (GGUF)", hint: "Petit GGUF de la même famille" },
+                        { id: "ngram-mod", label: "N-gram Mod", hint: "Code & agents (réf. llama.cpp)" },
                         { id: "ngram-simple", label: "N-gram Simple", hint: "Prédiction contexte" },
-                        { id: "ngram-mod", label: "N-gram Mod", hint: "Variante n-grammes" },
+                        { id: "ngram-cache", label: "N-gram Cache", hint: "Sans réglage, 8 tokens" },
                       ] as const
                     ).map((m) => (
                       <button
@@ -1344,50 +1357,62 @@ export function ModelTuningDrawer({
 
                 {specMode !== "disabled" && (
                   <div className="space-y-4 pt-2">
-                    <div className="grid grid-cols-3 gap-3.5">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          draft_max (≥ 1)
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={specDraftMax}
-                          onChange={(e) =>
-                            setSpecDraftMax(Number.parseInt(e.target.value, 10) || 1)
-                          }
-                          className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                        />
+                    {specMode === "ngram-cache" && (
+                      <p className="text-[11px] text-slate-500">
+                        Aucun réglage pour ce mode : llama-server drafte 8 tokens par étape à
+                        partir d'un cache de n-grammes du contexte.
+                      </p>
+                    )}
+                    {SPEC_TUNABLES[specMode].draft_max && (
+                      <div className="grid grid-cols-3 gap-3.5">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            draft_max (≥ 1) · {SPEC_TUNABLES[specMode].draft_max}
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={specDraftMax}
+                            onChange={(e) =>
+                              setSpecDraftMax(Number.parseInt(e.target.value, 10) || 1)
+                            }
+                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                          />
+                        </div>
+                        {SPEC_TUNABLES[specMode].draft_min && (
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              draft_min (≥ 0) · {SPEC_TUNABLES[specMode].draft_min}
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={specDraftMin}
+                              onChange={(e) =>
+                                setSpecDraftMin(Number.parseInt(e.target.value, 10) || 0)
+                              }
+                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                          </div>
+                        )}
+                        {SPEC_TUNABLES[specMode].draft_p_min && (
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              draft_p_min [0–1] · {SPEC_TUNABLES[specMode].draft_p_min}
+                            </label>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min={0}
+                              max={1}
+                              value={specDraftPMin}
+                              onChange={(e) => setSpecDraftPMin(e.target.value)}
+                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                          </div>
+                        )}
                       </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          draft_min (≥ 0)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={specDraftMin}
-                          onChange={(e) =>
-                            setSpecDraftMin(Number.parseInt(e.target.value, 10) || 0)
-                          }
-                          className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          draft_p_min [0–1]
-                        </label>
-                        <input
-                          type="number"
-                          step="0.05"
-                          min={0}
-                          max={1}
-                          value={specDraftPMin}
-                          onChange={(e) => setSpecDraftPMin(e.target.value)}
-                          className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                        />
-                      </div>
-                    </div>
+                    )}
 
                     {specMode === "draft" && (
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 p-4 rounded-xl border border-indigo-500/30 bg-indigo-500/5">
@@ -1426,7 +1451,7 @@ export function ModelTuningDrawer({
                         </div>
                         <div>
                           <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            draft_gpu_layers (-ngld)
+                            draft_gpu_layers (--spec-draft-ngl)
                           </label>
                           <input
                             type="number"
@@ -1452,34 +1477,40 @@ export function ModelTuningDrawer({
                       </div>
                     )}
 
-                    {specMode.startsWith("ngram-") && (
+                    {(SPEC_TUNABLES[specMode].ngram_n || SPEC_TUNABLES[specMode].ngram_m) && (
                       <div className="grid grid-cols-2 gap-3.5 p-4 rounded-xl border border-cyan-500/30 bg-cyan-500/5">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            ngram_n (--spec-ngram-size-n)
-                          </label>
-                          <input
-                            type="number"
-                            min={1}
-                            value={specNgramN}
-                            onChange={(e) => setSpecNgramN(e.target.value)}
-                            placeholder="ex: 12"
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            ngram_m (--spec-ngram-size-m)
-                          </label>
-                          <input
-                            type="number"
-                            min={1}
-                            value={specNgramM}
-                            onChange={(e) => setSpecNgramM(e.target.value)}
-                            placeholder="ex: 48"
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                          />
-                        </div>
+                        {SPEC_TUNABLES[specMode].ngram_n && (
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              ngram_n (n-gramme cherché) · {SPEC_TUNABLES[specMode].ngram_n}
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={1024}
+                              value={specNgramN}
+                              onChange={(e) => setSpecNgramN(e.target.value)}
+                              placeholder={specMode === "ngram-mod" ? "ex: 24" : "ex: 12"}
+                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                          </div>
+                        )}
+                        {SPEC_TUNABLES[specMode].ngram_m && (
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              ngram_m (tokens draftés) · {SPEC_TUNABLES[specMode].ngram_m}
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={1024}
+                              value={specNgramM}
+                              onChange={(e) => setSpecNgramM(e.target.value)}
+                              placeholder="ex: 48"
+                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

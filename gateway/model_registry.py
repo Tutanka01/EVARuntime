@@ -101,10 +101,87 @@ _REASONING_FORMATS = {"auto", "deepseek", "none"}
 
 # Types de speculative decoding supportés :
 #   - mtp          : Multi-Token Prediction (tête intégrée au GGUF, 0 VRAM en plus)
-#   - draft        : modèle draft séparé (--model-draft, -ngld)
+#   - draft        : modèle draft séparé (--spec-type draft-simple --spec-draft-model)
 #   - ngram-simple / ngram-cache / ngram-mod : prédiction par n-grammes (0 VRAM)
 _SPEC_TYPES = {"mtp", "draft", "ngram-simple", "ngram-cache", "ngram-mod"}
 _NGRAM_SPEC_TYPES = {"ngram-simple", "ngram-cache", "ngram-mod"}
+
+# Réglages qui ont un effet réel sur llama-server, par type (llama.cpp épinglé,
+# cf. bootstrap/runtime_pins.py). Les flags --spec-draft-* ne règlent que les
+# méthodes à modèle draft (draft, mtp) ; chaque famille n-gramme a ses propres
+# flags, et ngram-cache n'en a aucun (draft fixé à 8 tokens côté llama.cpp).
+# Un champ hors de cette table doit garder sa valeur par défaut : sinon
+# llama-server l'ignorerait en silence et l'opérateur croirait l'avoir réglé.
+#
+#   type          draft_max            draft_min            ngram_n                    ngram_m
+#   mtp / draft   --spec-draft-n-max   --spec-draft-n-min   -                          -
+#   ngram-simple  -                    -                    --spec-ngram-simple-size-n --spec-ngram-simple-size-m
+#   ngram-mod     --spec-ngram-mod-n-max --spec-ngram-mod-n-min --spec-ngram-mod-n-match -
+#   ngram-cache   -                    -                    -                          -
+SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "mtp": frozenset({"draft_max", "draft_min", "draft_p_min"}),
+    "draft": frozenset({
+        "draft_max", "draft_min", "draft_p_min",
+        "draft_path", "draft_sha256", "draft_gpu_layers",
+    }),
+    "ngram-simple": frozenset({"ngram_n", "ngram_m"}),
+    "ngram-mod": frozenset({"draft_max", "draft_min", "ngram_n"}),
+    "ngram-cache": frozenset(),
+})
+SPEC_FIELD_DEFAULTS: Mapping[str, Any] = MappingProxyType({
+    "draft_max": 16,
+    "draft_min": 0,
+    "draft_p_min": 0.0,
+    "draft_path": None,
+    "draft_sha256": None,
+    "draft_gpu_layers": None,
+    "ngram_n": None,
+    "ngram_m": None,
+})
+# Bornes imposées par llama-server aux réglages n-grammes (common/arg.cpp).
+_NGRAM_LIMIT = 1024
+
+
+def speculative_inert_fields_error(spec_type: str, values: Mapping[str, Any]) -> str | None:
+    """
+    Message d'erreur si un réglage speculative est renseigné mais sans effet
+    pour ``spec_type`` ; ``None`` si tout est cohérent.
+
+    Source unique partagée par ``SpeculativeParams`` (YAML, node agent) et par
+    le schéma admin, pour que les deux chemins refusent exactement la même chose.
+    """
+    tunable = SPEC_TUNABLE_FIELDS.get(spec_type)
+    if tunable is None:
+        return None  # type inconnu : signalé par la validation du type
+    inert = [
+        name
+        for name, default in SPEC_FIELD_DEFAULTS.items()
+        if name not in tunable and values.get(name, default) != default
+    ]
+    if not inert:
+        return None
+    admis = ", ".join(sorted(tunable)) or "aucun"
+    return (
+        f"speculative.type={spec_type!r} : {', '.join(inert)} sans effet sur "
+        f"llama-server pour ce type (laisser la valeur par défaut). "
+        f"Réglages admis : {admis}."
+    )
+
+
+def speculative_limits_error(spec_type: str, values: Mapping[str, Any]) -> str | None:
+    """Bornes que llama-server impose aux réglages n-grammes (sinon refus au démarrage)."""
+    for name in ("ngram_n", "ngram_m"):
+        value = values.get(name)
+        if value is not None and value > _NGRAM_LIMIT:
+            return f"{name} doit être ≤ {_NGRAM_LIMIT}, reçu : {value}"
+    if spec_type == "ngram-mod":
+        draft_max = values.get("draft_max", SPEC_FIELD_DEFAULTS["draft_max"])
+        if draft_max > _NGRAM_LIMIT:
+            return (
+                f"draft_max doit être ≤ {_NGRAM_LIMIT} pour ngram-mod "
+                f"(--spec-ngram-mod-n-max), reçu : {draft_max}"
+            )
+    return None
 
 # Sentinelle interne pour distinguer « champ absent » de « champ explicitement None »
 # dans ModelRegistry.update().
@@ -175,23 +252,25 @@ class LlamaParams:
     # Les couches attention restent sur GPU. Sans ce flag, un MoE massif
     # ne tient pas en VRAM — llama-server échoue à charger.
     cpu_moe: bool = False
-    # Offload granulaire des experts MoE sur CPU (--n-cpu-moe N) : garde les
-    # premières couches d'experts sur GPU et ne déporte que les N dernières.
+    # Offload granulaire des experts MoE sur CPU (--n-cpu-moe N) : llama-server
+    # garde sur CPU les poids d'experts des N PREMIÈRES couches, le reste sur GPU.
     # Mutuellement exclusif avec cpu_moe=True.
     n_cpu_moe: int | None = None
     # Partage dynamique du KV cache entre les slots (--kv-unified) : évite de
     # figer ctx_size / parallel par requête quand un seul utilisateur est actif.
     kv_unified: bool = False
-    # Active le moteur Jinja de templates (--jinja), requis pour un tool calling
-    # fiable sur la plupart des modèles récents (Qwen, Llama, Gemma, DeepSeek…).
+    # Force le moteur Jinja de templates (--jinja), requis pour un tool calling
+    # fiable. Jinja est déjà ACTIF par défaut dans le llama-server épinglé :
+    # False laisse ce défaut, il ne désactive rien.
     jinja: bool = False
     # Format d'extraction du raisonnement (--reasoning-format auto|deepseek|none).
     reasoning_format: str | None = None
     # Seuil de similarité pour réutiliser un slot de prompt cache
     # (--slot-prompt-similarity, entre 0.0 et 1.0). Utile pour les agents.
     slot_prompt_similarity: float | None = None
-    # Désactive mmap (--no-mmap) : parfois utile sur mémoire unifiée ou stockage
-    # lent pour éviter les fautes de page pendant la génération.
+    # Charge le modèle sans mmap (--load-mode none ; l'ancien --no-mmap n'existe
+    # plus) : parfois utile sur mémoire unifiée ou stockage lent pour éviter les
+    # fautes de page pendant la génération.
     no_mmap: bool = False
     # Défauts de sampling optionnels au niveau modèle (appliqués si le client
     # n'en précise pas dans sa requête OpenAI).
@@ -345,20 +424,23 @@ class SpeculativeParams:
     Paramètres de speculative decoding supportés par llama-server :
 
     - ``mtp`` : tête Multi-Token Prediction intégrée au GGUF (0 VRAM additionnelle).
-    - ``draft`` : modèle draft GGUF séparé (``--model-draft``, ``-ngld``), validé
+    - ``draft`` : modèle draft GGUF séparé (``--spec-draft-model``), validé
       contre ``ALLOWED_MODEL_DIRS`` et attesté par ``draft_sha256`` s'il est fourni.
     - ``ngram-simple`` / ``ngram-cache`` / ``ngram-mod`` : prédiction par n-grammes
       sur le contexte/cache (0 VRAM additionnelle, très efficace sur code et RAG).
+
+    Chaque type n'accepte que les réglages qui ont un effet (cf.
+    ``SPEC_TUNABLE_FIELDS``) ; ``build_llama_cmd`` les traduit en flags.
     """
     type: str = "mtp"
-    draft_max: int = 16       # --spec-draft-n-max / --draft-max
-    draft_min: int = 0        # --spec-draft-n-min / --draft-min
-    draft_p_min: float = 0.0  # --spec-draft-p-min / --draft-p-min
+    draft_max: int = 16       # tokens draftés max (mtp/draft, ngram-mod)
+    draft_min: int = 0        # tokens draftés min (mtp/draft, ngram-mod)
+    draft_p_min: float = 0.0  # proba min greedy (mtp/draft uniquement)
     draft_path: Path | None = None
     draft_sha256: str | None = None
     draft_gpu_layers: int | None = None
-    ngram_n: int | None = None
-    ngram_m: int | None = None
+    ngram_n: int | None = None  # longueur du n-gramme cherché (ngram-simple, ngram-mod)
+    ngram_m: int | None = None  # longueur du m-gramme drafté (ngram-simple)
 
     def __post_init__(self) -> None:
         if not isinstance(self.type, str):
@@ -444,6 +526,69 @@ class SpeculativeParams:
                 raise ValueError(
                     f"ngram_n/ngram_m ne sont admis que pour un type ngram-* (reçu type={self.type!r})"
                 )
+
+        values = {name: getattr(self, name) for name in SPEC_FIELD_DEFAULTS}
+        for error in (
+            speculative_limits_error(self.type, values),
+            speculative_inert_fields_error(self.type, values),
+        ):
+            if error is not None:
+                raise ValueError(error)
+
+
+def _speculative_args(s: SpeculativeParams) -> list[str]:
+    """
+    Traduit un bloc speculative en flags llama-server (llama.cpp épinglé).
+
+    Les flags historiques --draft-max/--draft-min et --spec-ngram-size-n/-m ont
+    été retirés de llama.cpp : les passer fait échouer le démarrage. Le test
+    ``test_llama_server_flags_pinned`` vérifie chaque flag émis contre la
+    sortie ``--help`` du binaire épinglé.
+    """
+    if s.type == "mtp":
+        # --spec-type draft-mtp active la tête MTP intégrée au GGUF.
+        args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(s.draft_max)]
+        if s.draft_min:
+            args += ["--spec-draft-n-min", str(s.draft_min)]
+        if s.draft_p_min:
+            args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        return args
+    if s.type == "draft":
+        # --spec-type draft-simple est indispensable : sans lui, llama-server
+        # charge le modèle draft mais ne drafte jamais (aucun gain, VRAM perdue).
+        ngl = 999 if s.draft_gpu_layers is None else s.draft_gpu_layers
+        args = [
+            "--spec-type", "draft-simple",
+            "--spec-draft-model", str(s.draft_path),
+            "--spec-draft-n-max", str(s.draft_max),
+            "--spec-draft-ngl", str(ngl),
+        ]
+        if s.draft_min:
+            args += ["--spec-draft-n-min", str(s.draft_min)]
+        if s.draft_p_min:
+            args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        return args
+    if s.type == "ngram-simple":
+        args = ["--spec-type", "ngram-simple"]
+        if s.ngram_n is not None:
+            args += ["--spec-ngram-simple-size-n", str(s.ngram_n)]
+        if s.ngram_m is not None:
+            args += ["--spec-ngram-simple-size-m", str(s.ngram_m)]
+        return args
+    if s.type == "ngram-mod":
+        # n-min et n-max toujours passés ensemble : le défaut llama.cpp de
+        # n-min (48) dépasserait un n-max plus petit et bloquerait tout draft.
+        args = [
+            "--spec-type", "ngram-mod",
+            "--spec-ngram-mod-n-max", str(s.draft_max),
+            "--spec-ngram-mod-n-min", str(s.draft_min),
+        ]
+        if s.ngram_n is not None:
+            args += ["--spec-ngram-mod-n-match", str(s.ngram_n)]
+        return args
+    if s.type == "ngram-cache":
+        return ["--spec-type", "ngram-cache"]
+    raise ValueError(f"type de speculative non géré : {s.type!r}")
 
 
 def _verify_file_integrity(
@@ -606,7 +751,9 @@ class ModelDefinition:
         elif p.n_cpu_moe is not None:
             cmd += ["--n-cpu-moe", str(p.n_cpu_moe)]
         if p.no_mmap:
-            cmd += ["--no-mmap"]
+            # --no-mmap a été retiré de llama.cpp : le mode « none » charge le
+            # modèle par lecture classique, sans mmap.
+            cmd += ["--load-mode", "none"]
         if p.temp is not None:
             cmd += ["--temp", str(p.temp)]
         if p.top_p is not None:
@@ -620,32 +767,7 @@ class ModelDefinition:
         if self.mmproj_path is not None and "vision" in self.capabilities:
             cmd += ["--mmproj", str(self.mmproj_path)]
         if self.speculative is not None:
-            s = self.speculative
-            if s.type == "mtp":
-                # MTP : --spec-type draft-mtp active la tête intégrée au GGUF.
-                cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(s.draft_max)]
-                if s.draft_min:
-                    cmd += ["--spec-draft-n-min", str(s.draft_min)]
-                if s.draft_p_min:
-                    cmd += ["--spec-draft-p-min", str(s.draft_p_min)]
-            elif s.type == "draft":
-                cmd += ["--model-draft", str(s.draft_path), "--draft-max", str(s.draft_max)]
-                if s.draft_min:
-                    cmd += ["--draft-min", str(s.draft_min)]
-                if s.draft_p_min:
-                    cmd += ["--draft-p-min", str(s.draft_p_min)]
-                ngld = 999 if s.draft_gpu_layers is None else s.draft_gpu_layers
-                cmd += ["-ngld", str(ngld)]
-            elif s.type in _NGRAM_SPEC_TYPES:
-                cmd += ["--spec-type", s.type, "--spec-draft-n-max", str(s.draft_max)]
-                if s.draft_min:
-                    cmd += ["--spec-draft-n-min", str(s.draft_min)]
-                if s.draft_p_min:
-                    cmd += ["--spec-draft-p-min", str(s.draft_p_min)]
-                if s.ngram_n is not None:
-                    cmd += ["--spec-ngram-size-n", str(s.ngram_n)]
-                if s.ngram_m is not None:
-                    cmd += ["--spec-ngram-size-m", str(s.ngram_m)]
+            cmd += _speculative_args(self.speculative)
         return cmd
 
     def to_dict(self) -> dict:
