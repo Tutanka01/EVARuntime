@@ -20,8 +20,11 @@ from fastapi.responses import JSONResponse
 
 import database as db
 from auth import require_admin
+from benchmark import benchmark_runner
+from bootstrap.gguf_meta import GgufError, inspect_gguf
 from cluster.cluster_manager import ClusterUnloadUncertainError
 from config import settings
+from llama_version import probe_llama_version
 from model_registry import ModelDefinition, ModelRegistry, RegistrySnapshot
 from model_manager import (
     CapacityQueueFull,
@@ -30,6 +33,7 @@ from model_manager import (
     model_manager,
 )
 from schemas import (
+    BenchmarkJobResponse,
     BootstrapModelSync,
     GatewayStatus,
     KeyCreate,
@@ -38,7 +42,11 @@ from schemas import (
     LlamaParamsSchema,
     ModelEntryCreate,
     ModelEntryUpdate,
+    ModelFilesResponse,
+    ModelInspectRequest,
+    ModelInspectResponse,
     ModelStatusResponse,
+    SystemHardwareResponse,
     UsageEntry,
     UsageSummaryEntry,
     UserAnonymizeResponse,
@@ -46,6 +54,7 @@ from schemas import (
     UserResponse,
     UserUpdate,
 )
+from tuning import build_tuning_presets, detect_hardware_profile
 
 log = logging.getLogger(__name__)
 
@@ -741,6 +750,227 @@ async def bootstrap_sync_model(
         }
 
 
+_MAX_DISCOVERED_GGUF_FILES = 200
+_MAX_SCAN_DEPTH = 3
+
+
+def _scan_allowed_gguf_files(allowed_dirs: list[str]) -> list[dict]:
+    """
+    Liste les fichiers .gguf présents sous ``ALLOWED_MODEL_DIRS`` (profondeur et
+    nombre bornés, sans suivre de lien symbolique sortant de l'allowlist).
+    """
+    resolved_roots: list[Path] = []
+    for raw in allowed_dirs:
+        try:
+            root = Path(raw).resolve()
+        except OSError:
+            continue
+        if root.is_dir() and root not in resolved_roots:
+            resolved_roots.append(root)
+
+    seen: set[Path] = set()
+    entries: list[dict] = []
+
+    def _walk(directory: Path, root: Path, depth: int) -> None:
+        if depth > _MAX_SCAN_DEPTH or len(entries) >= _MAX_DISCOVERED_GGUF_FILES:
+            return
+        try:
+            children = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            if len(entries) >= _MAX_DISCOVERED_GGUF_FILES:
+                return
+            try:
+                resolved = child.resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_dir():
+                _walk(resolved, root, depth + 1)
+            elif resolved.is_file() and resolved.suffix.lower() == ".gguf":
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    size_bytes = resolved.stat().st_size
+                except OSError:
+                    continue
+                lower_name = resolved.name.lower()
+                entries.append({
+                    "path": str(resolved),
+                    "name": resolved.name,
+                    "size_gb": round(size_bytes / (1024 ** 3), 2),
+                    "is_mmproj": "mmproj" in lower_name,
+                })
+
+    for root in resolved_roots:
+        _walk(root, root, 0)
+
+    entries.sort(key=lambda item: item["path"])
+    return entries
+
+
+@router.get("/models/files", response_model=ModelFilesResponse)
+async def list_model_files(
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Liste les fichiers .gguf découvrables dans ``ALLOWED_MODEL_DIRS``.
+    En mode cluster ou sans allowlist configurée, renvoie une liste vide.
+    """
+    allowed = list(settings.allowed_model_dirs or [])
+    if settings.cluster_mode != "local" or not allowed:
+        return {"allowed_dirs": allowed, "files": []}
+    files = await asyncio.to_thread(_scan_allowed_gguf_files, allowed)
+    return {"allowed_dirs": allowed, "files": files}
+
+
+@router.post("/models/inspect", response_model=ModelInspectResponse)
+async def inspect_model_file(
+    body: ModelInspectRequest,
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Inspecte l'en-tête d'un fichier GGUF autorisé et génère 3 profils de tuning
+    adaptés au matériel courant (Équilibré, Vitesse Max & Agents, Qualité).
+    """
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail="L'inspection GGUF locale n'est disponible qu'en mode local.",
+        )
+    try:
+        validated_path = model_manager.registry._validate_model_path(body.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not validated_path.is_file():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Fichier GGUF introuvable sur le serveur : {validated_path}",
+        )
+
+    try:
+        header = await asyncio.to_thread(inspect_gguf, validated_path)
+    except GgufError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    status_data = model_manager.status()
+    vram_budget = status_data.get("vram_budget") or {}
+    hw = detect_hardware_profile(
+        total_vram_gb=float(vram_budget.get("total_gb") or settings.total_vram_gb),
+        budget_net_gb=float(
+            vram_budget.get("budget_net_gb") or settings.effective_vram_budget_gb()
+        ),
+        gpu_measurement=vram_budget.get("gpu_measurement"),
+    )
+    presets = build_tuning_presets(header, hw)
+    quant_types = (
+        sorted(header.tensors.bytes_by_type.keys())
+        if header.tensors and header.tensors.bytes_by_type
+        else []
+    )
+    return {
+        "gguf": {
+            "path": str(validated_path),
+            "file_size_gb": round(header.file_size / (1024 ** 3), 2),
+            "architecture": header.architecture,
+            "model_name": header.model_name,
+            "block_count": header.block_count,
+            "context_length": header.context_length,
+            "is_moe": header.is_moe,
+            "expert_count": header.expert_count,
+            "expert_used_count": header.expert_used_count,
+            "has_mtp": header.has_mtp,
+            "nextn_predict_layers": header.nextn_predict_layers,
+            "quantization_types": quant_types,
+        },
+        "hardware": hw.to_dict(),
+        "presets": presets,
+    }
+
+
+@router.post("/models/{model_id}/benchmark", response_model=BenchmarkJobResponse, status_code=202)
+async def start_model_benchmark(
+    model_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Lance un benchmark synthétique & calibration VRAM asynchrone (1-clic)
+    sur un modèle enregistré en mode local.
+    """
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail="Le benchmark 1-clic n'est disponible qu'en mode local.",
+        )
+    try:
+        job = benchmark_runner.start(model_manager, model_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job.to_dict()
+
+
+@router.get("/models/{model_id}/benchmarks", response_model=list[BenchmarkJobResponse])
+async def list_model_benchmarks(
+    model_id: str,
+    _: None = Depends(require_admin),
+) -> list[dict]:
+    """Historique borné des benchmarks récents pour un modèle."""
+    if not model_manager.registry.get(model_id):
+        raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    return benchmark_runner.list_for_model(model_id)
+
+
+@router.get("/benchmarks/{job_id}", response_model=BenchmarkJobResponse)
+async def get_benchmark_job(
+    job_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """État courant et résultats d'un job de benchmark."""
+    job = benchmark_runner.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Benchmark '{job_id}' introuvable.")
+    return job.to_dict()
+
+
+@router.get("/system/hardware", response_model=SystemHardwareResponse)
+async def get_system_hardware(
+    _: None = Depends(require_admin),
+) -> dict:
+    """Profil matériel et build llama-server détectés sur l'hôte."""
+    status_data = model_manager.status()
+    vram_budget = status_data.get("vram_budget") or {}
+    hw = detect_hardware_profile(
+        total_vram_gb=float(vram_budget.get("total_gb") or settings.total_vram_gb),
+        budget_net_gb=float(
+            vram_budget.get("budget_net_gb") or settings.effective_vram_budget_gb()
+        ),
+        gpu_measurement=vram_budget.get("gpu_measurement"),
+    )
+    llama_build: int | None = None
+    llama_raw: str | None = None
+    if settings.cluster_mode == "local":
+        try:
+            probe = await probe_llama_version(settings.llama_server_bin)
+            llama_build = probe.build
+            llama_raw = probe.raw or None
+        except Exception:
+            pass
+    return {
+        "hardware": hw.to_dict(),
+        "cluster_mode": settings.cluster_mode,
+        "llama_build": llama_build,
+        "llama_version_raw": llama_raw,
+        "vram_budget": vram_budget,
+    }
+
+
 @router.post("/models", response_model=ModelStatusResponse, status_code=201)
 async def register_model(
     body: ModelEntryCreate,
@@ -775,6 +1005,16 @@ async def register_model(
         raise HTTPException(
             status_code=422,
             detail=f"Fichier projecteur multimodal introuvable sur le serveur : {body.mmproj_path}",
+        )
+    if (
+        settings.cluster_mode == "local"
+        and body.speculative is not None
+        and body.speculative.draft_path is not None
+        and not Path(body.speculative.draft_path).exists()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Fichier modèle draft introuvable sur le serveur : {body.speculative.draft_path}",
         )
 
     # En cluster, comparer au plus grand budget EFFECTIF d'un seul nœud (pas à
@@ -818,6 +1058,7 @@ async def register_model(
         raise HTTPException(status_code=422, detail=str(exc))
 
     log.info("Admin : nouveau modèle enregistré '%s'", body.id)
+    model_dict = model.to_dict()
     return {
         "id": model.id,
         "description": model.description,
@@ -830,7 +1071,11 @@ async def register_model(
         "port": None,
         "uptime_seconds": None,
         "idle_seconds": None,
-        "llama_params": None,
+        "llama_params": model_dict.get("llama_params"),
+        "speculative": model_dict.get("speculative"),
+        "mmproj_path": str(model.mmproj_path) if model.mmproj_path else None,
+        "load_timeout_seconds": model.load_timeout_seconds,
+        "sha256_configured": bool(model.sha256),
     }
 
 
@@ -858,9 +1103,40 @@ async def update_model(
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
 
-    updates = body.model_dump(exclude_none=True)
+    # Utilise `model_fields_set` pour distinguer un champ omis d'un champ
+    # explicitement remis à null (ex. `speculative: null` pour désactiver).
+    _nullable_patch_fields = {
+        "speculative",
+        "mmproj_path",
+        "mmproj_sha256",
+        "load_timeout_seconds",
+        "sha256",
+    }
+    updates = body.model_dump(exclude_unset=True)
+    updates = {
+        key: val
+        for key, val in updates.items()
+        if val is not None or key in _nullable_patch_fields
+    }
     if not updates:
         raise HTTPException(status_code=422, detail="Aucun champ à mettre à jour.")
+
+    if settings.cluster_mode == "local":
+        if updates.get("mmproj_path") is not None and not Path(updates["mmproj_path"]).exists():
+            raise HTTPException(
+                status_code=422,
+                detail=f"Fichier projecteur multimodal introuvable sur le serveur : {updates['mmproj_path']}",
+            )
+        spec_upd = updates.get("speculative")
+        if (
+            isinstance(spec_upd, dict)
+            and spec_upd.get("draft_path") is not None
+            and not Path(spec_upd["draft_path"]).exists()
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Fichier modèle draft introuvable sur le serveur : {spec_upd['draft_path']}",
+            )
 
     if "vram_gb" in updates:
         budget = _max_model_capacity_gb()
@@ -873,7 +1149,8 @@ async def update_model(
                 ),
             )
 
-    # Hot-reload : si llama_params changent, le processus doit être relancé.
+    # Hot-reload : si les paramètres de lancement changent (llama_params,
+    # speculative, mmproj_path), le processus doit être relancé.
     # enabled=false : le modèle doit cesser de servir.
     #
     # Le déchargement a lieu AVANT la mise à jour du registre : un refus (409)
@@ -883,8 +1160,8 @@ async def update_model(
     # asyncio coopératif, aucune requête ne peut s'intercaler pour recharger le
     # modèle avec les anciens paramètres.
     unload_reason = None
-    if "llama_params" in updates:
-        unload_reason = "llama_params modifiés"
+    if any(k in updates for k in ("llama_params", "speculative", "mmproj_path")):
+        unload_reason = "paramètres de lancement modifiés"
     elif updates.get("enabled") is False:
         unload_reason = "modèle désactivé"
 

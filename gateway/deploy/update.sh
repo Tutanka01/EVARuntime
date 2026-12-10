@@ -685,8 +685,7 @@ info "Fichiers Python copiés (gateway + cluster/ + bootstrap/)."
 
 section "3/5  Synchronisation des fichiers statiques"
 if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
+    deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
     chown -R root:"$SERVICE_USER" "$INSTALL_DIR/static"
     find "$INSTALL_DIR/static" -type d -exec chmod 755 {} \;
     find "$INSTALL_DIR/static" -type f -exec chmod 644 {} \;

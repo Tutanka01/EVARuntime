@@ -282,14 +282,36 @@ async def metrics_status_codes(
 
 def _shape_llama_metrics(raw: dict[str, float]) -> dict:
     """Projette les métriques Prometheus brutes llama-server sur nos clés JSON."""
+    predicted_tps = (
+        raw.get("llamacpp:predicted_tokens_seconds")
+        if raw.get("llamacpp:predicted_tokens_seconds") is not None
+        else raw.get("llamacpp:tokens_per_second")
+    )
+    prompt_tps = raw.get("llamacpp:prompt_tokens_seconds")
+    drafted = (
+        raw.get("llamacpp:n_tokens_drafted_total")
+        or raw.get("llamacpp:speculative_draft_tokens_total")
+    )
+    accepted = (
+        raw.get("llamacpp:n_tokens_drafted_accepted_total")
+        or raw.get("llamacpp:speculative_accepted_tokens_total")
+    )
+    spec_ratio = (
+        round(min(1.0, max(0.0, accepted / drafted)), 3)
+        if drafted and drafted > 0 and accepted is not None
+        else None
+    )
     return {
         "kv_cache_usage_ratio": raw.get("llamacpp:kv_cache_usage_ratio"),
         "kv_cache_tokens": raw.get("llamacpp:kv_cache_tokens"),
         "requests_processing": raw.get("llamacpp:requests_processing"),
         "requests_deferred": raw.get("llamacpp:requests_deferred"),
-        "tokens_per_second": raw.get("llamacpp:tokens_per_second"),
+        "tokens_per_second": predicted_tps,
+        "predicted_tokens_seconds": predicted_tps,
+        "prompt_tokens_seconds": prompt_tps,
         "prompt_tokens_total": raw.get("llamacpp:prompt_tokens_total"),
         "tokens_predicted_total": raw.get("llamacpp:tokens_predicted_total"),
+        "speculative_acceptance_ratio": spec_ratio,
     }
 
 

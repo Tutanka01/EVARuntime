@@ -77,6 +77,7 @@ export LLAMA_SRC=/opt/src/llama.cpp
 cd "$LLAMA_SRC"
 cmake -S . -B build -G Ninja \
   -DGGML_CUDA=ON \
+  -DGGML_CUDA_FA_ALL_QUANTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=121 \
   -DBUILD_SHARED_LIBS=OFF \
   -DLLAMA_BUILD_UI=OFF \
@@ -137,6 +138,7 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export CUDACXX="$CUDA_HOME/bin/nvcc"
 cmake -S . -B build -G Ninja \
   -DGGML_CUDA=ON \
+  -DGGML_CUDA_FA_ALL_QUANTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=121 \
   -DBUILD_SHARED_LIBS=OFF \
   -DLLAMA_BUILD_UI=OFF \
@@ -156,6 +158,7 @@ git pull --ff-only
 
 cmake -S . -B build -G Ninja \
   -DGGML_CUDA=ON \
+  -DGGML_CUDA_FA_ALL_QUANTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=121 \
   -DBUILD_SHARED_LIBS=OFF \
   -DLLAMA_BUILD_UI=OFF \

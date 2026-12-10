@@ -137,6 +137,7 @@ FONCTIONS_PARTAGEES: dict[str, tuple[str, ...]] = {
         "_deploy_code_safe_roots",
         "deploy_sync_gateway_code",
         "deploy_sync_gateway_operational_files",
+        "deploy_sync_static_files",
     ),
     "env-template-lib.sh": (
         "deploy_model_dirs_from_registry",
@@ -156,9 +157,10 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "et les libs de son désinstalleur (cli-shim-lib.sh, uninstall-lib.sh) ; les "
         "libs macOS restent sourcées depuis le repo. Les deux listes "
         "couvrent SOURCES_UNIQUES et leurs libs : invariant testé. Les fonctions "
-        "exclusives (snapshot/restore Linux vs permissions/static macOS) reflètent "
-        "le modèle systemd vs utilisateur courant. Les trois fonctions communes "
-        "de copie restent gardées par FONCTIONS_PARTAGEES. macOS installe en plus "
+        "exclusives (snapshot/restore Linux vs permissions macOS) reflètent "
+        "le modèle systemd vs utilisateur courant. Les quatre fonctions communes "
+        "de copie (code, artefacts d'exploitation, statiques) restent gardées par "
+        "FONCTIONS_PARTAGEES. macOS installe en plus "
         "SA copie d'uninstall.sh (deploy_sync_macos_uninstaller), que la copie "
         "commune depuis deploy/ ne peut pas livrer."
     ),
@@ -177,10 +179,13 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "répertoires de modèles et les trois clés de durcissement restent gardées."
     ),
     "gpu-preflight-lib.sh": (
-        "Verdicts incompatibles par nature : Linux sonde nvidia-smi et peut refuser "
-        "(waiver explicite), macOS retourne toujours metal-detected. Le contrat "
-        "transverse (clé de waiver, grammaire deploy_gpu_waiver_declared, absence "
-        "de résidu de chemin Linux) reste gardé."
+        "Verdicts incompatibles par nature : Linux sonde nvidia-smi (y compris "
+        "budget VRAM discret via deploy_gpu_vram_budget ou mémoire unifiée "
+        "/proc/meminfo via deploy_gpu_unified_vram_budget) et peut refuser "
+        "(waiver explicite), macOS retourne toujours metal-detected (le budget "
+        "mémoire unifiée Apple Silicon est calculé via sysctl dans "
+        "env-template-lib.sh). Le contrat transverse (clé de waiver, grammaire "
+        "deploy_gpu_waiver_declared, absence de résidu de chemin Linux) reste gardé."
     ),
     "install.sh": (
         "Modèles d'exécution opposés : root + systemd + useradd + llmservice + "

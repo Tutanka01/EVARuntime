@@ -119,9 +119,13 @@ deploy_sync_macos_uninstaller() {
 deploy_sync_static_files() {
     local source_root="$1" target_root="$2"
 
-    _deploy_code_safe_roots "$source_root" "$target_root" "Synchronisation des fichiers statiques" || return 1
+    _deploy_code_safe_roots "$source_root" "$target_root" \
+        "Synchronisation des fichiers statiques" || return 1
 
+    # Remplacer static/ plutôt que superposer : les bundles Vite hashés des
+    # releases précédentes ne doivent pas s'accumuler sur disque après update.
     if [[ -d "$source_root/static" ]]; then
+        rm -rf "$target_root/static"
         mkdir -p "$target_root/static"
         cp -r "$source_root/static/." "$target_root/static/"
     fi

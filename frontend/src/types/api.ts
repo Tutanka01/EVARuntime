@@ -1,0 +1,491 @@
+export type ModelCapability =
+  | "text_generation"
+  | "streaming"
+  | "tool_calls"
+  | "vision"
+  | "embeddings";
+
+export const ALL_CAPABILITIES: readonly ModelCapability[] = [
+  "text_generation",
+  "streaming",
+  "tool_calls",
+  "vision",
+  "embeddings",
+] as const;
+
+export type KvCacheType = "f16" | "bf16" | "q8_0" | "q5_0" | "q4_0";
+export const KV_CACHE_TYPES: readonly KvCacheType[] = [
+  "f16",
+  "bf16",
+  "q8_0",
+  "q5_0",
+  "q4_0",
+] as const;
+
+export type ReasoningFormat = "auto" | "deepseek" | "none";
+
+export interface LlamaParams {
+  n_gpu_layers: number;
+  ctx_size: number;
+  parallel: number;
+  batch_size: number;
+  ubatch_size: number;
+  cache_type_k: KvCacheType;
+  cache_type_v: KvCacheType;
+  flash_attn: boolean;
+  threads: number;
+  threads_http: number;
+  cpu_moe: boolean;
+  n_cpu_moe: number | null;
+  kv_unified: boolean;
+  jinja: boolean;
+  reasoning_format: ReasoningFormat | null;
+  slot_prompt_similarity: number | null;
+  no_mmap: boolean;
+  temp: number | null;
+  top_p: number | null;
+  top_k: number | null;
+  min_p: number | null;
+  presence_penalty: number | null;
+}
+
+export type SpeculativeType =
+  | "mtp"
+  | "draft"
+  | "ngram-simple"
+  | "ngram-cache"
+  | "ngram-mod";
+
+export interface SpeculativeParams {
+  type: SpeculativeType;
+  draft_max: number;
+  draft_min: number;
+  draft_p_min: number;
+  draft_path?: string | null;
+  draft_sha256?: string | null;
+  draft_gpu_layers?: number | null;
+  ngram_n?: number | null;
+  ngram_m?: number | null;
+}
+
+export interface ModelStatus {
+  id: string;
+  description: string;
+  enabled: boolean;
+  vram_gb: number;
+  capabilities: ModelCapability[];
+  state: string; // "unloaded" | "loading" | "ready" | "unloading" | "unload_uncertain"
+  path: string;
+  pid: number | null;
+  port: number | null;
+  uptime_seconds: number | null;
+  idle_seconds: number | null;
+  last_load_seconds?: number | null;
+  llama_params: Partial<LlamaParams> | null;
+  speculative?: Partial<SpeculativeParams> | null;
+  mmproj_path?: string | null;
+  load_timeout_seconds?: number | null;
+  sha256_configured?: boolean | null;
+  node?: string | null;
+  active_requests?: number | null;
+}
+
+export interface GpuVramSample {
+  index?: number | null;
+  uuid: string;
+  name: string;
+  memory_used_mb?: number | null;
+  memory_total_mb?: number | null;
+  memory_used_bytes?: number | null;
+  memory_total_bytes?: number | null;
+  driver_version: string;
+  compute_capability: string;
+  mig_mode_current: string;
+  visible: boolean;
+}
+
+export interface GpuVramMeasurement {
+  status: "measured" | "unavailable";
+  reason: string;
+  measured_at?: string | null;
+  cuda_visible_devices?: string | null;
+  visible_uuids: string[];
+  devices: GpuVramSample[];
+  visible_used_mb?: number | null;
+  visible_total_mb?: number | null;
+  detail?: string | null;
+}
+
+export interface VramBudget {
+  total_gb: number;
+  overhead_gb?: number | null;
+  safety_margin?: number | null;
+  used_gb: number;
+  available_gb: number;
+  budget_net_gb?: number | null;
+  nodes?: number | null;
+  nodes_online?: number | null;
+  gpu_used_mb_measured?: number | null;
+  vram_drift_mb?: number | null;
+  gpu_measurement?: GpuVramMeasurement | null;
+}
+
+export interface CapacityQueueStatus {
+  enabled: boolean;
+  waiters: number;
+  max_waiters: number;
+  timeout_seconds: number;
+}
+
+export interface BootstrapTransition {
+  model_id: string;
+  phase: "active" | "rolling_back";
+  lease_expired: boolean;
+  rollback_attempts: number;
+}
+
+export interface GatewayStatus {
+  status: string;
+  vram_budget: VramBudget;
+  models: ModelStatus[];
+  capacity_queue?: CapacityQueueStatus | null;
+  bootstrap_transitions: BootstrapTransition[];
+}
+
+export interface ModelEntryCreatePayload {
+  id: string;
+  path: string;
+  description: string;
+  vram_gb: number;
+  enabled: boolean;
+  capabilities: ModelCapability[];
+  llama_params: LlamaParams;
+  mmproj_path?: string | null;
+  mmproj_sha256?: string | null;
+  load_timeout_seconds?: number | null;
+  speculative?: SpeculativeParams | null;
+  sha256?: string | null;
+}
+
+export interface ModelEntryUpdatePayload {
+  enabled?: boolean;
+  vram_gb?: number;
+  description?: string;
+  capabilities?: ModelCapability[];
+  llama_params?: LlamaParams;
+  speculative?: SpeculativeParams | null;
+  mmproj_path?: string | null;
+  mmproj_sha256?: string | null;
+  load_timeout_seconds?: number | null;
+  sha256?: string | null;
+}
+
+// ── Inspection GGUF, Presets & Benchmarks ────────────────────────────────────
+
+export interface ModelFileEntry {
+  path: string;
+  name: string;
+  size_gb: number;
+  is_mmproj: boolean;
+}
+
+export interface ModelFilesResponse {
+  allowed_dirs: string[];
+  files: ModelFileEntry[];
+}
+
+export interface GgufSummary {
+  path: string;
+  file_size_gb: number;
+  architecture?: string | null;
+  model_name?: string | null;
+  block_count?: number | null;
+  context_length?: number | null;
+  is_moe: boolean;
+  expert_count?: number | null;
+  expert_used_count?: number | null;
+  has_mtp: boolean;
+  nextn_predict_layers?: number | null;
+  quantization_types: string[];
+}
+
+export interface HardwareProfile {
+  budget_net_gb: number;
+  total_vram_gb: number;
+  unified_memory: boolean;
+  cpu_cores: number;
+  gpu_name: string;
+  platform_system: string;
+}
+
+export interface TuningPreset {
+  id: "balanced" | "max_speed" | "max_quality";
+  label: string;
+  summary: string;
+  estimated_vram_gb: number;
+  fits_budget: boolean;
+  warnings: string[];
+  llama_params: Partial<LlamaParams>;
+  speculative?: Partial<SpeculativeParams> | null;
+}
+
+export interface ModelInspectResponse {
+  gguf: GgufSummary;
+  hardware: HardwareProfile;
+  presets: TuningPreset[];
+}
+
+export interface BenchmarkJob {
+  job_id: string;
+  model_id: string;
+  status: "pending" | "running" | "completed" | "failed";
+  phase: string;
+  started_at: string;
+  finished_at?: string | null;
+  error?: string | null;
+  cold_start_seconds?: number | null;
+  short_ttft_ms?: number | null;
+  decode_tokens_per_second?: number | null;
+  prefill_tokens_per_second?: number | null;
+  long_ttft_ms?: number | null;
+  prompt_tokens_measured?: number | null;
+  completion_tokens_measured?: number | null;
+  vram_peak_gb?: number | null;
+  recommended_vram_gb?: number | null;
+  speculative_acceptance_ratio?: number | null;
+  delta_decode_pct?: number | null;
+  delta_ttft_pct?: number | null;
+  llama_params?: Partial<LlamaParams> | null;
+  speculative?: Partial<SpeculativeParams> | null;
+}
+
+export interface SystemHardwareResponse {
+  hardware: HardwareProfile;
+  cluster_mode: string;
+  llama_build?: number | null;
+  llama_version_raw?: string | null;
+  vram_budget: VramBudget;
+}
+
+// ── Metrics ──────────────────────────────────────────────────────────────────
+
+export interface MetricsOverview {
+  requests_today: number;
+  tokens_today: number;
+  prompt_tokens_today: number;
+  completion_tokens_today: number;
+  requests_yesterday: number;
+  tokens_yesterday: number;
+  requests_24h: number;
+  tokens_24h: number;
+  errors_24h: number;
+  error_rate_24h: number;
+  avg_latency_24h_ms: number | null;
+  active_users_7d: number;
+  total_users: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  latency_p99_ms: number | null;
+  models: {
+    vram_budget: VramBudget;
+    models: ModelStatus[];
+    capacity_queue?: CapacityQueueStatus | null;
+  };
+}
+
+export interface TimeseriesBucket {
+  bucket: string;
+  request_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  error_count: number;
+  avg_latency_ms: number | null;
+}
+
+export interface StatusCodeStat {
+  status_code: string;
+  count: number;
+}
+
+export interface LlamaModelMetrics {
+  kv_cache_usage_ratio: number | null;
+  kv_cache_tokens: number | null;
+  requests_processing: number | null;
+  requests_deferred: number | null;
+  tokens_per_second: number | null;
+  predicted_tokens_seconds: number | null;
+  prompt_tokens_seconds: number | null;
+  prompt_tokens_total: number | null;
+  tokens_predicted_total: number | null;
+  speculative_acceptance_ratio: number | null;
+  node?: string;
+}
+
+export type LlamaMetricsMap = Record<string, LlamaModelMetrics>;
+
+export interface UserPeriodMetric {
+  username: string;
+  is_active: number | boolean;
+  rpm_limit: number;
+  monthly_token_limit: number;
+  request_count: number;
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  error_count: number;
+  avg_latency_ms: number | null;
+  last_request: string | null;
+  tokens_30d: number;
+  quota_used_pct: number | null;
+}
+
+// ── Users & API Keys ─────────────────────────────────────────────────────────
+
+export interface UserRecord {
+  id: number;
+  username: string;
+  email: string | null;
+  created_at: string;
+  is_active: boolean;
+  rpm_limit: number;
+  monthly_token_limit: number;
+  notes: string | null;
+  anonymized_at?: string | null;
+}
+
+export interface UserCreatePayload {
+  username: string;
+  email?: string | null;
+  rpm_limit?: number | null;
+  monthly_token_limit?: number | null;
+  notes?: string | null;
+}
+
+export interface UserUpdatePayload {
+  email?: string | null;
+  is_active?: boolean;
+  rpm_limit?: number | null;
+  monthly_token_limit?: number | null;
+  notes?: string | null;
+}
+
+export interface UserAnonymizeResponse {
+  status: "anonymized" | "already_anonymized";
+  message: string;
+  user_id: number;
+  anonymized_username: string;
+  anonymized_at: string;
+  keys_revoked: number;
+  keys_total: number;
+  erased_fields: string[];
+  retained: string[];
+}
+
+export interface KeyRecord {
+  id: number;
+  key_prefix: string;
+  name: string | null;
+  created_at: string;
+  last_used: string | null;
+  is_active: boolean;
+  expires_at: string | null;
+}
+
+export interface KeyCreatePayload {
+  name?: string | null;
+  expires_at?: string | null;
+}
+
+export interface KeyCreateResponse {
+  api_key: string;
+  key_prefix: string;
+  name: string | null;
+  created_at: string;
+  expires_at: string | null;
+}
+
+// ── Usage ────────────────────────────────────────────────────────────────────
+
+export interface UsageEntry {
+  id: number;
+  timestamp: string;
+  username: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  duration_ms: number | null;
+  status_code: number | null;
+  request_id: string | null;
+}
+
+export interface UsageSummaryEntry {
+  username: string;
+  request_count: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  avg_duration_ms: number | null;
+  first_request: string | null;
+  last_request: string | null;
+}
+
+// ── Readiness & Cluster ──────────────────────────────────────────────────────
+
+export interface ReadinessCheckDetail {
+  name: string;
+  status: "pass" | "fail" | "warn" | "skip";
+  code: string;
+  message: string;
+  critical: boolean;
+}
+
+export interface ReadinessResponse {
+  status: "ready" | "not_ready";
+  level: "none" | "structural" | "serving";
+  levels: {
+    liveness: boolean;
+    structural: boolean;
+    serving: boolean;
+  };
+  mode: string;
+  models_ready: string[];
+  vram_available_gb: number;
+  nodes_online?: number;
+  reason?: string;
+  checks: Record<string, "pass" | "fail" | "warn" | "skip">;
+  details?: ReadinessCheckDetail[];
+}
+
+export interface ClusterLoadedModel {
+  model_id: string;
+  llama_url: string;
+  vram_gb: number;
+  state: string;
+  deployment_digest: string;
+  generation_id: string;
+  operation_id: string | null;
+  progress: number;
+  idle_seconds: number;
+  active_requests: number;
+}
+
+export interface ClusterNodeStatus {
+  node_id: string;
+  base_url: string;
+  online: boolean;
+  consecutive_failures: number;
+  total_vram_gb: number | null;
+  used_vram_gb: number | null;
+  available_vram_gb: number | null;
+  free_ports: number | null;
+  gpu_measurement: GpuVramMeasurement | null;
+  loaded_models: ClusterLoadedModel[];
+}
+
+export interface ClusterResponse {
+  cluster_mode: string;
+  nodes: ClusterNodeStatus[];
+  info?: string;
+}

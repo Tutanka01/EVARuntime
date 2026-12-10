@@ -40,7 +40,9 @@ from auth import get_current_user
 from model_registry import MODEL_CAPABILITIES
 from rate_limiter import check_rate_limit
 
-DASHBOARD = Path(__file__).resolve().parents[1] / "static" / "dashboard.html"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND_API_TYPES = REPO_ROOT / "frontend" / "src" / "types" / "api.ts"
+FRONTEND_BADGE = REPO_ROOT / "frontend" / "src" / "components" / "Badge.tsx"
 
 
 # ── Doubles de test ───────────────────────────────────────────────────────────
@@ -484,19 +486,19 @@ def test_retrieve_model_404_sur_modele_desactive(authenticated_client):
 # ── 4. Cohérence du dashboard avec MODEL_CAPABILITIES ─────────────────────────
 
 def _dashboard_form_capabilities() -> set[str]:
-    """Valeurs des cases à cocher du formulaire « Register New Model »."""
-    source = DASHBOARD.read_text(encoding="utf-8")
-    group = re.search(
-        r'id="caps-group".*?</div>', source, re.DOTALL
+    """Valeurs déclarées dans `ALL_CAPABILITIES` de la console admin TypeScript."""
+    source = FRONTEND_API_TYPES.read_text(encoding="utf-8")
+    block = re.search(
+        r"export const ALL_CAPABILITIES[^=]*=\s*\[(.*?)\]", source, re.DOTALL
     )
-    assert group is not None, "bloc caps-group introuvable — sélecteur à mettre à jour"
-    return set(re.findall(r'value="([^"]+)"', group.group(0)))
+    assert block is not None, "ALL_CAPABILITIES introuvable — sélecteur à mettre à jour"
+    return set(re.findall(r'"([^"]+)"', block.group(1)))
 
 
 def _dashboard_cap_label_keys() -> set[str]:
-    """Clés de `CAP_LABELS`, qui libellent les capabilities dans la modale Info."""
-    source = DASHBOARD.read_text(encoding="utf-8")
-    block = re.search(r"const CAP_LABELS = \{(.*?)\};", source, re.DOTALL)
+    """Clés de `CAP_LABELS`, qui libellent les capabilities dans les badges."""
+    source = FRONTEND_BADGE.read_text(encoding="utf-8")
+    block = re.search(r"const CAP_LABELS[^=]*=\s*\{(.*?)\};", source, re.DOTALL)
     assert block is not None, "CAP_LABELS introuvable — sélecteur à mettre à jour"
     return set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", block.group(1), re.M))
 
