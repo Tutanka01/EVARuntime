@@ -80,6 +80,14 @@ class FakeRegistry:
 class FakeServerManager:
     """ServerManager minimal : compte pin/unpin pour vérifier l'équilibre."""
 
+    # Processus toujours vivant : le constat de crash à la requête
+    # (LocalModelManager -> reap_if_crashed) ne se déclenche jamais ici.
+    process_exited = False
+    last_crash_returncode = None
+
+    async def reap_if_crashed(self) -> bool:
+        return False
+
     def __init__(self, model: FakeModel, port: int = 8081) -> None:
         self.model = model
         self.port = port

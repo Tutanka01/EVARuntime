@@ -43,6 +43,10 @@ log = logging.getLogger(__name__)
 
 MAX_JOBS = 30
 CALIBRATION_SAFETY_MARGIN = 0.10
+# Après une coupure de connexion : délai laissé à llama-server pour finir de
+# s'arrêter avant de conclure à un crash (10 × 0,1 s).
+CRASH_CONFIRM_ATTEMPTS = 10
+CRASH_CONFIRM_INTERVAL_SECONDS = 0.1
 
 # Prompts synthétiques déterministes : zéro donnée personnelle, zéro prompt libre.
 _SHORT_PROMPT = (
@@ -331,6 +335,33 @@ class BenchmarkRunner:
             pass
         return None
 
+    async def _crash_explanation(self, server_mgr: Any) -> str | None:
+        """
+        Connexion perdue pendant une passe : llama-server s'est-il arrêté ?
+
+        Le constat (reap_if_crashed) rend aussi le port, si bien que le run
+        suivant recharge le modèle au lieu de viser un port mort. Le processus
+        peut mettre un instant à disparaître après la coupure : courte attente.
+        """
+        reap = getattr(server_mgr, "reap_if_crashed", None)
+        if reap is None:
+            return None
+        for _ in range(CRASH_CONFIRM_ATTEMPTS):
+            if await reap():
+                break
+            await asyncio.sleep(CRASH_CONFIRM_INTERVAL_SECONDS)
+        code = getattr(server_mgr, "last_crash_returncode", None)
+        if code is None:
+            return None
+        message = (
+            f"llama-server s'est arrêté pendant le benchmark (code {code}) ; "
+            "le modèle sera rechargé au prochain run."
+        )
+        diagnostic = getattr(server_mgr, "last_crash_diagnostic", None)
+        if diagnostic:
+            message += f" Détail llama-server : {diagnostic}"
+        return message
+
     async def _execute(self, model_manager: Any, job: BenchmarkJob) -> None:
         job.status = "running"
         job.phase = "loading"
@@ -437,6 +468,10 @@ class BenchmarkRunner:
             job.phase = "error"
             # Route admin : le diagnostic llama-server (sans chemin) y est utile.
             job.error = admin_load_error_message(exc)
+            if pinned_mgr is not None and isinstance(exc, httpx.TransportError):
+                crash = await self._crash_explanation(pinned_mgr)
+                if crash is not None:
+                    job.error = crash
         finally:
             if pinned_mgr is not None:
                 pinned_mgr.unpin()
