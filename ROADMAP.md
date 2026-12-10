@@ -358,6 +358,13 @@ Corrigé :
   fonctionne. Un GPU seul sans `memory.total` entre désormais dans le profil
   avec la RAM de l'hôte, et reçoit le binaire CUDA 13.5 arm64 (`doctor` et la
   sonde d'admission traitaient déjà ce cas).
+- `COR-036` — sur GB10, le filtre seccomp de l'unité systemd (`~@resources`)
+  tuait `llama-server` par `SIGSYS` dès qu'un slot passait à un autre prompt
+  (appel `mbind`) : chaque second benchmark échouait, et ce déclencheur n'est
+  pas propre au benchmark. `mbind` est désormais la seule exception
+  réautorisée, gardée par `test_deploy_syscall_filter.py`. Un arrêt par signal
+  est nommé dans le journal (`code -31, signal SIGSYS`), avec sa cause probable
+  pour l'opérateur et l'admin.
 - `OPS-015` — après `eva uninstall` sans `--purge`, la configuration conservée
   faisait répondre « déjà installé » à `install.sh`, alors que la commande
   `evaruntime` avait été retirée. Le script reconnaît désormais une installation

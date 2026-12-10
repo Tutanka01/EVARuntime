@@ -175,6 +175,47 @@ def load_failure_diagnostic(tail: Iterable[str]) -> str | None:
     return " | ".join(cleaned) or None
 
 
+# Cause probable d'un arrêt PAR SIGNAL. Réservée au journal et aux réponses
+# admin : elle nomme l'infrastructure (systemd) et n'est jamais relayée en /v1.
+EXIT_SIGNAL_HINTS: dict[signal.Signals, str] = {
+    # Le filtre seccomp de l'unité (SystemCallFilter) tue le processus au
+    # premier appel système refusé, au lieu de lui renvoyer une erreur.
+    signal.SIGSYS: (
+        "appel système refusé par le filtre seccomp de l'unité systemd "
+        "(SystemCallFilter) ; `journalctl -k | grep type=1326` en donne le "
+        "numéro, cf. docs/deployment.md §15"
+    ),
+}
+
+
+def _exit_signal(returncode: int | None) -> signal.Signals | None:
+    """Signal qui a tué le processus : asyncio rend -N pour le signal N."""
+    if returncode is None or returncode >= 0:
+        return None
+    try:
+        return signal.Signals(-returncode)
+    except ValueError:
+        return None
+
+
+def describe_exit(returncode: int | None) -> str:
+    """
+    « code -31, signal SIGSYS » plutôt que « code -31 » : le numéro d'un
+    signal dépend de l'OS et n'apprend rien à l'opérateur. Sûr pour un client
+    /v1 : aucun détail d'infrastructure.
+    """
+    sig = _exit_signal(returncode)
+    if sig is None:
+        return f"code {returncode}"
+    return f"code {returncode}, signal {sig.name}"
+
+
+def exit_signal_hint(returncode: int | None) -> str | None:
+    """Cause probable d'un arrêt par signal (journal et admin uniquement)."""
+    sig = _exit_signal(returncode)
+    return EXIT_SIGNAL_HINTS.get(sig) if sig is not None else None
+
+
 def build_load_failure(model_id: str, returncode: int | None, tail: list[str]) -> ModelLoadError:
     """
     Erreur d'un llama-server mort avant d'être prêt.
@@ -184,7 +225,7 @@ def build_load_failure(model_id: str, returncode: int | None, tail: list[str]) -
     """
     message = (
         f"Le modèle '{model_id}' n'a pas démarré : le processus llama-server "
-        f"s'est terminé prématurément (code {returncode})."
+        f"s'est terminé prématurément ({describe_exit(returncode)})."
     )
     lowered = "\n".join(tail).lower()
     if any(m in lowered for m in LOAD_CAPACITY_MARKERS):
@@ -681,10 +722,12 @@ class ServerManager:
                     await asyncio.sleep(0.15)
                     tail = list(self._stderr_tail)
                     tail_text = "\n  ".join(tail) if tail else "(aucune sortie capturée)"
+                    hint = exit_signal_hint(self._process.returncode)
                     log.error(
-                        "llama-server '%s' mort (code %s) — tail stderr complet :\n  %s",
+                        "llama-server '%s' mort (%s)%s — tail stderr complet :\n  %s",
                         self._model.id,
-                        self._process.returncode,
+                        describe_exit(self._process.returncode),
+                        f". Cause probable : {hint}" if hint else "",
                         tail_text,
                     )
                     raise build_load_failure(
@@ -953,10 +996,13 @@ class ServerManager:
         tail_text = "\n  ".join(tail) if tail else "(aucune sortie capturée)"
         self.last_crash_returncode = returncode
         self.last_crash_diagnostic = load_failure_diagnostic(tail)
+        hint = exit_signal_hint(returncode)
         log.error(
-            "llama-server '%s' a crashé en état READY (code %s) — VRAM libérée, "
-            "modèle marqué UNLOADED.\nStderr (dernières %d lignes) :\n  %s",
-            self._model.id, returncode, len(tail), tail_text,
+            "llama-server '%s' a crashé en état READY (%s) — VRAM libérée, "
+            "modèle marqué UNLOADED.%s\nStderr (dernières %d lignes) :\n  %s",
+            self._model.id, describe_exit(returncode),
+            f" Cause probable : {hint}." if hint else "",
+            len(tail), tail_text,
         )
 
         if self._on_unload:

@@ -479,7 +479,8 @@ def test_benchmark_reports_llama_server_crash_during_a_pass(tmp_path: Path, monk
     job = asyncio.run(_run())
     assert job.status == "failed"
     assert job.error == (
-        "llama-server s'est arrêté pendant le benchmark (code -6) ; le modèle sera "
-        "rechargé au prochain run. Détail llama-server : GGML_ASSERT(n_tokens > 0) failed"
+        "llama-server s'est arrêté pendant le benchmark (code -6, signal SIGABRT) ; "
+        "le modèle sera rechargé au prochain run. "
+        "Détail llama-server : GGML_ASSERT(n_tokens > 0) failed"
     )
     assert len(reaped) == 2

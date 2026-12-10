@@ -356,6 +356,31 @@ async def test_dead_process_is_never_served_even_before_the_watchdog(monkeypatch
     assert unloaded == ["m1"]
 
 
+@pytest.mark.anyio
+async def test_crash_by_sigsys_names_the_seccomp_filter(monkeypatch, caplog):
+    """
+    Régression terrain (GB10) : le filtre seccomp de l'unité tuait llama-server
+    par SIGSYS et le journal ne disait que « code -31 ». Il doit nommer le
+    signal et la cause probable, pour mener à `journalctl -k`.
+    """
+    import signal
+
+    monkeypatch.setattr(settings, "idle_check_interval_seconds", 3600)  # watchdog hors jeu
+    mgr = make_manager()
+    patch_process_and_health(mgr, monkeypatch)
+    await mgr.ensure_loaded()
+
+    mgr._process.returncode = -int(signal.SIGSYS)
+    with caplog.at_level(logging.ERROR, logger="server_manager"):
+        assert await mgr.reap_if_crashed() is True
+
+    crash_logs = [r.getMessage() for r in caplog.records if "a crashé" in r.getMessage()]
+    assert len(crash_logs) == 1  # contrôle positif : le crash est bien journalisé
+    assert "signal SIGSYS" in crash_logs[0]
+    assert "SystemCallFilter" in crash_logs[0]
+    assert "journalctl -k" in crash_logs[0]
+
+
 # ── Test 5 — unload pendant LOADING annule la task de chargement ──────────────
 
 @pytest.mark.anyio

@@ -88,13 +88,19 @@ LockPersonality=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @reboot @swap @debug
-# Conflit connu, durcissement CONSERVÉ : ~@resources bloque set_mempolicy, mbind,
-# migrate_pages, move_pages et sched_setaffinity. `build_llama_cmd` ne passe pas
-# `--numa`, donc llama.cpp n'emprunte pas ces chemins aujourd'hui et aucun modèle
-# approuvé n'est bloqué. En revanche, sur un hôte bi-socket, le placement NUMA
-# (`--numa distribute`) serait utile aux modèles `cpu_moe` : il faudrait alors
-# lever ~@resources — décision de sécurité explicite, à ne pas prendre en
-# passant. Voir docs/deployment.md §15.
+# Exception unique à ~@resources : mbind(2). llama-server (build CUDA, GB10
+# aarch64) l'appelle en service normal, dès qu'un slot passe à un autre prompt ;
+# refusé, le noyau le tue par SIGSYS (code -31, `syscall=235` dans
+# `journalctl -k`). mbind ne fixe que la politique NUMA de la mémoire de
+# l'appelant ; déplacer celle d'un autre processus exige CAP_SYS_NICE, que le
+# service n'a pas. Cette ligne doit rester APRÈS la ligne `~` : placée avant,
+# elle serait aussitôt retirée par elle.
+SystemCallFilter=mbind
+# Le reste de ~@resources reste bloqué (set_mempolicy, migrate_pages,
+# move_pages, sched_setaffinity, setpriority, setrlimit…). `build_llama_cmd` ne
+# passe pas `--numa` ; sur un hôte bi-socket, `--numa distribute` serait utile
+# aux modèles `cpu_moe`, mais exigerait d'autres exceptions — décision de
+# sécurité explicite, à ne pas prendre en passant. Voir docs/deployment.md §15.
 
 # À VALIDER en staging avant prod : DeviceAllow restreint l'accès aux nœuds
 # devices. La liste ci-dessous couvre les devices NVIDIA usuels + DRI. Si votre
