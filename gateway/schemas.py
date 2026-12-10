@@ -11,7 +11,11 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from model_registry import MODEL_CAPABILITIES
+from model_registry import (
+    MODEL_CAPABILITIES,
+    speculative_inert_fields_error,
+    speculative_limits_error,
+)
 
 
 MAX_SQLITE_INTEGER = 2**63 - 1
@@ -168,12 +172,12 @@ class LlamaParamsSchema(BaseModel):
     threads: int = Field(8, ge=1)
     threads_http: int = Field(4, ge=1)
     cpu_moe: bool = False  # Déporte tous les experts FFN des modèles MoE sur CPU
-    n_cpu_moe: Optional[int] = Field(None, ge=1)  # Déporte les N dernières couches d'experts MoE
+    n_cpu_moe: Optional[int] = Field(None, ge=1)  # Experts MoE des N premières couches sur CPU
     kv_unified: bool = False  # Partage dynamique du KV cache entre slots (--kv-unified)
-    jinja: bool = False  # Moteur templates Jinja (--jinja, requis pour tool calling moderne)
+    jinja: bool = False  # Force --jinja (déjà actif par défaut : False ne le désactive pas)
     reasoning_format: Optional[Literal["auto", "deepseek", "none"]] = None
     slot_prompt_similarity: Optional[float] = Field(None, ge=0.0, le=1.0)
-    no_mmap: bool = False
+    no_mmap: bool = False  # Chargement sans mmap (--load-mode none)
     temp: Optional[float] = Field(None, ge=0.0)
     top_p: Optional[float] = Field(None, gt=0.0, le=1.0)
     top_k: Optional[int] = Field(None, ge=0)
@@ -239,6 +243,14 @@ class SpeculativeParamsSchema(BaseModel):
         if not self.type.startswith("ngram-"):
             if self.ngram_n is not None or self.ngram_m is not None:
                 raise ValueError("ngram_n et ngram_m ne sont admis que pour un type ngram-*")
+        # Mêmes règles que SpeculativeParams (source unique dans model_registry).
+        values = self.model_dump(exclude={"type"})
+        for error in (
+            speculative_limits_error(self.type, values),
+            speculative_inert_fields_error(self.type, values),
+        ):
+            if error is not None:
+                raise ValueError(error)
         return self
 
 

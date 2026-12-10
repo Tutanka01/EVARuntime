@@ -2,6 +2,7 @@ import type {
   LlamaParams,
   ModelCapability,
   SpeculativeParams,
+  SpeculativeType,
 } from "../types/api";
 
 export const DEFAULT_LLAMA_PARAMS: LlamaParams = {
@@ -100,7 +101,8 @@ export function buildLlamaCommandPreview(opts: {
   } else if (p.n_cpu_moe !== null) {
     args.push("--n-cpu-moe", String(p.n_cpu_moe));
   }
-  if (p.no_mmap) args.push("--no-mmap");
+  // --no-mmap a été retiré de llama.cpp : « none » charge sans mmap.
+  if (p.no_mmap) args.push("--load-mode", "none");
   if (p.temp !== null) args.push("--temp", String(p.temp));
   if (p.top_p !== null) args.push("--top-p", String(p.top_p));
   if (p.top_k !== null) args.push("--top-k", String(p.top_k));
@@ -112,33 +114,96 @@ export function buildLlamaCommandPreview(opts: {
     args.push("--mmproj", opts.mmproj_path);
   }
   if (opts.speculative) {
-    const s = opts.speculative;
-    if (s.type === "mtp") {
-      args.push("--spec-type", "draft-mtp", "--spec-draft-n-max", String(s.draft_max));
-      if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
-      if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
-    } else if (s.type === "draft") {
-      args.push(
-        "--model-draft",
-        s.draft_path || "<draft.gguf>",
-        "--draft-max",
-        String(s.draft_max)
-      );
-      if (s.draft_min) args.push("--draft-min", String(s.draft_min));
-      if (s.draft_p_min) args.push("--draft-p-min", String(s.draft_p_min));
-      const ngld = s.draft_gpu_layers ?? 999;
-      args.push("-ngld", String(ngld));
-    } else {
-      args.push("--spec-type", s.type, "--spec-draft-n-max", String(s.draft_max));
-      if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
-      if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
-      if (s.ngram_n !== null && s.ngram_n !== undefined) {
-        args.push("--spec-ngram-size-n", String(s.ngram_n));
-      }
-      if (s.ngram_m !== null && s.ngram_m !== undefined) {
-        args.push("--spec-ngram-size-m", String(s.ngram_m));
-      }
-    }
+    args.push(...speculativeArgs(opts.speculative));
   }
   return args.join(" ");
+}
+
+export type SpecTunableField = "draft_max" | "draft_min" | "draft_p_min" | "ngram_n" | "ngram_m";
+
+/**
+ * Miroir de SPEC_TUNABLE_FIELDS (gateway/model_registry.py) : réglages qui ont
+ * un effet pour chaque type, avec le flag llama-server correspondant. Un réglage
+ * absent doit garder sa valeur par défaut, sinon la gateway refuse le bloc.
+ */
+export const SPEC_TUNABLES: Record<
+  SpeculativeType,
+  Partial<Record<SpecTunableField, string>>
+> = {
+  mtp: {
+    draft_max: "--spec-draft-n-max",
+    draft_min: "--spec-draft-n-min",
+    draft_p_min: "--spec-draft-p-min",
+  },
+  draft: {
+    draft_max: "--spec-draft-n-max",
+    draft_min: "--spec-draft-n-min",
+    draft_p_min: "--spec-draft-p-min",
+  },
+  "ngram-simple": {
+    ngram_n: "--spec-ngram-simple-size-n",
+    ngram_m: "--spec-ngram-simple-size-m",
+  },
+  "ngram-mod": {
+    draft_max: "--spec-ngram-mod-n-max",
+    draft_min: "--spec-ngram-mod-n-min",
+    ngram_n: "--spec-ngram-mod-n-match",
+  },
+  "ngram-cache": {},
+};
+
+/** Valeurs par défaut des réglages draft (SPEC_FIELD_DEFAULTS côté gateway). */
+export const SPEC_DRAFT_DEFAULTS = { draft_max: 16, draft_min: 0, draft_p_min: 0 } as const;
+
+/**
+ * Reproduit _speculative_args() (gateway/model_registry.py) : chaque type a
+ * ses propres flags dans le llama-server épinglé. --spec-draft-* ne règle que
+ * les méthodes à modèle draft ; les anciens --draft-max/--draft-min et
+ * --spec-ngram-size-n/-m ont été retirés de llama.cpp.
+ */
+function speculativeArgs(s: SpeculativeParams): string[] {
+  switch (s.type) {
+    case "mtp": {
+      const args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", String(s.draft_max)];
+      if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
+      if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
+      return args;
+    }
+    case "draft": {
+      // --spec-type draft-simple est indispensable : sans lui, aucun draft.
+      const args = [
+        "--spec-type",
+        "draft-simple",
+        "--spec-draft-model",
+        s.draft_path || "<draft.gguf>",
+        "--spec-draft-n-max",
+        String(s.draft_max),
+        "--spec-draft-ngl",
+        String(s.draft_gpu_layers ?? 999),
+      ];
+      if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
+      if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
+      return args;
+    }
+    case "ngram-simple": {
+      const args = ["--spec-type", "ngram-simple"];
+      if (s.ngram_n != null) args.push("--spec-ngram-simple-size-n", String(s.ngram_n));
+      if (s.ngram_m != null) args.push("--spec-ngram-simple-size-m", String(s.ngram_m));
+      return args;
+    }
+    case "ngram-mod": {
+      const args = [
+        "--spec-type",
+        "ngram-mod",
+        "--spec-ngram-mod-n-max",
+        String(s.draft_max),
+        "--spec-ngram-mod-n-min",
+        String(s.draft_min),
+      ];
+      if (s.ngram_n != null) args.push("--spec-ngram-mod-n-match", String(s.ngram_n));
+      return args;
+    }
+    case "ngram-cache":
+      return ["--spec-type", "ngram-cache"];
+  }
 }

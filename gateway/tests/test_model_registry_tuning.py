@@ -64,7 +64,9 @@ def test_llama_params_new_flags_emitted_when_set():
     assert cmd[cmd.index("--slot-prompt-similarity") + 1] == "0.5"
     assert cmd[cmd.index("--n-cpu-moe") + 1] == "12"
     assert "--cpu-moe" not in cmd
-    assert "--no-mmap" in cmd
+    # --no-mmap a été retiré de llama.cpp : chargement sans mmap = --load-mode none
+    assert "--no-mmap" not in cmd
+    assert cmd[cmd.index("--load-mode") + 1] == "none"
     assert cmd[cmd.index("--temp") + 1] == "0.6"
     assert cmd[cmd.index("--top-p") + 1] == "0.95"
     assert cmd[cmd.index("--top-k") + 1] == "40"
@@ -125,12 +127,17 @@ def test_speculative_draft_cmd_and_allowed_dirs(tmp_path: Path):
         },
     })
     cmd = _cmd(model)
-    assert cmd[cmd.index("--model-draft") + 1] == str(draft_gguf)
-    assert cmd[cmd.index("--draft-max") + 1] == "12"
-    assert cmd[cmd.index("--draft-min") + 1] == "2"
-    assert cmd[cmd.index("--draft-p-min") + 1] == "0.4"
-    assert cmd[cmd.index("-ngld") + 1] == "999"
-    assert "--spec-type" not in cmd
+    # Sans --spec-type draft-simple, llama-server charge le draft sans drafter.
+    assert cmd[cmd.index("--spec-type") + 1] == "draft-simple"
+    assert cmd[cmd.index("--spec-draft-model") + 1] == str(draft_gguf)
+    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "12"
+    assert cmd[cmd.index("--spec-draft-n-min") + 1] == "2"
+    assert cmd[cmd.index("--spec-draft-p-min") + 1] == "0.4"
+    assert cmd[cmd.index("--spec-draft-ngl") + 1] == "999"
+    # --draft-max/--draft-min sont retirés de llama.cpp (échec au démarrage) ;
+    # --model-draft/-ngld restent des alias, la forme canonique est préférée.
+    for old_flag in ("--draft-max", "--draft-min", "--model-draft", "-ngld"):
+        assert old_flag not in cmd
 
     # Un draft hors ALLOWED_MODEL_DIRS est refusé fail-closed
     outside = tmp_path / "evil.gguf"
@@ -144,24 +151,79 @@ def test_speculative_draft_cmd_and_allowed_dirs(tmp_path: Path):
         })
 
 
-def test_speculative_ngram_cmd_and_cross_field_rejection():
-    reg = _make_reg()
-    model = reg._parse_entry({
+def _spec_cmd(speculative: dict) -> list[str]:
+    model = _make_reg()._parse_entry({
         "id": "coder-32b",
         "path": "/models/coder.gguf",
         "vram_gb": 22.0,
-        "speculative": {
-            "type": "ngram-cache",
-            "draft_max": 16,
-            "ngram_n": 12,
-            "ngram_m": 48,
-        },
+        "speculative": speculative,
     })
     cmd = _cmd(model)
-    assert cmd[cmd.index("--spec-type") + 1] == "ngram-cache"
-    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "16"
-    assert cmd[cmd.index("--spec-ngram-size-n") + 1] == "12"
-    assert cmd[cmd.index("--spec-ngram-size-m") + 1] == "48"
+    return cmd[cmd.index("--spec-type"):]
+
+
+def test_speculative_ngram_simple_uses_its_own_size_flags():
+    assert _spec_cmd({"type": "ngram-simple", "ngram_n": 12, "ngram_m": 48}) == [
+        "--spec-type", "ngram-simple",
+        "--spec-ngram-simple-size-n", "12",
+        "--spec-ngram-simple-size-m", "48",
+    ]
+    # Sans réglage : défauts de llama-server, aucun flag de taille.
+    assert _spec_cmd({"type": "ngram-simple"}) == ["--spec-type", "ngram-simple"]
+
+
+def test_speculative_ngram_mod_always_passes_min_and_max_together():
+    # Le défaut llama.cpp de n-min (48) dépasserait un n-max plus petit.
+    assert _spec_cmd({"type": "ngram-mod"}) == [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-max", "16",
+        "--spec-ngram-mod-n-min", "0",
+    ]
+    assert _spec_cmd(
+        {"type": "ngram-mod", "draft_max": 64, "draft_min": 48, "ngram_n": 24}
+    ) == [
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-max", "64",
+        "--spec-ngram-mod-n-min", "48",
+        "--spec-ngram-mod-n-match", "24",
+    ]
+
+
+def test_speculative_ngram_cache_has_no_tunable_flag():
+    assert _spec_cmd({"type": "ngram-cache"}) == ["--spec-type", "ngram-cache"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "inert"),
+    [
+        # --spec-draft-* ne règle que les méthodes à modèle draft.
+        ({"type": "ngram-cache", "draft_max": 32}, "draft_max"),
+        ({"type": "ngram-cache", "ngram_n": 12}, "ngram_n"),
+        ({"type": "ngram-simple", "draft_min": 2}, "draft_min"),
+        ({"type": "ngram-simple", "draft_p_min": 0.5}, "draft_p_min"),
+        ({"type": "ngram-mod", "ngram_m": 48}, "ngram_m"),
+        ({"type": "ngram-mod", "draft_p_min": 0.2}, "draft_p_min"),
+    ],
+)
+def test_speculative_rejects_settings_without_effect(kwargs, inert):
+    with pytest.raises(ValueError, match=f"{inert} sans effet"):
+        SpeculativeParams(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"type": "ngram-simple", "ngram_n": 1025},
+        {"type": "ngram-simple", "ngram_m": 2048},
+        {"type": "ngram-mod", "draft_max": 1025},
+    ],
+)
+def test_speculative_rejects_ngram_values_llama_server_refuses(kwargs):
+    with pytest.raises(ValueError, match="≤ 1024"):
+        SpeculativeParams(**kwargs)
+
+
+def test_speculative_cross_field_rejection():
 
     with pytest.raises(ValueError):
         SpeculativeParams(type="draft")  # draft_path manquant
@@ -232,11 +294,11 @@ def test_update_preserves_comments_across_speculative_lifecycle(tmp_path: Path):
     )
     reg = ModelRegistry(config_path=cfg)
 
-    # 1. Ajout de speculative (ngram-cache) + kv_unified + jinja + capabilities
+    # 1. Ajout de speculative (ngram-mod) + kv_unified + jinja + capabilities
     reg.update(
         "m1",
         llama_params={"ctx_size": 32768, "parallel": 2, "kv_unified": True, "jinja": True},
-        speculative={"type": "ngram-cache", "draft_max": 12, "ngram_n": 10},
+        speculative={"type": "ngram-mod", "draft_max": 12, "ngram_n": 10},
         capabilities=["text_generation", "streaming", "tool_calls"],
     )
     text1 = cfg.read_text(encoding="utf-8")
@@ -247,7 +309,7 @@ def test_update_preserves_comments_across_speculative_lifecycle(tmp_path: Path):
     assert reloaded is not None
     assert reloaded.llama_params.kv_unified is True
     assert reloaded.llama_params.jinja is True
-    assert reloaded.speculative == SpeculativeParams(type="ngram-cache", draft_max=12, ngram_n=10)
+    assert reloaded.speculative == SpeculativeParams(type="ngram-mod", draft_max=12, ngram_n=10)
     assert reloaded.capabilities == ["text_generation", "streaming", "tool_calls"]
 
     # 2. Modification vers draft model
@@ -293,3 +355,42 @@ def test_unified_memory_vram_budget_dgx_spark(tmp_path: Path):
         capture_output=True, text=True,
     )
     assert res_disc.returncode == 1
+
+
+# ── Schéma admin et registre : mêmes règles speculative ───────────────────────
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "mtp", "draft_max": 8, "draft_min": 2, "draft_p_min": 0.5},
+        {"type": "draft", "draft_path": "/models/d.gguf", "draft_gpu_layers": 20},
+        {"type": "ngram-simple", "ngram_n": 12, "ngram_m": 48},
+        {"type": "ngram-mod", "draft_max": 64, "draft_min": 48, "ngram_n": 24},
+        {"type": "ngram-cache"},
+        {"type": "ngram-cache", "draft_max": 32},
+        {"type": "ngram-cache", "ngram_n": 12},
+        {"type": "ngram-simple", "draft_min": 2},
+        {"type": "ngram-mod", "ngram_m": 48},
+        {"type": "ngram-mod", "draft_max": 2048},
+        {"type": "ngram-simple", "ngram_n": 4096},
+        {"type": "mtp", "ngram_n": 8},
+        {"type": "mtp", "draft_path": "/models/d.gguf"},
+    ],
+)
+def test_admin_schema_and_registry_agree_on_speculative(payload):
+    """Un bloc refusé par le registre ne doit jamais passer le schéma admin (et inversement)."""
+    from pydantic import ValidationError
+
+    from schemas import SpeculativeParamsSchema
+
+    try:
+        SpeculativeParams(**payload)
+        registry_ok = True
+    except ValueError:
+        registry_ok = False
+    try:
+        SpeculativeParamsSchema(**payload)
+        schema_ok = True
+    except ValidationError:
+        schema_ok = False
+    assert schema_ok == registry_ok
