@@ -399,7 +399,7 @@ export function BenchmarkPanel({
                       {activeJob.cold_start_seconds !== null &&
                       activeJob.cold_start_seconds !== undefined
                         ? `${activeJob.cold_start_seconds.toFixed(1)} s`
-                        : "—"}
+                        : "déjà chargé"}
                     </div>
                   </div>
 

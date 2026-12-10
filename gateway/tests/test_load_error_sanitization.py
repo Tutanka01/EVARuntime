@@ -440,3 +440,68 @@ async def test_refus_integrite_sans_chemin_dans_la_reponse_proxy(monkeypatch, ca
     assert body["error"]["code"] == "503"
     assert str(gguf) not in response.body.decode()
     assert "/models/" not in response.body.decode()
+
+
+# ── Causes classées et diagnostic admin (build_load_failure) ─────────────────
+
+# Tail réel d'un hôte NVIDIA dont le modèle ne porte pas de tête MTP : l'init
+# CUDA est toujours là, sans aucune saturation mémoire.
+STDERR_MTP_SUR_CUDA = [
+    "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 122570 MiB):",
+    f"0.00.071.188 I srv    load_model: loading model '{CHEMIN_SECRET}'",
+    "0.00.282.969 E srv    load_model: failed to create MTP context",
+    "0.00.283.082 E srv  server_run_i: exiting due to model loading error",
+]
+
+
+def test_echec_mtp_sur_hote_cuda_n_est_pas_une_saturation():
+    """L'init CUDA seule ne doit plus passer pour un OOM (éviction inutile)."""
+    from server_manager import build_load_failure
+
+    exc = build_load_failure("glm", 1, STDERR_MTP_SUR_CUDA)
+    message = str(exc)
+    assert "speculative MTP non pris en charge" in message
+    assert "out of memory" not in message
+    assert LocalModelManager._is_load_capacity_error(exc) is False
+    # Contrôle positif : un vrai OOM CUDA reste classé capacité (retry).
+    oom = build_load_failure("glm", 1, STDERR_CRASH)
+    assert LocalModelManager._is_load_capacity_error(oom) is True
+
+
+def test_option_refusee_classee_sans_fuite_client():
+    from server_manager import build_load_failure
+
+    tail = [
+        'error while handling argument "--spec-ngram-size-n": the argument '
+        "has been removed. use the respective --spec-ngram-*-size-n",
+    ]
+    exc = build_load_failure("m", 1, tail)
+    assert "option de lancement refusée" in str(exc)
+    assert "--spec-ngram-size-n" not in str(exc)  # stderr brut absent du client
+    assert "--spec-ngram-size-n" in exc.diagnostic  # contrôle positif : admin
+
+
+def test_diagnostic_admin_masque_chemins_et_url():
+    from server_manager import admin_load_error_message, build_load_failure
+
+    tail = [
+        f"0.00.010.000 E srv    load_model: failed to load model '{CHEMIN_SECRET}'",
+        "0.00.011.000 E srv    error: could not reach http://10.0.0.5:9443/health",
+    ]
+    exc = build_load_failure("m", 1, tail)
+    admin_text = admin_load_error_message(exc)
+    assert "failed to load model" in admin_text  # contrôle positif
+    assert CHEMIN_SECRET not in admin_text
+    assert "10.0.0.5" not in admin_text
+    assert "<chemin>" in admin_text and "<url>" in admin_text
+    # Client : jamais le diagnostic.
+    assert "failed to load model" not in str(exc)
+
+
+def test_aucune_cause_reconnue_garde_le_message_generique():
+    from server_manager import admin_load_error_message, build_load_failure
+
+    exc = build_load_failure("m", 139, ["segmentation fault"])
+    assert str(exc).endswith("(code 139).")
+    assert exc.diagnostic is None
+    assert admin_load_error_message(exc) == str(exc)

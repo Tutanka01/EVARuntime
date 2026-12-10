@@ -32,6 +32,7 @@ from model_manager import (
     ModelBusyError,
     model_manager,
 )
+from server_manager import admin_load_error_message
 from schemas import (
     BenchmarkJobResponse,
     BootstrapModelSync,
@@ -1263,7 +1264,7 @@ async def load_model(
             headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
         )
     except (RuntimeError, TimeoutError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail=admin_load_error_message(exc))
 
     log.info("Admin : modèle '%s' pré-chargé", model_id)
     return {"message": f"Modèle '{model_id}' chargé et prêt."}

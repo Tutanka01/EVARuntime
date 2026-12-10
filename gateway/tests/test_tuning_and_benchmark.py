@@ -243,6 +243,8 @@ def test_admin_inspect_and_files_respect_allowed_model_dirs(tmp_path: Path, monk
 # ── 4. Benchmark asynchrone 1-clic contre un faux llama-server (MockTransport) ─
 
 def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monkeypatch):
+    chat_payloads: list[dict] = []
+
     def _mock_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/metrics":
             return httpx.Response(
@@ -253,6 +255,7 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
                 ),
             )
         if request.url.path == "/v1/chat/completions":
+            chat_payloads.append(json.loads(request.content))
             chunks = [
                 {"choices": [{"delta": {"content": "Hello "}}]},
                 {"choices": [{"delta": {"content": "world"}}]},
@@ -301,11 +304,17 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
         def auth_headers(self) -> dict[str, str]:
             return {"Authorization": "Bearer internal"}
 
+    loaded: set[str] = set()
+
     class _FakeMM:
         registry = reg
 
+        def is_model_loaded(self, model_id: str) -> bool:
+            return model_id in loaded
+
         async def ensure_model_loaded(self, model_id: str):
             assert model_id == "m1"
+            loaded.add(model_id)
             return _FakeServerMgr()
 
     async def _fake_probe(*, cuda_visible_devices=None, **_kwargs):
@@ -339,12 +348,64 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
         assert j1.vram_peak_gb == 12.0
         assert j1.recommended_vram_gb == 13.2  # 12.0 * 1.10
         assert j1.delta_decode_pct is None
+        assert j1.cold_start_seconds == 1.25  # chargé par ce run
 
         j2 = runner.start(_FakeMM(), "m1")
         await runner._active_task
         assert j2.status == "completed"
         assert j2.delta_decode_pct == 0.0
+        # Relance : modèle déjà chargé, aucun démarrage à froid à rapporter
+        # (et surtout pas le last_load_seconds du chargement précédent).
+        assert j2.cold_start_seconds is None
         assert len(runner.list_for_model("m1")) == 2
 
     asyncio.run(_run_twice())
     assert pin_events == ["pin", "unpin", "pin", "unpin"]
+    # Prompts identiques d'un run à l'autre : le cache de prompt doit être
+    # désactivé, sinon le 2e run ne mesure plus le prefill (1 token recalculé).
+    assert len(chat_payloads) == 4
+    assert all(payload["cache_prompt"] is False for payload in chat_payloads)
+
+
+def test_benchmark_failure_shows_llama_server_diagnostic_to_admin(tmp_path: Path):
+    """Un chargement raté expose la cause llama-server au job (route admin)."""
+    from server_manager import build_load_failure
+
+    gguf = _write_synthetic_gguf(tmp_path / "m.gguf")
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(
+        f"models:\n  - id: m1\n    path: {gguf}\n    vram_gb: 10.0\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    reg = ModelRegistry(config_path=cfg)
+    failure = build_load_failure(
+        "m1",
+        1,
+        [
+            "ggml_cuda_init: found 1 CUDA devices",
+            "0.00.282.969 E srv    load_model: failed to create MTP context",
+        ],
+    )
+
+    class _FailingMM:
+        registry = reg
+
+        def is_model_loaded(self, model_id: str) -> bool:
+            return False
+
+        async def ensure_model_loaded(self, model_id: str):
+            raise failure
+
+    runner = benchmark.BenchmarkRunner()
+
+    async def _run():
+        job = runner.start(_FailingMM(), "m1")
+        await runner._active_task
+        return job
+
+    job = asyncio.run(_run())
+    assert job.status == "failed"
+    assert "speculative MTP non pris en charge" in job.error
+    assert "Détail llama-server : srv    load_model: failed to create MTP context" in job.error
+    # Le runner est libéré : une relance est acceptée.
+    assert runner.is_running is False

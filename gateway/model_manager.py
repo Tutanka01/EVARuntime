@@ -1115,6 +1115,12 @@ class LocalModelManager:
             manager = self._managers.get(model.id)
             if manager:
                 entry = manager.status()
+                # Métadonnées modifiables sans relance (PATCH vram_gb, ex. VRAM
+                # calibrée par le benchmark) : la valeur du registre fait foi,
+                # comme dans _used_vram_gb. Le manager garde la définition
+                # capturée au chargement et afficherait l'ancienne valeur.
+                entry["vram_gb"] = model.vram_gb
+                entry["description"] = model.description
             else:
                 model_dict = (
                     model.to_dict()
