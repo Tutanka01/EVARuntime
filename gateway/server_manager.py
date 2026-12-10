@@ -23,10 +23,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import Enum
 
 import httpx
@@ -107,14 +108,102 @@ _health_poll_sleep = asyncio.sleep
 # Marqueurs de saturation GPU/CUDA recherchés dans le stderr de llama-server.
 # Source unique : LocalModelManager._is_load_capacity_error s'appuie sur la
 # même liste pour déclencher sa retry après éviction réelle.
+# Pas de marqueur « cuda » nu : tout hôte NVIDIA l'écrit dès l'initialisation,
+# si bien que n'importe quel échec (option refusée, MTP non pris en charge…)
+# passait pour une saturation mémoire et évinçait d'autres modèles pour rien.
 LOAD_CAPACITY_MARKERS: tuple[str, ...] = (
-    "cuda",
     "out of memory",
     "unable to allocate",
     "failed to allocate",
     "failed to fit params to free device memory",
     "cudamalloc failed",
 )
+
+
+# Autres causes d'échec au démarrage reconnues dans le stderr de llama-server,
+# traduites en une phrase sûre pour le client : ni chemin, ni stderr brut
+# (cf. build_load_failure). Aucune ne doit contenir de LOAD_CAPACITY_MARKERS.
+LOAD_FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("invalid argument", "error while handling argument", "the argument has been removed"),
+        "option de lancement refusée par llama-server (réglage du modèle "
+        "incompatible avec la version installée)",
+    ),
+    (
+        ("failed to create mtp context",),
+        "speculative MTP non pris en charge par ce modèle",
+    ),
+)
+
+# Diagnostic admin : lignes d'erreur de llama-server, chemins et URL masqués.
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"^\s*\d+(?:\.\d+){3}\s+E\s|\berror\b|\bfailed\b|\binvalid\b|\bremoved\b",
+    re.IGNORECASE,
+)
+_LLAMA_LOG_PREFIX_RE = re.compile(r"^\s*\d+(?:\.\d+){3}\s+[A-Z]\s+")
+_URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+_PATH_RE = re.compile(r"(?<![\w.:-])/[^\s'\"]+")
+DIAGNOSTIC_MAX_LINES = 3
+DIAGNOSTIC_MAX_CHARS = 300
+
+
+class ModelLoadError(RuntimeError):
+    """
+    llama-server n'a pas démarré.
+
+    ``str(exc)`` est relayé tel quel aux clients /v1 par proxy.py : il reste
+    générique. ``diagnostic`` (lignes d'erreur de llama-server, chemins et URL
+    masqués) est réservé aux réponses admin, via ``admin_load_error_message``.
+    """
+
+    def __init__(self, message: str, diagnostic: str | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def load_failure_diagnostic(tail: Iterable[str]) -> str | None:
+    """Résume les dernières lignes d'erreur de llama-server (admin uniquement)."""
+    picked = [line for line in tail if _DIAGNOSTIC_LINE_RE.search(line)]
+    cleaned: list[str] = []
+    for line in picked[-DIAGNOSTIC_MAX_LINES:]:
+        line = _LLAMA_LOG_PREFIX_RE.sub("", line)
+        line = _URL_RE.sub("<url>", line)
+        line = _PATH_RE.sub("<chemin>", line)
+        line = line.strip()[:DIAGNOSTIC_MAX_CHARS]
+        if line and line not in cleaned:
+            cleaned.append(line)
+    return " | ".join(cleaned) or None
+
+
+def build_load_failure(model_id: str, returncode: int | None, tail: list[str]) -> ModelLoadError:
+    """
+    Erreur d'un llama-server mort avant d'être prêt.
+
+    Le message (client) ne porte que des causes classées ; seul « out of
+    memory » y déclenche la retry après éviction de LocalModelManager.
+    """
+    message = (
+        f"Le modèle '{model_id}' n'a pas démarré : le processus llama-server "
+        f"s'est terminé prématurément (code {returncode})."
+    )
+    lowered = "\n".join(tail).lower()
+    if any(m in lowered for m in LOAD_CAPACITY_MARKERS):
+        message += " Cause probable : mémoire GPU insuffisante (out of memory)."
+    else:
+        for markers, hint in LOAD_FAILURE_HINTS:
+            if any(m in lowered for m in markers):
+                message += f" Cause probable : {hint}."
+                break
+    return ModelLoadError(message, diagnostic=load_failure_diagnostic(tail))
+
+
+def admin_load_error_message(exc: BaseException) -> str:
+    """Message d'erreur pour une réponse ADMIN : ajoute le diagnostic llama-server."""
+    message = str(exc)
+    diagnostic = getattr(exc, "diagnostic", None)
+    if diagnostic:
+        message += f" Détail llama-server : {diagnostic}"
+    return message
 
 
 class ModelState(str, Enum):
@@ -570,17 +659,9 @@ class ServerManager:
                         self._process.returncode,
                         tail_text,
                     )
-                    message = (
-                        f"Le modèle '{self._model.id}' n'a pas démarré : le "
-                        f"processus llama-server s'est terminé prématurément "
-                        f"(code {self._process.returncode})."
+                    raise build_load_failure(
+                        self._model.id, self._process.returncode, tail
                     )
-                    if any(m in tail_text.lower() for m in LOAD_CAPACITY_MARKERS):
-                        message += (
-                            " Cause probable : mémoire GPU insuffisante "
-                            "(out of memory)."
-                        )
-                    raise RuntimeError(message)
 
                 try:
                     resp = await client.get(url)

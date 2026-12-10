@@ -37,6 +37,7 @@ import httpx
 from config import settings
 from gpu_inventory import probe_gpu_memory
 from metrics import _parse_prometheus
+from server_manager import admin_load_error_message
 
 log = logging.getLogger(__name__)
 
@@ -232,6 +233,11 @@ class BenchmarkRunner:
             "temperature": 0.0,
             "stream": True,
             "stream_options": {"include_usage": True},
+            # Les prompts sont identiques d'un run à l'autre : sans ceci, le
+            # cache de prompt de llama-server resservirait tout le préfixe dès
+            # le 2e run (1 token recalculé sur ~900) et le prefill/TTFT mesurés
+            # n'auraient plus de sens (−98 % affiché à tort).
+            "cache_prompt": False,
         }
         headers = {**server_mgr.auth_headers(), "Content-Type": "application/json"}
         t0 = time.monotonic()
@@ -331,14 +337,21 @@ class BenchmarkRunner:
         vram_peaks: list[float] = []
         pinned_mgr = None
         try:
+            # Déjà chargé (ou en cours de chargement par une autre requête) :
+            # aucun démarrage à froid n'est mesuré par ce run. Ne pas reprendre
+            # last_load_seconds, qui date d'un chargement précédent.
+            already_loaded = model_manager.is_model_loaded(job.model_id)
             t_load = time.monotonic()
             server_mgr = await model_manager.ensure_model_loaded(job.model_id)
             load_elapsed = round(time.monotonic() - t_load, 2)
-            job.cold_start_seconds = (
-                server_mgr.last_load_seconds
-                if getattr(server_mgr, "last_load_seconds", None) is not None
-                else load_elapsed
-            )
+            if already_loaded:
+                job.cold_start_seconds = None
+            else:
+                job.cold_start_seconds = (
+                    server_mgr.last_load_seconds
+                    if getattr(server_mgr, "last_load_seconds", None) is not None
+                    else load_elapsed
+                )
 
             # Invariant EVARuntime : pin() pendant toute la durée des passes
             server_mgr.pin()
@@ -422,7 +435,8 @@ class BenchmarkRunner:
             log.error("Benchmark '%s' (%s) échoué : %s", job.job_id, job.model_id, exc)
             job.status = "failed"
             job.phase = "error"
-            job.error = str(exc)
+            # Route admin : le diagnostic llama-server (sans chemin) y est utile.
+            job.error = admin_load_error_message(exc)
         finally:
             if pinned_mgr is not None:
                 pinned_mgr.unpin()

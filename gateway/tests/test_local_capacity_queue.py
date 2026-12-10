@@ -406,3 +406,25 @@ async def test_integrity_refusal_is_not_capacity_error(capacity_settings, monkey
     assert "new" not in manager._managers, "le manager en échec est oublié"
     assert "new" not in manager._allocated_ports, "le port du manager en échec est libéré"
     assert sorted(manager._port_pool) == sorted(ports_avant), "port rendu au pool"
+
+
+def test_status_reports_registry_vram_for_loaded_model(capacity_settings, monkeypatch):
+    """PATCH vram_gb sans relance (VRAM calibrée) : le statut suit le registre.
+
+    Le manager garde la définition capturée au chargement ; avant correction,
+    l'admin voyait l'ancienne valeur alors que la comptabilité (_used_vram_gb)
+    utilisait déjà la nouvelle.
+    """
+    loaded_def = FakeModelDef("m", 8.0)
+    manager = make_manager(monkeypatch, [loaded_def])
+    add_loaded(manager, loaded_def)
+
+    calibrated = FakeModelDef("m", 3.5)
+    calibrated.description = "calibré"
+    manager._registry._models["m"] = calibrated  # ModelRegistry.update remplace l'objet
+
+    entry = next(m for m in manager.status()["models"] if m["id"] == "m")
+    assert entry["vram_gb"] == 3.5
+    assert entry["description"] == "calibré"
+    assert entry["state"] == "ready"  # contrôle positif : bien la branche « chargé »
+    assert manager.status()["vram_budget"]["used_gb"] == 3.5  # même source
