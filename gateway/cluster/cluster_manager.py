@@ -2382,6 +2382,19 @@ class ClusterManager:
                 info = None
                 node_id = None
 
+            model_dict = (
+                model.to_dict()
+                if hasattr(model, "to_dict") and getattr(model, "llama_params", None) is not None
+                else {}
+            )
+            common_meta = {
+                "llama_params": model_dict.get("llama_params"),
+                "speculative": model_dict.get("speculative"),
+                "mmproj_path": str(model.mmproj_path) if getattr(model, "mmproj_path", None) else None,
+                "load_timeout_seconds": getattr(model, "load_timeout_seconds", None),
+                "sha256_configured": bool(getattr(model, "sha256", None)),
+            }
+
             if info:
                 entry = {
                     "id": model.id,
@@ -2411,7 +2424,7 @@ class ClusterManager:
                     "pid": None,
                     "port": None,
                     "uptime_seconds": None,
-                    "llama_params": None,
+                    **common_meta,
                 }
             else:
                 entry = {
@@ -2434,7 +2447,7 @@ class ClusterManager:
                     "pid": None,
                     "port": None,
                     "uptime_seconds": None,
-                    "llama_params": None,
+                    **common_meta,
                 }
             models_status.append(entry)
 

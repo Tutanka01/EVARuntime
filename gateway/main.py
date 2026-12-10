@@ -17,7 +17,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, Request
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
@@ -114,9 +114,12 @@ async def _validate_inference_runtime(enabled_models) -> None:
         )
 
     for model in enabled_models:
+        spec = getattr(model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             getattr(model, "sha256", None) is None
             and "vision" not in (getattr(model, "capabilities", ()) or ())
+            and not has_draft_sha
         ):
             continue
         try:
@@ -477,13 +480,15 @@ _DASHBOARD_SECURITY_HEADERS = {
         "default-src 'none'; base-uri 'none'; connect-src 'self'; "
         "font-src 'self'; form-action 'self'; frame-ancestors 'none'; "
         "img-src 'self' data:; object-src 'none'; "
-        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+        "script-src 'self'; style-src 'self'"
     ),
     "Permissions-Policy": "camera=(), geolocation=(), microphone=()",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
+
+_ADMIN_UI_ROOT = (Path(__file__).parent / "static" / "admin").resolve()
 
 
 @app.middleware("http")
@@ -525,23 +530,45 @@ async def log_requests(request: Request, call_next):
 
 @app.get("/admin/dashboard", include_in_schema=False)
 async def dashboard_ui():
-    """Sert le dashboard d'administration (SPA HTML)."""
-    html_path = Path(__file__).parent / "static" / "dashboard.html"
+    """Sert la console d'administration compilée (SPA React/TS, CSP stricte)."""
+    index_path = _ADMIN_UI_ROOT / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Bundle console admin introuvable (gateway/static/admin/index.html).",
+        )
     return HTMLResponse(
-        content=html_path.read_text(encoding="utf-8"),
-        headers=_DASHBOARD_SECURITY_HEADERS,
+        content=index_path.read_text(encoding="utf-8"),
+        headers={**_DASHBOARD_SECURITY_HEADERS, "Cache-Control": "no-cache"},
     )
 
 
-@app.get("/admin/assets/chart.umd.js", include_in_schema=False)
-async def dashboard_chart_asset():
-    """Sert la copie vérifiée de Chart.js sans dépendance réseau tierce."""
-    asset_path = Path(__file__).parent / "static" / "chart.umd.js"
+@app.get("/admin/ui/{asset_path:path}", include_in_schema=False)
+async def dashboard_ui_asset(asset_path: str):
+    """
+    Sert les assets statiques compilés de la console admin (JS/CSS/polices)
+    sans aucune dépendance réseau tierce (SEC-001).
+
+    Fail-closed contre toute traversée de répertoire ou symlink sortant de
+    ``gateway/static/admin/``.
+    """
+    if not asset_path or "\x00" in asset_path:
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+    try:
+        candidate = (_ADMIN_UI_ROOT / asset_path).resolve()
+        candidate.relative_to(_ADMIN_UI_ROOT)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+
+    is_hashed = asset_path.startswith("assets/")
+    cache_control = "public, max-age=31536000, immutable" if is_hashed else "no-cache"
     return FileResponse(
-        asset_path,
-        media_type="text/javascript",
+        candidate,
         headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
+            "Cache-Control": cache_control,
+            "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         },
     )

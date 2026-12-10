@@ -1535,17 +1535,20 @@ absente, l'orphelin n'est pas nettoyé et un warning invite au nettoyage manuel)
 
 ---
 
-## Couche monitoring (dashboard)
+## Couche monitoring (console d'administration)
 
 ### Flux de données — multi-modèles
 
 ```
 Navigateur admin
   │
-  ├─ GET /admin/dashboard ──► HTMLResponse(dashboard.html)
+  ├─ GET /admin/dashboard ──► HTMLResponse(static/admin/index.html)
+  ├─ GET /admin/ui/*      ──► FileResponse(static/admin/*) [assets hashés, CSP stricte]
   │
   └─ GET /admin/metrics/overview
      GET /admin/metrics/llama         ← interroge TOUS les modèles READY
+     POST /admin/models/inspect       ← header GGUF (gguf_meta) + 3 presets (tuning)
+     POST /admin/models/{id}/benchmark ← benchmark synthétique & calibration VRAM 1-clic
             │
             ├─ usage_log / users (SQLite)
             │
@@ -1574,15 +1577,21 @@ et le TTFT portent le `node_id` du placement. Les labels sont volontairement
 limités à `model`, `node` et un résultat technique, avec une borne stricte de
 512 séries par histogramme.
 
-### Sécurité du dashboard
+### Sécurité de la console admin
 
-- Pas de contenu de prompt ou de réponse
-- Pas de clé API (ni hash ni préfixe)
-- Token admin dans `sessionStorage` (jamais `localStorage`)
-- Chart.js est vendored et servi par la gateway : le dashboard d'incident ne
-  dépend d'aucun CDN, font provider ou accès Internet.
-- Une CSP et des headers anti-framing/nosniff protègent la page. Le HTML est
-  servi sans auth — les données JSON exigent toujours le bearer token.
+- Pas de contenu de prompt ou de réponse (les benchmarks intégrés utilisent des
+  prompts synthétiques déterministes).
+- Pas de clé API utilisateur persistée côté client (révélation unique à la création).
+- Token admin dans `sessionStorage` uniquement (jamais `localStorage`, jamais en
+  query string), effacé sur 401/403 ou via le verrouillage de session.
+- **Zéro Node.js en production** : le code source React/TypeScript/Vite/Tailwind
+  vit dans `frontend/` et est compilé en bundle statique dans
+  `gateway/static/admin/`. Aucun CDN, aucune police distante ni aucun appel réseau
+  hors `'self'` (invariant `SEC-001` vérifié en CI).
+- **CSP stricte sans `'unsafe-inline'`** : `script-src 'self'; style-src 'self'`
+  et headers anti-framing/nosniff (`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
+  La route `/admin/ui/{asset_path}` applique un contrôle anti-path-traversal fail-closed.
+  Le HTML est servi sans auth — toutes les routes JSON `/admin/*` exigent le bearer token.
 
 ---
 

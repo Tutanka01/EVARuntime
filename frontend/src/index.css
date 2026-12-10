@@ -1,0 +1,142 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: light;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  code, pre, kbd, samp, .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  }
+}
+
+/* Native <progress> styling — 100% CSP style-src 'self' compliant (no inline style attributes) */
+.eva-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 0.4375rem;
+  border: 0;
+  border-radius: 9999px;
+  overflow: hidden;
+  background-color: #e2e8f0;
+}
+
+html.dark .eva-progress {
+  background-color: #1e293b;
+}
+
+.eva-progress-sm {
+  height: 0.3125rem;
+}
+
+.eva-progress-lg {
+  height: 0.625rem;
+}
+
+.eva-progress::-webkit-progress-bar {
+  background-color: #e2e8f0;
+  border-radius: 9999px;
+}
+
+html.dark .eva-progress::-webkit-progress-bar {
+  background-color: #1e293b;
+}
+
+.eva-progress::-webkit-progress-value {
+  border-radius: 9999px;
+  transition: width 220ms ease;
+}
+
+.eva-progress::-moz-progress-bar {
+  border-radius: 9999px;
+  transition: width 220ms ease;
+}
+
+.eva-progress-cyan::-webkit-progress-value {
+  background-color: #06b6d4;
+}
+.eva-progress-cyan::-moz-progress-bar {
+  background-color: #06b6d4;
+}
+
+.eva-progress-emerald::-webkit-progress-value {
+  background-color: #10b981;
+}
+.eva-progress-emerald::-moz-progress-bar {
+  background-color: #10b981;
+}
+
+.eva-progress-indigo::-webkit-progress-value {
+  background-color: #6366f1;
+}
+.eva-progress-indigo::-moz-progress-bar {
+  background-color: #6366f1;
+}
+
+.eva-progress-amber::-webkit-progress-value {
+  background-color: #f59e0b;
+}
+.eva-progress-amber::-moz-progress-bar {
+  background-color: #f59e0b;
+}
+
+.eva-progress-rose::-webkit-progress-value {
+  background-color: #f43f5e;
+}
+.eva-progress-rose::-moz-progress-bar {
+  background-color: #f43f5e;
+}
+
+.eva-progress-slate::-webkit-progress-value {
+  background-color: #64748b;
+}
+.eva-progress-slate::-moz-progress-bar {
+  background-color: #64748b;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.3);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(148, 163, 184, 0.5);
+}
+
+/* Fixed chart wrapper heights (no inline styles) */
+.eva-chart-h-64 {
+  position: relative;
+  height: 16rem;
+  width: 100%;
+}
+
+.eva-chart-h-56 {
+  position: relative;
+  height: 14rem;
+  width: 100%;
+}
+
+.eva-chart-h-52 {
+  position: relative;
+  height: 13rem;
+  width: 100%;
+}

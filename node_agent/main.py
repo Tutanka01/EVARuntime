@@ -133,6 +133,9 @@ def _validate_model_files(model) -> None:
     files = [("GGUF", model.path)]
     if model.mmproj_path is not None:
         files.append(("projecteur multimodal", model.mmproj_path))
+    spec = getattr(model, "speculative", None)
+    if spec is not None and getattr(spec, "draft_path", None) is not None:
+        files.append(("modèle draft", spec.draft_path))
     for label, path in files:
         if not path.is_file():
             log.error(
@@ -152,6 +155,33 @@ def _validate_model_files(model) -> None:
                 status_code=422,
                 detail=f"Fichier {label} non lisible par le node-agent.",
             )
+
+
+def _sanitize_integrity_error(model, exc: IntegrityError) -> str:
+    """Retire les chemins du système de fichiers du nœud avant retour HTTP.
+
+    Le message complet (avec chemin résolu) reste journalisé côté agent ; le
+    corps HTTP ne divulgue pas l'arborescence locale du nœud GPU.
+    """
+    message = str(exc)
+    candidates = [getattr(model, "path", None), getattr(model, "mmproj_path", None)]
+    spec = getattr(model, "speculative", None)
+    if spec is not None:
+        candidates.append(getattr(spec, "draft_path", None))
+    raw_paths: set[str] = set()
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        p = Path(candidate)
+        raw_paths.add(str(p))
+        try:
+            raw_paths.add(str(p.resolve()))
+        except OSError:
+            pass
+    for raw in sorted(raw_paths, key=len, reverse=True):
+        if raw:
+            message = message.replace(raw, "<artefact>")
+    return message
 
 
 # ── État de l'agent ───────────────────────────────────────────────────────────
@@ -350,16 +380,26 @@ class _AgentState:
     async def _validate_model_runtime(self, model) -> None:
         """Contrôles coûteux exécutés après l'acceptation HTTP."""
         _validate_model_files(model)
+        spec = getattr(model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             model.sha256 is not None
             or "vision" in getattr(model, "capabilities", ())
+            or has_draft_sha
         ):
             try:
                 await attest_model_artifacts(model)
             except IntegrityError as exc:
+                log.error(
+                    "Vérification d'intégrité échouée pour '%s' : %s",
+                    model.id, exc,
+                )
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Vérification d'intégrité échouée : {exc}",
+                    detail=(
+                        "Vérification d'intégrité échouée : "
+                        f"{_sanitize_integrity_error(model, exc)}"
+                    ),
                 ) from exc
 
     def _operation_still_serving(self, operation: _LoadOperation) -> bool:

@@ -229,6 +229,17 @@ class CalibrationParams:
     threads: int = 8
     threads_http: int = 4
     cpu_moe: bool = False
+    n_cpu_moe: int | None = None
+    kv_unified: bool = False
+    jinja: bool = False
+    reasoning_format: str | None = None
+    slot_prompt_similarity: float | None = None
+    no_mmap: bool = False
+    temp: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
     reduced_ctx_size: int = DEFAULT_REDUCED_CTX_SIZE
     reduced_parallel: int = DEFAULT_REDUCED_PARALLEL
 
@@ -261,6 +272,9 @@ class CalibrationParams:
         for label, value in (
             ("flash_attention", self.flash_attention),
             ("cpu_moe", self.cpu_moe),
+            ("kv_unified", self.kv_unified),
+            ("jinja", self.jinja),
+            ("no_mmap", self.no_mmap),
         ):
             if type(value) is not bool:
                 raise CalibrationError(f"{label} doit être un booléen, reçu {value!r}")
@@ -291,6 +305,17 @@ class CalibrationParams:
             "threads": self.threads,
             "threads_http": self.threads_http,
             "cpu_moe": self.cpu_moe,
+            "n_cpu_moe": self.n_cpu_moe,
+            "kv_unified": self.kv_unified,
+            "jinja": self.jinja,
+            "reasoning_format": self.reasoning_format,
+            "slot_prompt_similarity": self.slot_prompt_similarity,
+            "no_mmap": self.no_mmap,
+            "temp": self.temp,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
         }
 
     def fingerprint(self) -> str:

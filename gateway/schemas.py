@@ -167,7 +167,18 @@ class LlamaParamsSchema(BaseModel):
     flash_attn: bool = True
     threads: int = Field(8, ge=1)
     threads_http: int = Field(4, ge=1)
-    cpu_moe: bool = False  # Déporte les experts FFN des modèles MoE sur CPU
+    cpu_moe: bool = False  # Déporte tous les experts FFN des modèles MoE sur CPU
+    n_cpu_moe: Optional[int] = Field(None, ge=1)  # Déporte les N dernières couches d'experts MoE
+    kv_unified: bool = False  # Partage dynamique du KV cache entre slots (--kv-unified)
+    jinja: bool = False  # Moteur templates Jinja (--jinja, requis pour tool calling moderne)
+    reasoning_format: Optional[Literal["auto", "deepseek", "none"]] = None
+    slot_prompt_similarity: Optional[float] = Field(None, ge=0.0, le=1.0)
+    no_mmap: bool = False
+    temp: Optional[float] = Field(None, ge=0.0)
+    top_p: Optional[float] = Field(None, gt=0.0, le=1.0)
+    top_k: Optional[int] = Field(None, ge=0)
+    min_p: Optional[float] = Field(None, ge=0.0, le=1.0)
+    presence_penalty: Optional[float] = Field(None, ge=-2.0, le=2.0)
 
     @field_validator("ubatch_size")
     @classmethod
@@ -177,22 +188,57 @@ class LlamaParamsSchema(BaseModel):
             raise ValueError(f"ubatch_size ({v}) doit être ≤ batch_size ({batch})")
         return v
 
+    @model_validator(mode="after")
+    def validate_moe_exclusivity(self):
+        if self.cpu_moe and self.n_cpu_moe is not None:
+            raise ValueError(
+                "cpu_moe et n_cpu_moe sont mutuellement exclusifs : choisissez soit "
+                "cpu_moe=true, soit n_cpu_moe=N."
+            )
+        return self
+
 
 class SpeculativeParamsSchema(BaseModel):
-    """Bloc MTP optionnel, avec les mêmes bornes que le registre YAML."""
+    """Bloc speculative decoding optionnel (MTP, modèle draft, ou n-gram)."""
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    type: Literal["mtp"] = "mtp"
+    type: Literal["mtp", "draft", "ngram-simple", "ngram-cache", "ngram-mod"] = "mtp"
     draft_max: int = Field(16, ge=1)
     draft_min: int = Field(0, ge=0)
     draft_p_min: float = Field(0.0, ge=0.0, le=1.0)
+    draft_path: Optional[str] = None
+    draft_sha256: Optional[str] = None
+    draft_gpu_layers: Optional[int] = Field(None, ge=0)
+    ngram_n: Optional[int] = Field(None, ge=1)
+    ngram_m: Optional[int] = Field(None, ge=1)
+
+    @field_validator("draft_sha256", mode="before")
+    @classmethod
+    def validate_draft_sha256(cls, value: object) -> str | None:
+        return _normalize_sha256(value)
 
     @model_validator(mode="after")
-    def draft_min_lte_max(self):
+    def validate_speculative_fields(self):
         if self.draft_min > self.draft_max:
             raise ValueError(
                 f"draft_min ({self.draft_min}) doit être ≤ draft_max ({self.draft_max})"
             )
+        if self.type == "draft":
+            if not self.draft_path:
+                raise ValueError("draft_path est obligatoire quand speculative.type='draft'")
+        else:
+            if (
+                self.draft_path is not None
+                or self.draft_sha256 is not None
+                or self.draft_gpu_layers is not None
+            ):
+                raise ValueError(
+                    "draft_path, draft_sha256 et draft_gpu_layers ne sont admis que "
+                    "pour speculative.type='draft'"
+                )
+        if not self.type.startswith("ngram-"):
+            if self.ngram_n is not None or self.ngram_m is not None:
+                raise ValueError("ngram_n et ngram_m ne sont admis que pour un type ngram-*")
         return self
 
 
@@ -272,16 +318,43 @@ class ModelEntryUpdate(BaseModel):
     """
     Corps de requête pour PATCH /admin/models/{model_id}.
 
-    llama_params — remplacement complet du bloc (pas de merge partiel).
-    Si fourni, le modèle est déchargé et rechargé à la prochaine requête
-    pour prendre en compte les nouveaux paramètres de lancement.
+    llama_params / speculative — remplacement complet du bloc.
+    Envoyer explicitement ``speculative: null`` désactive le speculative decoding.
+    Si un paramètre de lancement change (llama_params, speculative, mmproj_path),
+    le modèle chargé est déchargé et rechargé à la prochaine requête.
     """
     model_config = ConfigDict(strict=True, extra="forbid")
 
     enabled: Optional[bool] = None
     vram_gb: Optional[float] = Field(None, gt=0.0)
     description: Optional[str] = Field(None, max_length=200)
+    capabilities: Optional[list[str]] = Field(None, min_length=1)
     llama_params: Optional[LlamaParamsSchema] = None
+    speculative: Optional[SpeculativeParamsSchema] = None
+    mmproj_path: Optional[str] = None
+    mmproj_sha256: Optional[str] = None
+    load_timeout_seconds: Optional[int] = Field(None, ge=30)
+    sha256: Optional[str] = None
+
+    @field_validator("capabilities")
+    @classmethod
+    def validate_capabilities(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        if any(not capability for capability in value):
+            raise ValueError("capabilities doit contenir uniquement des chaînes non vides")
+        unknown = sorted(set(value) - MODEL_CAPABILITIES)
+        if unknown:
+            raise ValueError(
+                f"capabilities inconnues : {unknown}. "
+                f"Valeurs admises : {sorted(MODEL_CAPABILITIES)}"
+            )
+        return value
+
+    @field_validator("sha256", "mmproj_sha256", mode="before")
+    @classmethod
+    def validate_sha256(cls, value: object) -> str | None:
+        return _normalize_sha256(value)
 
 
 class BootstrapModelSync(BaseModel):
@@ -328,6 +401,10 @@ class ModelStatusResponse(BaseModel):
     # l'avait déjà chargé au moment du placement (durée d'origine inconnue).
     last_load_seconds: Optional[float] = None
     llama_params: Optional[dict]
+    speculative: Optional[dict] = None
+    mmproj_path: Optional[str] = None
+    load_timeout_seconds: Optional[int] = None
+    sha256_configured: Optional[bool] = None
     # Cluster uniquement : nœud d'hébergement et charge live. `llama_url` reste
     # volontairement hors de ce schéma (détail d'infra interne) — il n'est
     # exposé que par GET /admin/cluster.
@@ -430,3 +507,97 @@ class GatewayStatus(BaseModel):
     models: list[ModelStatusResponse]
     capacity_queue: Optional[CapacityQueueStatusResponse] = None
     bootstrap_transitions: list[BootstrapTransitionStatus] = Field(default_factory=list)
+
+
+# ── Inspection GGUF, presets de tuning & benchmark 1-clic ─────────────────────
+
+class ModelInspectRequest(BaseModel):
+    """Corps de requête pour POST /admin/models/inspect."""
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    path: str = Field(..., min_length=1, description="Chemin absolu vers un fichier .gguf autorisé")
+
+
+class GgufSummaryResponse(BaseModel):
+    path: str
+    file_size_gb: float
+    architecture: Optional[str] = None
+    model_name: Optional[str] = None
+    block_count: Optional[int] = None
+    context_length: Optional[int] = None
+    is_moe: bool = False
+    expert_count: Optional[int] = None
+    expert_used_count: Optional[int] = None
+    has_mtp: bool = False
+    nextn_predict_layers: Optional[int] = None
+    quantization_types: list[str] = Field(default_factory=list)
+
+
+class HardwareProfileResponse(BaseModel):
+    budget_net_gb: float
+    total_vram_gb: float
+    unified_memory: bool
+    cpu_cores: int
+    gpu_name: str = ""
+    platform_system: str = ""
+
+
+class TuningPresetResponse(BaseModel):
+    id: Literal["balanced", "max_speed", "max_quality"]
+    label: str
+    summary: str
+    estimated_vram_gb: float
+    fits_budget: bool
+    warnings: list[str] = Field(default_factory=list)
+    llama_params: dict
+    speculative: Optional[dict] = None
+
+
+class ModelInspectResponse(BaseModel):
+    gguf: GgufSummaryResponse
+    hardware: HardwareProfileResponse
+    presets: list[TuningPresetResponse]
+
+
+class ModelFileEntry(BaseModel):
+    path: str
+    name: str
+    size_gb: float
+    is_mmproj: bool = False
+
+
+class ModelFilesResponse(BaseModel):
+    allowed_dirs: list[str] = Field(default_factory=list)
+    files: list[ModelFileEntry] = Field(default_factory=list)
+
+
+class BenchmarkJobResponse(BaseModel):
+    job_id: str
+    model_id: str
+    status: Literal["pending", "running", "completed", "failed"]
+    phase: str
+    started_at: str
+    finished_at: Optional[str] = None
+    error: Optional[str] = None
+    cold_start_seconds: Optional[float] = None
+    short_ttft_ms: Optional[float] = None
+    decode_tokens_per_second: Optional[float] = None
+    prefill_tokens_per_second: Optional[float] = None
+    long_ttft_ms: Optional[float] = None
+    prompt_tokens_measured: Optional[int] = None
+    completion_tokens_measured: Optional[int] = None
+    vram_peak_gb: Optional[float] = None
+    recommended_vram_gb: Optional[float] = None
+    speculative_acceptance_ratio: Optional[float] = None
+    delta_decode_pct: Optional[float] = None
+    delta_ttft_pct: Optional[float] = None
+    llama_params: Optional[dict] = None
+    speculative: Optional[dict] = None
+
+
+class SystemHardwareResponse(BaseModel):
+    hardware: HardwareProfileResponse
+    cluster_mode: str
+    llama_build: Optional[int] = None
+    llama_version_raw: Optional[str] = None
+    vram_budget: VramBudgetResponse

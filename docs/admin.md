@@ -408,30 +408,28 @@ ou celui d'une clé déjà révoquée répond `404`.
 
 ## 4. Surveillance du système
 
-### Dashboard de monitoring (recommandé)
+### Console d'administration web (recommandée)
 
-Le gateway embarque un dashboard graphique accessible depuis n'importe quel navigateur
-sur le réseau privé autorisé. C'est le point d'entrée recommandé pour la surveillance quotidienne.
+Le gateway embarque une console d'administration moderne (React + TypeScript + Vite + Tailwind,
+compilée en bundle statique dans `gateway/static/admin/` — sans Node.js en production et sans
+aucune dépendance réseau externe) accessible depuis le réseau privé autorisé.
 
 **Accès :** `https://gateway.example.com/admin/dashboard`
 
-Connexion avec l'`ADMIN_SECRET`. Le token est stocké dans `sessionStorage` et détruit
-à la fermeture de l'onglet.
+Connexion avec l'`ADMIN_SECRET`. Le token est conservé dans `sessionStorage` uniquement
+et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 
-**Ce qui est visible en un coup d'œil :**
-- Requêtes et tokens du jour (avec Δ% par rapport à hier)
-- Taux d'erreur et latence sur 24h (P50/P95/P99)
-- Budget VRAM : total / utilisé / disponible, avec état de chaque modèle chargé
-- Graphiques par heure / par jour sur 24h, 7j ou 30j
-- Tableau de tous les utilisateurs avec leur consommation et leur quota
-- Métriques GPU en direct par modèle : KV cache fill, slots actifs, tokens/s
+**Vues et fonctionnalités principales :**
+- **Overview** : requêtes et tokens 24 h, latences P50/P95/P99, budget VRAM (déclaré vs mesuré `nvidia-smi` + drift), débit live agrégé (`tok/s`), graphiques trafic/tokens et statuts HTTP.
+- **Models & Tuning Studio** :
+  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation KV cache, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
+  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
+  - **Benchmark & Calibration 1-clic** (`POST /admin/models/{id}/benchmark`) : mesure TTFT, prefill/decode `tok/s`, taux d'acceptation speculative et pic VRAM réel, avec application en 1 clic de la VRAM calibrée et comparaison avant/après.
+- **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
+- **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
+- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster`), file d'attente de capacité et déchargement global.
 
-Dans le tableau des modèles, le bouton **Info** de la colonne Actions ouvre une
-fiche détaillée : capabilities (dont le support des images / vision), contexte
-maximum et contexte par slot, VRAM estimée, état runtime (PID, port, uptime) et
-tous les paramètres `llama.cpp` du modèle.
-
-Le dashboard se rafraîchit automatiquement toutes les **30 secondes**.
+La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
 
 ### Registre des modèles (CLI)
 

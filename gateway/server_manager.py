@@ -352,11 +352,14 @@ class ServerManager:
         LocalModelManager._is_load_capacity_error (sinon la retry après
         éviction déchargerait d'autres modèles en pure perte).
         """
-        # No-op pour un modèle texte sans empreinte déclarée. Une définition
-        # vision, elle, porte toujours l'empreinte de son projecteur (REG-002).
+        # No-op pour un modèle texte sans empreinte déclarée (ni draft_sha256).
+        # Une définition vision, elle, porte toujours l'empreinte de son projecteur (REG-002).
+        spec = getattr(self._model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             getattr(self._model, "sha256", None) is None
             and "vision" not in (getattr(self._model, "capabilities", ()) or ())
+            and not has_draft_sha
         ):
             return
         try:
@@ -836,6 +839,7 @@ class ServerManager:
 
     def status(self) -> dict:
         """Retourne un dict de statut pour l'endpoint /admin/status."""
+        model_dict = self._model.to_dict() if hasattr(self._model, "to_dict") else {}
         return {
             "id": self._model.id,
             "description": self._model.description,
@@ -854,23 +858,9 @@ class ServerManager:
                 else None
             ),
             "active_requests": self._active_requests,
-            "llama_params": {
-                "n_gpu_layers": self._model.llama_params.n_gpu_layers,
-                "ctx_size": self._model.llama_params.ctx_size,
-                "parallel": self._model.llama_params.parallel,
-                "flash_attn": self._model.llama_params.flash_attn,
-                "cache_type_k": self._model.llama_params.cache_type_k,
-                "cache_type_v": self._model.llama_params.cache_type_v,
-                "cpu_moe": self._model.llama_params.cpu_moe,
-            },
-            "speculative": (
-                {
-                    "type": self._model.speculative.type,
-                    "draft_max": self._model.speculative.draft_max,
-                    "draft_min": self._model.speculative.draft_min,
-                    "draft_p_min": self._model.speculative.draft_p_min,
-                }
-                if self._model.speculative is not None
-                else None
-            ),
+            "llama_params": model_dict.get("llama_params"),
+            "speculative": model_dict.get("speculative"),
+            "mmproj_path": str(self._model.mmproj_path) if getattr(self._model, "mmproj_path", None) else None,
+            "load_timeout_seconds": getattr(self._model, "load_timeout_seconds", None),
+            "sha256_configured": bool(getattr(self._model, "sha256", None)),
         }

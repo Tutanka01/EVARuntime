@@ -157,9 +157,11 @@ def test_install_et_update_utilisent_le_layout_partage():
 
     assert 'source "$SCRIPT_DIR/deploy/code-layout-lib.sh"' in install
     assert 'deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"' in install
+    assert 'deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"' in install
     assert 'deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"' in install
     assert 'source "$SCRIPT_DIR/deploy/code-layout-lib.sh"' in update
     assert 'deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"' in update
+    assert 'deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"' in update
     assert 'deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"' in update
     assert 'deploy_snapshot_gateway_code "$INSTALL_DIR" "$CODE_SNAPSHOT"' in update
     assert 'deploy_restore_gateway_code "$snapshot" "$INSTALL_DIR"' in update
@@ -227,3 +229,62 @@ def test_les_desinstalleurs_installes_trouvent_leurs_libs(tmp_path, arbre):
     assert aide.returncode == 0, aide.stderr
     assert "--purge" in aide.stdout
     assert "Jamais supprimés" in aide.stdout
+
+
+@pytest.mark.parametrize("arbre", ["deploy", "deploy-macos"])
+def test_synchronisation_statique_retire_les_bundles_obsoletes(tmp_path, arbre):
+    """Un bundle Vite hashé d'une release précédente doit être supprimé lors de la synchro."""
+    source = tmp_path / "src"
+    cible = tmp_path / "target"
+
+    # Source : nouvelle release avec bundle hashé frais.
+    (source / "static" / "admin" / "assets").mkdir(parents=True)
+    (source / "static" / "dashboard.html").write_text("<html>new</html>\n", encoding="utf-8")
+    (source / "static" / "admin" / "index.html").write_text("<html>spa-v2</html>\n", encoding="utf-8")
+    (source / "static" / "admin" / "assets" / "index-NewHash99.js").write_text(
+        "console.log('v2');\n", encoding="utf-8"
+    )
+
+    # Cible : ancienne release avec bundles hashés obsolètes.
+    stale_dir = cible / "static" / "admin" / "assets"
+    stale_dir.mkdir(parents=True)
+    stale_js = stale_dir / "index-OldHash01.js"
+    stale_css = stale_dir / "index-OldHash01.css"
+    stale_js.write_text("console.log('v1');\n", encoding="utf-8")
+    stale_css.write_text("body{}\n", encoding="utf-8")
+    assert stale_js.is_file() and stale_css.is_file()
+
+    lib = GATEWAY_ROOT / arbre / "code-layout-lib.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; deploy_sync_static_files "$2" "$3"',
+            "bash",
+            str(lib),
+            str(source),
+            str(cible),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+    # Contrôle positif : les nouveaux artefacts sont présents.
+    assert (cible / "static" / "dashboard.html").read_text(encoding="utf-8") == "<html>new</html>\n"
+    assert (cible / "static" / "admin" / "index.html").read_text(encoding="utf-8") == "<html>spa-v2</html>\n"
+    assert (cible / "static" / "admin" / "assets" / "index-NewHash99.js").is_file()
+    # Régression : aucun bundle obsolète ne subsiste.
+    assert not stale_js.exists(), "un bundle JS hashé obsolète reste sur disque après update"
+    assert not stale_css.exists(), "un bundle CSS hashé obsolète reste sur disque après update"
+    assert {p.name for p in stale_dir.iterdir()} == {"index-NewHash99.js"}
+
+
+def test_synchronisation_statique_refuse_cible_dangereuse_ou_identique(tmp_path):
+    identique = _layout("deploy_sync_static_files", tmp_path, tmp_path)
+    assert identique.returncode != 0
+    assert "dangereuses ou identiques" in identique.stderr
+
+    racine = _layout("deploy_sync_static_files", tmp_path, Path("/"))
+    assert racine.returncode != 0
+    assert "dangereuses ou identiques" in racine.stderr

@@ -1116,6 +1116,11 @@ class LocalModelManager:
             if manager:
                 entry = manager.status()
             else:
+                model_dict = (
+                    model.to_dict()
+                    if hasattr(model, "to_dict") and getattr(model, "llama_params", None) is not None
+                    else {}
+                )
                 entry = {
                     "id": model.id,
                     "description": model.description,
@@ -1129,7 +1134,11 @@ class LocalModelManager:
                     "uptime_seconds": None,
                     "idle_seconds": None,
                     "last_load_seconds": None,
-                    "llama_params": None,
+                    "llama_params": model_dict.get("llama_params"),
+                    "speculative": model_dict.get("speculative"),
+                    "mmproj_path": str(model.mmproj_path) if getattr(model, "mmproj_path", None) else None,
+                    "load_timeout_seconds": getattr(model, "load_timeout_seconds", None),
+                    "sha256_configured": bool(getattr(model, "sha256", None)),
                 }
             models_status.append(entry)
 

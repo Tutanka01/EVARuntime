@@ -110,3 +110,46 @@ deploy_gpu_vram_budget() {
             printf "%d.%d %s\n", int(tenths / 10), tenths % 10, devices
         }'
 }
+
+# deploy_gpu_unified_vram_budget [commande_de_sonde] [meminfo_path]
+#
+# Repli OPS-027 pour les GPU NVIDIA à mémoire unifiée (DGX Spark / GB10,
+# Lenovo PGX, Jetson) : `nvidia-smi` y rapporte un GPU unique avec `[N/A]`
+# pour `memory.total`. On dérive alors un budget prudent depuis la RAM hôte
+# (`/proc/meminfo`, 80 % de MemTotal, arrondi au dixième de Gio par défaut)
+# afin de laisser ~20 % à l'OS, au noyau CUDA et au cache de pages, sans
+# plafonner arbitrairement une machine de 128 Go à 48 Go.
+#
+# Retourne 1 si plusieurs GPU sont présents, si la sonde échoue, ou si
+# `memory.total` n'est pas `[N/A]` (ce cas relève de `deploy_gpu_vram_budget`).
+deploy_gpu_unified_vram_budget() {
+    local probe="${1:-nvidia-smi}" meminfo="${2:-/proc/meminfo}" output gpu_idx mem_kb
+    command -v "$probe" >/dev/null 2>&1 || return 1
+    [[ -r "$meminfo" ]] || return 1
+    output="$("$probe" --query-gpu=index,memory.total --format=csv,noheader,nounits 2>/dev/null)" \
+        || return 1
+    gpu_idx="$(printf '%s\n' "$output" | awk -F',' '
+        NF == 0 || $0 ~ /^[[:space:]]*$/ { next }
+        {
+            if (NF != 2) { invalid = 1; exit }
+            index_ = $1; memory = $2
+            gsub(/[[:space:]]/, "", index_); gsub(/[[:space:]]/, "", memory)
+            if (index_ !~ /^[0-9]+$/) { invalid = 1; exit }
+            # Seul un GPU unique à mémoire non rapportée ([N/A], N/A) est éligible.
+            if (memory !~ /^\[?N\/A\]?$/) { invalid = 1; exit }
+            count++
+            found = index_
+        }
+        END {
+            if (invalid || count != 1) exit 1
+            print found
+        }')" || return 1
+    mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo" 2>/dev/null)" || return 1
+    [[ "$mem_kb" =~ ^[0-9]+$ && "$mem_kb" -gt 0 ]] || return 1
+    awk -v kb="$mem_kb" -v idx="$gpu_idx" 'BEGIN {
+        # 80 % de la RAM hôte en Gio (1 Gio = 1048576 Kio), arrondi par défaut au dixième.
+        tenths = int(kb * 8 / 1048576)
+        if (tenths <= 0) exit 1
+        printf "%d.%d %s\n", int(tenths / 10), tenths % 10, idx
+    }'
+}

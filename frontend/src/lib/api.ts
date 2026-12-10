@@ -1,0 +1,350 @@
+import type {
+  BenchmarkJob,
+  ClusterResponse,
+  GatewayStatus,
+  KeyCreatePayload,
+  KeyCreateResponse,
+  KeyRecord,
+  LlamaMetricsMap,
+  MetricsOverview,
+  ModelEntryCreatePayload,
+  ModelEntryUpdatePayload,
+  ModelFilesResponse,
+  ModelInspectResponse,
+  ModelStatus,
+  ReadinessResponse,
+  StatusCodeStat,
+  SystemHardwareResponse,
+  TimeseriesBucket,
+  UsageEntry,
+  UsageSummaryEntry,
+  UserAnonymizeResponse,
+  UserCreatePayload,
+  UserPeriodMetric,
+  UserRecord,
+  UserUpdatePayload,
+} from "../types/api";
+
+const TOKEN_STORAGE_KEY = "eva_admin_token";
+
+type AuthExpiredListener = () => void;
+let authExpiredListener: AuthExpiredListener | null = null;
+
+export function setAuthExpiredListener(fn: AuthExpiredListener | null): void {
+  authExpiredListener = fn;
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+export function clearStoredToken(): void {
+  try {
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+
+  get isBusyConflict(): boolean {
+    return this.status === 409;
+  }
+}
+
+function extractErrorDetail(body: unknown, fallback: string): string {
+  if (typeof body === "string" && body.trim()) return body.trim();
+  if (body && typeof body === "object") {
+    const record = body as Record<string, unknown>;
+    if (typeof record.detail === "string") return record.detail;
+    if (Array.isArray(record.detail)) {
+      const msgs = record.detail
+        .map((item) => {
+          if (item && typeof item === "object") {
+            const d = item as Record<string, unknown>;
+            const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+            const msg = typeof d.msg === "string" ? d.msg : JSON.stringify(d);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return String(item);
+        })
+        .filter(Boolean);
+      if (msgs.length > 0) return msgs.join(" ; ");
+    }
+    if (typeof record.message === "string") return record.message;
+  }
+  return fallback;
+}
+
+interface RequestOptions {
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  body?: unknown;
+  tokenOverride?: string;
+  acceptNonOkStatuses?: number[];
+  skipAuthExpiredHook?: boolean;
+}
+
+async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const token = opts.tokenOverride ?? getStoredToken();
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const resp = await fetch(path, {
+    method: opts.method ?? "GET",
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    credentials: "same-origin",
+  });
+
+  if (
+    (resp.status === 401 || resp.status === 403) &&
+    !opts.skipAuthExpiredHook &&
+    !path.includes("/benchmark") &&
+    !path.includes("/load")
+  ) {
+    clearStoredToken();
+    authExpiredListener?.();
+  }
+
+  const contentType = resp.headers.get("content-type") ?? "";
+  let parsed: unknown = null;
+  if (contentType.includes("application/json")) {
+    try {
+      parsed = await resp.json();
+    } catch {
+      parsed = null;
+    }
+  } else {
+    try {
+      parsed = await resp.text();
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const allowedNonOk = opts.acceptNonOkStatuses ?? [];
+  if (!resp.ok && !allowedNonOk.includes(resp.status)) {
+    throw new ApiError(
+      resp.status,
+      extractErrorDetail(parsed, `Erreur HTTP ${resp.status}`)
+    );
+  }
+
+  return parsed as T;
+}
+
+// ── Admin API methods ────────────────────────────────────────────────────────
+
+export const api = {
+  verifyToken: (token: string) =>
+    request<GatewayStatus>("/admin/status", {
+      tokenOverride: token,
+      skipAuthExpiredHook: true,
+    }),
+
+  getStatus: () => request<GatewayStatus>("/admin/status"),
+
+  getReady: () =>
+    request<ReadinessResponse>("/ready", {
+      acceptNonOkStatuses: [503],
+    }),
+
+  getSystemHardware: () =>
+    request<SystemHardwareResponse>("/admin/system/hardware"),
+
+  getCluster: () => request<ClusterResponse>("/admin/cluster"),
+
+  // Metrics
+  getMetricsOverview: () => request<MetricsOverview>("/admin/metrics/overview"),
+
+  getTimeseries: (period: "24h" | "7d" | "30d") =>
+    request<TimeseriesBucket[]>(
+      `/admin/metrics/timeseries?period=${encodeURIComponent(period)}`
+    ),
+
+  getStatusCodes: (period: "24h" | "7d" | "30d") =>
+    request<StatusCodeStat[]>(
+      `/admin/metrics/status-codes?period=${encodeURIComponent(period)}`
+    ),
+
+  getLlamaMetrics: () => request<LlamaMetricsMap>("/admin/metrics/llama"),
+
+  getUserMetrics: (period: "7d" | "30d" | "90d" = "30d") =>
+    request<UserPeriodMetric[]>(
+      `/admin/metrics/users?period=${encodeURIComponent(period)}`
+    ),
+
+  // Models
+  listModels: () => request<ModelStatus[]>("/admin/models"),
+
+  listModelFiles: () => request<ModelFilesResponse>("/admin/models/files"),
+
+  inspectModelFile: (path: string) =>
+    request<ModelInspectResponse>("/admin/models/inspect", {
+      method: "POST",
+      body: { path },
+    }),
+
+  createModel: (payload: ModelEntryCreatePayload) =>
+    request<ModelStatus>("/admin/models", {
+      method: "POST",
+      body: payload,
+    }),
+
+  updateModel: (
+    modelId: string,
+    payload: ModelEntryUpdatePayload,
+    force = false
+  ) =>
+    request<ModelStatus>(
+      `/admin/models/${encodeURIComponent(modelId)}${force ? "?force=true" : ""}`,
+      {
+        method: "PATCH",
+        body: payload,
+      }
+    ),
+
+  deleteModel: (modelId: string, force = false) =>
+    request<{ message: string }>(
+      `/admin/models/${encodeURIComponent(modelId)}${force ? "?force=true" : ""}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  loadModel: (modelId: string) =>
+    request<{ message: string }>(
+      `/admin/models/${encodeURIComponent(modelId)}/load`,
+      {
+        method: "POST",
+      }
+    ),
+
+  unloadModel: (modelId: string, force = false) =>
+    request<{ message: string }>(
+      `/admin/models/${encodeURIComponent(modelId)}/unload${force ? "?force=true" : ""}`,
+      {
+        method: "POST",
+      }
+    ),
+
+  unloadAllModels: () =>
+    request<{ message: string }>("/admin/unload", {
+      method: "POST",
+    }),
+
+  // Benchmarks
+  startBenchmark: (modelId: string) =>
+    request<BenchmarkJob>(
+      `/admin/models/${encodeURIComponent(modelId)}/benchmark`,
+      {
+        method: "POST",
+      }
+    ),
+
+  listModelBenchmarks: (modelId: string) =>
+    request<BenchmarkJob[]>(
+      `/admin/models/${encodeURIComponent(modelId)}/benchmarks`
+    ),
+
+  getBenchmarkJob: (jobId: string) =>
+    request<BenchmarkJob>(`/admin/benchmarks/${encodeURIComponent(jobId)}`),
+
+  // Users & API Keys
+  listUsers: () => request<UserRecord[]>("/admin/users"),
+
+  createUser: (payload: UserCreatePayload) =>
+    request<UserRecord>("/admin/users", {
+      method: "POST",
+      body: payload,
+    }),
+
+  updateUser: (username: string, payload: UserUpdatePayload) =>
+    request<UserRecord>(`/admin/users/${encodeURIComponent(username)}`, {
+      method: "PATCH",
+      body: payload,
+    }),
+
+  anonymizeUser: (username: string) =>
+    request<UserAnonymizeResponse>(
+      `/admin/users/${encodeURIComponent(username)}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  listUserKeys: (username: string) =>
+    request<KeyRecord[]>(`/admin/users/${encodeURIComponent(username)}/keys`),
+
+  createUserKey: (username: string, payload: KeyCreatePayload) =>
+    request<KeyCreateResponse>(
+      `/admin/users/${encodeURIComponent(username)}/keys`,
+      {
+        method: "POST",
+        body: payload,
+      }
+    ),
+
+  revokeKey: (keyPrefix: string) =>
+    request<{ message: string }>(
+      `/admin/keys/${encodeURIComponent(keyPrefix)}`,
+      {
+        method: "DELETE",
+      }
+    ),
+
+  // Usage
+  getUsage: (params: {
+    username?: string;
+    from_date?: string;
+    to_date?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.username) qs.set("username", params.username);
+    if (params.from_date) qs.set("from_date", params.from_date);
+    if (params.to_date) qs.set("to_date", params.to_date);
+    if (params.limit) qs.set("limit", String(params.limit));
+    const query = qs.toString();
+    return request<UsageEntry[]>(`/admin/usage${query ? `?${query}` : ""}`);
+  },
+
+  getUsageSummary: (params: { from_date?: string; to_date?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.from_date) qs.set("from_date", params.from_date);
+    if (params.to_date) qs.set("to_date", params.to_date);
+    const query = qs.toString();
+    return request<UsageSummaryEntry[]>(
+      `/admin/usage/summary${query ? `?${query}` : ""}`
+    );
+  },
+};

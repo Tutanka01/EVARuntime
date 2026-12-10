@@ -313,6 +313,7 @@ class TensorInventory:
     bytes_by_type: dict[str, int] = field(default_factory=dict)
     elements_by_type: dict[str, int] = field(default_factory=dict)
     unknown_type_count: int = 0
+    mtp_tensor_count: int = 0
 
     @property
     def complete(self) -> bool:
@@ -358,11 +359,19 @@ class GgufHeader:
     vocab_size: int | None = None
     file_type: int | None = None
     quantization_version: int | None = None
+    nextn_predict_layers: int | None = None
     tensors: TensorInventory | None = None
 
     @property
     def is_moe(self) -> bool:
         return bool(self.expert_count and self.expert_count > 1)
+
+    @property
+    def has_mtp(self) -> bool:
+        """True si le GGUF déclare ou embarque une tête Multi-Token Prediction."""
+        if self.nextn_predict_layers and self.nextn_predict_layers > 0:
+            return True
+        return bool(self.tensors and self.tensors.mtp_tensor_count > 0)
 
     @property
     def head_dim(self) -> int | None:
@@ -403,6 +412,8 @@ class GgufHeader:
             "expert_count": self.expert_count,
             "expert_used_count": self.expert_used_count,
             "is_moe": self.is_moe,
+            "has_mtp": self.has_mtp,
+            "nextn_predict_layers": self.nextn_predict_layers,
             "vocab_size": self.vocab_size,
             "file_type": self.file_type,
             "quantization_version": self.quantization_version,
@@ -427,6 +438,7 @@ _ARCH_KEY_SUFFIXES: tuple[str, ...] = (
     "rope.freq_base",
     "expert_count",
     "expert_used_count",
+    "nextn_predict_layers",
 )
 
 _GENERAL_KEYS: frozenset[str] = frozenset({
@@ -524,6 +536,7 @@ def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
         vocab_size=vocab.length if vocab else None,
         file_type=_as_int(scalars.get("general.file_type")),
         quantization_version=_as_int(scalars.get("general.quantization_version")),
+        nextn_predict_layers=_as_int(arch_field("nextn_predict_layers")),
         tensors=tensors,
     )
 
@@ -624,9 +637,14 @@ def _read_tensor_infos(reader: _Reader, tensor_count: int) -> TensorInventory:
     bytes_by_type: dict[str, int] = {}
     elements_by_type: dict[str, int] = {}
     unknown = 0
+    mtp_tensors = 0
 
     for _ in range(tensor_count):
-        reader.skip_string()  # nom du tenseur — non conservé, cf. TensorInventory
+        # Nom lu via le lecteur borné uniquement pour repérer une tête MTP ;
+        # la chaîne n'est jamais conservée (cf. TensorInventory).
+        tensor_name = reader.string()
+        if ".mtp." in tensor_name or tensor_name.startswith("mtp.") or "_mtp." in tensor_name:
+            mtp_tensors += 1
         n_dims = reader.u32()
         if n_dims > MAX_TENSOR_DIMS:
             raise GgufError(
@@ -661,6 +679,7 @@ def _read_tensor_infos(reader: _Reader, tensor_count: int) -> TensorInventory:
         bytes_by_type=bytes_by_type,
         elements_by_type=elements_by_type,
         unknown_type_count=unknown,
+        mtp_tensor_count=mtp_tensors,
     )
 
 

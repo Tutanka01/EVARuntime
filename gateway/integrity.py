@@ -274,23 +274,42 @@ async def attest_model_artifacts(model) -> None:
     toutefois structurellement tenue de fournir un projecteur et son empreinte;
     le parseur du registre l'impose, et cette fonction conserve le garde-fou pour
     les objets construits hors registre (tests, adaptateurs ou code tiers).
+    Un modèle draft (speculative.type='draft') doté d'un ``draft_sha256`` est
+    également attesté fail-closed avant le lancement de llama-server.
     """
     await attest_gguf(model)
 
     capabilities = getattr(model, "capabilities", ()) or ()
-    if "vision" not in capabilities:
-        return
-
-    mmproj_path = getattr(model, "mmproj_path", None)
-    mmproj_sha256 = getattr(model, "mmproj_sha256", None)
-    if mmproj_path is None or mmproj_sha256 is None:
-        raise IntegrityError(
-            f"[{getattr(model, 'id', '?')}] Projecteur multimodal (mmproj) incomplet : "
-            "chemin et empreinte SHA-256 requis pour la capability vision."
+    if "vision" in capabilities:
+        mmproj_path = getattr(model, "mmproj_path", None)
+        mmproj_sha256 = getattr(model, "mmproj_sha256", None)
+        if mmproj_path is None or mmproj_sha256 is None:
+            raise IntegrityError(
+                f"[{getattr(model, 'id', '?')}] Projecteur multimodal (mmproj) incomplet : "
+                "chemin et empreinte SHA-256 requis pour la capability vision."
+            )
+        await attest_file(
+            mmproj_path,
+            mmproj_sha256,
+            model_id=getattr(model, "id", "?"),
+            artifact_label="projecteur multimodal (mmproj)",
         )
-    await attest_file(
-        mmproj_path,
-        mmproj_sha256,
-        model_id=getattr(model, "id", "?"),
-        artifact_label="projecteur multimodal (mmproj)",
-    )
+
+    speculative = getattr(model, "speculative", None)
+    if (
+        speculative is not None
+        and getattr(speculative, "type", None) == "draft"
+        and getattr(speculative, "draft_sha256", None) is not None
+    ):
+        draft_path = getattr(speculative, "draft_path", None)
+        if draft_path is None:
+            raise IntegrityError(
+                f"[{getattr(model, 'id', '?')}] Modèle draft (speculative) incomplet : "
+                "draft_path requis avec draft_sha256."
+            )
+        await attest_file(
+            draft_path,
+            speculative.draft_sha256,
+            model_id=getattr(model, "id", "?"),
+            artifact_label="modèle draft (speculative)",
+        )

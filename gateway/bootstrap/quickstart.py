@@ -802,7 +802,9 @@ def cmake_configure_args(backend: str, extra: Sequence[str] = ()) -> list[str]:
         f"-DLLAMA_BUILD_COMMIT={RELEASE_COMMIT[:9]}",
     ]
     if backend == BUILD_CUDA:
-        args.append("-DGGML_CUDA=ON")
+        # GGML_CUDA_FA_ALL_QUANTS active les kernels Flash Attention CUDA pour
+        # les caches KV quantifiés (q8_0, q4_0…), essentiels en production.
+        args += ["-DGGML_CUDA=ON", "-DGGML_CUDA_FA_ALL_QUANTS=ON"]
     elif backend == BUILD_METAL:
         args += ["-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON"]
     return args + list(extra)
