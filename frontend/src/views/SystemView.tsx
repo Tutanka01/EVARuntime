@@ -1,9 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  Cpu,
-  ShieldCheck,
-  Server,
-  HardDrive,
   AlertTriangle,
   PowerOff,
   CheckCircle2,
@@ -18,7 +14,8 @@ import type {
   ReadinessResponse,
   SystemHardwareResponse,
 } from "../types/api";
-import { Badge } from "../components/Badge";
+import { Badge, TechTag } from "../components/Badge";
+import { Button } from "../components/Button";
 import { Modal } from "../components/Modal";
 import { ProgressBar } from "../components/ProgressBar";
 
@@ -32,13 +29,13 @@ interface SystemViewProps {
 function CheckIcon({ status }: { status: "pass" | "fail" | "warn" | "skip" }) {
   switch (status) {
     case "pass":
-      return <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />;
+      return <CheckCircle2 className="w-3.5 h-3.5 text-[var(--signal-ok)] shrink-0" />;
     case "fail":
-      return <XCircle className="w-4 h-4 text-rose-500 shrink-0" />;
+      return <XCircle className="w-3.5 h-3.5 text-[var(--signal-danger)] shrink-0" />;
     case "warn":
-      return <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />;
+      return <AlertTriangle className="w-3.5 h-3.5 text-[var(--signal-warn)] shrink-0" />;
     default:
-      return <MinusCircle className="w-4 h-4 text-slate-400 shrink-0" />;
+      return <MinusCircle className="w-3.5 h-3.5 text-[var(--text-faint)] shrink-0" />;
   }
 }
 
@@ -96,93 +93,98 @@ export function SystemView({
   const loadedCount = status?.models.filter((m) => m.state === "ready").length ?? 0;
 
   return (
-    <div className="space-y-6">
-      {/* Hardware & Runtime Card */}
+    <div className="space-y-5">
+      {/* Top 2-column grid: Hardware & Operations */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-cyan-500" />
-              <h2 className="text-sm font-semibold">Matériel &amp; Runtime llama.cpp</h2>
-            </div>
+        {/* Hardware & llama.cpp runtime */}
+        <section className="lg:col-span-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border-subtle)]">
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+              Matériel &amp; Runtime llama.cpp
+            </h2>
             <div className="flex items-center gap-1.5">
-              {hw?.hardware.unified_memory && (
-                <Badge tone="cyan">Mémoire Unifiée</Badge>
-              )}
-              <Badge tone="indigo">{hw?.cluster_mode ?? "local"}</Badge>
+              {hw?.hardware.unified_memory && <TechTag highlight>Mémoire unifiée</TechTag>}
+              <TechTag>{hw?.cluster_mode ?? "local"}</TechTag>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
-              <div className="text-[11px] text-slate-500">GPU Principal</div>
-              <div className="font-mono font-semibold mt-1 truncate">
+          <dl className="grid grid-cols-2 sm:grid-cols-3 gap-px bg-[var(--border-subtle)] border-b border-[var(--border-subtle)]">
+            <div className="p-3.5 bg-[var(--bg-surface)]">
+              <dt className="text-[11px] text-[var(--text-muted)]">GPU principal</dt>
+              <dd className="text-xs font-mono font-medium text-[var(--text-primary)] mt-1 truncate">
                 {hw?.hardware.gpu_name || hw?.hardware.platform_system || "—"}
-              </div>
+              </dd>
             </div>
-            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
-              <div className="text-[11px] text-slate-500">Budget Net / Total</div>
-              <div className="font-mono font-semibold mt-1">
+            <div className="p-3.5 bg-[var(--bg-surface)]">
+              <dt className="text-[11px] text-[var(--text-muted)]">Budget net / total</dt>
+              <dd className="text-xs font-mono font-medium tabular-nums text-[var(--text-primary)] mt-1">
                 {formatGb(hw?.hardware.budget_net_gb)} / {formatGb(hw?.hardware.total_vram_gb)}
-              </div>
+              </dd>
             </div>
-            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
-              <div className="text-[11px] text-slate-500">Cœurs CPU</div>
-              <div className="font-mono font-semibold mt-1">
+            <div className="p-3.5 bg-[var(--bg-surface)] col-span-2 sm:col-span-1">
+              <dt className="text-[11px] text-[var(--text-muted)]">Cœurs CPU</dt>
+              <dd className="text-xs font-mono font-medium tabular-nums text-[var(--text-primary)] mt-1">
                 {hw?.hardware.cpu_cores ?? "—"}
-              </div>
+              </dd>
             </div>
-            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
-              <div className="text-[11px] text-slate-500">Build llama-server</div>
-              <div className="font-mono font-semibold mt-1 text-cyan-600 dark:text-cyan-400">
+          </dl>
+
+          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-px bg-[var(--border-subtle)]">
+            <div className="p-3.5 bg-[var(--bg-surface)]">
+              <dt className="text-[11px] text-[var(--text-muted)]">Build llama-server</dt>
+              <dd className="text-xs font-mono font-semibold text-[var(--accent-text)] mt-1">
                 {hw?.llama_build ? `b${hw.llama_build}` : "—"}
-              </div>
+              </dd>
             </div>
-            <div className="col-span-2 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
-              <div className="text-[11px] text-slate-500">Version brute</div>
-              <div className="font-mono text-[11px] mt-1 truncate">
+            <div className="sm:col-span-2 p-3.5 bg-[var(--bg-surface)]">
+              <dt className="text-[11px] text-[var(--text-muted)]">Version brute</dt>
+              <dd className="text-[11px] font-mono text-[var(--text-secondary)] mt-1 truncate">
                 {hw?.llama_version_raw ?? "Non sondée (mode cluster ou indisponible)"}
-              </div>
+              </dd>
             </div>
-          </div>
+          </dl>
 
           {/* GPU Devices by UUID */}
           {gpuMeasurement && gpuMeasurement.devices.length > 0 && (
-            <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-              <div className="flex items-center justify-between text-[11px] text-slate-500">
-                <span className="font-semibold uppercase tracking-wider">
+            <div className="border-t border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--bg-canvas)] border-b border-[var(--border-subtle)]">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
                   Inventaire GPU (UUID)
                 </span>
-                <Badge tone={gpuMeasurement.status === "measured" ? "emerald" : "amber"}>
+                <Badge
+                  tone={gpuMeasurement.status === "measured" ? "ok" : "warn"}
+                  dot
+                  mono
+                >
                   {gpuMeasurement.status}
                 </Badge>
               </div>
-              <div className="space-y-2">
+
+              <div className="divide-y divide-[var(--border-subtle)]">
                 {gpuMeasurement.devices.map((d) => {
                   const usedMb = d.memory_used_mb ?? 0;
                   const totalMb = d.memory_total_mb ?? 0;
                   const pct = totalMb > 0 ? (usedMb / totalMb) * 100 : 0;
                   return (
-                    <div
-                      key={d.uuid}
-                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5 text-xs"
-                    >
+                    <div key={d.uuid} className="px-4 py-3 space-y-2 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-semibold flex items-center gap-2">
-                          <span>{d.name || "GPU"}</span>
-                          <Badge tone={d.visible ? "emerald" : "slate"}>
-                            {d.visible ? "Visible" : "Hors CUDA_VISIBLE_DEVICES"}
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {d.name || "GPU"}
+                          </span>
+                          <Badge tone={d.visible ? "ok" : "neutral"}>
+                            {d.visible ? "Visible" : "Masqué"}
                           </Badge>
                         </div>
-                        <span className="font-mono text-[11px] text-slate-500">
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
                           {d.uuid}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                      <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
                         <span>
                           Driver {d.driver_version || "—"} • CC {d.compute_capability || "—"}
                         </span>
-                        <span>
+                        <span className="text-[var(--text-secondary)]">
                           {d.memory_used_mb !== null && d.memory_used_mb !== undefined
                             ? `${(d.memory_used_mb / 1024).toFixed(2)} Go`
                             : "—"}
@@ -192,8 +194,8 @@ export function SystemView({
                       {totalMb > 0 && (
                         <ProgressBar
                           value={pct}
-                          variant={pct > 90 ? "rose" : pct > 75 ? "amber" : "cyan"}
-                          size="sm"
+                          variant={pct > 90 ? "danger" : pct > 75 ? "warn" : "accent"}
+                          size="xs"
                           label={d.uuid}
                         />
                       )}
@@ -203,76 +205,97 @@ export function SystemView({
               </div>
             </div>
           )}
-        </div>
+        </section>
 
         {/* Operations, Capacity Queue & Bootstrap Transitions */}
-        <div className="lg:col-span-5 flex flex-col gap-4">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <HardDrive className="w-4 h-4 text-indigo-500" />
-                <h2 className="text-sm font-semibold">Contrôles &amp; Files d&apos;attente</h2>
-              </div>
-              <button
-                type="button"
-                disabled={loadedCount === 0}
-                onClick={() => setConfirmUnloadAll(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer disabled:opacity-40"
-              >
-                <PowerOff className="w-3.5 h-3.5" />
-                <span>Tout décharger ({loadedCount})</span>
-              </button>
-            </div>
+        <section className="lg:col-span-5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
+          <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border-subtle)]">
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+              Contrôles &amp; file d&apos;admission
+            </h2>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={loadedCount === 0}
+              onClick={() => setConfirmUnloadAll(true)}
+              className="hover:border-[var(--signal-danger-border)] hover:text-[var(--signal-danger-text)]"
+            >
+              <PowerOff className="w-3 h-3" />
+              <span>Tout décharger ({loadedCount})</span>
+            </Button>
+          </div>
 
-            {status?.capacity_queue ? (
-              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold">File d&apos;admission VRAM</span>
-                  <Badge tone={status.capacity_queue.enabled ? "emerald" : "slate"}>
+          <div className="p-4 space-y-5 flex-1">
+            {/* VRAM Admission Queue */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  File d&apos;admission VRAM
+                </span>
+                {status?.capacity_queue ? (
+                  <Badge
+                    tone={status.capacity_queue.enabled ? "ok" : "neutral"}
+                    dot
+                  >
                     {status.capacity_queue.enabled ? "Active" : "Désactivée"}
                   </Badge>
-                </div>
-                <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
-                  <div>
-                    <span className="text-slate-500 block">En attente</span>
-                    <span className="font-semibold">{status.capacity_queue.waiters}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">Max waiters</span>
-                    <span className="font-semibold">{status.capacity_queue.max_waiters}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">Timeout</span>
-                    <span className="font-semibold">
-                      {status.capacity_queue.timeout_seconds}s
-                    </span>
-                  </div>
-                </div>
+                ) : (
+                  <TechTag>cluster</TechTag>
+                )}
               </div>
-            ) : (
-              <div className="text-xs text-slate-500">
-                Aucune file d&apos;admission locale exposée (mode cluster).
-              </div>
-            )}
 
-            <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Transitions bootstrap-sync actives
+              {status?.capacity_queue ? (
+                <div className="grid grid-cols-3 divide-x divide-[var(--border-subtle)] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs">
+                  <div className="p-2.5">
+                    <div className="text-[10px] text-[var(--text-muted)]">En attente</div>
+                    <div className="font-mono font-semibold tabular-nums mt-0.5">
+                      {status.capacity_queue.waiters}
+                    </div>
+                  </div>
+                  <div className="p-2.5">
+                    <div className="text-[10px] text-[var(--text-muted)]">Max waiters</div>
+                    <div className="font-mono font-semibold tabular-nums mt-0.5">
+                      {status.capacity_queue.max_waiters}
+                    </div>
+                  </div>
+                  <div className="p-2.5">
+                    <div className="text-[10px] text-[var(--text-muted)]">Timeout</div>
+                    <div className="font-mono font-semibold tabular-nums mt-0.5">
+                      {status.capacity_queue.timeout_seconds}s
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--text-muted)]">
+                  Aucune file d&apos;admission locale exposée en mode cluster.
+                </p>
+              )}
+            </div>
+
+            {/* Bootstrap-sync transitions */}
+            <div className="space-y-2 pt-4 border-t border-[var(--border-subtle)]">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                Transitions bootstrap-sync
               </div>
               {status?.bootstrap_transitions && status.bootstrap_transitions.length > 0 ? (
                 <div className="space-y-2">
                   {status.bootstrap_transitions.map((b) => (
                     <div
                       key={b.model_id}
-                      className="flex items-center justify-between p-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs"
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-md border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] text-xs"
                     >
-                      <div>
-                        <span className="font-mono font-semibold">{b.model_id}</span>
-                        <span className="text-[11px] text-slate-500 ml-2">
-                          tentatives rollback: {b.rollback_attempts}
+                      <div className="min-w-0">
+                        <span className="font-mono font-medium text-[var(--text-primary)]">
+                          {b.model_id}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)] ml-2">
+                          rollbacks : {b.rollback_attempts}
                         </span>
                       </div>
-                      <Badge tone={b.phase === "rolling_back" ? "rose" : "amber"}>
+                      <Badge
+                        tone={b.phase === "rolling_back" ? "danger" : "warn"}
+                        mono
+                      >
                         {b.phase}
                         {b.lease_expired ? " (expiré)" : ""}
                       </Badge>
@@ -280,33 +303,33 @@ export function SystemView({
                   ))}
                 </div>
               ) : (
-                <div className="text-xs text-slate-500">
+                <p className="text-xs text-[var(--text-muted)]">
                   Aucune transition bootstrap provisoire en cours.
-                </div>
+                </p>
               )}
             </div>
           </div>
-        </div>
+        </section>
       </div>
 
       {/* Live Readiness (/ready) */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-500" />
-            <h2 className="text-sm font-semibold">
-              Readiness structurelle &amp; de service (<code className="font-mono">/ready</code>)
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+              Readiness structurelle &amp; de service
             </h2>
+            <TechTag>/ready</TechTag>
           </div>
           {ready && (
-            <div className="flex items-center gap-2">
-              <Badge tone={ready.levels.liveness ? "emerald" : "rose"} dot>
+            <div className="flex items-center gap-1.5">
+              <Badge tone={ready.levels.liveness ? "ok" : "danger"} dot>
                 Liveness
               </Badge>
-              <Badge tone={ready.levels.structural ? "emerald" : "rose"} dot>
+              <Badge tone={ready.levels.structural ? "ok" : "danger"} dot>
                 Structural
               </Badge>
-              <Badge tone={ready.levels.serving ? "emerald" : "amber"} dot>
+              <Badge tone={ready.levels.serving ? "ok" : "warn"} dot>
                 Serving ({ready.models_ready.length})
               </Badge>
             </div>
@@ -314,34 +337,39 @@ export function SystemView({
         </div>
 
         {ready?.details ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--border-subtle)]">
             {ready.details.map((c) => (
               <div
                 key={c.name}
-                className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 text-xs"
+                className="flex items-start gap-2.5 px-4 py-3 text-xs bg-[var(--bg-surface)]"
               >
-                <CheckIcon status={c.status} />
+                <div className="pt-0.5">
+                  <CheckIcon status={c.status} />
+                </div>
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold">{c.name}</span>
-                    <div className="flex items-center gap-1.5">
-                      {!c.critical && <Badge tone="slate">non bloquant</Badge>}
+                    <span className="font-mono font-medium text-[var(--text-primary)] truncate">
+                      {c.name}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!c.critical && <TechTag>info</TechTag>}
                       <Badge
                         tone={
                           c.status === "pass"
-                            ? "emerald"
+                            ? "ok"
                             : c.status === "fail"
-                              ? "rose"
+                              ? "danger"
                               : c.status === "warn"
-                                ? "amber"
-                                : "slate"
+                                ? "warn"
+                                : "neutral"
                         }
+                        mono
                       >
                         {c.code}
                       </Badge>
                     </div>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 break-words">
+                  <p className="text-[11px] text-[var(--text-muted)] break-words leading-relaxed">
                     {c.message}
                   </p>
                 </div>
@@ -349,84 +377,89 @@ export function SystemView({
             ))}
           </div>
         ) : (
-          <div className="text-xs text-slate-500">
+          <div className="px-4 py-6 text-xs text-[var(--text-muted)]">
             Résultats de readiness indisponibles.
           </div>
         )}
-      </div>
+      </section>
 
       {/* Cluster Nodes */}
       {cluster && cluster.cluster_mode === "cluster" && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Server className="w-4 h-4 text-indigo-500" />
-              <h2 className="text-sm font-semibold">
-                Nœuds du cluster ({cluster.nodes.length})
-              </h2>
-            </div>
+        <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+              Nœuds du cluster
+            </h2>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {cluster.nodes.length} nœud(s)
+            </span>
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <div className="overflow-x-auto">
             <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-900/70 text-[11px] uppercase text-slate-500">
-                <tr>
-                  <th className="text-left px-4 py-2.5 font-semibold">Nœud</th>
-                  <th className="text-left px-4 py-2.5 font-semibold">Statut</th>
-                  <th className="text-left px-4 py-2.5 font-semibold">VRAM</th>
-                  <th className="text-right px-4 py-2.5 font-semibold">Ports libres</th>
-                  <th className="text-left px-4 py-2.5 font-semibold">Modèles chargés</th>
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="text-left px-4 py-2.5">Nœud</th>
+                  <th className="text-left px-4 py-2.5">Statut</th>
+                  <th className="text-left px-4 py-2.5">VRAM</th>
+                  <th className="text-right px-4 py-2.5">Ports libres</th>
+                  <th className="text-left px-4 py-2.5">Modèles chargés</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {cluster.nodes.map((n) => {
                   const total = n.total_vram_gb ?? 0;
                   const used = n.used_vram_gb ?? 0;
                   const pct = total > 0 ? (used / total) * 100 : 0;
                   return (
-                    <tr key={n.node_id}>
+                    <tr
+                      key={n.node_id}
+                      className="hover:bg-[var(--bg-subtle)] transition-colors"
+                    >
                       <td className="px-4 py-3">
-                        <div className="font-mono font-semibold">{n.node_id}</div>
-                        <div className="text-[11px] font-mono text-slate-500">
+                        <div className="font-mono font-medium text-[var(--text-primary)]">
+                          {n.node_id}
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--text-muted)]">
                           {n.base_url}
                         </div>
                       </td>
                       <td className="px-4 py-3">
                         {n.online ? (
-                          <Badge tone="emerald" dot>
+                          <Badge tone="ok" dot mono>
                             ONLINE
                           </Badge>
                         ) : (
-                          <Badge tone="rose" dot>
-                            OFFLINE ({n.consecutive_failures} échecs)
+                          <Badge tone="danger" dot mono>
+                            OFFLINE ({n.consecutive_failures})
                           </Badge>
                         )}
                       </td>
                       <td className="px-4 py-3 min-w-[170px]">
-                        <div className="space-y-1">
-                          <div className="text-[11px] font-mono">
+                        <div className="space-y-1.5 max-w-[200px]">
+                          <div className="text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
                             {formatGb(used)} / {formatGb(total)}
                           </div>
                           <ProgressBar
                             value={pct}
-                            variant={pct > 90 ? "rose" : pct > 75 ? "amber" : "indigo"}
-                            size="sm"
+                            variant={pct > 90 ? "danger" : pct > 75 ? "warn" : "accent"}
+                            size="xs"
                             label={n.node_id}
                           />
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono">
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {n.free_ports ?? "—"}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1">
                           {n.loaded_models.length === 0 ? (
-                            <span className="text-slate-400">Aucun</span>
+                            <span className="text-[var(--text-faint)]">—</span>
                           ) : (
                             n.loaded_models.map((lm) => (
-                              <Badge key={lm.model_id} tone="cyan">
-                                {lm.model_id} ({formatGb(lm.vram_gb)})
-                              </Badge>
+                              <TechTag key={lm.model_id}>
+                                {lm.model_id} · {formatGb(lm.vram_gb)}
+                              </TechTag>
                             ))
                           )}
                         </div>
@@ -437,7 +470,7 @@ export function SystemView({
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       )}
 
       {/* Unload All Confirmation Modal */}
@@ -449,28 +482,23 @@ export function SystemView({
         size="md"
         footer={
           <>
-            <button
-              type="button"
-              onClick={() => setConfirmUnloadAll(false)}
-              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer"
-            >
+            <Button variant="secondary" onClick={() => setConfirmUnloadAll(false)}>
               Annuler
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="danger"
               disabled={unloadingAll}
               onClick={handleUnloadAll}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50"
             >
               {unloadingAll ? "Déchargement…" : "Tout décharger"}
-            </button>
+            </Button>
           </>
         }
       >
-        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-          Tous les processus <code className="font-mono">llama-server</code> actifs seront
-          drainés puis arrêtés. Si une génération est encore en vol après le délai de drain,
-          l&apos;opération sera refusée en 409 sans interrompre aucun flux.
+        <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+          Tous les processus <code className="font-mono text-[var(--text-primary)]">llama-server</code>{" "}
+          actifs seront drainés puis arrêtés. Si une génération est encore en vol après le
+          délai de drain, l&apos;opération sera refusée en 409 sans interrompre aucun flux.
         </p>
       </Modal>
     </div>

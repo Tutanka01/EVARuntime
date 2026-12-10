@@ -1,0 +1,285 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  BarChart3,
+  CornerDownLeft,
+  Layers,
+  Lock,
+  Moon,
+  RefreshCw,
+  Search,
+  Server,
+  Sun,
+  Users,
+} from "lucide-react";
+import type { GatewayStatus } from "../types/api";
+import type { RouteId } from "./Layout";
+import { ModelStateBadge } from "./Badge";
+import { formatGb } from "../lib/format";
+
+interface CommandItem {
+  id: string;
+  group: "Navigation" | "Modèles" | "Actions";
+  label: string;
+  hint?: string;
+  badge?: string;
+  icon: typeof Activity;
+  onSelect: () => void;
+}
+
+interface CommandPaletteProps {
+  open: boolean;
+  onClose: () => void;
+  onNavigate: (r: RouteId) => void;
+  onRefresh: () => void;
+  onToggleTheme: () => void;
+  onLock: () => void;
+  theme: "dark" | "light";
+  status: GatewayStatus | null;
+}
+
+export function CommandPalette({
+  open,
+  onClose,
+  onNavigate,
+  onRefresh,
+  onToggleTheme,
+  onLock,
+  theme,
+  status,
+}: CommandPaletteProps) {
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const items = useMemo<CommandItem[]>(() => {
+    const nav: CommandItem[] = [
+      {
+        id: "nav-overview",
+        group: "Navigation",
+        label: "Vue d'ensemble",
+        hint: "Télémétrie, trafic, latence et flotte",
+        icon: Activity,
+        onSelect: () => onNavigate("overview"),
+      },
+      {
+        id: "nav-models",
+        group: "Navigation",
+        label: "Modèles & Tuning",
+        hint: "Catalogue GGUF, presets, benchmark",
+        icon: Layers,
+        onSelect: () => onNavigate("models"),
+      },
+      {
+        id: "nav-users",
+        group: "Navigation",
+        label: "Utilisateurs & Clés API",
+        hint: "Comptes, quotas, clés SHA-256, RGPD",
+        icon: Users,
+        onSelect: () => onNavigate("users"),
+      },
+      {
+        id: "nav-usage",
+        group: "Navigation",
+        label: "Usage & Exports",
+        hint: "Journal des requêtes et export CSV",
+        icon: BarChart3,
+        onSelect: () => onNavigate("usage"),
+      },
+      {
+        id: "nav-system",
+        group: "Navigation",
+        label: "Système & Cluster",
+        hint: "GPU, /ready, file VRAM et nœuds",
+        icon: Server,
+        onSelect: () => onNavigate("system"),
+      },
+    ];
+
+    const modelItems: CommandItem[] = (status?.models ?? []).map((m) => ({
+      id: `model-${m.id}`,
+      group: "Modèles",
+      label: m.id,
+      hint: `${formatGb(m.vram_gb)}${m.description ? ` — ${m.description}` : ""}`,
+      badge: m.state,
+      icon: Layers,
+      onSelect: () => onNavigate("models"),
+    }));
+
+    const actions: CommandItem[] = [
+      {
+        id: "act-refresh",
+        group: "Actions",
+        label: "Actualiser les métriques",
+        hint: "Interroge /admin/status et la vue courante",
+        icon: RefreshCw,
+        onSelect: onRefresh,
+      },
+      {
+        id: "act-theme",
+        group: "Actions",
+        label: theme === "dark" ? "Passer en thème clair" : "Passer en thème sombre",
+        icon: theme === "dark" ? Sun : Moon,
+        onSelect: onToggleTheme,
+      },
+      {
+        id: "act-lock",
+        group: "Actions",
+        label: "Verrouiller la console",
+        hint: "Efface ADMIN_SECRET de sessionStorage",
+        icon: Lock,
+        onSelect: onLock,
+      },
+    ];
+
+    return [...nav, ...actions, ...modelItems];
+  }, [status, theme, onNavigate, onRefresh, onToggleTheme, onLock]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 14);
+    return items.filter(
+      (it) =>
+        it.label.toLowerCase().includes(q) ||
+        (it.hint ?? "").toLowerCase().includes(q) ||
+        it.group.toLowerCase().includes(q)
+    );
+  }, [items, query]);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setActiveIndex(0);
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveIndex((i) =>
+          filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0
+        );
+      } else if (e.key === "Enter" && filtered[activeIndex]) {
+        e.preventDefault();
+        filtered[activeIndex].onSelect();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, filtered, activeIndex, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] px-4 bg-black/50 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Palette de commandes"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-lg rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] eva-shadow-float overflow-hidden">
+        <div className="flex items-center gap-2.5 px-3.5 h-11 border-b border-[var(--border-subtle)]">
+          <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Aller à une vue, un modèle ou une action…"
+            className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
+          />
+          <kbd className="eva-kbd">Esc</kbd>
+        </div>
+
+        <div className="max-h-80 overflow-y-auto p-1.5">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              Aucun résultat pour « {query} ».
+            </div>
+          ) : (
+            filtered.map((item, idx) => {
+              const Icon = item.icon;
+              const selected = idx === activeIndex;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => {
+                    item.onSelect();
+                    onClose();
+                  }}
+                  className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-md text-left transition-colors cursor-pointer ${
+                    selected
+                      ? "bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                    <div className="min-w-0">
+                      <div
+                        className={`text-xs font-medium truncate ${
+                          item.group === "Modèles" ? "font-mono" : ""
+                        } text-[var(--text-primary)]`}
+                      >
+                        {item.label}
+                      </div>
+                      {item.hint && (
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          {item.hint}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.badge ? (
+                      <ModelStateBadge state={item.badge} />
+                    ) : (
+                      <span className="text-[10px] uppercase tracking-wider text-[var(--text-faint)]">
+                        {item.group}
+                      </span>
+                    )}
+                    {selected && (
+                      <CornerDownLeft className="w-3 h-3 text-[var(--text-muted)]" />
+                    )}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div className="px-3.5 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1">
+              <kbd className="eva-kbd">↑</kbd>
+              <kbd className="eva-kbd">↓</kbd> naviguer
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <kbd className="eva-kbd">↵</kbd> ouvrir
+            </span>
+          </div>
+          <span className="font-mono">EVARuntime</span>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -2,17 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import {
   X,
   Search,
-  Sparkles,
-  Zap,
-  Shield,
-  Sliders,
-  Cpu,
   AlertTriangle,
   Copy,
   Check,
   Terminal,
-  FileCode2,
-  Layers,
+  Loader2,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
@@ -38,7 +32,10 @@ import {
   type SpeculativeType,
   type TuningPreset,
 } from "../types/api";
-import { Badge } from "./Badge";
+import { Badge, TechTag } from "./Badge";
+import { Button } from "./Button";
+import { Field, Input, Select } from "./Field";
+import { Switch } from "./Switch";
 import { BusyConflictDialog } from "./Modal";
 
 interface ModelTuningDrawerProps {
@@ -170,7 +167,6 @@ export function ModelTuningDrawer({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [busyConflict, setBusyConflict] = useState<string | null>(null);
 
-  // Hydrate form when drawer opens
   useEffect(() => {
     if (!open) return;
     setActiveTab("essential");
@@ -262,9 +258,7 @@ export function ModelTuningDrawer({
         setFiles(res.files);
         setAllowedDirs(res.allowed_dirs);
       })
-      .catch(() => {
-        setFiles([]);
-      })
+      .catch(() => setFiles([]))
       .finally(() => setLoadingFiles(false));
   }, [open, editingModel]);
 
@@ -315,6 +309,7 @@ export function ModelTuningDrawer({
     [id, path, capabilities, mmprojPath, llamaParams, builtSpeculative]
   );
 
+  const commandTokens = useMemo(() => liveCommand.split(" "), [liveCommand]);
   const modelFiles = useMemo(() => files.filter((f) => !f.is_mmproj), [files]);
   const mmprojFiles = useMemo(() => files.filter((f) => f.is_mmproj), [files]);
 
@@ -339,7 +334,10 @@ export function ModelTuningDrawer({
       if (!description.trim() && res.gguf.model_name) {
         setDescription(res.gguf.model_name.slice(0, 200));
       }
-      onNotify("info", `GGUF inspecté : ${res.gguf.architecture ?? "inconnu"} (${formatGb(res.gguf.file_size_gb)})`);
+      onNotify(
+        "info",
+        `GGUF inspecté : ${res.gguf.architecture ?? "inconnu"} (${formatGb(res.gguf.file_size_gb)})`
+      );
     } catch (err) {
       const msg = err instanceof ApiError ? err.detail : "Échec de l'inspection GGUF.";
       setFormError(msg);
@@ -368,8 +366,12 @@ export function ModelTuningDrawer({
           ? String(sp.draft_gpu_layers)
           : ""
       );
-      setSpecNgramN(sp.ngram_n !== null && sp.ngram_n !== undefined ? String(sp.ngram_n) : "");
-      setSpecNgramM(sp.ngram_m !== null && sp.ngram_m !== undefined ? String(sp.ngram_m) : "");
+      setSpecNgramN(
+        sp.ngram_n !== null && sp.ngram_n !== undefined ? String(sp.ngram_n) : ""
+      );
+      setSpecNgramM(
+        sp.ngram_m !== null && sp.ngram_m !== undefined ? String(sp.ngram_m) : ""
+      );
     } else {
       setSpecMode("disabled");
     }
@@ -379,7 +381,7 @@ export function ModelTuningDrawer({
   function toggleCapability(cap: ModelCapability) {
     setCapabilities((prev) => {
       if (prev.includes(cap)) {
-        if (prev.length === 1) return prev; // au moins une capability obligatoire
+        if (prev.length === 1) return prev;
         return prev.filter((c) => c !== cap);
       }
       return [...prev, cap];
@@ -451,12 +453,8 @@ export function ModelTuningDrawer({
         if (trimmedMmproj !== (editingModel.mmproj_path ?? null)) {
           patch.mmproj_path = trimmedMmproj;
         }
-        if (trimmedMmprojSha) {
-          patch.mmproj_sha256 = trimmedMmprojSha;
-        }
-        if (trimmedSha) {
-          patch.sha256 = trimmedSha;
-        }
+        if (trimmedMmprojSha) patch.mmproj_sha256 = trimmedMmprojSha;
+        if (trimmedSha) patch.sha256 = trimmedSha;
         saved = await api.updateModel(editingModel.id, patch, force);
         onNotify("success", `Modèle « ${saved.id} » mis à jour.`);
       } else {
@@ -516,36 +514,33 @@ export function ModelTuningDrawer({
   return (
     <>
       <div
-        className="fixed inset-0 z-40 flex justify-end bg-slate-950/65 backdrop-blur-xs"
+        className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
         onClick={(e) => {
           if (e.target === e.currentTarget) onClose();
         }}
       >
-        <div className="w-full max-w-4xl h-full flex flex-col bg-white dark:bg-[#0d1321] border-l border-slate-200 dark:border-slate-800 shadow-2xl">
+        <div className="w-full max-w-3xl h-full flex flex-col bg-[var(--bg-surface)] border-l border-[var(--border-strong)] eva-shadow-drawer">
           {/* Header */}
-          <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-cyan-500/12 border border-cyan-500/25 flex items-center justify-center text-cyan-600 dark:text-cyan-400 shrink-0">
-                <Sliders className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate">
-                  {isEdit
-                    ? `Optimiser & Éditer — ${editingModel.id}`
-                    : "Ajouter & Optimiser un modèle GGUF"}
+          <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[var(--border-subtle)] shrink-0">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)] truncate">
+                  {isEdit ? `Tuning — ${editingModel.id}` : "Ajouter un modèle GGUF"}
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Inspection GGUF, presets matériels automatiques et réglages complets llama-server
-                </p>
+                {isEdit && <TechTag>édition</TechTag>}
               </div>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Inspection GGUF, presets matériels automatiques et réglages{" "}
+                <code className="font-mono">llama-server</code>
+              </p>
             </div>
             <button
               type="button"
               onClick={onClose}
               aria-label="Fermer le tiroir"
-              className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -554,312 +549,292 @@ export function ModelTuningDrawer({
           {/* Scrollable Body */}
           <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
             {/* GGUF Discovery & Inspection Bar */}
-            <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                  <FileCode2 className="w-4 h-4 text-cyan-500" />
-                  <span>Fichier GGUF &amp; Auto-Tuning</span>
-                </div>
+            <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                  Fichier GGUF &amp; Auto-Tuning
+                </span>
                 {allowedDirs.length > 0 && (
-                  <span className="text-[11px] font-mono text-slate-500 truncate max-w-xs">
-                    Allowlist: {allowedDirs.join(", ")}
+                  <span className="text-[10px] font-mono text-[var(--text-muted)] truncate max-w-xs">
+                    allowlist : {allowedDirs.join(", ")}
                   </span>
                 )}
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
-                {!isEdit && modelFiles.length > 0 && (
-                  <div className="md:col-span-5">
-                    <select
-                      aria-label="Choisir un fichier GGUF découvert"
-                      value={modelFiles.some((f) => f.path === path) ? path : ""}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val) {
-                          setPath(val);
-                          if (!id.trim()) setId(suggestModelId(val));
-                        }
-                      }}
-                      className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200"
-                    >
-                      <option value="">
-                        {loadingFiles
-                          ? "Scan des répertoires…"
-                          : `— Sélectionner un GGUF (${modelFiles.length}) —`}
-                      </option>
-                      {modelFiles.map((f) => (
-                        <option key={f.path} value={f.path}>
-                          {f.name} ({f.size_gb} Go)
+              <div className="p-4 space-y-3.5">
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+                  {!isEdit && modelFiles.length > 0 && (
+                    <div className="md:col-span-5">
+                      <Select
+                        aria-label="Choisir un fichier GGUF découvert"
+                        value={modelFiles.some((f) => f.path === path) ? path : ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val) {
+                            setPath(val);
+                            if (!id.trim()) setId(suggestModelId(val));
+                          }
+                        }}
+                      >
+                        <option value="">
+                          {loadingFiles
+                            ? "Scan des répertoires…"
+                            : `GGUF détectés (${modelFiles.length})`}
                         </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className={!isEdit && modelFiles.length > 0 ? "md:col-span-5" : "md:col-span-9"}>
-                  <input
-                    type="text"
-                    value={path}
-                    disabled={isEdit}
-                    onChange={(e) => setPath(e.target.value)}
-                    placeholder="/models/mon-modele-Q4_K_M.gguf"
-                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
-                  />
-                </div>
-
-                <div className={!isEdit && modelFiles.length > 0 ? "md:col-span-2" : "md:col-span-3"}>
-                  <button
-                    type="button"
-                    disabled={inspecting || !path.trim()}
-                    onClick={handleInspect}
-                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer disabled:opacity-50"
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                    <span>{inspecting ? "Analyse…" : "Inspecter GGUF"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Inspected Specs + Hardware */}
-              {inspectData && (
-                <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {/* GGUF Card */}
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                          Spécifications GGUF
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          {inspectData.gguf.is_moe && (
-                            <Badge tone="amber">
-                              MoE {inspectData.gguf.expert_used_count ?? "?"}/{inspectData.gguf.expert_count ?? "?"}
-                            </Badge>
-                          )}
-                          {inspectData.gguf.has_mtp && (
-                            <Badge tone="violet">
-                              MTP détecté
-                              {inspectData.gguf.nextn_predict_layers
-                                ? ` (${inspectData.gguf.nextn_predict_layers})`
-                                : ""}
-                            </Badge>
-                          )}
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Architecture</span>
-                          <span className="font-mono font-medium">
-                            {inspectData.gguf.architecture ?? "—"}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Taille fichier</span>
-                          <span className="font-mono font-medium">
-                            {formatGb(inspectData.gguf.file_size_gb, 2)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Couches</span>
-                          <span className="font-mono font-medium">
-                            {inspectData.gguf.block_count ?? "—"}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Contexte max</span>
-                          <span className="font-mono font-medium">
-                            {inspectData.gguf.context_length?.toLocaleString("fr-FR") ?? "—"}
-                          </span>
-                        </div>
-                      </div>
-                      {inspectData.gguf.quantization_types.length > 0 && (
-                        <div className="flex flex-wrap gap-1 pt-1">
-                          {inspectData.gguf.quantization_types.slice(0, 6).map((q) => (
-                            <Badge key={q} tone="slate">
-                              {q}
-                            </Badge>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Hardware Card */}
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                          <Cpu className="w-3.5 h-3.5 text-cyan-500" />
-                          Profil Matériel
-                        </span>
-                        {inspectData.hardware.unified_memory && (
-                          <Badge tone="cyan">Mémoire Unifiée</Badge>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-                        <div className="col-span-2 flex justify-between gap-2">
-                          <span className="text-slate-500">GPU</span>
-                          <span className="font-mono font-medium truncate">
-                            {inspectData.hardware.gpu_name || inspectData.hardware.platform_system || "—"}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Budget Net</span>
-                          <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                            {formatGb(inspectData.hardware.budget_net_gb)}
-                          </span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Cœurs CPU</span>
-                          <span className="font-mono font-medium">
-                            {inspectData.hardware.cpu_cores}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 3 Preset Cards */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                    {inspectData.presets.map((preset) => {
-                      const active = selectedPresetId === preset.id;
-                      const PresetIcon =
-                        preset.id === "max_speed"
-                          ? Zap
-                          : preset.id === "max_quality"
-                            ? Shield
-                            : Sparkles;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => applyPreset(preset)}
-                          className={`text-left p-3.5 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-2 ${
-                            active
-                              ? "border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40"
-                              : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 hover:border-cyan-500/50"
-                          }`}
-                        >
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
-                                <PresetIcon className="w-3.5 h-3.5 text-cyan-500" />
-                                {preset.label}
-                              </span>
-                              <Badge tone={preset.fits_budget ? "emerald" : "rose"}>
-                                {formatGb(preset.estimated_vram_gb)}
-                              </Badge>
-                            </div>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-                              {preset.summary}
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap gap-1 pt-1">
-                            <Badge tone="slate">
-                              ctx {(preset.llama_params.ctx_size ?? 0).toLocaleString("fr-FR")}
-                            </Badge>
-                            <Badge tone="slate">slots {preset.llama_params.parallel ?? 1}</Badge>
-                            {preset.speculative?.type && (
-                              <Badge tone="violet">{preset.speculative.type}</Badge>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {activeWarnings.length > 0 && (
-                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-1 text-xs text-amber-800 dark:text-amber-200">
-                      {activeWarnings.map((w, idx) => (
-                        <div key={idx} className="flex items-start gap-2">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-500" />
-                          <span>{w}</span>
-                        </div>
-                      ))}
+                        {modelFiles.map((f) => (
+                          <option key={f.path} value={f.path}>
+                            {f.name} ({f.size_gb} Go)
+                          </option>
+                        ))}
+                      </Select>
                     </div>
                   )}
+
+                  <div
+                    className={
+                      !isEdit && modelFiles.length > 0 ? "md:col-span-5" : "md:col-span-9"
+                    }
+                  >
+                    <Input
+                      mono
+                      type="text"
+                      value={path}
+                      disabled={isEdit}
+                      onChange={(e) => setPath(e.target.value)}
+                      placeholder="/models/mon-modele-Q4_K_M.gguf"
+                    />
+                  </div>
+
+                  <div
+                    className={
+                      !isEdit && modelFiles.length > 0 ? "md:col-span-2" : "md:col-span-3"
+                    }
+                  >
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={inspecting || !path.trim()}
+                      onClick={handleInspect}
+                      className="w-full"
+                    >
+                      {inspecting ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      <span>{inspecting ? "Analyse…" : "Inspecter"}</span>
+                    </Button>
+                  </div>
                 </div>
-              )}
+
+                {/* Inspected Specs + Presets */}
+                {inspectData && (
+                  <div className="space-y-3.5 pt-3.5 border-t border-[var(--border-subtle)]">
+                    {/* Unified key-value strip */}
+                    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--border-subtle)] overflow-hidden grid grid-cols-2 md:grid-cols-4 gap-px text-xs">
+                      <div className="p-2.5 bg-[var(--bg-surface)]">
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          Architecture
+                        </div>
+                        <div className="font-mono font-medium mt-0.5 truncate">
+                          {inspectData.gguf.architecture ?? "—"}
+                        </div>
+                      </div>
+                      <div className="p-2.5 bg-[var(--bg-surface)]">
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          Taille · Couches
+                        </div>
+                        <div className="font-mono font-medium mt-0.5 tabular-nums">
+                          {formatGb(inspectData.gguf.file_size_gb, 2)} ·{" "}
+                          {inspectData.gguf.block_count ?? "—"}L
+                        </div>
+                      </div>
+                      <div className="p-2.5 bg-[var(--bg-surface)]">
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          Contexte max
+                        </div>
+                        <div className="font-mono font-medium mt-0.5 tabular-nums">
+                          {inspectData.gguf.context_length?.toLocaleString("fr-FR") ?? "—"}
+                        </div>
+                      </div>
+                      <div className="p-2.5 bg-[var(--bg-surface)]">
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          Budget GPU net
+                        </div>
+                        <div className="font-mono font-semibold text-[var(--signal-ok-text)] mt-0.5 tabular-nums">
+                          {formatGb(inspectData.hardware.budget_net_gb)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Metadata tags row */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <TechTag>
+                        {inspectData.hardware.gpu_name ||
+                          inspectData.hardware.platform_system ||
+                          "Host"}
+                      </TechTag>
+                      <TechTag>{inspectData.hardware.cpu_cores} cœurs</TechTag>
+                      {inspectData.hardware.unified_memory && (
+                        <TechTag highlight>Mémoire unifiée</TechTag>
+                      )}
+                      {inspectData.gguf.is_moe && (
+                        <TechTag highlight>
+                          MoE {inspectData.gguf.expert_used_count ?? "?"}/
+                          {inspectData.gguf.expert_count ?? "?"}
+                        </TechTag>
+                      )}
+                      {inspectData.gguf.has_mtp && (
+                        <TechTag highlight>
+                          MTP
+                          {inspectData.gguf.nextn_predict_layers
+                            ? ` (${inspectData.gguf.nextn_predict_layers})`
+                            : ""}
+                        </TechTag>
+                      )}
+                      {inspectData.gguf.quantization_types.slice(0, 4).map((q) => (
+                        <TechTag key={q}>{q}</TechTag>
+                      ))}
+                    </div>
+
+                    {/* 3 Preset Cards */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                      {inspectData.presets.map((preset) => {
+                        const active = selectedPresetId === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => applyPreset(preset)}
+                            className={`text-left p-3 rounded-md border transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                            }`}
+                          >
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                  {preset.label}
+                                </span>
+                                <Badge
+                                  tone={preset.fits_budget ? "ok" : "danger"}
+                                  mono
+                                >
+                                  {formatGb(preset.estimated_vram_gb)}
+                                </Badge>
+                              </div>
+                              <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                                {preset.summary}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              <TechTag>
+                                ctx{" "}
+                                {(preset.llama_params.ctx_size ?? 0).toLocaleString("fr-FR")}
+                              </TechTag>
+                              <TechTag>slots {preset.llama_params.parallel ?? 1}</TechTag>
+                              {preset.speculative?.type && (
+                                <TechTag highlight>{preset.speculative.type}</TechTag>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeWarnings.length > 0 && (
+                      <div className="rounded-md border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] p-3 space-y-1 text-xs text-[var(--signal-warn-text)]">
+                        {activeWarnings.map((w, idx) => (
+                          <div key={idx} className="flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </section>
 
-            {/* Tabs */}
-            <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800">
+            {/* Clean Underline Tabs */}
+            <div className="flex items-center gap-1 border-b border-[var(--border-subtle)]">
               {(
                 [
-                  { id: "essential", label: "1. Essentiel" },
-                  { id: "performance", label: "2. Performance & Qualité" },
-                  { id: "speculative", label: "3. Speculative Decoding" },
+                  { id: "essential", label: "Essentiel" },
+                  { id: "performance", label: "Performance & Qualité" },
+                  { id: "speculative", label: "Speculative Decoding" },
                 ] as const
-              ).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setActiveTab(t.id)}
-                  className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-                    activeTab === t.id
-                      ? "border-cyan-500 text-cyan-600 dark:text-cyan-400"
-                      : "border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
+              ).map((t) => {
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveTab(t.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer ${
+                      active
+                        ? "border-[var(--text-primary)] text-[var(--text-primary)]"
+                        : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span>{t.label}</span>
+                    {t.id === "speculative" && specMode !== "disabled" && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Tab 1: Essentiel */}
             {activeTab === "essential" && (
               <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Identifiant (ID) *
-                    </label>
-                    <input
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <Field
+                    label="Identifiant (ID)"
+                    required
+                    hint="Minuscules, chiffres, tirets, points, underscores."
+                  >
+                    <Input
+                      mono
                       type="text"
                       value={id}
                       disabled={isEdit}
                       onChange={(e) => setId(e.target.value)}
                       placeholder="qwen3-32b-q4km"
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-60"
                     />
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      Minuscules, chiffres, tirets, points, underscores.
-                    </p>
-                  </div>
+                  </Field>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      VRAM déclarée (Go) *
-                    </label>
-                    <input
+                  <Field label="VRAM déclarée (Go)" required>
+                    <Input
+                      mono
                       type="number"
                       step="0.1"
                       min="0.1"
                       value={vramGb}
                       onChange={(e) => setVramGb(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
+                  </Field>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Description
-                  </label>
-                  <input
+                <Field label="Description">
+                  <Input
                     type="text"
                     maxLength={200}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="Description opérationnelle du modèle…"
-                    className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
-                </div>
+                </Field>
 
-                {/* Capabilities chips */}
+                {/* Capabilities selector */}
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
-                    Capacités
-                  </label>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
+                    Capacités exposées
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
                     {ALL_CAPABILITIES.map((cap) => {
                       const active = capabilities.includes(cap);
                       return (
@@ -867,10 +842,10 @@ export function ModelTuningDrawer({
                           key={cap}
                           type="button"
                           onClick={() => toggleCapability(cap)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                          className={`px-2.5 h-7 rounded-md text-xs font-mono border transition-colors cursor-pointer ${
                             active
-                              ? "border-cyan-500 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                              : "border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
+                              : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                           }`}
                         >
                           {cap}
@@ -882,24 +857,24 @@ export function ModelTuningDrawer({
 
                 {/* Vision multimodal projector */}
                 {visionEnabled && (
-                  <div className="rounded-xl border border-violet-500/30 bg-violet-500/5 p-4 space-y-3">
-                    <div className="text-xs font-semibold text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5" />
-                      Projecteur Multimodal (requis pour Vision)
+                  <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3.5 space-y-3">
+                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                      Projecteur multimodal (requis pour Vision)
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          mmproj_path *
-                        </label>
+                      <Field label="mmproj_path" required>
                         {mmprojFiles.length > 0 && (
-                          <select
+                          <Select
                             aria-label="Choisir un fichier mmproj"
-                            value={mmprojFiles.some((f) => f.path === mmprojPath) ? mmprojPath : ""}
+                            value={
+                              mmprojFiles.some((f) => f.path === mmprojPath)
+                                ? mmprojPath
+                                : ""
+                            }
                             onChange={(e) => {
                               if (e.target.value) setMmprojPath(e.target.value);
                             }}
-                            className="w-full mb-1.5 px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            className="mb-1.5"
                           >
                             <option value="">— Choisir un mmproj détecté —</option>
                             {mmprojFiles.map((f) => (
@@ -907,81 +882,83 @@ export function ModelTuningDrawer({
                                 {f.name} ({f.size_gb} Go)
                               </option>
                             ))}
-                          </select>
+                          </Select>
                         )}
-                        <input
+                        <Input
+                          mono
                           type="text"
                           value={mmprojPath}
                           onChange={(e) => setMmprojPath(e.target.value)}
                           placeholder="/models/mmproj-model-f16.gguf"
-                          className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                         />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          mmproj_sha256 {isEdit ? "(laisser vide pour conserver)" : "*"}
-                        </label>
-                        <input
+                      </Field>
+
+                      <Field
+                        label={
+                          isEdit
+                            ? "mmproj_sha256 (laisser vide pour conserver)"
+                            : "mmproj_sha256"
+                        }
+                        required={!isEdit}
+                      >
+                        <Input
+                          mono
                           type="text"
                           value={mmprojSha256}
                           onChange={(e) => setMmprojSha256(e.target.value)}
                           placeholder="64 caractères hexadécimaux SHA-256"
-                          className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                         />
-                      </div>
+                      </Field>
                     </div>
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div className="md:col-span-2">
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      SHA-256 GGUF (optionnel{editingModel?.sha256_configured ? " — déjà configuré" : ""})
-                    </label>
-                    <input
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                  <Field
+                    label={`SHA-256 GGUF (optionnel${
+                      editingModel?.sha256_configured ? " — déjà configuré" : ""
+                    })`}
+                    className="md:col-span-2"
+                  >
+                    <Input
+                      mono
                       type="text"
                       value={sha256}
                       onChange={(e) => setSha256(e.target.value)}
-                      placeholder="64 hex chars — attestation d'intégrité SEC-ART-001"
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                      placeholder="64 caractères hex — attestation SEC-ART-001"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Timeout chargement (s, ≥ 30)
-                    </label>
-                    <input
+                  </Field>
+
+                  <Field label="Timeout chargement (s, ≥ 30)">
+                    <Input
+                      mono
                       type="number"
                       min={30}
                       value={loadTimeout}
                       onChange={(e) => setLoadTimeout(e.target.value)}
                       placeholder="Défaut global"
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
+                  </Field>
                 </div>
 
-                <label className="inline-flex items-center gap-2.5 text-xs font-medium cursor-pointer select-none">
-                  <input
-                    type="checkbox"
+                <div className="pt-2 border-t border-[var(--border-subtle)]">
+                  <Switch
                     checked={enabled}
-                    onChange={(e) => setEnabled(e.target.checked)}
-                    className="rounded border-slate-400 text-cyan-600 focus:ring-cyan-500"
+                    onChange={setEnabled}
+                    label="Modèle activé dans le catalogue"
+                    description="Visible sur /v1/models et chargeable à la demande par les clés API."
                   />
-                  <span>Modèle activé dans le catalogue public (/v1/models)</span>
-                </label>
+                </div>
               </div>
             )}
 
             {/* Tab 2: Performance & Qualité */}
             {activeTab === "performance" && (
               <div className="space-y-5">
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      ctx_size (-c)
-                    </label>
-                    <input
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Field label="ctx_size (-c)">
+                    <Input
+                      mono
                       type="number"
                       min={512}
                       step={512}
@@ -989,95 +966,77 @@ export function ModelTuningDrawer({
                       onChange={(e) =>
                         updateLlama("ctx_size", Number.parseInt(e.target.value, 10) || 512)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      parallel (slots)
-                    </label>
-                    <input
+                  </Field>
+                  <Field label="parallel (slots)">
+                    <Input
+                      mono
                       type="number"
                       min={1}
                       value={llamaParams.parallel}
                       onChange={(e) =>
                         updateLlama("parallel", Number.parseInt(e.target.value, 10) || 1)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      batch_size (-b)
-                    </label>
-                    <input
+                  </Field>
+                  <Field label="batch_size (-b)">
+                    <Input
+                      mono
                       type="number"
                       min={1}
                       value={llamaParams.batch_size}
                       onChange={(e) =>
                         updateLlama("batch_size", Number.parseInt(e.target.value, 10) || 1)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      ubatch_size (-ub)
-                    </label>
-                    <input
+                  </Field>
+                  <Field label="ubatch_size (-ub)">
+                    <Input
+                      mono
                       type="number"
                       min={1}
                       value={llamaParams.ubatch_size}
                       onChange={(e) =>
                         updateLlama("ubatch_size", Number.parseInt(e.target.value, 10) || 1)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
+                  </Field>
                 </div>
 
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      cache_type_k (-ctk)
-                    </label>
-                    <select
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <Field label="cache_type_k (-ctk)">
+                    <Select
+                      mono
                       value={llamaParams.cache_type_k}
                       onChange={(e) =>
                         updateLlama("cache_type_k", e.target.value as KvCacheType)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     >
                       {KV_CACHE_TYPES.map((ct) => (
                         <option key={ct} value={ct}>
                           {ct}
                         </option>
                       ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      cache_type_v (-ctv)
-                    </label>
-                    <select
+                    </Select>
+                  </Field>
+                  <Field label="cache_type_v (-ctv)">
+                    <Select
+                      mono
                       value={llamaParams.cache_type_v}
                       onChange={(e) =>
                         updateLlama("cache_type_v", e.target.value as KvCacheType)
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     >
                       {KV_CACHE_TYPES.map((ct) => (
                         <option key={ct} value={ct}>
                           {ct}
                         </option>
                       ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      n_gpu_layers (-ngl)
-                    </label>
-                    <input
+                    </Select>
+                  </Field>
+                  <Field label="n_gpu_layers (-ngl)">
+                    <Input
+                      mono
                       type="number"
                       min={0}
                       value={llamaParams.n_gpu_layers}
@@ -1087,14 +1046,11 @@ export function ModelTuningDrawer({
                           Math.max(0, Number.parseInt(e.target.value, 10) || 0)
                         )
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      reasoning_format
-                    </label>
-                    <select
+                  </Field>
+                  <Field label="reasoning_format">
+                    <Select
+                      mono
                       value={llamaParams.reasoning_format ?? ""}
                       onChange={(e) =>
                         updateLlama(
@@ -1102,77 +1058,76 @@ export function ModelTuningDrawer({
                           (e.target.value || null) as ReasoningFormat | null
                         )
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                     >
-                      <option value="">(défaut llama.cpp)</option>
+                      <option value="">(défaut)</option>
                       <option value="auto">auto</option>
                       <option value="deepseek">deepseek</option>
                       <option value="none">none</option>
-                    </select>
-                  </div>
+                    </Select>
+                  </Field>
                 </div>
 
-                {/* Feature flags */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                {/* Feature switches */}
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--border-subtle)] overflow-hidden grid grid-cols-1 sm:grid-cols-2 gap-px">
+                  <div className="p-3 bg-[var(--bg-canvas)]">
+                    <Switch
+                      size="sm"
                       checked={llamaParams.flash_attn}
-                      onChange={(e) => updateLlama("flash_attn", e.target.checked)}
+                      onChange={(v) => updateLlama("flash_attn", v)}
+                      label="flash_attn"
+                      description="Active Flash Attention (-fa on)"
                     />
-                    <span>flash_attn (-fa on)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                  </div>
+                  <div className="p-3 bg-[var(--bg-canvas)]">
+                    <Switch
+                      size="sm"
                       checked={llamaParams.kv_unified}
-                      onChange={(e) => updateLlama("kv_unified", e.target.checked)}
+                      onChange={(v) => updateLlama("kv_unified", v)}
+                      label="kv_unified"
+                      description="Pool KV partagé entre slots (--kv-unified)"
                     />
-                    <span>kv_unified (--kv-unified)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                  </div>
+                  <div className="p-3 bg-[var(--bg-canvas)]">
+                    <Switch
+                      size="sm"
                       checked={llamaParams.jinja}
-                      onChange={(e) => updateLlama("jinja", e.target.checked)}
+                      onChange={(v) => updateLlama("jinja", v)}
+                      label="jinja"
+                      description="Force --jinja (déjà actif par défaut sur llama-server)"
                     />
-                    <span>jinja (force --jinja, déjà actif par défaut)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                  </div>
+                  <div className="p-3 bg-[var(--bg-canvas)]">
+                    <Switch
+                      size="sm"
                       checked={llamaParams.no_mmap}
-                      onChange={(e) => updateLlama("no_mmap", e.target.checked)}
+                      onChange={(v) => updateLlama("no_mmap", v)}
+                      label="no_mmap"
+                      description="Chargement sans mmap (--load-mode none)"
                     />
-                    <span>no_mmap (--load-mode none)</span>
-                  </label>
+                  </div>
                 </div>
 
-                {/* MoE Offload (mutually exclusive) + threads + prompt similarity */}
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5 items-end">
-                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={llamaParams.cpu_moe}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          setLlamaParams((prev) => ({
-                            ...prev,
-                            cpu_moe: checked,
-                            n_cpu_moe: checked ? null : prev.n_cpu_moe,
-                          }));
-                        }}
-                      />
-                      <span>cpu_moe (tous experts CPU)</span>
-                    </label>
+                {/* MoE Offload + Threads + Prompt Similarity */}
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                  <div className="p-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                    <Switch
+                      size="sm"
+                      checked={llamaParams.cpu_moe}
+                      onChange={(checked) => {
+                        setLlamaParams((prev) => ({
+                          ...prev,
+                          cpu_moe: checked,
+                          n_cpu_moe: checked ? null : prev.n_cpu_moe,
+                        }));
+                      }}
+                      label="cpu_moe"
+                      description="Tous experts CPU"
+                    />
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      n_cpu_moe (couches partielles)
-                    </label>
-                    <input
+                  <Field label="n_cpu_moe (partiel)">
+                    <Input
+                      mono
                       type="number"
                       min={1}
                       disabled={llamaParams.cpu_moe}
@@ -1185,16 +1140,13 @@ export function ModelTuningDrawer({
                           n_cpu_moe: val,
                         }));
                       }}
-                      placeholder={llamaParams.cpu_moe ? "Désactivé par cpu_moe" : "Optionnel"}
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-50"
+                      placeholder={llamaParams.cpu_moe ? "Inactif (cpu_moe)" : "Optionnel"}
                     />
-                  </div>
+                  </Field>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      slot_prompt_similarity (0–1)
-                    </label>
-                    <input
+                  <Field label="slot_prompt_similarity">
+                    <Input
+                      mono
                       type="number"
                       step="0.05"
                       min={0}
@@ -1203,31 +1155,25 @@ export function ModelTuningDrawer({
                       onChange={(e) =>
                         updateLlama("slot_prompt_similarity", toFloatOrNull(e.target.value))
                       }
-                      placeholder="ex: 0.5"
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                      placeholder="0.5"
                     />
-                  </div>
+                  </Field>
 
                   <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                        threads
-                      </label>
-                      <input
+                    <Field label="threads">
+                      <Input
+                        mono
                         type="number"
                         min={1}
                         value={llamaParams.threads}
                         onChange={(e) =>
                           updateLlama("threads", Number.parseInt(e.target.value, 10) || 1)
                         }
-                        className="w-full px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                        http
-                      </label>
-                      <input
+                    </Field>
+                    <Field label="http">
+                      <Input
+                        mono
                         type="number"
                         min={1}
                         value={llamaParams.threads_http}
@@ -1237,33 +1183,31 @@ export function ModelTuningDrawer({
                             Number.parseInt(e.target.value, 10) || 1
                           )
                         }
-                        className="w-full px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
+                    </Field>
                   </div>
                 </div>
 
                 {/* Sampling defaults */}
-                <div className="space-y-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">
                     Paramètres de sampling par défaut (optionnels)
                   </div>
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">temp (≥ 0)</label>
-                      <input
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+                    <Field label="temp (≥ 0)">
+                      <Input
+                        mono
                         type="number"
                         step="0.05"
                         min={0}
                         value={llamaParams.temp ?? ""}
                         onChange={(e) => updateLlama("temp", toFloatOrNull(e.target.value))}
                         placeholder="—"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">top_p (0–1]</label>
-                      <input
+                    </Field>
+                    <Field label="top_p (0–1]">
+                      <Input
+                        mono
                         type="number"
                         step="0.05"
                         min={0.01}
@@ -1271,23 +1215,21 @@ export function ModelTuningDrawer({
                         value={llamaParams.top_p ?? ""}
                         onChange={(e) => updateLlama("top_p", toFloatOrNull(e.target.value))}
                         placeholder="—"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">top_k (≥ 0)</label>
-                      <input
+                    </Field>
+                    <Field label="top_k (≥ 0)">
+                      <Input
+                        mono
                         type="number"
                         min={0}
                         value={llamaParams.top_k ?? ""}
                         onChange={(e) => updateLlama("top_k", toIntOrNull(e.target.value))}
                         placeholder="—"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">min_p [0–1]</label>
-                      <input
+                    </Field>
+                    <Field label="min_p [0–1]">
+                      <Input
+                        mono
                         type="number"
                         step="0.01"
                         min={0}
@@ -1295,14 +1237,11 @@ export function ModelTuningDrawer({
                         value={llamaParams.min_p ?? ""}
                         onChange={(e) => updateLlama("min_p", toFloatOrNull(e.target.value))}
                         placeholder="—"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">
-                        presence_penalty
-                      </label>
-                      <input
+                    </Field>
+                    <Field label="presence_penalty">
+                      <Input
+                        mono
                         type="number"
                         step="0.1"
                         min={-2}
@@ -1312,9 +1251,8 @@ export function ModelTuningDrawer({
                           updateLlama("presence_penalty", toFloatOrNull(e.target.value))
                         }
                         placeholder="[-2, 2]"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
-                    </div>
+                    </Field>
                   </div>
                 </div>
               </div>
@@ -1324,104 +1262,99 @@ export function ModelTuningDrawer({
             {activeTab === "speculative" && (
               <div className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
-                    Mode Speculative Decoding
-                  </label>
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)] mb-2">
+                    Stratégie de décodage spéculatif
+                  </div>
                   <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
                     {(
                       [
                         { id: "disabled", label: "Désactivé", hint: "Décodage standard" },
                         { id: "mtp", label: "MTP (intégré)", hint: "0 VRAM en plus, tête GGUF" },
-                        { id: "draft", label: "Modèle Draft (GGUF)", hint: "Petit GGUF de la même famille" },
+                        { id: "draft", label: "Modèle Draft", hint: "Petit GGUF de la même famille" },
                         { id: "ngram-mod", label: "N-gram Mod", hint: "Code & agents (réf. llama.cpp)" },
                         { id: "ngram-simple", label: "N-gram Simple", hint: "Prédiction contexte" },
                         { id: "ngram-cache", label: "N-gram Cache", hint: "Sans réglage, 8 tokens" },
                       ] as const
-                    ).map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setSpecMode(m.id)}
-                        className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                          specMode === m.id
-                            ? "border-cyan-500 bg-cyan-500/12"
-                            : "border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600"
-                        }`}
-                      >
-                        <div className="text-xs font-semibold">{m.label}</div>
-                        <div className="text-[11px] text-slate-500">{m.hint}</div>
-                      </button>
-                    ))}
+                    ).map((m) => {
+                      const active = specMode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setSpecMode(m.id)}
+                          className={`text-left p-2.5 rounded-md border transition-colors cursor-pointer ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="text-xs font-medium text-[var(--text-primary)]">
+                            {m.label}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                            {m.hint}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
                 {specMode !== "disabled" && (
                   <div className="space-y-4 pt-2">
                     {specMode === "ngram-cache" && (
-                      <p className="text-[11px] text-slate-500">
+                      <p className="text-[11px] text-[var(--text-muted)]">
                         Aucun réglage pour ce mode : llama-server drafte 8 tokens par étape à
                         partir d'un cache de n-grammes du contexte.
                       </p>
                     )}
                     {SPEC_TUNABLES[specMode].draft_max && (
-                      <div className="grid grid-cols-3 gap-3.5">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            draft_max (≥ 1) · {SPEC_TUNABLES[specMode].draft_max}
-                          </label>
-                          <input
+                      <div className="grid grid-cols-3 gap-3">
+                        <Field label="draft_max (≥ 1)" hint={SPEC_TUNABLES[specMode].draft_max}>
+                          <Input
+                            mono
                             type="number"
                             min={1}
                             value={specDraftMax}
                             onChange={(e) =>
                               setSpecDraftMax(Number.parseInt(e.target.value, 10) || 1)
                             }
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                           />
-                        </div>
+                        </Field>
                         {SPEC_TUNABLES[specMode].draft_min && (
-                          <div>
-                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                              draft_min (≥ 0) · {SPEC_TUNABLES[specMode].draft_min}
-                            </label>
-                            <input
+                          <Field label="draft_min (≥ 0)" hint={SPEC_TUNABLES[specMode].draft_min}>
+                            <Input
+                              mono
                               type="number"
                               min={0}
                               value={specDraftMin}
                               onChange={(e) =>
                                 setSpecDraftMin(Number.parseInt(e.target.value, 10) || 0)
                               }
-                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                             />
-                          </div>
+                          </Field>
                         )}
                         {SPEC_TUNABLES[specMode].draft_p_min && (
-                          <div>
-                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                              draft_p_min [0–1] · {SPEC_TUNABLES[specMode].draft_p_min}
-                            </label>
-                            <input
+                          <Field label="draft_p_min [0–1]" hint={SPEC_TUNABLES[specMode].draft_p_min}>
+                            <Input
+                              mono
                               type="number"
                               step="0.05"
                               min={0}
                               max={1}
                               value={specDraftPMin}
                               onChange={(e) => setSpecDraftPMin(e.target.value)}
-                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                             />
-                          </div>
+                          </Field>
                         )}
                       </div>
                     )}
 
                     {specMode === "draft" && (
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 p-4 rounded-xl border border-indigo-500/30 bg-indigo-500/5">
-                        <div className="md:col-span-2">
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            draft_path *
-                          </label>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
+                        <Field label="draft_path" required className="md:col-span-2">
                           {modelFiles.length > 0 && (
-                            <select
+                            <Select
                               aria-label="Choisir un fichier draft GGUF"
                               value={
                                 modelFiles.some((f) => f.path === specDraftPath)
@@ -1431,7 +1364,7 @@ export function ModelTuningDrawer({
                               onChange={(e) => {
                                 if (e.target.value) setSpecDraftPath(e.target.value);
                               }}
-                              className="w-full mb-1.5 px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                              className="mb-1.5"
                             >
                               <option value="">— Choisir un GGUF draft —</option>
                               {modelFiles.map((f) => (
@@ -1439,77 +1372,73 @@ export function ModelTuningDrawer({
                                   {f.name} ({f.size_gb} Go)
                                 </option>
                               ))}
-                            </select>
+                            </Select>
                           )}
-                          <input
+                          <Input
+                            mono
                             type="text"
                             value={specDraftPath}
                             onChange={(e) => setSpecDraftPath(e.target.value)}
                             placeholder="/models/draft-0.5b-Q4_K_M.gguf"
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                           />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            draft_gpu_layers (--spec-draft-ngl)
-                          </label>
-                          <input
+                        </Field>
+
+                        <Field label="draft_gpu_layers" hint="--spec-draft-ngl">
+                          <Input
+                            mono
                             type="number"
                             min={0}
                             value={specDraftGpuLayers}
                             onChange={(e) => setSpecDraftGpuLayers(e.target.value)}
                             placeholder="999"
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                           />
-                        </div>
-                        <div className="md:col-span-3">
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            draft_sha256 (optionnel)
-                          </label>
-                          <input
+                        </Field>
+
+                        <Field label="draft_sha256 (optionnel)" className="md:col-span-3">
+                          <Input
+                            mono
                             type="text"
                             value={specDraftSha256}
                             onChange={(e) => setSpecDraftSha256(e.target.value)}
                             placeholder="64 caractères hexadécimaux SHA-256"
-                            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                           />
-                        </div>
+                        </Field>
                       </div>
                     )}
 
                     {(SPEC_TUNABLES[specMode].ngram_n || SPEC_TUNABLES[specMode].ngram_m) && (
-                      <div className="grid grid-cols-2 gap-3.5 p-4 rounded-xl border border-cyan-500/30 bg-cyan-500/5">
+                      <div className="grid grid-cols-2 gap-3 p-3.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
                         {SPEC_TUNABLES[specMode].ngram_n && (
-                          <div>
-                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                              ngram_n (n-gramme cherché) · {SPEC_TUNABLES[specMode].ngram_n}
-                            </label>
-                            <input
+                          <Field
+                            label="ngram_n (taille du n-gramme cherché)"
+                            hint={SPEC_TUNABLES[specMode].ngram_n}
+                          >
+                            <Input
+                              mono
                               type="number"
                               min={1}
                               max={1024}
                               value={specNgramN}
                               onChange={(e) => setSpecNgramN(e.target.value)}
-                              placeholder={specMode === "ngram-mod" ? "ex: 24" : "ex: 12"}
-                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                              placeholder={specMode === "ngram-mod" ? "24" : "12"}
                             />
-                          </div>
+                          </Field>
                         )}
                         {SPEC_TUNABLES[specMode].ngram_m && (
-                          <div>
-                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                              ngram_m (tokens draftés) · {SPEC_TUNABLES[specMode].ngram_m}
-                            </label>
-                            <input
+                          <Field
+                            label="ngram_m (tokens draftés)"
+                            hint={SPEC_TUNABLES[specMode].ngram_m}
+                          >
+                            <Input
+                              mono
                               type="number"
                               min={1}
                               max={1024}
                               value={specNgramM}
                               onChange={(e) => setSpecNgramM(e.target.value)}
-                              placeholder="ex: 48"
-                              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                              placeholder="48"
                             />
-                          </div>
+                          </Field>
                         )}
                       </div>
                     )}
@@ -1519,16 +1448,16 @@ export function ModelTuningDrawer({
             )}
 
             {/* Live llama-server command preview */}
-            <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-900 text-slate-100 p-3.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-                  Aperçu commande llama-server (sans secrets)
+            <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-terminal)] text-zinc-200 overflow-hidden">
+              <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/10">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
+                  <Terminal className="w-3.5 h-3.5 text-zinc-400" />
+                  llama-server (aperçu sans secrets)
                 </span>
                 <button
                   type="button"
                   onClick={handleCopyCmd}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] text-[11px] text-zinc-300 hover:bg-white/10 transition-colors cursor-pointer"
                 >
                   {copiedCmd ? (
                     <>
@@ -1543,47 +1472,56 @@ export function ModelTuningDrawer({
                   )}
                 </button>
               </div>
-              <pre className="text-[11px] font-mono text-cyan-200 whitespace-pre-wrap break-all leading-relaxed">
-                {liveCommand}
+              <pre className="p-3.5 text-[11px] font-mono whitespace-pre-wrap break-all leading-relaxed">
+                {commandTokens.map((tok, i) => (
+                  <span key={`${i}-${tok}`}>
+                    {i > 0 ? " " : ""}
+                    <span
+                      className={
+                        i === 0
+                          ? "text-zinc-100 font-semibold"
+                          : tok.startsWith("-")
+                            ? "text-indigo-300"
+                            : "text-zinc-300"
+                      }
+                    >
+                      {tok}
+                    </span>
+                  </span>
+                ))}
               </pre>
             </section>
 
             {formError && (
-              <div className="flex items-start gap-2.5 p-3 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="flex items-start gap-2 p-3 rounded-md border border-[var(--signal-danger-border)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger-text)] text-xs">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span>{formError}</span>
               </div>
             )}
           </div>
 
-          {/* Footer */}
-          <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60">
-            <span className="text-[11px] text-slate-500">
+          {/* Sticky Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] shrink-0">
+            <span className="text-[11px] text-[var(--text-muted)]">
               {isEdit
-                ? "Si un paramètre de lancement change, le modèle chargé sera déchargé pour hot-reload."
-                : "Écriture atomique dans models.yaml (sans chargement automatique)."}
+                ? "Un changement de paramètres de lancement déclenche le déchargement (hot-reload)."
+                : "Écriture atomique dans models.yaml sans chargement immédiat."}
             </span>
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={onClose}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" disabled={saving} onClick={onClose}>
                 Annuler
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="primary"
                 disabled={saving}
                 onClick={() => submitSave(false)}
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white shadow-sm cursor-pointer disabled:opacity-50"
               >
                 {saving
                   ? "Enregistrement…"
                   : isEdit
-                    ? "Enregistrer les réglages"
-                    : "Enregistrer le modèle"}
-              </button>
+                    ? "Enregistrer"
+                    : "Ajouter le modèle"}
+              </Button>
             </div>
           </div>
         </div>

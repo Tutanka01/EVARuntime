@@ -24,8 +24,11 @@ import type {
   UserRecord,
 } from "../types/api";
 import { Badge } from "../components/Badge";
+import { Button } from "../components/Button";
+import { Field, Input, Textarea } from "../components/Field";
 import { Modal } from "../components/Modal";
 import { ProgressBar } from "../components/ProgressBar";
+import { Switch } from "../components/Switch";
 
 interface UsersViewProps {
   refreshTick: number;
@@ -93,6 +96,11 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
         (u.notes ?? "").toLowerCase().includes(q)
     );
   }, [users, query]);
+
+  const activeCount = useMemo(
+    () => users.filter((u) => u.is_active && !u.anonymized_at).length,
+    [users]
+  );
 
   function openCreate() {
     setEditingUser(null);
@@ -259,54 +267,55 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Rechercher un utilisateur, email, notes…"
-            className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523]"
-          />
+        <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+          <div className="relative flex-1 max-w-xs">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Rechercher un utilisateur, email, notes…"
+              className="w-full h-8 pl-8 pr-3 text-xs rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--border-focus)] focus:outline-none transition-colors"
+            />
+          </div>
+          <span className="hidden sm:inline font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+            {activeCount} actif(s) / {users.length}
+          </span>
         </div>
 
-        <button
-          type="button"
-          onClick={openCreate}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white shadow-sm cursor-pointer"
-        >
-          <UserPlus className="w-4 h-4" />
-          <span>Créer un utilisateur</span>
-        </button>
+        <Button variant="primary" size="sm" onClick={openCreate}>
+          <UserPlus className="w-3.5 h-3.5" />
+          <span>Nouvel utilisateur</span>
+        </Button>
       </div>
 
       {/* Users Table */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] overflow-hidden">
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
-            <thead className="bg-slate-50/90 dark:bg-slate-900/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="text-left px-4 py-3 font-semibold">Utilisateur</th>
-                <th className="text-left px-4 py-3 font-semibold">Statut</th>
-                <th className="text-right px-4 py-3 font-semibold">RPM Max</th>
-                <th className="text-left px-4 py-3 font-semibold">Quota 30j</th>
-                <th className="text-right px-4 py-3 font-semibold">Req. (30j)</th>
-                <th className="text-right px-4 py-3 font-semibold">Actions</th>
+            <thead>
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                <th className="text-left px-4 py-2.5">Utilisateur</th>
+                <th className="text-left px-4 py-2.5">Statut</th>
+                <th className="text-right px-4 py-2.5">RPM max</th>
+                <th className="text-left px-4 py-2.5">Quota (30j)</th>
+                <th className="text-right px-4 py-2.5">Requêtes (30j)</th>
+                <th className="text-right px-4 py-2.5">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+            <tbody className="divide-y divide-[var(--border-subtle)]">
               {loading && users.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
                     Chargement des utilisateurs…
                   </td>
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
                     Aucun utilisateur trouvé.
                   </td>
                 </tr>
@@ -320,51 +329,53 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                   return (
                     <tr
                       key={u.id}
-                      className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${
+                      className={`hover:bg-[var(--bg-subtle)] transition-colors ${
                         isAnon ? "opacity-60" : ""
                       }`}
                     >
-                      <td className="px-4 py-3.5">
-                        <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                      <td className="px-4 py-3">
+                        <div className="font-mono font-semibold text-[var(--text-primary)]">
                           {u.username}
                         </div>
-                        <div className="text-[11px] text-slate-500">
-                          {u.email ? `${u.email} • ` : ""}
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {u.email ? `${u.email} · ` : ""}
                           créé le {formatShortDate(u.created_at)}
                         </div>
                         {u.notes && (
-                          <div className="text-[11px] text-slate-400 truncate max-w-xs">
+                          <div className="text-[11px] text-[var(--text-faint)] truncate max-w-xs mt-0.5">
                             {u.notes}
                           </div>
                         )}
                       </td>
 
-                      <td className="px-4 py-3.5 whitespace-nowrap">
+                      <td className="px-4 py-3 whitespace-nowrap">
                         {isAnon ? (
-                          <Badge tone="slate">Anonymisé RGPD</Badge>
+                          <Badge tone="neutral">Anonymisé RGPD</Badge>
                         ) : u.is_active ? (
-                          <Badge tone="emerald" dot>
+                          <Badge tone="ok" dot>
                             Actif
                           </Badge>
                         ) : (
-                          <Badge tone="amber" dot>
-                            Désactivé
+                          <Badge tone="warn" dot>
+                            Suspendu
                           </Badge>
                         )}
                       </td>
 
-                      <td className="px-4 py-3.5 text-right font-mono tabular-nums">
-                        {u.rpm_limit} / min
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
+                        {u.rpm_limit}/min
                       </td>
 
-                      <td className="px-4 py-3.5 min-w-[190px]">
-                        <div className="space-y-1 max-w-[210px]">
-                          <div className="flex items-center justify-between text-[11px] font-mono">
-                            <span>{formatCompactNumber(tokens30d)} tok</span>
-                            <span className="text-slate-500">
+                      <td className="px-4 py-3 min-w-[185px]">
+                        <div className="space-y-1.5 max-w-[205px]">
+                          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                            <span className="text-[var(--text-primary)]">
+                              {formatCompactNumber(tokens30d)}
+                            </span>
+                            <span className="text-[var(--text-muted)]">
                               {u.monthly_token_limit > 0
                                 ? `/ ${formatCompactNumber(u.monthly_token_limit)}`
-                                : "Illimité"}
+                                : "∞ illimité"}
                             </span>
                           </div>
                           {quotaPct !== null && (
@@ -372,59 +383,65 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                               value={quotaPct}
                               variant={
                                 quotaPct >= 95
-                                  ? "rose"
+                                  ? "danger"
                                   : quotaPct >= 75
-                                    ? "amber"
-                                    : "cyan"
+                                    ? "warn"
+                                    : "accent"
                               }
-                              size="sm"
+                              size="xs"
                               label={`Quota ${u.username}`}
                             />
                           )}
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 text-right font-mono tabular-nums">
-                        <div>{formatCompactNumber(stats?.request_count ?? 0)}</div>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+                        <div className="text-[var(--text-primary)]">
+                          {formatCompactNumber(stats?.request_count ?? 0)}
+                        </div>
                         {stats?.last_request && (
-                          <div className="text-[10px] text-slate-500">
+                          <div className="text-[10px] text-[var(--text-muted)]">
                             {formatShortDate(stats.last_request)}
                           </div>
                         )}
                       </td>
 
-                      <td className="px-4 py-3.5">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="secondary"
+                            size="xs"
                             onClick={() => openKeys(u)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 cursor-pointer"
                           >
                             <KeyRound className="w-3 h-3" />
                             <span>Clés</span>
-                          </button>
+                          </Button>
 
                           {!isAnon && (
                             <>
-                              <button
-                                type="button"
+                              <Button
+                                variant="ghost"
+                                size="xs"
                                 onClick={() => openEdit(u)}
                                 title="Modifier l'utilisateur"
-                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                aria-label={`Modifier ${u.username}`}
+                                className="px-1.5"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
+                              </Button>
+                              <Button
+                                variant="danger-ghost"
+                                size="xs"
                                 onClick={() => {
                                   setAnonUser(u);
                                   setAnonConfirm("");
                                 }}
                                 title="Anonymiser (RGPD)"
-                                className="p-1.5 rounded-lg border border-rose-500/25 text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                                aria-label={`Anonymiser ${u.username}`}
+                                className="px-1.5"
                               >
                                 <UserX className="w-3.5 h-3.5" />
-                              </button>
+                              </Button>
                             </>
                           )}
                         </div>
@@ -436,45 +453,37 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
       {/* Create / Edit User Modal */}
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
         title={
-          editingUser
-            ? `Modifier « ${editingUser.username} »`
-            : "Nouvel utilisateur"
+          editingUser ? `Modifier « ${editingUser.username} »` : "Nouvel utilisateur"
         }
         size="md"
         footer={
           <>
-            <button
-              type="button"
-              onClick={() => setFormOpen(false)}
-              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer"
-            >
+            <Button variant="secondary" onClick={() => setFormOpen(false)}>
               Annuler
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
               form="eva-user-form"
+              variant="primary"
               disabled={savingUser}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer disabled:opacity-50"
             >
               {savingUser ? "Enregistrement…" : "Enregistrer"}
-            </button>
+            </Button>
           </>
         }
       >
         <form id="eva-user-form" onSubmit={handleSaveUser} className="space-y-4">
           {!editingUser && (
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Nom d&apos;utilisateur *
-              </label>
-              <input
+            <Field label="Nom d'utilisateur" required>
+              <Input
+                mono
                 type="text"
                 required
                 minLength={2}
@@ -482,75 +491,60 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                 value={fUsername}
                 onChange={(e) => setFUsername(e.target.value)}
                 placeholder="alice.dupont"
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
-            </div>
+            </Field>
           )}
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Email (optionnel)
-            </label>
-            <input
+          <Field label="Email (optionnel)">
+            <Input
               type="email"
               value={fEmail}
               onChange={(e) => setFEmail(e.target.value)}
               placeholder="alice@organisation.local"
-              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
-          </div>
+          </Field>
 
-          <div className="grid grid-cols-2 gap-3.5">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Limite RPM (1–1000)
-              </label>
-              <input
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Limite RPM (1–1000)">
+              <Input
+                mono
                 type="number"
                 min={1}
                 max={1000}
                 value={fRpm}
                 onChange={(e) => setFRpm(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                Quota tokens / 30j (0 = illimité)
-              </label>
-              <input
+            </Field>
+            <Field label="Quota tokens / 30j (0 = illimité)">
+              <Input
+                mono
                 type="number"
                 min={0}
                 step={100000}
                 value={fMonthlyLimit}
                 onChange={(e) => setFMonthlyLimit(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
-            </div>
+            </Field>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Notes internes
-            </label>
-            <textarea
+          <Field label="Notes internes">
+            <Textarea
               rows={2}
               maxLength={500}
               value={fNotes}
               onChange={(e) => setFNotes(e.target.value)}
-              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
-          </div>
+          </Field>
 
           {editingUser && (
-            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-              <input
-                type="checkbox"
+            <div className="pt-2 border-t border-[var(--border-subtle)]">
+              <Switch
                 checked={fActive}
-                onChange={(e) => setFActive(e.target.checked)}
+                onChange={setFActive}
+                label="Compte actif"
+                description="Autorisé à appeler les routes OpenAI /v1/*."
               />
-              <span>Compte actif (autorisé à appeler /v1/*)</span>
-            </label>
+            </div>
           )}
         </form>
       </Modal>
@@ -563,40 +557,36 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
           setRevealedKey(null);
         }}
         title={`Clés API — ${keysUser?.username ?? ""}`}
-        subtitle="Les clés sont hachées en SHA-256 côté serveur : la valeur brute n'est affichée qu'une seule fois."
+        subtitle="Stockage SHA-256 uniquement : la clé brute n'est affichée qu'une seule fois."
         size="lg"
       >
-        <div className="space-y-5">
+        <div className="space-y-4">
           {/* One-time raw key reveal */}
           {revealedKey && (
-            <div className="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 space-y-2.5">
+            <div className="rounded-lg border border-[var(--signal-ok-border)] bg-[var(--signal-ok-soft)] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                  Nouvelle clé API créée — copiez-la maintenant !
+                <span className="text-xs font-semibold text-[var(--signal-ok-text)]">
+                  Nouvelle clé API créée — copiez-la maintenant
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCopyKey}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
-                >
+                <Button variant="primary" size="xs" onClick={handleCopyKey}>
                   {copiedKey ? (
                     <>
-                      <Check className="w-3.5 h-3.5" />
+                      <Check className="w-3 h-3" />
                       <span>Copiée</span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copier la clé</span>
+                      <Copy className="w-3 h-3" />
+                      <span>Copier</span>
                     </>
                   )}
-                </button>
+                </Button>
               </div>
-              <div className="p-2.5 rounded-lg bg-slate-950 text-emerald-300 font-mono text-xs break-all select-all">
+              <div className="p-2.5 rounded-md bg-[var(--bg-terminal)] text-emerald-300 font-mono text-xs break-all select-all border border-white/10">
                 {revealedKey.api_key}
               </div>
-              <p className="text-[11px] text-emerald-800 dark:text-emerald-200/80">
-                Cette clé ne pourra plus jamais être récupérée après fermeture de cette fenêtre.
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Cette valeur brute ne pourra plus jamais être récupérée après fermeture.
               </p>
             </div>
           )}
@@ -605,105 +595,106 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
           {keysUser && !keysUser.anonymized_at && (
             <form
               onSubmit={handleCreateKey}
-              className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50"
+              className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end p-3.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
             >
-              <div className="md:col-span-5">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Libellé (optionnel)
-                </label>
-                <input
+              <Field label="Libellé (optionnel)" className="md:col-span-5">
+                <Input
                   type="text"
                   maxLength={64}
                   value={newKeyName}
                   onChange={(e) => setNewKeyName(e.target.value)}
                   placeholder="ex: laptop-dev, ci-runner"
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
-              </div>
-              <div className="md:col-span-4">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Expiration (optionnel)
-                </label>
-                <input
+              </Field>
+              <Field label="Expiration (optionnel)" className="md:col-span-4">
+                <Input
+                  mono
                   type="date"
                   value={newKeyExpiry}
                   onChange={(e) => setNewKeyExpiry(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
-              </div>
+              </Field>
               <div className="md:col-span-3">
-                <button
+                <Button
                   type="submit"
+                  variant="primary"
+                  size="sm"
                   disabled={creatingKey}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer disabled:opacity-50"
+                  className="w-full"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Générer</span>
-                </button>
+                </Button>
               </div>
             </form>
           )}
 
           {/* Keys List */}
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <div className="overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
             <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-slate-900/70 text-[11px] uppercase text-slate-500">
-                <tr>
-                  <th className="text-left px-3 py-2 font-medium">Préfixe</th>
-                  <th className="text-left px-3 py-2 font-medium">Nom</th>
-                  <th className="text-left px-3 py-2 font-medium">Statut</th>
-                  <th className="text-left px-3 py-2 font-medium">Dernier usage</th>
-                  <th className="text-left px-3 py-2 font-medium">Expiration</th>
-                  <th className="text-right px-3 py-2 font-medium">Action</th>
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="text-left px-3 py-2">Préfixe</th>
+                  <th className="text-left px-3 py-2">Nom</th>
+                  <th className="text-left px-3 py-2">Statut</th>
+                  <th className="text-left px-3 py-2">Dernier usage</th>
+                  <th className="text-left px-3 py-2">Expiration</th>
+                  <th className="text-right px-3 py-2">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {loadingKeys ? (
                   <tr>
-                    <td colSpan={6} className="px-3 py-6 text-center text-slate-500">
+                    <td
+                      colSpan={6}
+                      className="px-3 py-6 text-center text-[var(--text-muted)]"
+                    >
                       Chargement des clés…
                     </td>
                   </tr>
                 ) : keys.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-3 py-6 text-center text-slate-500">
+                    <td
+                      colSpan={6}
+                      className="px-3 py-6 text-center text-[var(--text-muted)]"
+                    >
                       Aucune clé API créée pour ce compte.
                     </td>
                   </tr>
                 ) : (
                   keys.map((k) => (
-                    <tr key={k.id}>
-                      <td className="px-3 py-2.5 font-mono font-semibold">
+                    <tr key={k.id} className="hover:bg-[var(--bg-subtle)]">
+                      <td className="px-3 py-2.5 font-mono font-medium text-[var(--text-primary)]">
                         {k.key_prefix}…
                       </td>
-                      <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300">
+                      <td className="px-3 py-2.5 text-[var(--text-secondary)]">
                         {k.name ?? "—"}
                       </td>
                       <td className="px-3 py-2.5">
                         {k.is_active ? (
-                          <Badge tone="emerald" dot>
+                          <Badge tone="ok" dot>
                             Active
                           </Badge>
                         ) : (
-                          <Badge tone="slate">Révoquée</Badge>
+                          <Badge tone="neutral">Révoquée</Badge>
                         )}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
                         {formatDateTime(k.last_used)}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
                         {k.expires_at ? formatShortDate(k.expires_at) : "Aucune"}
                       </td>
                       <td className="px-3 py-2.5 text-right">
                         {k.is_active && (
-                          <button
-                            type="button"
+                          <Button
+                            variant="danger-ghost"
+                            size="xs"
                             onClick={() => handleRevokeKey(k.key_prefix)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 cursor-pointer"
                           >
                             <Trash2 className="w-3 h-3" />
                             <span>Révoquer</span>
-                          </button>
+                          </Button>
                         )}
                       </td>
                     </tr>
@@ -720,74 +711,68 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
         open={anonUser !== null}
         onClose={() => setAnonUser(null)}
         title={`Anonymiser « ${anonUser?.username ?? ""} » (RGPD — DEC-001)`}
-        subtitle="Action irréversible : droit à l'effacement tout en préservant la cohérence d'audit."
+        subtitle="Action irréversible : efface les données personnelles tout en préservant l'audit."
         size="md"
         footer={
           <>
-            <button
-              type="button"
-              onClick={() => setAnonUser(null)}
-              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer"
-            >
+            <Button variant="secondary" onClick={() => setAnonUser(null)}>
               Annuler
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="danger"
               disabled={anonymizing || anonConfirm !== anonUser?.username}
               onClick={handleAnonymize}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-40"
             >
               {anonymizing ? "Anonymisation…" : "Confirmer l'anonymisation"}
-            </button>
+            </Button>
           </>
         }
       >
         <div className="space-y-4 text-xs">
-          <div className="flex gap-3 p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200">
-            <ShieldAlert className="w-5 h-5 shrink-0 text-rose-500" />
-            <div className="space-y-2">
-              <p className="font-semibold">
-                Cette opération est irréversible et révoque immédiatement toutes les clés API.
+          <div className="flex gap-3 p-3.5 rounded-lg border border-[var(--signal-danger-border)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger-text)]">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-2.5 flex-1">
+              <p className="font-medium text-[var(--text-primary)]">
+                Opération irréversible — toutes les clés API sont immédiatement révoquées.
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                <div className="p-2 rounded-lg bg-white/60 dark:bg-slate-950/60">
-                  <div className="font-semibold text-rose-700 dark:text-rose-300 mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="p-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <div className="font-semibold text-[var(--signal-danger-text)] mb-1">
                     Effacé définitivement
                   </div>
-                  <ul className="list-disc pl-4 space-y-0.5 font-mono text-[11px]">
-                    <li>username → pseudonyme</li>
-                    <li>email</li>
-                    <li>notes</li>
-                    <li>api_keys.name</li>
+                  <ul className="space-y-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <li>· username → pseudonyme</li>
+                    <li>· email</li>
+                    <li>· notes</li>
+                    <li>· api_keys.name</li>
                   </ul>
                 </div>
-                <div className="p-2 rounded-lg bg-white/60 dark:bg-slate-950/60">
-                  <div className="font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                    Conservé (audit / billing)
+                <div className="p-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <div className="font-semibold text-[var(--text-primary)] mb-1">
+                    Conservé (audit)
                   </div>
-                  <ul className="list-disc pl-4 space-y-0.5 font-mono text-[11px]">
-                    <li>users.id</li>
-                    <li>users.created_at</li>
-                    <li>usage_log (pseudonymisé)</li>
+                  <ul className="space-y-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <li>· users.id</li>
+                    <li>· users.created_at</li>
+                    <li>· usage_log (pseudonymisé)</li>
                   </ul>
                 </div>
               </div>
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Saisissez <code className="font-mono font-bold">{anonUser?.username}</code> pour
-              confirmer :
-            </label>
-            <input
+          <Field
+            label={`Saisissez « ${anonUser?.username ?? ""} » pour confirmer`}
+            required
+          >
+            <Input
+              mono
               type="text"
               value={anonConfirm}
               onChange={(e) => setAnonConfirm(e.target.value)}
               placeholder={anonUser?.username}
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
     </div>

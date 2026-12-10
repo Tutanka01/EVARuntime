@@ -6,28 +6,16 @@ import {
   LineController,
   LineElement,
   PointElement,
-  DoughnutController,
-  ArcElement,
   CategoryScale,
   LinearScale,
   Tooltip,
   Legend,
-  Filler,
 } from "chart.js";
-import {
-  Layers,
-  HardDrive,
-  Activity,
-  Zap,
-  Gauge,
-  Clock,
-  Cpu,
-  AlertTriangle,
-  Users,
-} from "lucide-react";
+import { AlertTriangle, ArrowRight } from "lucide-react";
 import { api } from "../lib/api";
 import {
   formatCompactNumber,
+  formatExactInt,
   formatGb,
   formatMs,
   formatPct,
@@ -39,8 +27,9 @@ import type {
   StatusCodeStat,
   TimeseriesBucket,
 } from "../types/api";
-import { Badge, ModelStateBadge, SpeculativeBadge } from "../components/Badge";
+import { Badge, ModelStateBadge, SpeculativeBadge, TechTag } from "../components/Badge";
 import { ProgressBar } from "../components/ProgressBar";
+import { SegmentedControl } from "../components/SegmentedControl";
 
 Chart.register(
   BarController,
@@ -48,13 +37,10 @@ Chart.register(
   LineController,
   LineElement,
   PointElement,
-  DoughnutController,
-  ArcElement,
   CategoryScale,
   LinearScale,
   Tooltip,
-  Legend,
-  Filler
+  Legend
 );
 
 interface OverviewViewProps {
@@ -66,11 +52,18 @@ interface OverviewViewProps {
 
 type Period = "24h" | "7d" | "30d";
 
-function statusColor(code: string): string {
-  if (code.startsWith("2")) return "#10b981";
-  if (code.startsWith("4")) return "#f59e0b";
-  if (code.startsWith("5")) return "#f43f5e";
-  return "#64748b";
+function statusTone(code: string): "ok" | "warn" | "danger" | "muted" {
+  if (code.startsWith("2")) return "ok";
+  if (code.startsWith("4")) return "warn";
+  if (code.startsWith("5")) return "danger";
+  return "muted";
+}
+
+function statusDotClass(code: string): string {
+  if (code.startsWith("2")) return "bg-[var(--signal-ok)]";
+  if (code.startsWith("4")) return "bg-[var(--signal-warn)]";
+  if (code.startsWith("5")) return "bg-[var(--signal-danger)]";
+  return "bg-[var(--text-faint)]";
 }
 
 export function OverviewView({
@@ -87,9 +80,7 @@ export function OverviewView({
   const [loading, setLoading] = useState(true);
 
   const trafficCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const statusCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const trafficChartRef = useRef<Chart | null>(null);
-  const statusChartRef = useRef<Chart | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -115,7 +106,7 @@ export function OverviewView({
     };
   }, [period, refreshTick]);
 
-  // Traffic & Tokens chart
+  // Traffic & Tokens chart — restrained Vercel/Linear precision styling
   useEffect(() => {
     const canvas = trafficCanvasRef.current;
     if (!canvas) return;
@@ -123,10 +114,16 @@ export function OverviewView({
       trafficChartRef.current.destroy();
       trafficChartRef.current = null;
     }
+    if (series.length === 0) return;
 
     const isDark = theme === "dark";
-    const gridColor = isDark ? "rgba(148, 163, 184, 0.1)" : "rgba(15, 23, 42, 0.08)";
-    const textColor = isDark ? "#94a3b8" : "#475569";
+    const gridColor = isDark ? "rgba(255, 255, 255, 0.06)" : "rgba(9, 9, 11, 0.06)";
+    const textColor = isDark ? "#71717a" : "#71717a";
+    const barFill = isDark ? "rgba(129, 140, 248, 0.72)" : "rgba(79, 70, 229, 0.78)";
+    const barHover = isDark ? "#a5b4fc" : "#4338ca";
+    const lineStroke = isDark ? "#e4e4e7" : "#18181b";
+    const tooltipBg = isDark ? "#18181b" : "#18181b";
+    const tooltipBorder = isDark ? "rgba(255, 255, 255, 0.14)" : "rgba(9, 9, 11, 0.2)";
 
     const labels = series.map((b) =>
       period === "24h" ? b.bucket.slice(11, 16) : b.bucket.slice(5)
@@ -141,24 +138,25 @@ export function OverviewView({
             type: "bar",
             label: "Requêtes",
             data: series.map((b) => b.request_count),
-            backgroundColor: isDark
-              ? "rgba(6, 182, 212, 0.45)"
-              : "rgba(6, 182, 212, 0.65)",
-            borderColor: "#06b6d4",
-            borderWidth: 1,
-            borderRadius: 4,
+            backgroundColor: barFill,
+            hoverBackgroundColor: barHover,
+            borderWidth: 0,
+            borderRadius: 3,
+            maxBarThickness: 24,
             yAxisID: "yReq",
           },
           {
             type: "line",
-            label: "Tokens (total)",
+            label: "Tokens",
             data: series.map((b) => b.total_tokens),
-            borderColor: "#6366f1",
-            backgroundColor: "rgba(99, 102, 241, 0.14)",
-            borderWidth: 2,
-            tension: 0.3,
-            fill: true,
-            pointRadius: 2.5,
+            borderColor: lineStroke,
+            backgroundColor: lineStroke,
+            borderWidth: 1.5,
+            tension: 0.25,
+            fill: false,
+            pointRadius: 0,
+            pointHoverRadius: 3.5,
+            pointHoverBorderWidth: 0,
             yAxisID: "yTok",
           },
         ],
@@ -171,29 +169,64 @@ export function OverviewView({
           legend: {
             position: "top",
             align: "end",
-            labels: { color: textColor, boxWidth: 10, font: { size: 11 } },
+            labels: {
+              color: textColor,
+              boxWidth: 8,
+              boxHeight: 8,
+              usePointStyle: true,
+              pointStyle: "circle",
+              padding: 14,
+              font: { size: 11, weight: 500 },
+            },
+          },
+          tooltip: {
+            backgroundColor: tooltipBg,
+            borderColor: tooltipBorder,
+            borderWidth: 1,
+            padding: 10,
+            cornerRadius: 6,
+            titleColor: "#f4f4f5",
+            bodyColor: "#d4d4d8",
+            titleFont: { family: "ui-monospace, monospace", size: 11, weight: 600 },
+            bodyFont: { family: "ui-monospace, monospace", size: 11 },
+            displayColors: true,
+            boxPadding: 4,
           },
         },
         scales: {
           x: {
+            border: { display: false },
             grid: { display: false },
-            ticks: { color: textColor, font: { size: 10 }, maxRotation: 0 },
+            ticks: {
+              color: textColor,
+              font: { family: "ui-monospace, monospace", size: 10 },
+              maxRotation: 0,
+              autoSkipPadding: 14,
+            },
           },
           yReq: {
             type: "linear",
             position: "left",
             beginAtZero: true,
+            border: { display: false },
             grid: { color: gridColor },
-            ticks: { color: textColor, font: { size: 10 }, precision: 0 },
+            ticks: {
+              color: textColor,
+              font: { family: "ui-monospace, monospace", size: 10 },
+              precision: 0,
+              maxTicksLimit: 5,
+            },
           },
           yTok: {
             type: "linear",
             position: "right",
             beginAtZero: true,
+            border: { display: false },
             grid: { drawOnChartArea: false },
             ticks: {
               color: textColor,
-              font: { size: 10 },
+              font: { family: "ui-monospace, monospace", size: 10 },
+              maxTicksLimit: 5,
               callback: (v) => formatCompactNumber(Number(v)),
             },
           },
@@ -206,51 +239,6 @@ export function OverviewView({
       trafficChartRef.current = null;
     };
   }, [series, period, theme]);
-
-  // Status codes doughnut
-  useEffect(() => {
-    const canvas = statusCanvasRef.current;
-    if (!canvas) return;
-    if (statusChartRef.current) {
-      statusChartRef.current.destroy();
-      statusChartRef.current = null;
-    }
-    if (statusCodes.length === 0) return;
-
-    const isDark = theme === "dark";
-    const textColor = isDark ? "#cbd5e1" : "#334155";
-
-    statusChartRef.current = new Chart(canvas, {
-      type: "doughnut",
-      data: {
-        labels: statusCodes.map((s) => `HTTP ${s.status_code}`),
-        datasets: [
-          {
-            data: statusCodes.map((s) => s.count),
-            backgroundColor: statusCodes.map((s) => statusColor(s.status_code)),
-            borderWidth: 0,
-            hoverOffset: 4,
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        cutout: "66%",
-        plugins: {
-          legend: {
-            position: "bottom",
-            labels: { color: textColor, boxWidth: 10, font: { size: 11 } },
-          },
-        },
-      },
-    });
-
-    return () => {
-      statusChartRef.current?.destroy();
-      statusChartRef.current = null;
-    };
-  }, [statusCodes, theme]);
 
   const budget = status?.vram_budget ?? overview?.models.vram_budget;
   const models = status?.models ?? overview?.models.models ?? [];
@@ -281,10 +269,15 @@ export function OverviewView({
       : null;
   const driftMb = budget?.vram_drift_mb ?? null;
 
-  const successRate =
-    overview && overview.requests_24h > 0
-      ? (1 - overview.error_rate_24h) * 100
-      : null;
+  const errorRatePct =
+    overview && overview.requests_24h > 0 ? overview.error_rate_24h * 100 : null;
+  const readyCount = models.filter((m) => m.state === "ready").length;
+  const enabledCount = models.filter((m) => m.enabled).length;
+
+  const totalStatusCount = useMemo(
+    () => statusCodes.reduce((acc, s) => acc + s.count, 0),
+    [statusCodes]
+  );
 
   const p50 = overview?.latency_p50_ms ?? null;
   const p95 = overview?.latency_p95_ms ?? null;
@@ -292,339 +285,412 @@ export function OverviewView({
   const maxLatency = Math.max(p99 ?? 0, p95 ?? 0, p50 ?? 0, 1);
 
   return (
-    <div className="space-y-6">
-      {/* Top KPI Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-        {/* KPI 1: Active Models */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Modèles actifs</span>
-            <Layers className="w-4 h-4 text-cyan-500" />
+    <div className="space-y-5">
+      {/* Unified KPI Metric Strip (gap-px hairline grid — crisp at every breakpoint) */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--border-subtle)] overflow-hidden grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-px">
+        {/* Metric 1: Fleet */}
+        <div className="bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2">
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Modèles en mémoire
           </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums">
-              {models.filter((m) => m.state === "ready").length}
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl font-semibold tracking-tight font-mono tabular-nums text-[var(--text-primary)]">
+              {readyCount}
             </span>
-            <span className="text-xs text-slate-500 font-mono">
-              / {models.length} enregistrés
+            <span className="text-xs font-mono text-[var(--text-muted)]">
+              / {models.length}
             </span>
           </div>
-          <div className="text-[11px] text-slate-500">
-            {models.filter((m) => m.enabled).length} activé(s) dans le catalogue
+          <div className="text-[11px] text-[var(--text-muted)]">
+            {enabledCount} activé(s) dans le catalogue
           </div>
         </div>
 
-        {/* KPI 2: VRAM */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>VRAM allouée</span>
-            <HardDrive className="w-4 h-4 text-indigo-500" />
+        {/* Metric 2: VRAM */}
+        <div className="bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-[var(--text-muted)]">VRAM allouée</span>
+            <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+              {netBudget > 0 ? `${vramPct.toFixed(0)}%` : "—"}
+            </span>
           </div>
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums">
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl font-semibold tracking-tight font-mono tabular-nums text-[var(--text-primary)]">
               {formatGb(usedGb)}
             </span>
-            <span className="text-xs text-slate-500 font-mono">
+            <span className="text-xs font-mono text-[var(--text-muted)]">
               / {formatGb(netBudget)}
             </span>
           </div>
-          <ProgressBar
-            value={vramPct}
-            variant={vramPct > 90 ? "rose" : vramPct > 75 ? "amber" : "indigo"}
-            size="sm"
-            label="Occupation VRAM"
-          />
-          <div className="flex items-center justify-between text-[11px] text-slate-500 font-mono">
-            <span>
-              {measuredGb !== null ? `nvidia-smi: ${measuredGb.toFixed(1)} Go` : "Sonde GPU: —"}
-            </span>
-            {driftMb !== null && (
-              <span
-                className={
-                  Math.abs(driftMb) > 1024
-                    ? "text-amber-500 font-semibold"
-                    : "text-slate-500"
-                }
-              >
-                Δ {driftMb > 0 ? "+" : ""}
-                {Math.round(driftMb)} Mo
+          <div className="space-y-1.5">
+            <ProgressBar
+              value={vramPct}
+              variant={vramPct > 90 ? "danger" : vramPct > 75 ? "warn" : "accent"}
+              size="xs"
+              label="Occupation VRAM"
+            />
+            <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-muted)]">
+              <span>
+                {measuredGb !== null ? `GPU ${measuredGb.toFixed(1)} Go` : "Sonde GPU —"}
               </span>
-            )}
-          </div>
-        </div>
-
-        {/* KPI 3: 24h Requests */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Requêtes (24h)</span>
-            <Activity className="w-4 h-4 text-emerald-500" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums">
-              {formatCompactNumber(overview?.requests_24h ?? 0)}
-            </span>
-            {successRate !== null && (
-              <Badge tone={successRate >= 98 ? "emerald" : successRate >= 90 ? "amber" : "rose"}>
-                {successRate.toFixed(1)}% OK
-              </Badge>
-            )}
-          </div>
-          <div className="text-[11px] text-slate-500 flex items-center justify-between">
-            <span>Aujourd&apos;hui: {formatCompactNumber(overview?.requests_today ?? 0)}</span>
-            <span className="inline-flex items-center gap-1">
-              <Users className="w-3 h-3" />
-              {overview?.active_users_7d ?? 0}/{overview?.total_users ?? 0}
-            </span>
-          </div>
-        </div>
-
-        {/* KPI 4: 24h Tokens */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Tokens (24h)</span>
-            <Zap className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono tabular-nums">
-            {formatCompactNumber(overview?.tokens_24h ?? 0)}
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between">
-            <span>In: {formatCompactNumber(overview?.prompt_tokens_today ?? 0)}</span>
-            <span>Out: {formatCompactNumber(overview?.completion_tokens_today ?? 0)}</span>
-          </div>
-        </div>
-
-        {/* KPI 5: Live Decode Throughput */}
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Débit Decode Live</span>
-            <Gauge className="w-4 h-4 text-cyan-500" />
-          </div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-cyan-600 dark:text-cyan-400">
-            {liveTps !== null ? `${liveTps.toFixed(1)} tok/s` : "—"}
-          </div>
-          <div className="text-[11px] text-slate-500">
-            Agrégé depuis <code className="font-mono">/metrics</code> llama-server
-          </div>
-        </div>
-      </div>
-
-      {/* Charts Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Traffic & Tokens */}
-        <div className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-semibold">Trafic &amp; Consommation de tokens</h2>
-              <p className="text-xs text-slate-500">
-                Volume de requêtes et tokens générés par tranche temporelle
-              </p>
-            </div>
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 p-0.5 bg-slate-100/70 dark:bg-slate-900">
-              {(
-                [
-                  { id: "24h", label: "24h" },
-                  { id: "7d", label: "7j" },
-                  { id: "30d", label: "30j" },
-                ] as const
-              ).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => setPeriod(p.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer ${
-                    period === p.id
-                      ? "bg-white dark:bg-slate-800 text-cyan-600 dark:text-cyan-300 shadow-xs"
-                      : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                  }`}
+              {driftMb !== null && (
+                <span
+                  className={
+                    Math.abs(driftMb) > 1024
+                      ? "text-[var(--signal-warn-text)] font-medium"
+                      : ""
+                  }
                 >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="eva-chart-h-64">
-            {series.length === 0 && !loading ? (
-              <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                Aucune requête enregistrée sur cette période.
-              </div>
-            ) : (
-              <canvas ref={trafficCanvasRef} />
-            )}
-          </div>
-        </div>
-
-        {/* Status Codes + Latency Percentiles */}
-        <div className="lg:col-span-4 flex flex-col gap-4">
-          {/* Status Codes */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-3 flex-1">
-            <div>
-              <h2 className="text-sm font-semibold">Codes HTTP ({period})</h2>
-              <p className="text-xs text-slate-500">Distribution des statuts de réponse</p>
-            </div>
-            <div className="eva-chart-h-52">
-              {statusCodes.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                  Aucune donnée disponible.
-                </div>
-              ) : (
-                <canvas ref={statusCanvasRef} />
+                  Δ {driftMb > 0 ? "+" : ""}
+                  {Math.round(driftMb)} Mo
+                </span>
               )}
             </div>
           </div>
+        </div>
 
-          {/* Latency Percentiles */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-sm font-semibold">
-                <Clock className="w-4 h-4 text-cyan-500" />
-                <span>Latence (7j)</span>
-              </div>
-              <span className="text-[11px] font-mono text-slate-500">
-                Moy. 24h: {formatMs(overview?.avg_latency_24h_ms)}
+        {/* Metric 3: Requests 24h */}
+        <div className="bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-[var(--text-muted)]">Requêtes (24h)</span>
+            {errorRatePct !== null && (
+              <span
+                className={`font-mono tabular-nums ${
+                  errorRatePct === 0
+                    ? "text-[var(--signal-ok-text)]"
+                    : errorRatePct < 5
+                      ? "text-[var(--signal-warn-text)]"
+                      : "text-[var(--signal-danger-text)]"
+                }`}
+              >
+                {errorRatePct.toFixed(1)}% err
+              </span>
+            )}
+          </div>
+          <div className="text-2xl font-semibold tracking-tight font-mono tabular-nums text-[var(--text-primary)]">
+            {formatCompactNumber(overview?.requests_24h ?? 0)}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
+            <span>Auj. {formatCompactNumber(overview?.requests_today ?? 0)}</span>
+            <span>
+              {overview?.active_users_7d ?? 0}/{overview?.total_users ?? 0} util.
+            </span>
+          </div>
+        </div>
+
+        {/* Metric 4: Tokens 24h */}
+        <div className="bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2">
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Tokens (24h)
+          </div>
+          <div className="text-2xl font-semibold tracking-tight font-mono tabular-nums text-[var(--text-primary)]">
+            {formatCompactNumber(overview?.tokens_24h ?? 0)}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
+            <span>In {formatCompactNumber(overview?.prompt_tokens_today ?? 0)}</span>
+            <span>Out {formatCompactNumber(overview?.completion_tokens_today ?? 0)}</span>
+          </div>
+        </div>
+
+        {/* Metric 5: Decode throughput */}
+        <div className="bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2 sm:col-span-2 xl:col-span-1">
+          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+            Débit decode live
+          </div>
+          <div className="text-2xl font-semibold tracking-tight font-mono tabular-nums text-[var(--text-primary)]">
+            {liveTps !== null ? (
+              <>
+                {liveTps.toFixed(1)}{" "}
+                <span className="text-xs font-normal text-[var(--text-muted)]">tok/s</span>
+              </>
+            ) : (
+              <span className="text-[var(--text-faint)]">—</span>
+            )}
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            Agrégé depuis <code className="font-mono">/metrics</code>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Analytics Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Traffic & Tokens Chart */}
+        <section className="lg:col-span-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)]">
+            <div>
+              <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+                Trafic &amp; volume de tokens
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Requêtes traitées et tokens générés par tranche temporelle
+              </p>
+            </div>
+            <SegmentedControl
+              value={period}
+              onChange={setPeriod}
+              options={[
+                { id: "24h", label: "24h" },
+                { id: "7d", label: "7j" },
+                { id: "30d", label: "30j" },
+              ]}
+            />
+          </div>
+
+          <div className="p-4 flex-1">
+            <div className="eva-chart-h-72">
+              {series.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
+                  {loading
+                    ? "Chargement des séries temporelles…"
+                    : "Aucune requête enregistrée sur cette période."}
+                </div>
+              ) : (
+                <canvas ref={trafficCanvasRef} />
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Right Telemetry Column: HTTP Status + Latency */}
+        <div className="lg:col-span-4 flex flex-col gap-4">
+          {/* HTTP Status Distribution */}
+          <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] flex-1 flex flex-col">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+              <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+                Codes HTTP
+              </h2>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                {period} • {formatExactInt(totalStatusCount)} req
               </span>
             </div>
-            <div className="space-y-2.5 text-xs">
+
+            <div className="p-4 flex-1 flex flex-col justify-center">
+              {statusCodes.length === 0 ? (
+                <div className="py-6 text-center text-xs text-[var(--text-muted)]">
+                  Aucune réponse enregistrée.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {statusCodes.map((s) => {
+                    const pct = totalStatusCount > 0 ? (s.count / totalStatusCount) * 100 : 0;
+                    return (
+                      <div key={s.status_code} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="inline-flex items-center gap-2 font-mono font-medium text-[var(--text-primary)]">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${statusDotClass(s.status_code)}`}
+                            />
+                            HTTP {s.status_code}
+                          </span>
+                          <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                            {formatExactInt(s.count)}{" "}
+                            <span className="text-[var(--text-muted)]">
+                              ({pct.toFixed(1)}%)
+                            </span>
+                          </span>
+                        </div>
+                        <ProgressBar
+                          value={pct}
+                          variant={statusTone(s.status_code)}
+                          size="xs"
+                          label={`HTTP ${s.status_code}`}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Latency Percentiles */}
+          <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
+              <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+                Latence (7j)
+              </h2>
+              <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+                Moy. 24h : {formatMs(overview?.avg_latency_24h_ms)}
+              </span>
+            </div>
+
+            <div className="p-4 space-y-3">
               {(
                 [
-                  { label: "P50 (médiane)", val: p50, variant: "emerald" as const },
-                  { label: "P95", val: p95, variant: "amber" as const },
-                  { label: "P99", val: p99, variant: "rose" as const },
+                  { label: "P50", hint: "médiane", val: p50, variant: "neutral" as const },
+                  { label: "P95", hint: "queue", val: p95, variant: "warn" as const },
+                  { label: "P99", hint: "extrême", val: p99, variant: "danger" as const },
                 ] as const
               ).map((row) => (
                 <div key={row.label} className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-500">{row.label}</span>
-                    <span className="font-mono font-semibold tabular-nums">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-mono text-[var(--text-secondary)]">
+                      {row.label}{" "}
+                      <span className="font-sans text-[11px] text-[var(--text-muted)]">
+                        {row.hint}
+                      </span>
+                    </span>
+                    <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
                       {formatMs(row.val)}
                     </span>
                   </div>
                   <ProgressBar
                     value={row.val !== null ? (row.val / maxLatency) * 100 : 0}
                     variant={row.variant}
-                    size="sm"
+                    size="xs"
                     label={row.label}
                   />
                 </div>
               ))}
             </div>
-          </div>
+          </section>
         </div>
       </div>
 
-      {/* Fleet Health Strip */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Cpu className="w-4 h-4 text-cyan-500" />
-            <h2 className="text-sm font-semibold">Santé de la flotte active</h2>
+      {/* Active Fleet Table */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-xs font-semibold text-[var(--text-primary)]">
+              Flotte active en VRAM
+            </h2>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {loadedModels.length} instance(s)
+            </span>
           </div>
+
           <div className="flex items-center gap-3">
             {status?.capacity_queue && (
-              <Badge tone={status.capacity_queue.waiters > 0 ? "amber" : "slate"}>
-                Queue VRAM: {status.capacity_queue.waiters}/{status.capacity_queue.max_waiters}
+              <Badge
+                tone={status.capacity_queue.waiters > 0 ? "warn" : "neutral"}
+                mono
+              >
+                Queue {status.capacity_queue.waiters}/{status.capacity_queue.max_waiters}
               </Badge>
             )}
             <button
               type="button"
               onClick={onNavigateModels}
-              className="text-xs font-medium text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
-              Gérer tous les modèles →
+              <span>Gérer le catalogue</span>
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
         {status?.bootstrap_transitions && status.bootstrap_transitions.length > 0 && (
-          <div className="flex items-center gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500" />
+          <div className="flex items-center gap-2 px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--signal-warn-soft)] text-[var(--signal-warn-text)] text-xs">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>
               Transition bootstrap-sync active :{" "}
-              {status.bootstrap_transitions
-                .map((b) => `${b.model_id} (${b.phase})`)
-                .join(", ")}
+              <span className="font-mono">
+                {status.bootstrap_transitions
+                  .map((b) => `${b.model_id} (${b.phase})`)
+                  .join(", ")}
+              </span>
             </span>
           </div>
         )}
 
         {loadedModels.length === 0 ? (
-          <div className="py-6 text-center text-xs text-slate-500">
-            Aucun modèle chargé en VRAM actuellement (chargement à la demande actif).
+          <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+            Aucun modèle chargé en VRAM actuellement — le chargement à la demande reste actif.
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {loadedModels.map((m) => {
-              const lm = llamaMetrics[m.id];
-              const kvPct =
-                lm?.kv_cache_usage_ratio !== null &&
-                lm?.kv_cache_usage_ratio !== undefined
-                  ? lm.kv_cache_usage_ratio * 100
-                  : null;
-              const tps = lm?.predicted_tokens_seconds ?? lm?.tokens_per_second ?? null;
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="text-left px-4 py-2.5">Modèle</th>
+                  <th className="text-left px-4 py-2.5">État</th>
+                  <th className="text-right px-4 py-2.5">VRAM</th>
+                  <th className="text-right px-4 py-2.5">Decode</th>
+                  <th className="text-left px-4 py-2.5">KV Cache</th>
+                  <th className="text-right px-4 py-2.5">Slots</th>
+                  <th className="text-right px-4 py-2.5">Cible</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {loadedModels.map((m) => {
+                  const lm = llamaMetrics[m.id];
+                  const kvPct =
+                    lm?.kv_cache_usage_ratio !== null &&
+                    lm?.kv_cache_usage_ratio !== undefined
+                      ? lm.kv_cache_usage_ratio * 100
+                      : null;
+                  const tps = lm?.predicted_tokens_seconds ?? lm?.tokens_per_second ?? null;
 
-              return (
-                <div
-                  key={m.id}
-                  className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-mono font-semibold truncate">
-                        {m.id}
-                      </div>
-                      <div className="text-[11px] text-slate-500 font-mono">
+                  return (
+                    <tr
+                      key={m.id}
+                      className="hover:bg-[var(--bg-subtle)] transition-colors"
+                    >
+                      <td className="px-4 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-medium text-[var(--text-primary)]">
+                            {m.id}
+                          </span>
+                          <SpeculativeBadge speculative={m.speculative} />
+                          {lm?.speculative_acceptance_ratio !== null &&
+                            lm?.speculative_acceptance_ratio !== undefined && (
+                              <TechTag>
+                                acc {formatPct(lm.speculative_acceptance_ratio)}
+                              </TechTag>
+                            )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <ModelStateBadge state={m.state} />
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatGb(m.vram_gb)}
-                        {m.node ? ` • ${m.node}` : m.port ? ` • :${m.port}` : ""}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <SpeculativeBadge speculative={m.speculative} />
-                      <ModelStateBadge state={m.state} />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
-                    <div>
-                      <span className="text-slate-500 block">Decode</span>
-                      <span className="font-semibold text-cyan-600 dark:text-cyan-400">
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums font-medium text-[var(--text-primary)]">
                         {tps !== null ? `${tps.toFixed(1)} t/s` : "—"}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">KV Cache</span>
-                      <span className="font-semibold">
-                        {kvPct !== null ? `${kvPct.toFixed(0)}%` : "—"}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Slots</span>
-                      <span className="font-semibold">
+                      </td>
+                      <td className="px-4 py-2.5 min-w-[140px]">
+                        {kvPct !== null ? (
+                          <div className="flex items-center gap-2.5 max-w-[160px]">
+                            <div className="flex-1">
+                              <ProgressBar
+                                value={kvPct}
+                                variant={
+                                  kvPct > 85 ? "danger" : kvPct > 65 ? "warn" : "accent"
+                                }
+                                size="xs"
+                                label={`KV Cache ${m.id}`}
+                              />
+                            </div>
+                            <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)] w-8 text-right">
+                              {kvPct.toFixed(0)}%
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="font-mono text-[var(--text-faint)]">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {lm?.requests_processing ?? m.active_requests ?? 0}
-                        {lm?.requests_deferred ? ` (+${lm.requests_deferred})` : ""}
-                      </span>
-                    </div>
-                  </div>
-
-                  {kvPct !== null && (
-                    <ProgressBar
-                      value={kvPct}
-                      variant={kvPct > 85 ? "rose" : kvPct > 65 ? "amber" : "cyan"}
-                      size="sm"
-                      label={`KV Cache ${m.id}`}
-                    />
-                  )}
-                  {lm?.speculative_acceptance_ratio !== null &&
-                    lm?.speculative_acceptance_ratio !== undefined && (
-                      <div className="text-[11px] text-violet-600 dark:text-violet-400 font-mono">
-                        Speculative acceptation : {formatPct(lm.speculative_acceptance_ratio)}
-                      </div>
-                    )}
-                </div>
-              );
-            })}
+                        {lm?.requests_deferred ? (
+                          <span className="text-[var(--signal-warn-text)]">
+                            {" "}
+                            (+{lm.requests_deferred})
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono text-[11px] text-[var(--text-muted)]">
+                        {m.node ? m.node : m.port ? `:${m.port}` : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
-      </div>
+      </section>
     </div>
   );
 }

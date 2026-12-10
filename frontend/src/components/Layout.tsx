@@ -1,7 +1,6 @@
 import { useState, type ReactNode } from "react";
 import {
   Activity,
-  Cpu,
   Users,
   BarChart3,
   Server,
@@ -12,24 +11,30 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Layers,
+  Search,
+  Menu,
+  X,
 } from "lucide-react";
 import type { GatewayStatus } from "../types/api";
 import { formatGb } from "../lib/format";
+import { EvaMark } from "./EvaMark";
+import { ProgressBar } from "./ProgressBar";
 
 export type RouteId = "overview" | "models" | "users" | "usage" | "system";
 
 interface NavItem {
   id: RouteId;
   label: string;
+  section: "ops" | "infra";
   icon: typeof Activity;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "Vue d'ensemble", icon: Activity },
-  { id: "models", label: "Modèles & Tuning", icon: Layers },
-  { id: "users", label: "Utilisateurs & Clés", icon: Users },
-  { id: "usage", label: "Usage & Exports", icon: BarChart3 },
-  { id: "system", label: "Système & Cluster", icon: Server },
+  { id: "overview", label: "Vue d'ensemble", section: "ops", icon: Activity },
+  { id: "models", label: "Modèles & Tuning", section: "ops", icon: Layers },
+  { id: "users", label: "Utilisateurs & Clés", section: "ops", icon: Users },
+  { id: "usage", label: "Usage & Exports", section: "ops", icon: BarChart3 },
+  { id: "system", label: "Système & Cluster", section: "infra", icon: Server },
 ];
 
 interface LayoutProps {
@@ -39,9 +44,20 @@ interface LayoutProps {
   onToggleTheme: () => void;
   onLock: () => void;
   onRefresh: () => void;
+  onOpenCommand: () => void;
   refreshing: boolean;
+  lastUpdated: Date | null;
   status: GatewayStatus | null;
   children: ReactNode;
+}
+
+function formatClock(d: Date | null): string {
+  if (!d) return "—";
+  return new Intl.DateTimeFormat("fr-FR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(d);
 }
 
 export function Layout({
@@ -51,11 +67,14 @@ export function Layout({
   onToggleTheme,
   onLock,
   onRefresh,
+  onOpenCommand,
   refreshing,
+  lastUpdated,
   status,
   children,
 }: LayoutProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
 
   const budget = status?.vram_budget;
   const isCluster = budget?.nodes !== null && budget?.nodes !== undefined;
@@ -64,147 +83,231 @@ export function Layout({
   const vramPct = netBudget > 0 ? Math.min(100, (usedGb / netBudget) * 100) : 0;
   const readyCount = status?.models.filter((m) => m.state === "ready").length ?? 0;
   const totalModels = status?.models.length ?? 0;
+  const waiters = status?.capacity_queue?.waiters ?? 0;
 
-  return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
-      {/* Sidebar */}
-      <aside
-        className={`sticky top-0 h-screen shrink-0 flex flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0c1220] transition-all duration-200 ${
-          collapsed ? "w-16" : "w-60"
-        }`}
-      >
-        {/* Brand */}
-        <div className="h-14 flex items-center justify-between px-3.5 border-b border-slate-200 dark:border-slate-800/90">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-500 to-indigo-600 flex items-center justify-center text-white shrink-0 shadow-sm shadow-cyan-500/20">
-              <Cpu className="w-4 h-4" />
-            </div>
-            {!collapsed && (
-              <div className="min-w-0">
-                <div className="text-sm font-bold tracking-tight truncate">
-                  EVARuntime
-                </div>
-                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400 truncate">
-                  Mission Control
-                </div>
-              </div>
-            )}
+  const currentNav = NAV_ITEMS.find((n) => n.id === route);
+
+  const renderNavGroup = (section: "ops" | "infra", heading: string) => {
+    const groupItems = NAV_ITEMS.filter((i) => i.section === section);
+    return (
+      <div className="space-y-0.5">
+        {!collapsed && (
+          <div className="px-2.5 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-faint)]">
+            {heading}
           </div>
-          {!collapsed && (
+        )}
+        {groupItems.map((item) => {
+          const Icon = item.icon;
+          const active = route === item.id;
+          return (
             <button
+              key={item.id}
               type="button"
-              onClick={() => setCollapsed(true)}
-              title="Réduire la barre latérale"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              onClick={() => {
+                onNavigate(item.id);
+                setMobileOpen(false);
+              }}
+              title={collapsed ? item.label : undefined}
+              className={`w-full flex items-center justify-between gap-2 px-2.5 h-8 rounded-md text-xs transition-colors cursor-pointer ${
+                active
+                  ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              }`}
             >
-              <PanelLeftClose className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Navigation */}
-        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = route === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onNavigate(item.id)}
-                title={collapsed ? item.label : undefined}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
-                  active
-                    ? "bg-cyan-500/12 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300 border border-cyan-500/25"
-                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 border border-transparent"
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                {!collapsed && <span className="truncate">{item.label}</span>}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Bottom sidebar toggle / mode */}
-        <div className="p-2.5 border-t border-slate-200 dark:border-slate-800/90 space-y-2">
-          {collapsed ? (
-            <button
-              type="button"
-              onClick={() => setCollapsed(false)}
-              title="Déplier la barre latérale"
-              className="w-full flex items-center justify-center p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              <PanelLeftOpen className="w-4 h-4" />
-            </button>
-          ) : (
-            <div className="px-3 py-2 rounded-xl bg-slate-100/70 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 text-[11px] space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">Mode</span>
-                <span className="font-mono font-semibold text-cyan-700 dark:text-cyan-300">
-                  {isCluster
-                    ? `cluster (${budget?.nodes_online ?? 0}/${budget?.nodes ?? 0})`
-                    : "local"}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">Modèles</span>
-                <span className="font-mono tabular-nums">
-                  {readyCount}/{totalModels} prêts
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Status Bar */}
-        <header className="sticky top-0 z-30 h-14 flex items-center justify-between gap-4 px-6 border-b border-slate-200 dark:border-slate-800/90 bg-white/90 dark:bg-[#0c1220]/90 backdrop-blur-md">
-          <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {NAV_ITEMS.find((n) => n.id === route)?.label}
-            </h1>
-            {budget && (
-              <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/80 text-[11px] font-mono tabular-nums">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    vramPct > 90
-                      ? "bg-rose-500"
-                      : vramPct > 75
-                        ? "bg-amber-500"
-                        : "bg-emerald-500"
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Icon
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
                   }`}
                 />
-                <span className="text-slate-500 dark:text-slate-400">VRAM</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {formatGb(usedGb)} / {formatGb(netBudget)}
+                {!collapsed && <span className="truncate">{item.label}</span>}
+              </span>
+              {!collapsed && item.id === "models" && totalModels > 0 && (
+                <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                  {readyCount}/{totalModels}
                 </span>
-              </div>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const sidebarContent = (
+    <>
+      {/* Brand header */}
+      <div className="h-12 flex items-center justify-between px-3 border-b border-[var(--border-subtle)] shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <EvaMark className="w-5 h-5 shrink-0" />
+          {!collapsed && (
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)] truncate">
+                EVARuntime
+              </span>
+              <span className="px-1.5 py-px rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+                {isCluster ? "cluster" : "local"}
+              </span>
+            </div>
+          )}
+        </div>
+        {!collapsed && (
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            title="Réduire la barre latérale"
+            className="hidden lg:inline-flex p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+          >
+            <PanelLeftClose className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* Navigation */}
+      <nav className="flex-1 px-2 py-2 space-y-3 overflow-y-auto">
+        {renderNavGroup("ops", "Exploitation")}
+        {renderNavGroup("infra", "Infrastructure")}
+      </nav>
+
+      {/* Bottom VRAM & collapse */}
+      <div className="p-2.5 border-t border-[var(--border-subtle)] shrink-0">
+        {collapsed ? (
+          <button
+            type="button"
+            onClick={() => setCollapsed(false)}
+            title="Déplier la barre latérale"
+            className="w-full h-8 inline-flex items-center justify-center rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+          >
+            <PanelLeftOpen className="w-3.5 h-3.5" />
+          </button>
+        ) : (
+          <div className="px-2.5 py-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[var(--text-muted)]">VRAM</span>
+              <span className="font-mono tabular-nums font-medium text-[var(--text-primary)]">
+                {formatGb(usedGb)} / {formatGb(netBudget)}
+              </span>
+            </div>
+            <ProgressBar
+              value={vramPct}
+              variant={vramPct > 90 ? "danger" : vramPct > 75 ? "warn" : "accent"}
+              size="xs"
+              label="VRAM utilisée"
+            />
+            <div className="flex items-center justify-between text-[10px] font-mono text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    readyCount > 0 ? "bg-[var(--signal-ok)]" : "bg-[var(--text-faint)]"
+                  }`}
+                />
+                {readyCount > 0 ? `${readyCount} chargé(s)` : "En veille"}
+              </span>
+              {isCluster && (
+                <span>
+                  {budget?.nodes_online ?? 0}/{budget?.nodes ?? 0} nœuds
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Desktop Sidebar */}
+      <aside
+        className={`hidden lg:flex sticky top-0 h-screen shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-[width] duration-150 ${
+          collapsed ? "w-14" : "w-56"
+        }`}
+      >
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer Sidebar */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex bg-black/50"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileOpen(false);
+          }}
+        >
+          <aside className="w-60 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] relative">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              aria-label="Fermer le menu"
+              className="absolute top-2.5 right-2.5 p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 h-12 flex items-center justify-between gap-3 px-4 lg:px-6 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Ouvrir la navigation"
+              className="lg:hidden p-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+
+            <h1 className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)] truncate">
+              {currentNav?.label}
+            </h1>
+
+            {waiters > 0 && (
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[5px] border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] text-[var(--signal-warn-text)] text-[11px] font-mono tabular-nums">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--signal-warn)] animate-pulse" />
+                Queue: {waiters}
+              </span>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            {/* Command palette trigger */}
+            <button
+              type="button"
+              onClick={onOpenCommand}
+              title="Palette de commandes (⌘K / Ctrl+K)"
+              className="hidden sm:inline-flex items-center gap-2 h-7 px-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer text-xs"
+            >
+              <Search className="w-3 h-3" />
+              <span className="text-[11px]">Rechercher…</span>
+              <kbd className="eva-kbd">⌘K</kbd>
+            </button>
+
+            {/* Updated timestamp + Refresh */}
             <button
               type="button"
               onClick={onRefresh}
               disabled={refreshing}
               title="Actualiser les données"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer disabled:opacity-50 text-[11px]"
             >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`}
-              />
-              <span className="hidden md:inline">Actualiser</span>
+              <RefreshCw className={`w-3 h-3 ${refreshing ? "animate-spin" : ""}`} />
+              <span className="hidden md:inline font-mono tabular-nums text-[var(--text-muted)]">
+                {formatClock(lastUpdated)}
+              </span>
             </button>
 
+            {/* Theme toggle */}
             <button
               type="button"
               onClick={onToggleTheme}
               title={theme === "dark" ? "Passer en thème clair" : "Passer en thème sombre"}
               aria-label="Changer de thème"
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
             >
               {theme === "dark" ? (
                 <Sun className="w-3.5 h-3.5" />
@@ -213,19 +316,22 @@ export function Layout({
               )}
             </button>
 
+            {/* Lock */}
             <button
               type="button"
               onClick={onLock}
-              title="Verrouiller la console (efface le secret de la session)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-rose-500/25 bg-rose-500/8 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 transition cursor-pointer"
+              title="Verrouiller la console (efface ADMIN_SECRET de la session)"
+              className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--signal-danger-text)] hover:border-[var(--signal-danger-border)] hover:bg-[var(--signal-danger-soft)] transition-colors cursor-pointer text-[11px] font-medium"
             >
-              <Lock className="w-3.5 h-3.5" />
+              <Lock className="w-3 h-3" />
               <span className="hidden sm:inline">Verrouiller</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-6 max-w-[1600px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
+          {children}
+        </main>
       </div>
     </div>
   );
