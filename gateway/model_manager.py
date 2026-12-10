@@ -236,9 +236,13 @@ class LocalModelManager:
 
     def is_model_loaded(self, model_id: str) -> bool:
         manager = self._managers.get(model_id)
-        return manager is not None and manager.state in {
-            ModelState.LOADING, ModelState.READY, ModelState.UNLOADING,
-        }
+        return (
+            manager is not None
+            and not manager.process_exited
+            and manager.state in {
+                ModelState.LOADING, ModelState.READY, ModelState.UNLOADING,
+            }
+        )
 
     def _admitted_model(self, model_id: str) -> ModelDefinition:
         if model_id in self._bootstrap_blocked or model_id in self._draining:
@@ -274,9 +278,19 @@ class LocalModelManager:
 
             manager = self._managers.get(model_id)
             if manager and manager.state == ModelState.READY:
-                await manager.ensure_loaded()
-                self._admitted_model(model_id)
-                return manager
+                # llama-server mort depuis le dernier passage du watchdog :
+                # constater le crash (port rendu) et recharger un manager neuf
+                # au lieu de renvoyer vers un port mort.
+                if await manager.reap_if_crashed():
+                    log.warning(
+                        "llama-server '%s' arrêté de façon inattendue (code %s) — "
+                        "rechargement.",
+                        model_id, manager.last_crash_returncode,
+                    )
+                else:
+                    await manager.ensure_loaded()
+                    self._admitted_model(model_id)
+                    return manager
 
             async with self._capacity_cond:
                 # Un déchargement hors model_lock (inactivité, crash) peut être

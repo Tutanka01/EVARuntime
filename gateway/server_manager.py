@@ -272,8 +272,27 @@ class ServerManager:
         # être ramassée par le GC en cours de route, et plus personne ne vidait
         # le pipe (llama-server gèle dès qu'il est plein). Retirées à la fin.
         self._drain_tasks: set[asyncio.Task] = set()
+        # Dernier crash détecté en état READY : code de sortie et diagnostic
+        # (lignes d'erreur, chemins masqués) pour les réponses admin.
+        self.last_crash_returncode: int | None = None
+        self.last_crash_diagnostic: str | None = None
 
     # ── Propriétés publiques ──────────────────────────────────────────────────
+
+    @property
+    def process_exited(self) -> bool:
+        """
+        llama-server s'est arrêté alors que le modèle est encore annoncé READY.
+
+        Le watchdog (_idle_monitor) ne le voit qu'à son prochain passage
+        (IDLE_CHECK_INTERVAL_SECONDS, 30 s par défaut) ; d'ici là, toute requête
+        partait vers un port mort (« All connection attempts failed »).
+        """
+        return (
+            self._state == ModelState.READY
+            and self._process is not None
+            and self._process.returncode is not None
+        )
 
     @property
     def state(self) -> ModelState:
@@ -361,7 +380,16 @@ class ServerManager:
         - Si UNLOADED → lance le chargement (un seul coroutine le fait, les autres attendent).
         Lance une exception si le chargement échoue ou dépasse le timeout.
         """
-        # Fast path — aucun lock nécessaire si déjà prêt
+        # Fast path — aucun lock nécessaire si déjà prêt. Un processus mort
+        # n'est jamais « prêt » : le crash est constaté tout de suite, et le
+        # port rendu (on_unload) ; LocalModelManager recharge alors un manager
+        # neuf. Ce manager-ci ne se relance pas sur un port déjà rendu.
+        if self.process_exited:
+            await self.reap_if_crashed()
+            raise RuntimeError(
+                f"Le modèle '{self._model.id}' s'est arrêté de façon inattendue ; "
+                "il sera rechargé à la prochaine requête."
+            )
         if self._state == ModelState.READY:
             self._last_request_time = time.monotonic()
             return
@@ -891,30 +919,51 @@ class ServerManager:
                 await self.unload(reason=f"inactivité ({idle_for:.0f}s)")
                 break
 
-    async def _mark_crashed(self) -> None:
+    async def reap_if_crashed(self) -> bool:
+        """
+        Constate un crash de llama-server sans attendre le watchdog.
+
+        Retourne True si ce manager vient d'être marqué UNLOADED (port rendu
+        via on_unload) : l'appelant doit alors recharger un manager neuf.
+        """
+        if not self.process_exited:
+            return False
+        # Laisser _drain_stream vider les pipes : le tail explique le crash.
+        await asyncio.sleep(0.15)
+        return await self._mark_crashed()
+
+    async def _mark_crashed(self) -> bool:
         """
         Nettoyage dédié au crash de llama-server détecté en état READY.
         N'annule PAS la tâche courante (contrairement à unload()) : il est
         appelé DEPUIS _idle_monitor (donc self._idle_task). Libère le port
         (on_unload) et signale le changement de capacité (on_capacity_change).
+
+        Idempotent : le watchdog et une requête (reap_if_crashed) peuvent
+        constater le même crash ; seul le premier nettoie et journalise.
         """
-        returncode = self._process.returncode if self._process else None
+        async with self._state_lock:
+            if not self.process_exited:
+                return False
+            returncode = self._process.returncode
+            self._state = ModelState.UNLOADED
+            self._process = None
+
         tail = list(self._stderr_tail)
         tail_text = "\n  ".join(tail) if tail else "(aucune sortie capturée)"
+        self.last_crash_returncode = returncode
+        self.last_crash_diagnostic = load_failure_diagnostic(tail)
         log.error(
             "llama-server '%s' a crashé en état READY (code %s) — VRAM libérée, "
             "modèle marqué UNLOADED.\nStderr (dernières %d lignes) :\n  %s",
             self._model.id, returncode, len(tail), tail_text,
         )
 
-        async with self._state_lock:
-            self._state = ModelState.UNLOADED
-        self._process = None
-
         if self._on_unload:
             self._on_unload(self._model.id)
         if self._on_capacity_change:
             self._on_capacity_change()
+        return True
 
     # ── Statut ────────────────────────────────────────────────────────────────
 

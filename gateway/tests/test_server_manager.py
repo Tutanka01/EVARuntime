@@ -321,6 +321,41 @@ async def test_crash_in_ready_transitions_to_unloaded(monkeypatch):
     assert capacity, "on_capacity_change doit être notifié"
 
 
+# ── Test 4 bis — crash en READY constaté à la requête, sans le moniteur ──────
+
+@pytest.mark.anyio
+async def test_dead_process_is_never_served_even_before_the_watchdog(monkeypatch):
+    """
+    Régression terrain (DGX) : llama-server mort juste après un benchmark, le
+    watchdog ne passe que toutes les 30 s ; d'ici là le fast path répondait
+    « prêt » et chaque requête visait un port mort (« All connection attempts
+    failed »). Le crash doit être constaté dès la requête suivante.
+    """
+    monkeypatch.setattr(settings, "idle_check_interval_seconds", 3600)  # watchdog hors jeu
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    patch_process_and_health(mgr, monkeypatch)
+    await mgr.ensure_loaded()
+    assert mgr.state == ModelState.READY and not mgr.process_exited  # contrôle positif
+
+    mgr._stderr_tail.append("0.00.282.969 E srv    load_model: failed to create MTP context")
+    mgr._process.returncode = -11
+    assert mgr.process_exited
+
+    with pytest.raises(RuntimeError, match="arrêté de façon inattendue"):
+        await mgr.ensure_loaded()
+    assert mgr.state == ModelState.UNLOADED
+    assert unloaded == ["m1"], "le port doit être rendu une seule fois"
+    assert mgr.last_crash_returncode == -11
+    assert "failed to create MTP context" in mgr.last_crash_diagnostic
+
+    # Idempotent : le watchdog ou une autre requête qui constate le même crash
+    # ne nettoie ni ne rend le port une seconde fois.
+    assert await mgr.reap_if_crashed() is False
+    assert await mgr._mark_crashed() is False
+    assert unloaded == ["m1"]
+
+
 # ── Test 5 — unload pendant LOADING annule la task de chargement ──────────────
 
 @pytest.mark.anyio

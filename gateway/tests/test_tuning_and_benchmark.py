@@ -409,3 +409,77 @@ def test_benchmark_failure_shows_llama_server_diagnostic_to_admin(tmp_path: Path
     assert "Détail llama-server : srv    load_model: failed to create MTP context" in job.error
     # Le runner est libéré : une relance est acceptée.
     assert runner.is_running is False
+
+
+def test_benchmark_reports_llama_server_crash_during_a_pass(tmp_path: Path, monkeypatch):
+    """Coupure en pleine passe (log terrain DGX) : cause et code, pas l'erreur httpx brute."""
+    def _disconnect(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    monkeypatch.setattr(benchmark, "CRASH_CONFIRM_INTERVAL_SECONDS", 0.0)
+    runner = benchmark.BenchmarkRunner(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_disconnect))
+    )
+    gguf = _write_synthetic_gguf(tmp_path / "m.gguf")
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(
+        f"models:\n  - id: m1\n    path: {gguf}\n    vram_gb: 10.0\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    reg = ModelRegistry(config_path=cfg)
+    model_def = reg.get("m1")
+    reaped: list[bool] = []
+
+    class _CrashingServerMgr:
+        model = model_def
+        last_load_seconds = 1.0
+        last_crash_returncode = None
+        last_crash_diagnostic = None
+
+        def pin(self):
+            pass
+
+        def unpin(self):
+            pass
+
+        def llama_url(self, path: str) -> str:
+            return f"http://127.0.0.1:8082{path}"
+
+        def auth_headers(self) -> dict[str, str]:
+            return {}
+
+        async def reap_if_crashed(self) -> bool:
+            # Le processus met un instant à disparaître : constaté au 2e essai.
+            reaped.append(True)
+            if len(reaped) < 2:
+                return False
+            self.last_crash_returncode = -6
+            self.last_crash_diagnostic = "GGML_ASSERT(n_tokens > 0) failed"
+            return True
+
+    class _FakeMM:
+        registry = reg
+
+        def is_model_loaded(self, model_id: str) -> bool:
+            return True
+
+        async def ensure_model_loaded(self, model_id: str):
+            return _CrashingServerMgr()
+
+    async def _no_probe(*, cuda_visible_devices=None, **_kwargs):
+        raise RuntimeError("pas de GPU en test")
+
+    monkeypatch.setattr(benchmark, "probe_gpu_memory", _no_probe)
+
+    async def _run():
+        job = runner.start(_FakeMM(), "m1")
+        await runner._active_task
+        return job
+
+    job = asyncio.run(_run())
+    assert job.status == "failed"
+    assert job.error == (
+        "llama-server s'est arrêté pendant le benchmark (code -6) ; le modèle sera "
+        "rechargé au prochain run. Détail llama-server : GGML_ASSERT(n_tokens > 0) failed"
+    )
+    assert len(reaped) == 2

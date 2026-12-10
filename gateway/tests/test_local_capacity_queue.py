@@ -64,6 +64,14 @@ class FakeRegistry:
 
 
 class FakeServerManager:
+    # Processus toujours vivant : le constat de crash à la requête
+    # (LocalModelManager -> reap_if_crashed) ne se déclenche jamais ici.
+    process_exited = False
+    last_crash_returncode = None
+
+    async def reap_if_crashed(self) -> bool:
+        return False
+
     def __init__(
         self,
         model,
@@ -428,3 +436,31 @@ def test_status_reports_registry_vram_for_loaded_model(capacity_settings, monkey
     assert entry["description"] == "calibré"
     assert entry["state"] == "ready"  # contrôle positif : bien la branche « chargé »
     assert manager.status()["vram_budget"]["used_gb"] == 3.5  # même source
+
+
+@pytest.mark.anyio
+async def test_dead_ready_backend_is_reloaded_instead_of_served(capacity_settings, monkeypatch):
+    """
+    llama-server mort sans que le watchdog soit encore passé : la requête
+    suivante doit recharger le modèle (manager neuf), pas renvoyer le manager
+    mort dont le port ne répond plus.
+    """
+    model = FakeModelDef("m", 4.0)
+    manager = make_manager(monkeypatch, [model])
+    dead = add_loaded(manager, model)
+
+    async def reap() -> bool:
+        dead._state = ModelState.UNLOADED
+        dead.last_crash_returncode = -11
+        dead._on_unload("m")  # comme ServerManager._mark_crashed : port rendu
+        return True
+
+    dead.process_exited = True
+    monkeypatch.setattr(dead, "reap_if_crashed", reap)
+    assert manager.is_model_loaded("m") is False  # un processus mort n'est pas « chargé »
+
+    served = await manager.ensure_model_loaded("m")
+    assert served is not dead
+    assert served.state == ModelState.READY
+    assert model.load_attempts == 1  # rechargement effectif
+    assert manager._managers["m"] is served

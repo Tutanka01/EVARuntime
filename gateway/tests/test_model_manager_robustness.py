@@ -56,6 +56,14 @@ class FakeRegistry:
 
 
 class FakeServerManager:
+    # Processus toujours vivant : le constat de crash à la requête
+    # (LocalModelManager -> reap_if_crashed) ne se déclenche jamais ici.
+    process_exited = False
+    last_crash_returncode = None
+
+    async def reap_if_crashed(self) -> bool:
+        return False
+
     def __init__(
         self, model, port, on_unload=None, on_capacity_change=None, *,
         ready: bool = False, active_requests: int = 0, last_request_time: float | None = None,
