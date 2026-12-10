@@ -9,6 +9,7 @@ import type { GatewayStatus } from "./types/api";
 import { AuthGate } from "./components/AuthGate";
 import { Layout, type RouteId } from "./components/Layout";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/Toast";
+import { CommandPalette } from "./components/CommandPalette";
 import { OverviewView } from "./views/OverviewView";
 import { ModelsView } from "./views/ModelsView";
 import { UsersView } from "./views/UsersView";
@@ -40,7 +41,10 @@ function loadInitialTheme(): "dark" | "light" {
   } catch {
     // ignore
   }
-  return "dark";
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
 }
 
 export function App() {
@@ -50,8 +54,10 @@ export function App() {
   const [checkingSession, setCheckingSession] = useState(true);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Apply theme class on <html>
@@ -79,6 +85,19 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
+  // Global Cmd+K / Ctrl+K command palette shortcut
+  useEffect(() => {
+    if (!authed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [authed]);
+
   const navigate = useCallback((next: RouteId) => {
     window.location.hash = `#/${next}`;
     setRoute(next);
@@ -101,6 +120,7 @@ export function App() {
     setAuthExpiredListener(() => {
       setAuthed(false);
       setStatus(null);
+      setCommandOpen(false);
       setSessionExpired(true);
     });
     return () => setAuthExpiredListener(null);
@@ -117,6 +137,7 @@ export function App() {
       .verifyToken(existing)
       .then((st) => {
         setStatus(st);
+        setLastUpdated(new Date());
         setAuthed(true);
       })
       .catch(() => {
@@ -132,6 +153,7 @@ export function App() {
       .getStatus()
       .then((st) => {
         setStatus(st);
+        setLastUpdated(new Date());
         setRefreshTick((n) => n + 1);
       })
       .catch(() => {})
@@ -145,23 +167,31 @@ export function App() {
       if (document.visibilityState === "visible") {
         api
           .getStatus()
-          .then((st) => setStatus(st))
+          .then((st) => {
+            setStatus(st);
+            setLastUpdated(new Date());
+          })
           .catch(() => {});
       }
     }, 15000);
     return () => window.clearInterval(timer);
   }, [authed]);
 
-  function handleLock() {
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
+  }, []);
+
+  const handleLock = useCallback(() => {
     clearStoredToken();
     setAuthed(false);
     setStatus(null);
+    setCommandOpen(false);
     setSessionExpired(false);
-  }
+  }, []);
 
   if (checkingSession) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090d16] text-xs text-slate-500 font-mono">
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)] font-mono">
         Initialisation EVARuntime…
       </div>
     );
@@ -171,8 +201,11 @@ export function App() {
     return (
       <AuthGate
         sessionExpired={sessionExpired}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onAuthenticated={(initialStatus) => {
           setStatus(initialStatus);
+          setLastUpdated(new Date());
           setSessionExpired(false);
           setAuthed(true);
           setRefreshTick((n) => n + 1);
@@ -187,10 +220,12 @@ export function App() {
         route={route}
         onNavigate={navigate}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         onLock={handleLock}
         onRefresh={refreshStatus}
+        onOpenCommand={() => setCommandOpen(true)}
         refreshing={refreshing}
+        lastUpdated={lastUpdated}
         status={status}
       >
         {route === "overview" && (
@@ -224,6 +259,17 @@ export function App() {
           />
         )}
       </Layout>
+
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        onNavigate={navigate}
+        onRefresh={refreshStatus}
+        onToggleTheme={toggleTheme}
+        onLock={handleLock}
+        theme={theme}
+        status={status}
+      />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>

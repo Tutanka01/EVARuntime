@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Download, Filter, BarChart3, List } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Download, Filter, RotateCcw } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
   downloadCsv,
@@ -10,6 +10,9 @@ import {
 } from "../lib/format";
 import type { UsageEntry, UsageSummaryEntry } from "../types/api";
 import { Badge } from "../components/Badge";
+import { Button } from "../components/Button";
+import { Field, Input } from "../components/Field";
+import { SegmentedControl } from "../components/SegmentedControl";
 
 interface UsageViewProps {
   refreshTick: number;
@@ -27,14 +30,24 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
   const [entries, setEntries] = useState<UsageEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
-  function fetchUsage() {
+  function fetchUsage(overrides?: {
+    username?: string;
+    fromDate?: string;
+    toDate?: string;
+    limit?: string;
+  }) {
     setLoading(true);
-    const parsedLimit = Math.min(10000, Math.max(1, Number.parseInt(limit, 10) || 200));
+    const u = overrides?.username !== undefined ? overrides.username : username;
+    const f = overrides?.fromDate !== undefined ? overrides.fromDate : fromDate;
+    const t = overrides?.toDate !== undefined ? overrides.toDate : toDate;
+    const l = overrides?.limit !== undefined ? overrides.limit : limit;
+    const parsedLimit = Math.min(10000, Math.max(1, Number.parseInt(l, 10) || 200));
+
     Promise.all([
       api
         .getUsageSummary({
-          from_date: fromDate || undefined,
-          to_date: toDate || undefined,
+          from_date: f || undefined,
+          to_date: t || undefined,
         })
         .catch((err) => {
           onNotify(
@@ -45,9 +58,9 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
         }),
       api
         .getUsage({
-          username: username.trim() || undefined,
-          from_date: fromDate || undefined,
-          to_date: toDate || undefined,
+          username: u.trim() || undefined,
+          from_date: f || undefined,
+          to_date: t || undefined,
           limit: parsedLimit,
         })
         .catch((err) => {
@@ -74,6 +87,24 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
     e.preventDefault();
     fetchUsage();
   }
+
+  function handleResetFilters() {
+    setUsername("");
+    setFromDate("");
+    setToDate("");
+    setLimit("200");
+    fetchUsage({ username: "", fromDate: "", toDate: "", limit: "200" });
+  }
+
+  const hasFilters = Boolean(username.trim() || fromDate || toDate || limit !== "200");
+
+  const totals = useMemo(() => {
+    const reqs = summary.reduce((a, s) => a + s.request_count, 0);
+    const prompt = summary.reduce((a, s) => a + s.total_prompt_tokens, 0);
+    const completion = summary.reduce((a, s) => a + s.total_completion_tokens, 0);
+    const tokens = summary.reduce((a, s) => a + s.total_tokens, 0);
+    return { reqs, prompt, completion, tokens };
+  }, [summary]);
 
   function handleExportCsv() {
     const stamp = new Date().toISOString().slice(0, 10);
@@ -135,130 +166,145 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Filter Bar */}
       <form
         onSubmit={handleFilterSubmit}
-        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end"
+        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end"
       >
-        <div className="lg:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-500 mb-1">
-            Utilisateur (exact)
-          </label>
-          <input
+        <Field label="Utilisateur (exact)" className="lg:col-span-3">
+          <Input
+            mono
             type="text"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             placeholder="Tous les utilisateurs"
-            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
           />
-        </div>
-        <div className="lg:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-500 mb-1">
-            Date début (ISO)
-          </label>
-          <input
+        </Field>
+
+        <Field label="Date début" className="lg:col-span-3">
+          <Input
+            mono
             type="date"
             value={fromDate}
             onChange={(e) => setFromDate(e.target.value)}
-            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
           />
-        </div>
-        <div className="lg:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-500 mb-1">
-            Date fin (ISO)
-          </label>
-          <input
+        </Field>
+
+        <Field label="Date fin" className="lg:col-span-3">
+          <Input
+            mono
             type="date"
             value={toDate}
             onChange={(e) => setToDate(e.target.value)}
-            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
           />
-        </div>
-        <div className="lg:col-span-1">
-          <label className="block text-[11px] font-medium text-slate-500 mb-1">
-            Limite
-          </label>
-          <input
+        </Field>
+
+        <Field label="Limite" className="lg:col-span-1">
+          <Input
+            mono
             type="number"
             min={1}
             max={10000}
             value={limit}
             onChange={(e) => setLimit(e.target.value)}
-            className="w-full px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
           />
-        </div>
-        <div className="lg:col-span-2 flex gap-2">
-          <button
+        </Field>
+
+        <div className="lg:col-span-2 flex items-center gap-1.5">
+          <Button
             type="submit"
+            variant="primary"
+            size="sm"
             disabled={loading}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer disabled:opacity-50"
+            className="flex-1"
           >
             <Filter className="w-3.5 h-3.5" />
             <span>Filtrer</span>
-          </button>
+          </Button>
+          {hasFilters && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleResetFilters}
+              title="Réinitialiser les filtres"
+              aria-label="Réinitialiser les filtres"
+              className="px-2"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </Button>
+          )}
         </div>
       </form>
 
+      {/* Aggregate KPI Strip */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--border-subtle)] overflow-hidden grid grid-cols-2 md:grid-cols-4 gap-px">
+        <div className="px-4 py-3 bg-[var(--bg-surface)]">
+          <div className="text-[11px] text-[var(--text-muted)]">Requêtes cumulées</div>
+          <div className="text-lg font-semibold font-mono tabular-nums mt-0.5">
+            {formatExactInt(totals.reqs)}
+          </div>
+        </div>
+        <div className="px-4 py-3 bg-[var(--bg-surface)]">
+          <div className="text-[11px] text-[var(--text-muted)]">Total tokens</div>
+          <div className="text-lg font-semibold font-mono tabular-nums mt-0.5">
+            {formatCompactNumber(totals.tokens)}
+          </div>
+        </div>
+        <div className="px-4 py-3 bg-[var(--bg-surface)]">
+          <div className="text-[11px] text-[var(--text-muted)]">Prompt tokens</div>
+          <div className="text-lg font-semibold font-mono tabular-nums mt-0.5 text-[var(--text-secondary)]">
+            {formatCompactNumber(totals.prompt)}
+          </div>
+        </div>
+        <div className="px-4 py-3 bg-[var(--bg-surface)]">
+          <div className="text-[11px] text-[var(--text-muted)]">Completion tokens</div>
+          <div className="text-lg font-semibold font-mono tabular-nums mt-0.5 text-[var(--text-secondary)]">
+            {formatCompactNumber(totals.completion)}
+          </div>
+        </div>
+      </section>
+
       {/* Tabs + CSV Export */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 p-0.5 bg-white dark:bg-[#0f1523]">
-          <button
-            type="button"
-            onClick={() => setTab("summary")}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-              tab === "summary"
-                ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5" />
-            <span>Résumé utilisateurs ({summary.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("logs")}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-              tab === "logs"
-                ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-            }`}
-          >
-            <List className="w-3.5 h-3.5" />
-            <span>Journal requêtes ({entries.length})</span>
-          </button>
-        </div>
+        <SegmentedControl
+          value={tab}
+          onChange={setTab}
+          options={[
+            { id: "summary", label: "Résumé utilisateurs", count: summary.length },
+            { id: "logs", label: "Journal requêtes", count: entries.length },
+          ]}
+        />
 
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-        >
-          <Download className="w-3.5 h-3.5 text-cyan-500" />
+        <Button variant="secondary" size="sm" onClick={handleExportCsv}>
+          <Download className="w-3.5 h-3.5" />
           <span>Exporter CSV</span>
-        </button>
+        </Button>
       </div>
 
-      {/* Table */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1523] overflow-hidden">
+      {/* Data Table */}
+      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
         <div className="overflow-x-auto">
           {tab === "summary" ? (
             <table className="w-full text-xs">
-              <thead className="bg-slate-50/90 dark:bg-slate-900/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="text-left px-4 py-3 font-semibold">Utilisateur</th>
-                  <th className="text-right px-4 py-3 font-semibold">Requêtes</th>
-                  <th className="text-right px-4 py-3 font-semibold">Prompt tok.</th>
-                  <th className="text-right px-4 py-3 font-semibold">Completion tok.</th>
-                  <th className="text-right px-4 py-3 font-semibold">Total tokens</th>
-                  <th className="text-right px-4 py-3 font-semibold">Latence moy.</th>
-                  <th className="text-left px-4 py-3 font-semibold">Dernière req.</th>
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="text-left px-4 py-2.5">Utilisateur</th>
+                  <th className="text-right px-4 py-2.5">Requêtes</th>
+                  <th className="text-right px-4 py-2.5">Prompt tok.</th>
+                  <th className="text-right px-4 py-2.5">Completion tok.</th>
+                  <th className="text-right px-4 py-2.5">Total tokens</th>
+                  <th className="text-right px-4 py-2.5">Latence moy.</th>
+                  <th className="text-left px-4 py-2.5">Dernière req.</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {summary.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
                       {loading ? "Chargement…" : "Aucune donnée d'usage sur cette période."}
                     </td>
                   </tr>
@@ -266,25 +312,27 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
                   summary.map((s) => (
                     <tr
                       key={s.username}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      className="hover:bg-[var(--bg-subtle)] transition-colors"
                     >
-                      <td className="px-4 py-3 font-mono font-semibold">{s.username}</td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="px-4 py-2.5 font-mono font-medium text-[var(--text-primary)]">
+                        {s.username}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-primary)]">
                         {formatExactInt(s.request_count)}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-muted)]">
                         {formatCompactNumber(s.total_prompt_tokens)}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-muted)]">
                         {formatCompactNumber(s.total_completion_tokens)}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-[var(--text-primary)]">
                         {formatCompactNumber(s.total_tokens)}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatMs(s.avg_duration_ms)}
                       </td>
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap">
                         {formatDateTime(s.last_request)}
                       </td>
                     </tr>
@@ -294,21 +342,24 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
             </table>
           ) : (
             <table className="w-full text-xs">
-              <thead className="bg-slate-50/90 dark:bg-slate-900/70 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="text-left px-4 py-3 font-semibold">Horodatage</th>
-                  <th className="text-left px-4 py-3 font-semibold">Utilisateur</th>
-                  <th className="text-left px-4 py-3 font-semibold">Modèle</th>
-                  <th className="text-right px-4 py-3 font-semibold">In / Out</th>
-                  <th className="text-right px-4 py-3 font-semibold">Durée</th>
-                  <th className="text-left px-4 py-3 font-semibold">HTTP</th>
-                  <th className="text-left px-4 py-3 font-semibold">Request ID</th>
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="text-left px-4 py-2.5">Horodatage</th>
+                  <th className="text-left px-4 py-2.5">Utilisateur</th>
+                  <th className="text-left px-4 py-2.5">Modèle</th>
+                  <th className="text-right px-4 py-2.5">In / Out</th>
+                  <th className="text-right px-4 py-2.5">Durée</th>
+                  <th className="text-left px-4 py-2.5">HTTP</th>
+                  <th className="text-left px-4 py-2.5">Request ID</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {entries.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-[var(--text-muted)]"
+                    >
                       {loading ? "Chargement…" : "Aucune requête correspondant aux filtres."}
                     </td>
                   </tr>
@@ -316,35 +367,39 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
                   entries.map((r) => (
                     <tr
                       key={r.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      className="hover:bg-[var(--bg-subtle)] transition-colors"
                     >
-                      <td className="px-4 py-2.5 font-mono text-[11px] whitespace-nowrap text-slate-500">
+                      <td className="px-4 py-2 font-mono text-[11px] whitespace-nowrap text-[var(--text-muted)]">
                         {formatDateTime(r.timestamp)}
                       </td>
-                      <td className="px-4 py-2.5 font-mono font-medium">{r.username}</td>
-                      <td className="px-4 py-2.5 font-mono text-cyan-700 dark:text-cyan-300">
+                      <td className="px-4 py-2 font-mono font-medium text-[var(--text-primary)]">
+                        {r.username}
+                      </td>
+                      <td className="px-4 py-2 font-mono text-[var(--text-secondary)]">
                         {r.model}
                       </td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                        {formatExactInt(r.prompt_tokens)} / {formatExactInt(r.completion_tokens)}
+                      <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
+                        {formatExactInt(r.prompt_tokens)} /{" "}
+                        {formatExactInt(r.completion_tokens)}
                       </td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
                         {formatMs(r.duration_ms)}
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td className="px-4 py-2">
                         <Badge
                           tone={
                             r.status_code && r.status_code < 300
-                              ? "emerald"
+                              ? "ok"
                               : r.status_code && r.status_code < 500
-                                ? "amber"
-                                : "rose"
+                                ? "warn"
+                                : "danger"
                           }
+                          mono
                         >
                           {r.status_code ?? "?"}
                         </Badge>
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-400">
+                      <td className="px-4 py-2 font-mono text-[11px] text-[var(--text-faint)]">
                         {r.request_id ?? "—"}
                       </td>
                     </tr>
@@ -354,7 +409,7 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
             </table>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }

@@ -1,39 +1,40 @@
 import { clampPct } from "../lib/format";
 
 export type ProgressVariant =
-  | "cyan"
-  | "emerald"
-  | "indigo"
-  | "amber"
-  | "rose"
-  | "slate";
+  | "accent"
+  | "neutral"
+  | "ok"
+  | "warn"
+  | "danger"
+  | "muted";
 
 interface ProgressBarProps {
   value: number;
   variant?: ProgressVariant;
-  size?: "sm" | "md" | "lg";
+  size?: "xs" | "sm" | "md" | "lg";
   label?: string;
 }
 
 const VARIANT_CLASS: Record<ProgressVariant, string> = {
-  cyan: "eva-progress-cyan",
-  emerald: "eva-progress-emerald",
-  indigo: "eva-progress-indigo",
-  amber: "eva-progress-amber",
-  rose: "eva-progress-rose",
-  slate: "eva-progress-slate",
+  accent: "eva-progress-accent",
+  neutral: "eva-progress-neutral",
+  ok: "eva-progress-ok",
+  warn: "eva-progress-warn",
+  danger: "eva-progress-danger",
+  muted: "eva-progress-muted",
 };
 
-const SIZE_CLASS: Record<"sm" | "md" | "lg", string> = {
+const SIZE_CLASS: Record<"xs" | "sm" | "md" | "lg", string> = {
+  xs: "eva-progress-xs",
   sm: "eva-progress-sm",
-  md: "",
+  md: "eva-progress-md",
   lg: "eva-progress-lg",
 };
 
 export function ProgressBar({
   value,
-  variant = "cyan",
-  size = "md",
+  variant = "accent",
+  size = "sm",
   label,
 }: ProgressBarProps) {
   const clamped = Math.round(clampPct(value) * 10) / 10;

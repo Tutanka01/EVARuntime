@@ -2,111 +2,283 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ── Design Tokens — Precision Engineering Neutral Scale ──────────────────────
+   Light: papery alabaster canvas + pure white surfaces + hairline borders.
+   Dark:  true-neutral graphite (#09090b -> #111113 -> #18181b), never navy-blue.
+   Zero external URLs, zero inline styles (strict CSP style-src 'self').
+   ─────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  color-scheme: light;
+
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --bg-hover: #ececef;
+  --bg-elevated: #ffffff;
+  --bg-terminal: #111113;
+
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --border-focus: #18181b;
+
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --text-faint: #a1a1aa;
+
+  /* Primary monochrome button (Vercel/Linear ink) */
+  --btn-primary-bg: #18181b;
+  --btn-primary-hover: #27272a;
+  --btn-primary-text: #fafafa;
+
+  /* Single restrained chromatic accent (Cobalt/Indigo) */
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgba(79, 70, 229, 0.08);
+  --accent-border: rgba(79, 70, 229, 0.24);
+  --accent-text: #4338ca;
+
+  /* Strict semantic signals (telemetry only) */
+  --signal-ok: #16a34a;
+  --signal-ok-soft: rgba(22, 163, 74, 0.09);
+  --signal-ok-border: rgba(22, 163, 74, 0.24);
+  --signal-ok-text: #15803d;
+
+  --signal-info: #2563eb;
+  --signal-info-soft: rgba(37, 99, 235, 0.08);
+  --signal-info-border: rgba(37, 99, 235, 0.22);
+  --signal-info-text: #1d4ed8;
+
+  --signal-warn: #d97706;
+  --signal-warn-soft: rgba(217, 119, 6, 0.09);
+  --signal-warn-border: rgba(217, 119, 6, 0.25);
+  --signal-warn-text: #b45309;
+
+  --signal-danger: #dc2626;
+  --signal-danger-soft: rgba(220, 38, 38, 0.08);
+  --signal-danger-border: rgba(220, 38, 38, 0.24);
+  --signal-danger-text: #b91c1c;
+
+  --shadow-float: 0 12px 32px -8px rgba(9, 9, 11, 0.12), 0 2px 6px -1px rgba(9, 9, 11, 0.06);
+  --shadow-drawer: -12px 0 40px -12px rgba(9, 9, 11, 0.18);
+  --dot-grid: rgba(9, 9, 11, 0.06);
+}
+
+html.dark {
+  color-scheme: dark;
+
+  --bg-canvas: #09090b;
+  --bg-surface: #111113;
+  --bg-subtle: #18181b;
+  --bg-hover: #222226;
+  --bg-elevated: #161619;
+  --bg-terminal: #09090b;
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-focus: #e4e4e7;
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --text-faint: #52525b;
+
+  --btn-primary-bg: #f4f4f5;
+  --btn-primary-hover: #e4e4e7;
+  --btn-primary-text: #09090b;
+
+  --accent: #818cf8;
+  --accent-hover: #6366f1;
+  --accent-soft: rgba(129, 140, 248, 0.12);
+  --accent-border: rgba(129, 140, 248, 0.30);
+  --accent-text: #a5b4fc;
+
+  --signal-ok: #22c55e;
+  --signal-ok-soft: rgba(34, 197, 94, 0.11);
+  --signal-ok-border: rgba(34, 197, 94, 0.26);
+  --signal-ok-text: #4ade80;
+
+  --signal-info: #3b82f6;
+  --signal-info-soft: rgba(59, 130, 246, 0.12);
+  --signal-info-border: rgba(59, 130, 246, 0.28);
+  --signal-info-text: #60a5fa;
+
+  --signal-warn: #f59e0b;
+  --signal-warn-soft: rgba(245, 158, 11, 0.11);
+  --signal-warn-border: rgba(245, 158, 11, 0.28);
+  --signal-warn-text: #fbbf24;
+
+  --signal-danger: #ef4444;
+  --signal-danger-soft: rgba(239, 68, 68, 0.11);
+  --signal-danger-border: rgba(239, 68, 68, 0.28);
+  --signal-danger-text: #f87171;
+
+  --shadow-float: 0 20px 48px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-drawer: -16px 0 48px -12px rgba(0, 0, 0, 0.72);
+  --dot-grid: rgba(255, 255, 255, 0.045);
+}
+
 @layer base {
-  :root {
-    color-scheme: light;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
-  html.dark {
-    color-scheme: dark;
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--text-primary);
   }
 
-  code, pre, kbd, samp, .font-mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 }
 
-/* Native <progress> styling — 100% CSP style-src 'self' compliant (no inline style attributes) */
+/* ── Subtle architectural dot-grid for AuthGate ────────────────────────────── */
+.eva-dot-grid {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(var(--dot-grid) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* ── Elevation utilities ───────────────────────────────────────────────────── */
+.eva-shadow-float {
+  box-shadow: var(--shadow-float);
+}
+
+.eva-shadow-drawer {
+  box-shadow: var(--shadow-drawer);
+}
+
+/* ── Native <progress> styling — 100% CSP style-src 'self' compliant ───────── */
 .eva-progress {
   appearance: none;
   -webkit-appearance: none;
   display: block;
   width: 100%;
-  height: 0.4375rem;
+  height: 5px;
   border: 0;
   border-radius: 9999px;
   overflow: hidden;
-  background-color: #e2e8f0;
+  background-color: var(--bg-subtle);
 }
 
-html.dark .eva-progress {
-  background-color: #1e293b;
+.eva-progress-xs {
+  height: 3px;
 }
 
 .eva-progress-sm {
-  height: 0.3125rem;
+  height: 4px;
+}
+
+.eva-progress-md {
+  height: 6px;
 }
 
 .eva-progress-lg {
-  height: 0.625rem;
+  height: 8px;
 }
 
 .eva-progress::-webkit-progress-bar {
-  background-color: #e2e8f0;
+  background-color: var(--bg-subtle);
   border-radius: 9999px;
-}
-
-html.dark .eva-progress::-webkit-progress-bar {
-  background-color: #1e293b;
 }
 
 .eva-progress::-webkit-progress-value {
   border-radius: 9999px;
-  transition: width 220ms ease;
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .eva-progress::-moz-progress-bar {
   border-radius: 9999px;
-  transition: width 220ms ease;
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.eva-progress-cyan::-webkit-progress-value {
-  background-color: #06b6d4;
+.eva-progress-accent::-webkit-progress-value {
+  background-color: var(--accent);
 }
-.eva-progress-cyan::-moz-progress-bar {
-  background-color: #06b6d4;
-}
-
-.eva-progress-emerald::-webkit-progress-value {
-  background-color: #10b981;
-}
-.eva-progress-emerald::-moz-progress-bar {
-  background-color: #10b981;
+.eva-progress-accent::-moz-progress-bar {
+  background-color: var(--accent);
 }
 
-.eva-progress-indigo::-webkit-progress-value {
-  background-color: #6366f1;
+.eva-progress-neutral::-webkit-progress-value {
+  background-color: var(--text-primary);
 }
-.eva-progress-indigo::-moz-progress-bar {
-  background-color: #6366f1;
-}
-
-.eva-progress-amber::-webkit-progress-value {
-  background-color: #f59e0b;
-}
-.eva-progress-amber::-moz-progress-bar {
-  background-color: #f59e0b;
+.eva-progress-neutral::-moz-progress-bar {
+  background-color: var(--text-primary);
 }
 
-.eva-progress-rose::-webkit-progress-value {
-  background-color: #f43f5e;
+.eva-progress-ok::-webkit-progress-value {
+  background-color: var(--signal-ok);
 }
-.eva-progress-rose::-moz-progress-bar {
-  background-color: #f43f5e;
-}
-
-.eva-progress-slate::-webkit-progress-value {
-  background-color: #64748b;
-}
-.eva-progress-slate::-moz-progress-bar {
-  background-color: #64748b;
+.eva-progress-ok::-moz-progress-bar {
+  background-color: var(--signal-ok);
 }
 
-/* Subtle custom scrollbars */
+.eva-progress-warn::-webkit-progress-value {
+  background-color: var(--signal-warn);
+}
+.eva-progress-warn::-moz-progress-bar {
+  background-color: var(--signal-warn);
+}
+
+.eva-progress-danger::-webkit-progress-value {
+  background-color: var(--signal-danger);
+}
+.eva-progress-danger::-moz-progress-bar {
+  background-color: var(--signal-danger);
+}
+
+.eva-progress-muted::-webkit-progress-value {
+  background-color: var(--text-muted);
+}
+.eva-progress-muted::-moz-progress-bar {
+  background-color: var(--text-muted);
+}
+
+/* ── Fixed chart wrapper heights (no inline styles) ────────────────────────── */
+.eva-chart-h-72 {
+  position: relative;
+  height: 17.5rem;
+  width: 100%;
+}
+
+.eva-chart-h-64 {
+  position: relative;
+  height: 15.5rem;
+  width: 100%;
+}
+
+.eva-chart-h-48 {
+  position: relative;
+  height: 12rem;
+  width: 100%;
+}
+
+/* ── Subtle custom scrollbars ──────────────────────────────────────────────── */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -114,29 +286,28 @@ html.dark .eva-progress::-webkit-progress-bar {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: rgba(148, 163, 184, 0.3);
+  background-color: var(--border-strong);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(148, 163, 184, 0.5);
+  background-color: var(--text-muted);
 }
 
-/* Fixed chart wrapper heights (no inline styles) */
-.eva-chart-h-64 {
-  position: relative;
-  height: 16rem;
-  width: 100%;
-}
-
-.eva-chart-h-56 {
-  position: relative;
-  height: 14rem;
-  width: 100%;
-}
-
-.eva-chart-h-52 {
-  position: relative;
-  height: 13rem;
-  width: 100%;
+/* ── Crisp keycap hint ─────────────────────────────────────────────────────── */
+.eva-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.3125rem;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text-muted);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
 }

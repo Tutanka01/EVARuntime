@@ -1,30 +1,29 @@
 import type { ReactNode } from "react";
 import type { ModelCapability, SpeculativeParams } from "../types/api";
 
-export type BadgeTone =
-  | "emerald"
-  | "cyan"
-  | "indigo"
-  | "amber"
-  | "rose"
-  | "slate"
-  | "violet";
+export type BadgeTone = "neutral" | "accent" | "ok" | "info" | "warn" | "danger";
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
-  emerald:
-    "bg-emerald-500/12 text-emerald-700 border-emerald-500/25 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30",
-  cyan:
-    "bg-cyan-500/12 text-cyan-700 border-cyan-500/25 dark:bg-cyan-500/15 dark:text-cyan-300 dark:border-cyan-500/30",
-  indigo:
-    "bg-indigo-500/12 text-indigo-700 border-indigo-500/25 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30",
-  amber:
-    "bg-amber-500/12 text-amber-700 border-amber-500/25 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30",
-  rose:
-    "bg-rose-500/12 text-rose-700 border-rose-500/25 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30",
-  violet:
-    "bg-violet-500/12 text-violet-700 border-violet-500/25 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-500/30",
-  slate:
-    "bg-slate-500/10 text-slate-600 border-slate-500/20 dark:bg-slate-700/40 dark:text-slate-300 dark:border-slate-600/50",
+  neutral:
+    "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
+  accent:
+    "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]",
+  ok: "bg-[var(--signal-ok-soft)] text-[var(--signal-ok-text)] border-[var(--signal-ok-border)]",
+  info:
+    "bg-[var(--signal-info-soft)] text-[var(--signal-info-text)] border-[var(--signal-info-border)]",
+  warn:
+    "bg-[var(--signal-warn-soft)] text-[var(--signal-warn-text)] border-[var(--signal-warn-border)]",
+  danger:
+    "bg-[var(--signal-danger-soft)] text-[var(--signal-danger-text)] border-[var(--signal-danger-border)]",
+};
+
+const DOT_CLASSES: Record<BadgeTone, string> = {
+  neutral: "bg-[var(--text-faint)]",
+  accent: "bg-[var(--accent)]",
+  ok: "bg-[var(--signal-ok)]",
+  info: "bg-[var(--signal-info)]",
+  warn: "bg-[var(--signal-warn)]",
+  danger: "bg-[var(--signal-danger)]",
 };
 
 interface BadgeProps {
@@ -32,28 +31,50 @@ interface BadgeProps {
   children: ReactNode;
   dot?: boolean;
   pulse?: boolean;
+  mono?: boolean;
 }
 
-export function Badge({ tone = "slate", children, dot = false, pulse = false }: BadgeProps) {
-  const dotColor: Record<BadgeTone, string> = {
-    emerald: "bg-emerald-500",
-    cyan: "bg-cyan-500",
-    indigo: "bg-indigo-500",
-    amber: "bg-amber-500",
-    rose: "bg-rose-500",
-    violet: "bg-violet-500",
-    slate: "bg-slate-400",
-  };
-
+export function Badge({
+  tone = "neutral",
+  children,
+  dot = false,
+  pulse = false,
+  mono = false,
+}: BadgeProps) {
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-full border whitespace-nowrap ${TONE_CLASSES[tone]}`}
+      className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 text-[11px] leading-4 font-medium rounded-[5px] border whitespace-nowrap ${
+        mono ? "font-mono" : ""
+      } ${TONE_CLASSES[tone]}`}
     >
       {dot && (
         <span
-          className={`w-1.5 h-1.5 rounded-full ${dotColor[tone]} ${pulse ? "animate-pulse" : ""}`}
+          className={`w-1.5 h-1.5 rounded-full shrink-0 ${DOT_CLASSES[tone]} ${
+            pulse ? "animate-pulse" : ""
+          }`}
         />
       )}
+      {children}
+    </span>
+  );
+}
+
+/** Quiet monochrome technical tag for capabilities, quantizations, ports, etc. */
+export function TechTag({
+  children,
+  highlight = false,
+}: {
+  children: ReactNode;
+  highlight?: boolean;
+}) {
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-px text-[10px] leading-4 font-mono font-medium rounded-[4px] border whitespace-nowrap ${
+        highlight
+          ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]"
+          : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]"
+      }`}
+    >
       {children}
     </span>
   );
@@ -63,50 +84,50 @@ export function ModelStateBadge({ state }: { state: string }) {
   const s = state.toLowerCase();
   if (s === "ready") {
     return (
-      <Badge tone="emerald" dot>
+      <Badge tone="ok" dot mono>
         READY
       </Badge>
     );
   }
   if (s === "loading") {
     return (
-      <Badge tone="cyan" dot pulse>
+      <Badge tone="info" dot pulse mono>
         LOADING
       </Badge>
     );
   }
   if (s === "unloading") {
     return (
-      <Badge tone="amber" dot pulse>
+      <Badge tone="warn" dot pulse mono>
         UNLOADING
       </Badge>
     );
   }
   if (s === "unload_uncertain") {
     return (
-      <Badge tone="rose" dot>
+      <Badge tone="danger" dot mono>
         UNCERTAIN
       </Badge>
     );
   }
   return (
-    <Badge tone="slate" dot>
+    <Badge tone="neutral" dot mono>
       UNLOADED
     </Badge>
   );
 }
 
-const CAP_LABELS: Record<ModelCapability, { label: string; tone: BadgeTone }> = {
-  text_generation: { label: "Text", tone: "slate" },
-  streaming: { label: "Stream", tone: "cyan" },
-  tool_calls: { label: "Tools", tone: "indigo" },
-  vision: { label: "Vision", tone: "violet" },
-  embeddings: { label: "Embed", tone: "amber" },
+const CAP_LABELS: Record<ModelCapability, string> = {
+  text_generation: "text",
+  streaming: "stream",
+  tool_calls: "tools",
+  vision: "vision",
+  embeddings: "embed",
 };
 
 export function CapabilityBadge({ cap }: { cap: string }) {
-  const meta = CAP_LABELS[cap as ModelCapability] ?? { label: cap, tone: "slate" as BadgeTone };
-  return <Badge tone={meta.tone}>{meta.label}</Badge>;
+  const label = CAP_LABELS[cap as ModelCapability] ?? cap;
+  return <TechTag>{label}</TechTag>;
 }
 
 export function SpeculativeBadge({
@@ -115,11 +136,11 @@ export function SpeculativeBadge({
   speculative?: Partial<SpeculativeParams> | null;
 }) {
   if (!speculative || !speculative.type) return null;
-  if (speculative.type === "mtp") {
-    return <Badge tone="violet">MTP</Badge>;
-  }
-  if (speculative.type === "draft") {
-    return <Badge tone="indigo">Draft</Badge>;
-  }
-  return <Badge tone="cyan">N-gram</Badge>;
+  const label =
+    speculative.type === "mtp"
+      ? "MTP"
+      : speculative.type === "draft"
+        ? "Draft"
+        : "N-gram";
+  return <TechTag highlight>{label}</TechTag>;
 }
