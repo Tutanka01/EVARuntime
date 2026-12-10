@@ -505,3 +505,43 @@ def test_aucune_cause_reconnue_garde_le_message_generique():
     assert str(exc).endswith("(code 139).")
     assert exc.diagnostic is None
     assert admin_load_error_message(exc) == str(exc)
+
+
+# ── Arrêt par signal : nommé pour tous, cause probable pour l'admin seul ─────
+
+
+def test_code_negatif_nomme_le_signal():
+    """asyncio rend -N pour le signal N ; le numéro dépend de l'OS (SIGSYS : 31
+    sous Linux, 12 sous macOS), d'où des attentes dérivées de `signal`."""
+    import signal
+
+    from server_manager import describe_exit
+
+    sigsys = -int(signal.SIGSYS)
+    assert describe_exit(sigsys) == f"code {sigsys}, signal SIGSYS"
+    assert describe_exit(-int(signal.SIGABRT)).endswith("signal SIGABRT")
+    # Sortie normale, inconnue ou numéro hors table : code brut, sans signal.
+    assert describe_exit(1) == "code 1"
+    assert describe_exit(None) == "code None"
+    assert describe_exit(-99_999) == "code -99999"
+
+
+def test_sigsys_cause_probable_reservee_a_l_admin():
+    """
+    SIGSYS = filtre seccomp de systemd (SystemCallFilter). Le dire aide
+    l'opérateur ; le relayer à un client /v1 révélerait l'infrastructure.
+    """
+    import signal
+
+    from server_manager import build_load_failure, exit_signal_hint
+
+    sigsys = -int(signal.SIGSYS)
+    hint = exit_signal_hint(sigsys)
+    assert hint is not None and "SystemCallFilter" in hint  # contrôle positif
+    assert exit_signal_hint(-int(signal.SIGABRT)) is None
+    assert exit_signal_hint(1) is None
+
+    exc = build_load_failure("m", sigsys, ["0.00.010.000 I srv    load_model: loading"])
+    assert "signal SIGSYS" in str(exc)
+    assert "SystemCallFilter" not in str(exc)
+    assert "systemd" not in str(exc)

@@ -3573,7 +3573,8 @@ Directives ajoutées : `ProtectKernelTunables`, `ProtectKernelModules`,
 `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`,
 `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`,
 `SystemCallArchitectures=native`, `SystemCallFilter=@system-service` (moins
-`@privileged @resources @mount @reboot @swap @debug`), et des limites
+`@privileged @resources @mount @reboot @swap @debug`, avec une seule exception
+réautorisée : `mbind`), et des limites
 `MemoryHigh`/`MemoryMax`/`MemorySwapMax`/`OOMPolicy`/`TasksMax` — ces dernières
 étant **dérivées du profil de modèles activés** ([§15.1](#151-couple-modelsyaml--limites-mémoire-systemd)).
 
@@ -3607,10 +3608,39 @@ personne ne les découvre en production.
 
 | Directive | Conflit potentiel | Décision |
 |-----------|-------------------|----------|
-| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`. `llama-server` n'est **pas** lancé avec `--numa` (cf. `build_llama_cmd`), donc aucun modèle approuvé n'est bloqué aujourd'hui. Sur un hôte bi-socket, `--numa distribute` améliorerait pourtant nettement les modèles `cpu_moe`. | Filtre **conservé**. Activer `--numa` exige de lever `~@resources` : décision de sécurité explicite, à valider en staging (le refus d'un appel filtré termine le processus par `SIGSYS`, il ne renvoie pas une erreur). |
+| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`… Un appel refusé **tue** le processus (`SIGSYS`), il ne renvoie pas d'erreur. Sur GB10 (aarch64, build CUDA), `llama-server` appelle `mbind` en service normal, dès qu'un slot passe à un autre prompt : chaque second benchmark le tuait (`code -31`, `syscall=235`). | Filtre **conservé**, avec une exception unique : `SystemCallFilter=mbind`, placée **après** la ligne `~` (avant, elle serait aussitôt retirée). `mbind` ne fixe que la politique NUMA de la mémoire de l'appelant ; déplacer celle d'un autre processus exige `CAP_SYS_NICE`, que le service n'a pas. `--numa` (utile aux modèles `cpu_moe` sur un hôte bi-socket) exigerait d'autres exceptions : décision de sécurité explicite, à valider en staging. `test_deploy_syscall_filter.py` garde cette liste. |
 | `LimitMEMLOCK` (défaut, 8 Mo) | `--mlock` verrouillerait les poids en RAM. | `--mlock` **n'est pas utilisé** : le GGUF est lu via `mmap`, ses pages restent réclamables, ce qui est exactement ce qui évite l'OOM-kill. Ne pas relever `LimitMEMLOCK` « au cas où » : avec `--mlock`, `MemoryMax` redevient un plafond dur et le modèle entier doit tenir en RAM. Un test (`test_local_unit_does_not_grant_memlock`) garde cette décision. |
 | `ProtectSystem=strict` + `ReadWritePaths` | Un répertoire listé mais **absent** empêche l'unité de démarrer. | Les répertoires de modèles sont préfixés `-` (`-/models -/data/models`) : ignorés s'ils n'existent pas. `install.sh` ne crée que `/models`. Tout nouveau répertoire déclaré dans `models.yaml` doit être ajouté ici. |
 | `PrivateDevices` / `MemoryDenyWriteExecute` | Casseraient CUDA et le JIT. | Omises (cf. table précédente), inchangé. |
+
+#### `llama-server` tué par `SIGSYS`
+
+Le journal de la gateway affiche alors `code -31, signal SIGSYS` suivi d'une
+cause probable. Le numéro de l'appel refusé n'apparaît que dans le journal du
+noyau :
+
+```bash
+journalctl -k | grep type=1326
+# … comm="llama-server" … sig=31 arch=c00000b7 syscall=235 … code=0x80000000
+```
+
+Le numéro dépend de l'architecture : `arch=c00000b7` désigne aarch64, où 235
+est `mbind` (237 sur x86_64). `ausyscall <arch> <numéro>` le traduit si auditd
+est installé. Pour débloquer un hôte sans attendre une mise à jour, réautoriser
+**seulement** cet appel dans un drop-in, qui survit à `update.sh` (lequel
+réécrit l'unité principale) :
+
+```bash
+mkdir -p /etc/systemd/system/llm-gateway.service.d
+printf '[Service]\nSystemCallFilter=<appel>\n' \
+  > /etc/systemd/system/llm-gateway.service.d/10-syscall.conf
+systemctl daemon-reload
+systemctl show llm-gateway -p SystemCallFilter | tr ' ' '\n' | grep -x '<appel>'
+systemctl restart llm-gateway
+```
+
+Puis reporter l'exception dans `gateway/deploy/llm-gateway.service`, dans le
+tableau ci-dessus et dans `test_deploy_syscall_filter.py`.
 
 ### 15.1 Couple `models.yaml` × limites mémoire systemd
 

@@ -28,7 +28,7 @@ from collections import deque
 from config import settings
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from model_registry import ModelDefinition, ModelRegistry
-from server_manager import LOAD_CAPACITY_MARKERS, ModelState, ServerManager
+from server_manager import LOAD_CAPACITY_MARKERS, ModelState, ServerManager, describe_exit
 from telemetry import CAPACITY_QUEUE_SECONDS
 
 log = logging.getLogger(__name__)
@@ -283,9 +283,9 @@ class LocalModelManager:
                 # au lieu de renvoyer vers un port mort.
                 if await manager.reap_if_crashed():
                     log.warning(
-                        "llama-server '%s' arrêté de façon inattendue (code %s) — "
+                        "llama-server '%s' arrêté de façon inattendue (%s) — "
                         "rechargement.",
-                        model_id, manager.last_crash_returncode,
+                        model_id, describe_exit(manager.last_crash_returncode),
                     )
                 else:
                     await manager.ensure_loaded()

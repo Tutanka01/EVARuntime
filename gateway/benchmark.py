@@ -37,7 +37,7 @@ import httpx
 from config import settings
 from gpu_inventory import probe_gpu_memory
 from metrics import _parse_prometheus
-from server_manager import admin_load_error_message
+from server_manager import admin_load_error_message, describe_exit, exit_signal_hint
 
 log = logging.getLogger(__name__)
 
@@ -354,9 +354,13 @@ class BenchmarkRunner:
         if code is None:
             return None
         message = (
-            f"llama-server s'est arrêté pendant le benchmark (code {code}) ; "
+            f"llama-server s'est arrêté pendant le benchmark ({describe_exit(code)}) ; "
             "le modèle sera rechargé au prochain run."
         )
+        # Route admin : la cause probable (qui nomme systemd) y a sa place.
+        hint = exit_signal_hint(code)
+        if hint:
+            message += f" Cause probable : {hint}."
         diagnostic = getattr(server_mgr, "last_crash_diagnostic", None)
         if diagnostic:
             message += f" Détail llama-server : {diagnostic}"
