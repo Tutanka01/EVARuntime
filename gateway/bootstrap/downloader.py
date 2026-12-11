@@ -585,14 +585,24 @@ def build_file_url(entry: catalog_mod.CatalogEntry, filename: str, *, endpoint: 
             f"« {entry.id} » : révision {entry.revision!r} — attendu un commit de 40 "
             "hexadécimaux. Une branche bouge : elle ne peut pas servir de révision figée"
         )
-    if filename not in {f.name for f in entry.files}:
+    cfile = next((f for f in entry.files if f.name == filename), None)
+    if cfile is None:
         raise DownloadError(
             f"« {entry.id} » : {filename!r} ne fait pas partie de la liste exacte de "
             "fichiers du catalogue — aucun fichier non listé n'est téléchargé"
         )
+    # Sous-dossier du dépôt : chaque segment est un nom simple, le dernier est le fichier déclaré.
+    segments = cfile.remote_path.split("/")
+    if segments[-1] != cfile.name or any(
+        not segment or segment.startswith(".") for segment in segments
+    ):
+        raise DownloadError(
+            f"« {entry.id} » : chemin {cfile.remote_path!r} refusé dans le dépôt — attendu "
+            f"des noms simples terminés par {cfile.name!r}"
+        )
     return (
         f"{endpoint.rstrip('/')}/{entry.repo_id}/resolve/{entry.revision}/"
-        + urllib.parse.quote(filename)
+        + urllib.parse.quote(cfile.remote_path)
     )
 
 
@@ -1126,6 +1136,7 @@ def build_manifest(
                 "sha256": f.sha256,
                 "size_bytes": f.size_bytes,
                 "path": str(models_dir / f.name),
+                **({"source_path": f.source_path} if f.source_path else {}),
             }
             for f in entry.files
         ],

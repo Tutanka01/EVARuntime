@@ -543,6 +543,8 @@ export interface HubResolveResponse {
   license: HubLicense;
   download_dir?: string | null;
   download_problem?: string | null;
+  /** Proxy HTTP par lequel la gateway joint Hugging Face ; null : connexion directe. */
+  outbound_proxy?: string | null;
 }
 
 export interface HubPullPayload {

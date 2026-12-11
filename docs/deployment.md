@@ -118,16 +118,31 @@ transfert interrompu ne lance aucune étape.
 
 ### Derrière un proxy sortant
 
-`setup`, `runtime install` et `models pull` téléchargent le runtime, les modèles
-et les fiches Hugging Face par un proxy HTTP quand un proxy est désigné, dans
-cet ordre :
+`setup`, `runtime install`, `models pull` et la console d'administration
+(bouton Hugging Face) téléchargent le runtime, les modèles et les fiches
+Hugging Face par un proxy HTTP quand un proxy est désigné, dans cet ordre :
 
 1. `DOWNLOAD_PROXY=http://hôte:port` dans `/etc/llm-gateway/env` — à préférer :
-   il survit à `sudo`, qui efface `https_proxy` ;
-2. sinon le `https_proxy` (ou `HTTPS_PROXY`) de l'environnement de la commande,
-   celui que `git` et `pip` suivent déjà pendant l'installation.
+   il survit à `sudo`, qui efface `https_proxy`, et c'est le seul que le
+   service voit ;
+2. sinon le `https_proxy` (ou `HTTPS_PROXY`) de l'environnement du processus :
+   celui de la commande, que `git` et `pip` suivent déjà pendant
+   l'installation — pour le service, seulement ce que systemd lui transmet.
 
-Le proxy retenu et son origine sont affichés avant tout téléchargement. Chaque
+Le proxy retenu et son origine sont affichés avant tout téléchargement.
+
+**Le service ne voit pas le proxy de la VM.** systemd ne transmet au service ni
+`/etc/environment`, ni `/etc/profile.d/*`, ni le shell de l'opérateur : seul
+`/etc/llm-gateway/env` compte. Aussi, quand `setup`, `runtime install` ou
+`models pull` suivent un `https_proxy` de l'environnement et que
+`DOWNLOAD_PROXY` est absent ou vide, ils l'y écrivent (atomiquement, mode et
+propriétaire conservés, rien d'autre ne bouge) et le disent ; une valeur déjà
+posée n'est jamais remplacée. `setup` et `runtime install` redémarrent alors le
+service ; `models pull` ne le fait pas, pour ne pas décharger les modèles
+servis, et demande un `evaruntime restart`. La console affiche le chemin
+réellement emprunté (« via le proxy … » ou « connexion directe ») ; en direct,
+un nom introuvable ou une connexion impossible renvoient vers
+`DOWNLOAD_PROXY`. Chaque
 connexion passe par un tunnel `CONNECT` : le certificat de GitHub ou de Hugging
 Face est vérifié de bout en bout et l'empreinte SHA-256 épinglée reste exigée,
 le proxy ne voit qu'un flux chiffré. En direct, EVARuntime refuse une
@@ -142,8 +157,9 @@ sudo evaruntime setup
 
 Limites : proxy HTTP seulement (`http://`, pas `https://` ni SOCKS), sans
 identifiants — une valeur inutilisable arrête la commande et le dit, sans
-l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. La gateway en
-service n'utilise jamais ce réglage : ses appels restent internes.
+l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. En service, la
+gateway ne l'emploie que pour le bouton Hugging Face de la console
+(`/admin/hub/*`) ; ses autres appels restent internes.
 
 ### Ce que vous obtenez
 
@@ -229,7 +245,21 @@ octets reçus, le débit et le temps restant.
 eva setup --model Qwen/Qwen3.5-0.8B          # ou tapez-le à la question « Modèle à installer »
 eva models pull Qwen/Qwen3.5-0.8B:Q8_0       # une quantisation précise
 eva models pull unsloth/Qwen3.5-0.8B-GGUF    # un dépôt GGUF désigné explicitement
+eva models pull unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL   # quantisation rangée en sous-dossier
 ```
+
+Un dépôt qui range chaque quantisation dans son dossier (`UD-Q4_K_XL/…`,
+`BF16/…`, souvent en shards) est lu comme les autres. La quantisation se
+désigne par son libellé (`Q4_K_XL`), par son dossier (`UD-Q4_K_XL`, la forme
+que propose Hugging Face pour llama.cpp), par le nom de son premier fichier,
+ou par l'URL du dossier (`…/tree/main/UD-Q4_K_XL`). Les fichiers sont
+téléchargés depuis leur chemin dans le dépôt, mais écrits à plat dans le
+répertoire des modèles, sous leur nom : les shards d'une série restent voisins,
+comme llama-server les attend. Sont écartés : les têtes MTP (`mtp-…`, dossier
+`MTP/`), les brouillons DFlash, les projecteurs (`mmproj`), les matrices
+d'importance, un même nom de fichier publié dans deux dossiers (ambigu une fois
+à plat), et tout chemin qui n'est pas une suite de noms simples (trois dossiers
+au plus).
 
 | Vous donnez | EVARuntime retient |
 |---|---|
@@ -267,9 +297,8 @@ Ce qui reste garanti, et ce qui ne l'est plus :
   est conservatrice pour les architectures à fenêtre glissante (Gemma 3) ou à
   attention hybride : elle compte le cache plein sur toutes les couches.
 
-Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de GGUF
-rangé en sous-dossier, pas de projecteur multimodal (texte seul), pas de modèle
-d'embeddings. Dans ces cas, déclarez le modèle à la main.
+Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de
+projecteur multimodal (texte seul), pas de modèle d'embeddings. Dans ces cas, déclarez le modèle à la main.
 
 #### Depuis la console d'administration
 
@@ -291,6 +320,10 @@ révision + SHA-256, même téléchargeur que la CLI. Différences voulues :
   mesurer sa VRAM réelle.
 - **Contexte** : choisi dans la console (borné par celui du modèle) ; refusé
   avant tout téléchargement si l'estimation dépasse le budget d'un hôte.
+- **Proxy** : celui du service, `DOWNLOAD_PROXY` de `/etc/llm-gateway/env`
+  ([détails](#derrière-un-proxy-sortant)) — jamais le `https_proxy` de la VM,
+  que systemd ne transmet pas. La console affiche « via le proxy … » ou
+  « connexion directe ».
 - Un téléchargement à la fois ; mode local seulement (en cluster, les modèles
   vivent sur les nœuds).
 

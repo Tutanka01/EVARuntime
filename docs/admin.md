@@ -2363,9 +2363,10 @@ link-local, réseaux privés, adresses non globales et réponses DNS mixtes sont
 refusés. La connexion TCP est épinglée sur la résolution contrôlée tout en
 gardant le hostname d'origine pour SNI et le certificat TLS. Le transport ne
 consulte pas les variables de proxy de l'environnement : seul un proxy désigné
-par l'appelant est suivi, par tunnel `CONNECT` — `setup`, `runtime install` et
-`models pull` le lisent dans `DOWNLOAD_PROXY`, sinon dans le `https_proxy` de
-l'opérateur, et la résolution des noms revient alors au proxy
+par l'appelant est suivi, par tunnel `CONNECT` — `setup`, `runtime install`,
+`models pull` et la console (`/admin/hub/*`) le lisent dans `DOWNLOAD_PROXY`,
+sinon dans le `https_proxy` du processus, et la résolution des noms revient
+alors au proxy
 ([deployment.md](deployment.md#derrière-un-proxy-sortant)). Une empreinte SHA-256
 reste obligatoire en aval : le contrôle réseau et l'intégrité de l'artefact
 protègent deux risques distincts.

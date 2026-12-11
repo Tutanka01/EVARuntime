@@ -87,6 +87,7 @@ class _Env:
     layout: qs.Layout
     allow_no_gpu: bool
     proxy: Any = None           # public_https.Proxy des téléchargements, None = connexion directe
+    proxy_saved: bool = False   # DOWNLOAD_PROXY vient d'être posé : le service doit redémarrer
 
 
 def _load_env(*, downloads: bool = False) -> _Env:
@@ -95,6 +96,8 @@ def _load_env(*, downloads: bool = False) -> _Env:
 
     `downloads` : la commande télécharge — le proxy sortant est résolu et annoncé
     avant de servir (`DOWNLOAD_PROXY`, sinon `https_proxy` de l'environnement).
+    Un proxy venu de l'environnement est posé en `DOWNLOAD_PROXY` pour le service
+    (`_save_proxy`), qui ne voit pas l'environnement de l'opérateur.
     """
     ops = _ops()
     try:
@@ -119,6 +122,7 @@ def _load_env(*, downloads: bool = False) -> _Env:
     layout = qs.layout_for(context, settings.allowed_model_dirs)
     waiver = doctor.gpu_waiver_declared(doctor.parse_env_file(env_file))
     proxy = None
+    proxy_saved = False
     if downloads:
         try:
             found = qs.outbound_proxy(str(getattr(settings, "download_proxy", "") or ""), os.environ)
@@ -127,7 +131,34 @@ def _load_env(*, downloads: bool = False) -> _Env:
         if found is not None:
             proxy, source = found
             console.print(f"Proxy sortant des téléchargements : {proxy} ({source})", soft_wrap=True)
-    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver, proxy=proxy)
+            if source != qs.DOWNLOAD_PROXY_SOURCE:
+                proxy_saved = _save_proxy(env_file, proxy)
+    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver, proxy=proxy, proxy_saved=proxy_saved)
+
+
+def _save_proxy(env_file: Path, proxy: Any) -> bool:
+    """
+    Le proxy de l'opérateur, posé en `DOWNLOAD_PROXY` pour le service ; True si écrit.
+
+    Sans lui, la console d'administration (`/admin/hub/*`) télécharge en direct :
+    systemd ne transmet au service ni /etc/environment ni le profil du shell.
+    Un échec n'arrête pas la commande, qui a déjà son proxy : il est signalé.
+    """
+    try:
+        saved = qs.persist_download_proxy(env_file, proxy)
+    except (qs.QuickstartError, OSError) as exc:
+        _notice(
+            f"DOWNLOAD_PROXY non enregistré ({exc}) : la console d'administration téléchargera "
+            f"en direct. Renseignez DOWNLOAD_PROXY={proxy} dans {env_file}, puis redémarrez le service."
+        )
+        return False
+    if saved:
+        console.print(
+            f"DOWNLOAD_PROXY={proxy} enregistré dans {env_file} : la console d'administration "
+            "passera par le même proxy une fois le service redémarré.",
+            soft_wrap=True,
+        )
+    return saved
 
 
 def _gateway_host(env: _Env) -> str:
@@ -926,7 +957,7 @@ def setup(
         restart = _build_step(env, *local_build)
     else:
         restart = _runtime_step(env, host, backend, keep_current=True)
-    _service_step(env, restart)
+    _service_step(env, restart or env.proxy_saved)
     measured = _download_step(env, catalog, entry)
     if measured is not entry:
         _warn_unless_fits(measured, _budget(env, host))
@@ -950,7 +981,7 @@ def runtime_install(
     _validate_backend(backend)
     env = _load_env(downloads=True)
     host = _host_step(env)
-    _service_step(env, _runtime_step(env, host, backend))
+    _service_step(env, _runtime_step(env, host, backend) or env.proxy_saved)
 
 
 @runtime_app.command("build")
@@ -1036,6 +1067,7 @@ def models_pull(
         _fail(exc.full(), exc.code)
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
+    # Pas de redémarrage pour un DOWNLOAD_PROXY tout juste posé : il déchargerait les modèles servis.
     _service_step(env, False)
     measured = _download_step(env, catalog, entry)
     activation = _activation_step(env, measured, skip_smoke=False, catalogued=_catalogued(catalog, entry))
@@ -1043,6 +1075,11 @@ def models_pull(
         console.print(
             f"[green]{escape(entry.id)} est servi.[/green] "
             f"Recette à la demande : evaruntime smoke --model {escape(entry.id)}"
+        )
+    if env.proxy_saved:
+        _notice(
+            "Redémarrez le service pour que la console d'administration emploie ce proxy : "
+            "evaruntime restart"
         )
 
 
