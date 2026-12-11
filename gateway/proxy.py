@@ -50,6 +50,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import database as db
+import model_events
 from background import fire_and_forget
 from config import settings
 from model_manager import (
@@ -444,6 +445,7 @@ async def proxy_request(
             return refusal
 
     # ── Charger le modèle ─────────────────────────────────────────────────────
+    model_events.set_load_source("v1")
     try:
         manager = await model_manager.ensure_model_loaded(model_id)
     except LookupError as exc:

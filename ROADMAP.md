@@ -407,7 +407,7 @@ par `TST-004`, plus haut) :
 | `OPS-022` | P3 | Installation Linux en root seulement (pas de mode utilisateur) ; macOS en LaunchDaemon système, sous le compte de l'opérateur | `sudo` indispensable, y compris pour un essai | Mode sans privilèges (unité systemd utilisateur, LaunchAgent) |
 | `OPS-023` | P3 | Pas d'installation hors ligne : il faut GitHub, PyPI, Hugging Face et un Python système | Hôtes isolés non couverts | Paquet autonome (Python embarqué, runtime et modèle) |
 | `OPS-024` | P3 | Les noms système restent hérités : `llm-gateway.service`, `llmservice`, `/etc/llm-gateway`, `/opt/llm-gateway` | Deux vocabulaires (EVARuntime, llm-gateway) pour un même produit | Migration de noms avec reprise de l'existant, décidée par ADR |
-| `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de projecteur multimodal ni d'embeddings (les GGUF rangés en sous-dossiers, eux, sont pris en charge) ; un slot, et contexte fixé à 8 192 tokens par la CLI (la console le laisse choisir dans le budget) | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
+| `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas d'embeddings ; le projecteur multimodal (`mmproj`) n'est apparié que s'il est publié dans le même dépôt que les poids (vérifié sur son en-tête distant, préfixé du dépôt sur disque) ; un slot, et contexte fixé à 8 192 tokens par la CLI (la console le laisse choisir dans le budget) | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, projecteur pris dans un dépôt voisin, contexte choisi selon le budget |
 | `OPS-026` | P2 | Modèle hors catalogue : révision et SHA-256 épinglés au premier usage, sans revue ; une republication en amont sous le même nom de fichier est refusée comme « fichier divergent », sans commande de mise à jour | L'intégrité protège le transport, pas la provenance ; mettre à jour un modèle demande de déplacer le fichier à la main | Révision conservée dans le manifeste et réutilisée, `eva models update` explicite |
 | `OPS-027` ✅ | P2 | GPU à mémoire unifiée (GB10, Jetson) : `install.sh` dérive désormais `TOTAL_VRAM_GB` de la RAM hôte (80 % via `deploy_gpu_unified_vram_budget`) au lieu de plafonner à `48.0`, et le build CUDA active `-DGGML_CUDA_FA_ALL_QUANTS=ON` | Résolu | Vérifié par tests unitaires (`test_model_registry_tuning.py`, `test_deploy_trees_parity.py`) |
 | `OPS-028` | P2 | Proxy sortant : HTTP sans identifiants seulement ; `bootstrap-apply` l'ignore ; `install.sh` lancé par `sudo` perd `https_proxy` (clone Git, puis `setup`) si `sudoers` ne le conserve pas ; une installation antérieure à l'écriture automatique de `DOWNLOAD_PROXY` laisse la console Hugging Face en direct jusqu'au prochain `setup`/`models pull` (ou une saisie à la main) | Proxy authentifié non couvert ; premier lancement par un compte non root à préparer à la main | Identifiants lus hors URL et jamais journalisés, même réglage pour `bootstrap-apply`, proxy transmis par `install.sh` |
@@ -465,14 +465,32 @@ et [`docs/admin.md`](docs/admin.md#diagnostic-et-conseils-par-modèle)) :
     slots) avec une recommandation à appliquer ;
   - benchmarks, expériences et relevés mémoire persistés (migration SQLite 4).
 
+- **Incidents qui survivent à l'incident** (détails dans
+  [`docs/admin.md`](docs/admin.md#journal-des-incidents-dun-modèle)). Le
+  diagnostic d'un échec de chargement ne vivait que dans un toast de 5 s, celui
+  d'un crash sur une instance détruite aussitôt. Désormais :
+  - journal par modèle (migration SQLite 5) : chargements, échecs avec leur
+    diagnostic assaini, crashs avec code de sortie et cause probable, évictions,
+    déchargements d'inactivité, changements de configuration, avec leur origine
+    (console, requête `/v1`, benchmark, labo, watchdog) ;
+  - carte *Incidents récents* et badge persistant dans la liste des modèles
+    jusqu'à acquittement ; notifications d'erreur qui restent affichées jusqu'à
+    fermeture, avec un bouton *Copier* ;
+  - compteurs Prometheus `eva_model_load_failures_total`,
+    `eva_model_crashes_total`, `eva_model_evictions_total` ;
+  - règles `stability.*` du diagnostic : crashs répétés (cause d'après le
+    signal), échecs de chargement répétés, évictions LRU répétées.
+
 Reste ouvert :
 
 | ID | Priorité | Constat | Conséquence | Acceptation minimale |
 |---|:---:|---|---|---|
 | `ADV-001` | P2 | Conseiller en mode local seulement (501 en cluster) : le relevé de chargement et l'inventaire des fichiers ne remontent pas des node agents | Pas de diagnostic pour les modèles placés sur des nœuds | Relevé et inventaire exposés par le node agent, même réponse qu'en local |
+| `ADV-011` | P3 | Journal des événements en cluster : seuls les chargements vus par la gateway sont journalisés ; crashs, évictions et inactivité sur un nœud restent dans les journaux du node-agent | Un modèle placé sur un nœud qui crashe n'a ni badge ni constat `stability.*` | Événements du node-agent remontés par le protocole de nœud et journalisés par la gateway |
+| `ADV-012` | P3 | Jauges instantanées : `requests_deferred` et le taux d'acceptation du draft sont lus à l'instant du diagnostic (le second repart de zéro à chaque redémarrage de llama-server) | Un pic de file ou une baisse d'acceptation passés n'apparaissent pas dans le diagnostic | Échantillonnage périodique des métriques live, gardé sur une fenêtre glissante |
 | `ADV-002` ✅ | P2 | Relevé de chargement gardé en mémoire, perdu à chaque redémarrage | Résolu : table `load_reports`, réhydratée au démarrage | `test_perf_api.py` |
 | `ADV-003` ✅ | P2 | Gains de vitesse non chiffrés : un conseil d'accélération renvoyait vers un benchmark manuel | Résolu : action `ab_test` sur chaque conseil de vitesse, labo A/B et auto-tune | `test_perf_lab.py`, `test_model_reservation.py` |
-| `ADV-004` | P3 | Familles de drafts et dépôts EAGLE-3/DFlash écrits en dur (`advisor/drafts.py`, vérifiés le 11 décembre 2026) | Une nouvelle famille de modèles n'a pas de suggestion Hugging Face tant que la table n'est pas mise à jour (la saisie libre d'un dépôt reste possible) | Revue de la table à chaque montée du pin llama.cpp, ou découverte par recherche Hub filtrée par éditeur |
+| `ADV-004` | P3 | Dépôts EAGLE-3/DFlash écrits en dur (`advisor/drafts.py`, vérifiés le 11 décembre 2026). Drafts classiques : la table des familles est complétée par une recherche Hub filtrée par éditeur et famille (`advisor/discovery.py`, `test_advisor_discovery.py`) | Une nouvelle tête EAGLE-3/DFlash n'est pas proposée tant que la table n'est pas mise à jour ; la découverte de drafts dépend des métadonnées de l'en-tête (`general.base_model.*`, `general.organization`, `general.basename`, `general.size_label`) et ne trouve rien pour un GGUF qui les omet | Revue de la table EAGLE-3/DFlash à chaque montée du pin llama.cpp |
 | `ADV-005` | P3 | Trois modèles mémoire coexistent : `tuning.py` (profils), `hub_pull.py` (estimation avant téléchargement) et `advisor/memory.py` (le seul qui sait remplacer le calcul par la mesure) | Deux écrans peuvent annoncer des empreintes différentes pour une même configuration | Profils et estimation Hub calculés par `advisor/memory.py` |
 | `ADV-006` | P3 | La concurrence est reconstruite à partir de la durée de bout en bout des requêtes, attente comprise | Le conseil `throughput.slots` peut surestimer le besoin de slots | Temps d'attente de slot enregistré par requête, ou concurrence lue dans les métriques live |
 | `ADV-007` | P3 | Pas encore de conseil pour `--moe-cache-mib`, ni pour les checkpoints de contexte et le cache SWA complet | Ces réglages restent à connaître et à poser à la main | Règles dédiées, vérifiées contre le llama-server épinglé |

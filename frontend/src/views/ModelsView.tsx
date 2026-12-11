@@ -10,9 +10,11 @@ import {
   Trash2,
   Loader2,
   Stethoscope,
+  AlertTriangle,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatDurationSeconds, formatGb } from "../lib/format";
+import { incidentBadgeText } from "../lib/events";
 import type { GatewayStatus, LlamaMetricsMap, ModelStatus } from "../types/api";
 import {
   CapabilityBadge,
@@ -443,6 +445,18 @@ export function ModelsView({
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="space-y-1">
                           <ModelStateBadge state={m.state} />
+                          {/* Incident non acquitté : reste visible jusqu'à acquittement dans le journal du modèle. */}
+                          {m.last_incident && (m.unacked_incidents ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openModel(m.id)}
+                              className="flex items-center gap-1 text-[10px] font-medium text-[var(--signal-danger-text)] hover:underline underline-offset-2 cursor-pointer"
+                              title="Ouvrir le journal des incidents de ce modèle"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              {incidentBadgeText(m.last_incident, m.unacked_incidents ?? 1)}
+                            </button>
+                          )}
                           {m.state === "ready" && (
                             <div className="text-[10px] font-mono text-[var(--text-muted)] tabular-nums">
                               up {formatDurationSeconds(m.uptime_seconds)}

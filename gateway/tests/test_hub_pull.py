@@ -36,7 +36,9 @@ from tests.test_bootstrap_hub import (
     FakeHub,
     FakeResponse,
     gguf_bytes,
+    mmproj_bytes,
     repo,
+    seer,
     sibling,
     tiny_hub,
 )
@@ -453,3 +455,114 @@ def test_hub_routes_require_the_admin_secret(gateway):
         )
     assert run(scenario).status_code in (401, 403)
     assert gateway.hub.requests == []
+
+
+# ── Vision : projecteur multimodal proposé, vérifié, téléchargé ──────────────
+
+# F16 produit 2 048 dimensions pour un modèle texte de 896 : refusé. BF16 convient.
+SEER_F16_BAD = sibling("mmproj-F16.gguf", mmproj_bytes(2048, projection_dim=2048))
+SEER_BF16 = sibling("mmproj-BF16.gguf", mmproj_bytes(2048))
+
+
+def with_seer(gateway) -> None:
+    gateway.hub.repos["acme/seer-4b-gguf"] = seer(SEER_F16_BAD, SEER_BF16)
+    gateway.hub.repos["acme/plain-gguf"] = repo("acme/Plain-GGUF", [sibling("Plain-Q4_K_M.gguf", gguf_bytes(4096))])
+
+
+def test_resolve_offers_vision_with_projectors_checked_on_their_remote_header(gateway):
+    with_seer(gateway)
+
+    async def scenario(client):
+        return (
+            await client.post("/admin/hub/resolve", json={"reference": "acme/Seer-4B-GGUF"}),
+            await client.post("/admin/hub/resolve", json={"reference": "Qwen/Tiny-1B"}),
+            await client.post("/admin/hub/resolve", json={"reference": "acme/Plain-GGUF"}),
+        )
+    seer_answer, tiny_answer, plain_answer = run(scenario)
+
+    vision = seer_answer.json()["vision"]
+    assert vision["available"] and vision["default_enabled"] and vision["task"] == "image-text-to-text"
+    by_label = {p["label"]: p for p in vision["projectors"]}
+    assert by_label["F16"]["compat"] == "incompatible" and "2048" in by_label["F16"]["detail"]
+    assert by_label["BF16"]["compat"] == "compatible" and by_label["BF16"]["size_bytes"] == 2048
+    assert vision["recommended"] == "BF16", "un projecteur incompatible n'est jamais conseillé"
+    assert by_label["BF16"]["file_name"] == "mmproj-BF16.gguf"
+    # Tiny publie un « mmproj » qui n'est pas un projecteur : rien à proposer.
+    tiny = tiny_answer.json()["vision"]
+    assert not tiny["available"] and tiny["projectors"][0]["compat"] == "incompatible"
+    plain = plain_answer.json()["vision"]
+    assert plain == {"available": False, "default_enabled": False, "recommended": None,
+                     "task": "text-generation", "projectors": []}
+    assert not gateway.hub_dir.exists(), "l'estimation n'écrit rien"
+
+
+def test_pull_with_vision_downloads_the_projector_and_registers_vision(gateway):
+    with_seer(gateway)
+
+    async def scenario(client):
+        started = await client.post("/admin/hub/pulls", json=pull_body(
+            reference="acme/Seer-4B-GGUF:Q4_K_M", vision=True,
+        ))
+        assert started.status_code == 202, started.text
+        return started.json(), await wait_for(client, started.json()["job_id"])
+    started, job = run(scenario)
+
+    assert started["vision"] is True and started["projector"] == "BF16"
+    assert job["status"] == "completed", job
+    assert job["total_bytes"] == SEER_BF16["size"] + len(seer()["siblings"][1]["_body"])
+    projector = gateway.hub_dir / "acme-seer-4b-gguf-mmproj-BF16.gguf"
+    assert projector.read_bytes() == SEER_BF16["_body"]
+    assert not (gateway.hub_dir / "acme-seer-4b-gguf-mmproj-F16.gguf").exists()
+    model = gateway.registry.get("seer-4b-q4_k_m")
+    assert model is not None and model.enabled is False
+    assert "vision" in model.capabilities
+    assert Path(model.mmproj_path) == projector and model.mmproj_sha256 == SEER_BF16["lfs"]["sha256"]
+
+
+def test_pull_without_vision_keeps_a_vision_repo_text_only(gateway):
+    with_seer(gateway)
+
+    async def scenario(client):
+        started = await client.post("/admin/hub/pulls", json=pull_body(reference="acme/Seer-4B-GGUF:Q4_K_M"))
+        assert started.status_code == 202, started.text
+        return await wait_for(client, started.json()["job_id"])
+    job = run(scenario)
+
+    assert job["status"] == "completed" and job["vision"] is False and job["projector"] is None
+    model = gateway.registry.get("seer-4b-q4_k_m")
+    assert "vision" not in model.capabilities and model.mmproj_path is None
+    assert not list(gateway.hub_dir.glob("*mmproj*"))
+
+
+@pytest.mark.parametrize("overrides, words", [
+    ({"reference": "acme/Seer-4B-GGUF:Q4_K_M", "vision": True, "projector": "F16"}, "refusé"),
+    ({"reference": "acme/Seer-4B-GGUF:Q4_K_M", "vision": True, "projector": "Q2_K"}, "absent"),
+    ({"reference": "acme/Seer-4B-GGUF:Q4_K_M", "projector": "BF16"}, "n'a de sens"),
+    ({"reference": "acme/Seer-4B-GGUF:Q4_K_M", "vision": True, "purpose": "draft"}, "texte seul"),
+    ({"reference": "acme/Plain-GGUF:Q4_K_M", "vision": True}, "aucun projecteur"),
+    ({"vision": True}, "refusé"),                     # Tiny : son « mmproj » n'est pas un projecteur
+])
+def test_vision_refusals_happen_before_any_byte_is_written(gateway, overrides, words):
+    with_seer(gateway)
+
+    async def scenario(client):
+        return await client.post("/admin/hub/pulls", json=pull_body(**overrides))
+    response = run(scenario)
+    assert response.status_code == 422, response.text
+    assert words in response.json()["detail"]
+    assert not gateway.hub_dir.exists()
+    assert hub_pull.hub_pull_runner.list_jobs() == []
+
+
+def test_the_projector_counts_in_the_budget(gateway, monkeypatch):
+    """Le projecteur est chargé en mémoire GPU avec les poids : un budget juste pour le texte ne suffit plus."""
+    gateway.hub.repos["acme/seer-4b-gguf"] = seer(sibling("mmproj-BF16.gguf", mmproj_bytes(2048), size=2 * _GIB))
+    text_only = hub.Sizing(kv_bytes_per_token=KV_PER_TOKEN).estimate_gb(4096 + len("acme/Seer-4B-GGUF"), 8192)
+    monkeypatch.setattr(admin, "_max_model_capacity_gb", lambda: text_only)
+
+    async def scenario(client):
+        return await client.post("/admin/hub/pulls", json=pull_body(
+            reference="acme/Seer-4B-GGUF:Q4_K_M", vision=True, ctx_size=8192,
+        ))
+    response = run(scenario)
+    assert response.status_code == 422 and "retirez la vision" in response.json()["detail"]

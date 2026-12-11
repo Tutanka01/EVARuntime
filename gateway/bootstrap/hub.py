@@ -28,6 +28,19 @@ choisies : le compteur de téléchargements d'un dépôt tiers n'est pas une pre
 Tout champ lu dans une réponse du Hub est validé avant de servir : il entre dans
 des URL, des noms de fichiers et l'affichage du terminal. Aucun jeton n'est
 envoyé ; un dépôt privé ou gated est refusé.
+
+Vision : le projecteur multimodal (mmproj)
+------------------------------------------
+Les projecteurs publiés dans le dépôt sont listés à part (`RepoInfo.projectors`),
+jamais retenus par `resolve` : c'est l'appelant qui demande la vision
+(`with_projector`). Le projecteur rejoint alors l'ensemble indivisible des
+poids : même révision, SHA-256 imposé, rôle `mmproj` que `registry_writer`
+inscrit en `mmproj_path` et `mmproj_sha256`, capability `vision`. Son nom publié
+est souvent générique (`mmproj-F16.gguf`) : écrit à plat, il est préfixé du
+dépôt pour que deux modèles vision cohabitent. Avant tout téléchargement, son
+en-tête distant est confronté à celui du modèle texte (`check_projector`) :
+llama.cpp refuse un projecteur dont la dimension de sortie diffère de
+`embedding_length`. Une entrée du catalogue reste celle du catalogue.
 """
 from __future__ import annotations
 
@@ -76,6 +89,13 @@ _QUANT_RE = re.compile(
 _URL_PREFIXES = ("https://huggingface.co/", "https://hf.co/", "huggingface.co/", "hf.co/")
 # Projecteur multimodal, matrice d'importance, modèle de brouillon DFlash : pas des poids à servir.
 _AUXILIARY_MARKERS = ("mmproj", "imatrix", "dflash")
+# Le projecteur, lui, accompagne les poids quand l'opérateur veut la vision.
+_PROJECTOR_MARKER = "mmproj"
+# Sans choix explicite : le plus fidèle des formats courants, puis le plus compact.
+# Un projecteur quantisé plus bas abîme la lecture des images pour peu de mémoire gagnée.
+PROJECTOR_PREFERENCE: tuple[str, ...] = ("F16", "BF16", "Q8_0", "F32")
+# Au-delà, un dépôt qui publie des dizaines de projecteurs n'est pas un modèle vision ordinaire.
+MAX_PROJECTORS = 8
 _EMBEDDING_TASKS = frozenset({"feature-extraction", "sentence-similarity", "text-ranking"})
 _API_HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
 
@@ -182,6 +202,29 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class Projector:
+    """
+    Un projecteur multimodal (`mmproj`) publié dans le dépôt : ce qui donne la vue au modèle.
+
+    `file.name` est le nom écrit sur disque, préfixé du dépôt : beaucoup
+    d'éditeurs publient un nom générique (`mmproj-F16.gguf`, `mmproj-model-f16.gguf`)
+    et tout atterrit à plat dans le répertoire des modèles. Sans préfixe, le
+    projecteur d'un second modèle serait refusé comme « fichier divergent ».
+    `file.source_path` garde son chemin dans le dépôt, pour l'URL.
+    """
+    label: str
+    file: catalog_mod.CatalogFile
+
+    @property
+    def size_bytes(self) -> int:
+        return self.file.size_bytes or 0
+
+    @property
+    def remote_name(self) -> str:
+        return self.file.remote_path.rsplit("/", 1)[-1]
+
+
+@dataclass(frozen=True)
 class RepoInfo:
     repo_id: str
     revision: str
@@ -195,6 +238,7 @@ class RepoInfo:
     context_length: int | None
     variants: tuple[Variant, ...]
     gguf_files: int                 # GGUF listés par le Hub, utilisables ou non
+    projectors: tuple[Projector, ...] = ()
 
     @property
     def owner(self) -> str:
@@ -279,6 +323,49 @@ def _variants(files: Sequence[catalog_mod.CatalogFile]) -> tuple[Variant, ...]:
     return tuple(variants)
 
 
+def _is_projector(item: catalog_mod.CatalogFile) -> bool:
+    segments = item.remote_path.lower().split("/")
+    if any(segment == "mtp" or segment.startswith("mtp-") for segment in segments):
+        return False
+    return any(_PROJECTOR_MARKER in segment for segment in segments)
+
+
+def projector_local_name(repo_id: str, remote_name: str) -> str:
+    """
+    Nom sur disque d'un projecteur : `<éditeur>-<dépôt>-<nom distant>`.
+
+    Le nom distant reste le suffixe exact (le téléchargeur le vérifie) ; le
+    préfixe est raccourci pour rester sous la limite d'un nom de fichier GGUF.
+    """
+    owner, _, name = repo_id.partition("/")
+    # `_FILE_RE` : 200 caractères au plus avant « .gguf », séparateur compris.
+    room = 204 - len(remote_name)
+    prefix = _slug(f"{owner}-{name}", room) if room > 0 else ""
+    local = f"{prefix}-{remote_name}" if prefix else remote_name
+    return local if _FILE_RE.match(local) else remote_name
+
+
+def _projectors(files: Sequence[catalog_mod.CatalogFile], repo_id: str) -> tuple[Projector, ...]:
+    found = [item for item in files if _is_projector(item)]
+    # Même nom dans deux dossiers (casse ignorée) : ambigu, comme pour les poids.
+    names = Counter(item.name.lower() for item in found)
+    projectors: list[Projector] = []
+    seen: set[str] = set()
+    for item in sorted(found, key=lambda f: f.name.lower()):
+        if names[item.name.lower()] > 1:
+            continue
+        stem = item.name[: -len(".gguf")]
+        match = _QUANT_RE.search(stem)
+        label = match.group(1).upper() if match else stem
+        if label in seen:
+            label = stem
+        seen.add(label)
+        projectors.append(Projector(label, replace(
+            item, role="mmproj", name=projector_local_name(repo_id, item.name), source_path=item.remote_path,
+        )))
+    return tuple(projectors[:MAX_PROJECTORS])
+
+
 def parse_model_info(document: Any) -> RepoInfo:
     """Réponse de `/api/models/<dépôt>?blobs=true`, validée champ par champ."""
     if not isinstance(document, Mapping):
@@ -340,6 +427,7 @@ def parse_model_info(document: Any) -> RepoInfo:
         context_length=_positive_int(gguf.get("context_length")),
         variants=_variants(files),
         gguf_files=gguf_files,
+        projectors=_projectors(files, repo_id),
     )
 
 
@@ -463,6 +551,33 @@ def pick_variant(variants: Sequence[Variant], selector: str | None, repo_id: str
     return min(variants, key=lambda v: (v.total_bytes, v.label))
 
 
+def pick_projector(projectors: Sequence[Projector], selector: str | None, repo_id: str) -> Projector:
+    """
+    Le projecteur désigné (libellé `F16` ou nom de fichier dans le dépôt).
+
+    Sans sélecteur : le premier présent de `PROJECTOR_PREFERENCE`, sinon le plus petit.
+    """
+    if not projectors:
+        raise HubError(
+            f"« {repo_id} » ne publie aucun projecteur multimodal (mmproj) : "
+            "la vision n'est pas disponible depuis ce dépôt"
+        )
+    if selector:
+        wanted = selector.lower()
+        for projector in projectors:
+            if wanted in (projector.label.lower(), projector.remote_name.lower()):
+                return projector
+        raise HubError(
+            f"projecteur « {selector} » absent de {repo_id}. Disponibles : "
+            + ", ".join(p.label for p in projectors)
+        )
+    by_label = {projector.label: projector for projector in projectors}
+    for label in PROJECTOR_PREFERENCE:
+        if label in by_label:
+            return by_label[label]
+    return min(projectors, key=lambda p: (p.size_bytes, p.label))
+
+
 def rough_estimate_gb(total_bytes: int) -> float:
     """
     Mémoire estimée sans en-tête GGUF : (poids × 1,1 + 1 Gio) × 1,2.
@@ -518,6 +633,8 @@ class Sizing:
     context_length: int | None = None
     architecture: str | None = None
     is_moe: bool = False
+    # Dimension des embeddings du modèle texte : celle qu'un projecteur doit produire.
+    embedding_length: int | None = None
 
     @property
     def basis(self) -> str:
@@ -560,6 +677,7 @@ def sizing_from_header(header: gguf_meta.GgufHeader) -> Sizing:
         context_length=header.context_length,
         architecture=_text(header.architecture, 64),
         is_moe=header.is_moe,
+        embedding_length=header.embedding_length,
     )
 
 
@@ -690,6 +808,82 @@ async def probe_header(
         await response.close()
 
 
+# ── Projecteur multimodal : vérifié avant téléchargement ──────────────────────
+
+PROJECTOR_COMPATIBLE = "compatible"
+PROJECTOR_INCOMPATIBLE = "incompatible"
+PROJECTOR_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class ProjectorCheck:
+    """
+    Verdict sur un couple modèle texte + projecteur, établi sur les deux en-têtes distants.
+
+    `incompatible` : llama-server refuserait de charger ce couple, ou le fichier
+    ne donne pas la vue. `unknown` : un en-tête manque ou ne déclare pas la
+    dimension ; llama-server tranchera au chargement.
+    """
+    status: str
+    detail: str
+    has_audio: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"compat": self.status, "detail": self.detail, "has_audio": self.has_audio}
+
+
+def check_projector(header: gguf_meta.GgufHeader | None, text_embedding_length: int | None) -> ProjectorCheck:
+    """Règle de llama.cpp (`mtmd`) : la dimension produite par le projecteur est celle du modèle texte."""
+    if header is None:
+        return ProjectorCheck(
+            PROJECTOR_UNKNOWN,
+            "en-tête du projecteur illisible à distance : compatibilité vérifiée seulement au chargement",
+        )
+    facts = header.projector
+    if facts is None:
+        return ProjectorCheck(
+            PROJECTOR_INCOMPATIBLE,
+            f"ce fichier n'est pas un projecteur multimodal (architecture {header.architecture or 'inconnue'})",
+        )
+    if facts.has_vision is False:
+        return ProjectorCheck(
+            PROJECTOR_INCOMPATIBLE, "projecteur sans encodeur d'images (audio seul) : il ne donne pas la vue",
+            facts.has_audio,
+        )
+    dim = facts.projection_dim
+    if dim and text_embedding_length and dim != text_embedding_length:
+        return ProjectorCheck(
+            PROJECTOR_INCOMPATIBLE,
+            f"le projecteur produit des embeddings de {dim}, le modèle texte en attend {text_embedding_length} : "
+            "llama-server refuserait de charger ce couple",
+            facts.has_audio,
+        )
+    if dim and text_embedding_length:
+        return ProjectorCheck(
+            PROJECTOR_COMPATIBLE, f"dimension de projection {dim}, identique à celle du modèle texte",
+            facts.has_audio,
+        )
+    return ProjectorCheck(
+        PROJECTOR_UNKNOWN,
+        "dimension de projection non déclarée (ou modèle texte illisible) : vérifiée seulement au chargement",
+        facts.has_audio,
+    )
+
+
+async def probe_projector(
+    source: RepoInfo,
+    projector: Projector,
+    *,
+    transport: downloader.HttpTransport | None = None,
+    endpoint: str = DEFAULT_ENDPOINT,
+    parse: Any = None,
+) -> gguf_meta.GgufHeader | None:
+    """En-tête distant d'un projecteur (quelques kilo-octets de métadonnées, pas de vocabulaire)."""
+    return await probe_header(
+        source, Variant(projector.label, (projector.file,)), transport=transport, endpoint=endpoint, parse=parse,
+    )
+
+
 # ── Entrée ────────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -701,6 +895,9 @@ class Resolution:
     entry: catalog_mod.CatalogEntry
     catalogued: bool                 # True : c'est une entrée revue de catalog.yaml
     recorded_on: str
+    # Projecteur joint aux poids (vision) ; None : texte seul. Jamais choisi par
+    # `resolve` : l'appelant le demande par `with_projector`.
+    projector: Projector | None = None
 
     @property
     def converted(self) -> bool:
@@ -777,51 +974,75 @@ def _license(source: RepoInfo, base: RepoInfo | None, recorded_on: str) -> catal
 
 def _build(
     reference: HubReference, source: RepoInfo, base: RepoInfo | None, variant: Variant,
-    catalog: catalog_mod.Catalog, recorded_on: str,
+    catalog: catalog_mod.Catalog, recorded_on: str, projector: Projector | None = None,
 ) -> Resolution:
-    # Même dépôt, même fichier qu'une entrée revue : c'est elle qui sert, avec sa révision.
+    # Même dépôt, même fichier qu'une entrée revue : c'est elle qui sert, avec sa
+    # révision et son projecteur éventuel (le catalogue en décide, pas l'appelant).
     for known in catalog.entries:
         weights = sorted(f.name for f in known.files if f.role != "mmproj")
         if known.repo_id.lower() == source.repo_id.lower() and weights[0] == variant.primary_name:
             return Resolution(reference, source, base, variant, known, True, recorded_on)
 
     model_name = re.sub(r"-gguf$", "", source.name, flags=re.IGNORECASE)
-    estimate = rough_estimate_gb(variant.total_bytes)
+    files = variant.files + ((projector.file,) if projector else ())
+    total = variant.total_bytes + (projector.size_bytes if projector else 0)
+    estimate = rough_estimate_gb(total)
+    vision = f" + vision ({projector.label})" if projector else ""
     entry = catalog_mod.CatalogEntry(
         id=_entry_id(variant, source, catalog),
         family=_slug(model_name, 63) or "hors-catalogue",
-        display_name=f"{model_name} — {variant.label}",
-        description=f"Hors catalogue EVARuntime : {source.repo_id}, {variant.label}.",
+        display_name=f"{model_name} — {variant.label}{vision}",
+        description=f"Hors catalogue EVARuntime : {source.repo_id}, {variant.label}{vision}.",
         use_cases=("chat",),
         provider="huggingface",
         repo_id=source.repo_id,
         repo_url=f"https://huggingface.co/{source.repo_id}",
         revision=source.revision,
         revision_recorded_on=recorded_on,
-        files=catalog_mod.FileSet(files=variant.files),
+        files=catalog_mod.FileSet(files=files),
         license=_license(source, base, recorded_on),
         runtime=catalog_mod.RuntimeBlock(
             min_llama_build=0,
-            capabilities=("text_generation", "streaming"),
+            capabilities=("text_generation", "streaming") + (("vision",) if projector else ()),
+            requires_mmproj=projector is not None,
             defaults=catalog_mod.RuntimeDefaults(
                 ctx_size=min(source.context_length or DEFAULT_CTX_SIZE, DEFAULT_CTX_SIZE),
                 parallel=1, cache_type_k="f16", cache_type_v="f16",
             ),
         ),
         resources=catalog_mod.ResourceEstimate(
-            disk_gb=round(variant.total_bytes / _GIB, 2),
+            disk_gb=round(total / _GIB, 2),
             initial_vram_gb=estimate, initial_ram_gb=estimate,
             estimation_basis=ESTIMATION_ROUGH,
         ),
     )
-    return Resolution(reference, source, base, variant, entry, False, recorded_on)
+    return Resolution(reference, source, base, variant, entry, False, recorded_on, projector)
 
 
 def with_variant(resolution: Resolution, selector: str, catalog: catalog_mod.Catalog) -> Resolution:
     """La même résolution pour une autre quantisation du dépôt, sans nouvel appel réseau."""
     source = resolution.source
     variant = pick_variant(source.variants, selector, source.repo_id)
-    return _build(resolution.reference, source, resolution.base, variant, catalog, resolution.recorded_on)
+    return _build(
+        resolution.reference, source, resolution.base, variant, catalog, resolution.recorded_on,
+        resolution.projector,
+    )
+
+
+def with_projector(
+    resolution: Resolution, projector: Projector | None, catalog: catalog_mod.Catalog,
+) -> Resolution:
+    """
+    La même résolution avec (ou sans) projecteur multimodal, sans nouvel appel réseau.
+
+    Avec : le projecteur rejoint l'ensemble indivisible des fichiers (même
+    révision, SHA-256 imposé) et l'entrée déclare `vision`. Une entrée revue du
+    catalogue reste celle du catalogue.
+    """
+    return _build(
+        resolution.reference, resolution.source, resolution.base, resolution.variant, catalog,
+        resolution.recorded_on, projector,
+    )
 
 
 async def resolve(
@@ -876,11 +1097,13 @@ async def resolve(
 
 
 __all__ = [
-    "DEFAULT_CTX_SIZE", "ESTIMATION_HEADER", "ESTIMATION_ROUGH", "MAX_FOLDER_DEPTH", "QUANT_PREFERENCE",
-    "TRUSTED_CONVERTERS", "UNQUANTIZED",
+    "DEFAULT_CTX_SIZE", "ESTIMATION_HEADER", "ESTIMATION_ROUGH", "MAX_FOLDER_DEPTH", "MAX_PROJECTORS",
+    "PROJECTOR_COMPATIBLE", "PROJECTOR_INCOMPATIBLE", "PROJECTOR_PREFERENCE", "PROJECTOR_UNKNOWN",
+    "QUANT_PREFERENCE", "TRUSTED_CONVERTERS", "UNQUANTIZED",
     "HubError", "HubReference", "HubUnavailable", "InvalidReference", "NoConversion", "NotFound",
-    "RepoInfo", "Resolution", "Sizing", "Variant",
-    "default_ctx_size", "degraded", "looks_like_reference", "parse_model_info", "parse_reference",
-    "pick_variant", "probe_header", "recommend_variant", "resolve", "rough_estimate_gb",
-    "sizing_from_header", "sizing_of", "with_variant",
+    "Projector", "ProjectorCheck", "RepoInfo", "Resolution", "Sizing", "Variant",
+    "check_projector", "default_ctx_size", "degraded", "looks_like_reference", "parse_model_info",
+    "parse_reference", "pick_projector", "pick_variant", "probe_header", "probe_projector",
+    "projector_local_name", "recommend_variant", "resolve", "rough_estimate_gb",
+    "sizing_from_header", "sizing_of", "with_projector", "with_variant",
 ]

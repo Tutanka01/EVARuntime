@@ -23,6 +23,7 @@ from pydantic import ValidationError
 import database as db
 import hub_pull
 import load_report
+import model_events
 from auth import require_admin
 from bootstrap import hub
 from bootstrap import quickstart as qs
@@ -1001,6 +1002,7 @@ async def resolve_hub_model(
     if isinstance(resolution, JSONResponse):
         return resolution
     sizing = await hub_pull.sizing_for(resolution, transport=transport)
+    checks = await hub_pull.projector_checks(resolution, sizing, transport=transport)
     return hub_pull.describe(
         resolution,
         sizing,
@@ -1010,7 +1012,49 @@ async def resolve_hub_model(
         registered=lambda model_id: model_manager.registry.get(model_id) is not None,
         directory=hub_pull.download_dir(settings.allowed_model_dirs or []),
         outbound_proxy=hub_pull.proxy_of(transport),
+        projectors=checks,
     )
+
+
+async def _with_requested_projector(
+    resolution: hub.Resolution, body: HubPullRequest, sizing: hub.Sizing, catalog, transport,
+) -> hub.Resolution:
+    """La vision demandée par la console, vérifiée avant tout octet téléchargé."""
+    if not body.vision:
+        if body.projector is not None:
+            raise HTTPException(status_code=422, detail="« projector » n'a de sens qu'avec « vision » activée.")
+        return resolution
+    if body.purpose != "model":
+        raise HTTPException(status_code=422, detail="Un draft sert au texte seul : retirez « vision ».")
+    if resolution.catalogued:
+        if "vision" in resolution.entry.runtime.capabilities:
+            return resolution
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"« {resolution.entry.id} » est une entrée revue du catalogue, sans vision : "
+                "son contenu est fixé par le catalogue."
+            ),
+        )
+    source = resolution.source
+    try:
+        if body.projector is not None:
+            projector = hub.pick_projector(source.projectors, body.projector, source.repo_id)
+            candidates: tuple[hub.Projector, ...] = (projector,)
+        else:
+            # Sans choix explicite : celui que l'estimation recommande, jamais un incompatible.
+            candidates = source.projectors
+            hub.pick_projector(candidates, None, source.repo_id)       # dépôt sans projecteur : 422
+    except hub.HubError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    checks = await hub_pull.projector_checks(
+        resolution, sizing, transport=transport, only=candidates[0] if len(candidates) == 1 else None,
+    )
+    usable = tuple(p for p in candidates if checks[p.label].status != hub.PROJECTOR_INCOMPATIBLE)
+    if not usable:
+        refused = "; ".join(f"{p.label} : {checks[p.label].detail}" for p in candidates)
+        raise HTTPException(status_code=422, detail=f"Projecteur refusé — {refused}.")
+    return hub.with_projector(resolution, hub.pick_projector(usable, None, source.repo_id), catalog)
 
 
 @router.post("/hub/pulls", response_model=HubPullJobResponse, status_code=202)
@@ -1071,24 +1115,27 @@ async def start_hub_pull(
                 f"Contexte {body.ctx_size} supérieur à celui du modèle ({sizing.context_length})."
             ),
         )
+    catalog = hub_pull.load_catalog()
+    resolution = await _with_requested_projector(resolution, body, sizing, catalog, api_transport)
     entry = hub_pull.with_ctx_size(resolution.entry, body.ctx_size)
     if body.purpose == "model" and model_manager.registry.get(entry.id) is not None:
         raise HTTPException(
             status_code=409,
             detail=f"Le modèle « {entry.id} » est déjà enregistré : rien à télécharger.",
         )
-    estimate = sizing.estimate_gb(resolution.variant.total_bytes, body.ctx_size)
+    # Le projecteur est chargé en mémoire GPU avec les poids : il compte dans le budget.
+    projector_bytes = resolution.projector.size_bytes if resolution.projector else 0
+    estimate = sizing.estimate_gb(resolution.variant.total_bytes + projector_bytes, body.ctx_size)
     budget = _max_model_capacity_gb()
     if budget is not None and estimate > budget:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"{resolution.variant.label} à {body.ctx_size} tokens : ~{estimate:g} Go estimés, "
-                f"au-delà du budget ({budget:.1f} Go). Choisissez une quantisation plus petite "
-                "ou un contexte plus court."
+                f"{resolution.variant.label}{' + vision' if projector_bytes else ''} à {body.ctx_size} "
+                f"tokens : ~{estimate:g} Go estimés, au-delà du budget ({budget:.1f} Go). Choisissez une "
+                "quantisation plus petite, un contexte plus court, ou retirez la vision."
             ),
         )
-    catalog = hub_pull.load_catalog()
     try:
         needs_license = entry.license.operator_acceptance_required and not await asyncio.to_thread(
             qs.license_recorded, catalog, entry, directory,
@@ -1411,6 +1458,8 @@ async def update_model(
             unload_reason, model_id,
         )
 
+    model_events.record(model_id, model_events.CONFIG_CHANGED, source="admin", data={"changed_keys": sorted(updates)})
+
     # Avertissement KV cache si vram_gb ou llama_params ont changé
     if "vram_gb" in updates or "llama_params" in updates:
         lp_schema = LlamaParamsSchema(**model.llama_params.__dict__)
@@ -1482,6 +1531,7 @@ async def load_model(
     forget_load_failures = getattr(model_manager, "forget_load_failures", None)
     if forget_load_failures is not None:
         forget_load_failures(model_id)
+    model_events.set_load_source("admin")
     try:
         await model_manager.ensure_model_loaded(model_id)
     except LookupError as exc:

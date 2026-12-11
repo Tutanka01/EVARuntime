@@ -27,6 +27,7 @@ from advisor_api import router as advisor_router
 from auth import get_current_user
 from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
+import events_api
 from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
@@ -270,6 +271,9 @@ async def lifespan(app: FastAPI):
     # Mesures de performance et relevés mémoire : réhydratés depuis SQLite,
     # puis persistés à chaque nouvelle mesure (ADV-002).
     await perf_api.start_persistence()
+    # Journal des événements de modèle : résumé des incidents non acquittés
+    # réhydraté, puis chaque événement persisté en tâche de fond.
+    await events_api.start_persistence()
 
     # ── Rétention RGPD (usage_log + sauvegardes pre-migration) ────────────────
     # Une passe au démarrage (borne aussi les fichiers hérités d'avant ce
@@ -335,6 +339,7 @@ async def lifespan(app: FastAPI):
     if remaining:
         log.info("Flush des tâches d'arrière-plan : %d encore en cours.", remaining)
     perf_api.detach_persistence()
+    events_api.detach_persistence()
     # Après le flush : les dernières lignes d'usage passent par la connexion
     # partagée d'écriture.
     await db.close_shared_db()
@@ -370,6 +375,7 @@ app.add_middleware(
 
 app.include_router(admin_router)
 app.include_router(advisor_router)
+app.include_router(events_api.router)
 app.include_router(perf_api.router)
 app.include_router(metrics_router)
 

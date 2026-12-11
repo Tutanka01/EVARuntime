@@ -43,6 +43,7 @@ import httpx
 from config import settings
 from gpu_inventory import probe_gpu_memory
 import load_report
+import model_events
 import perf_workload
 from server_manager import admin_load_error_message, describe_exit, exit_signal_hint
 
@@ -336,6 +337,7 @@ class BenchmarkRunner:
     async def _execute(
         self, model_manager: Any, job: BenchmarkJob, spec: perf_workload.WorkloadSpec,
     ) -> None:
+        model_events.set_load_source("benchmark")
         job.status = "running"
         job.phase = "loading"
         vram_peaks: list[float] = []

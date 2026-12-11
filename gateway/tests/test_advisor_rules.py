@@ -105,6 +105,25 @@ def test_tete_mtp_proposee(tmp_path: Path) -> None:
     assert "acceleration.ngram_mod" not in ids, "MTP disponible : pas d'alternative au rabais"
 
 
+def test_recherche_hub_proposee_hors_table(tmp_path: Path) -> None:
+    """Architecture absente de la table : la recherche par éditeur et famille reste proposée."""
+    rep = report.build(_inputs(tmp_path, Spec(arch="deepseek2", tokens=vocab(400), pad_to=64 * _MIB)))
+    finding = _ids(rep)["acceleration.hub_draft"]
+    assert finding["action"] == {"kind": "search_hub_drafts"}
+    assert "éditeur et famille" in finding["detail"]
+
+
+def test_alternatives_sans_telechargement(tmp_path: Path) -> None:
+    plain = Spec(tokens=vocab(400)).header(tmp_path, "plain.gguf")
+    assert [f.id for f in rules.speculative_alternatives(plain, [])] == ["acceleration.ngram_mod"]
+    assert rules.speculative_alternatives(plain, [], "ngram-mod") == [], "déjà en service"
+    mtp = Spec(nextn=1, tokens=vocab(400)).header(tmp_path, "mtp.gguf")
+    assert [f.id for f in rules.speculative_alternatives(mtp, [])] == ["acceleration.mtp_available"]
+    qwen = Spec(name="Qwen3 32B", basename="Qwen3", size_label="32B").header(tmp_path, "q.gguf")
+    ids = [f.id for f in rules.speculative_alternatives(qwen, drafts.advanced_options(qwen))]
+    assert ids == ["acceleration.eagle3", "acceleration.ngram_mod"]
+
+
 def test_draft_local_compatible_propose_avec_son_cout(tmp_path: Path) -> None:
     draft = Spec(name="Qwen3 0.6B", blocks=28, tokens=vocab(400), pad_to=4 * _MIB).write(
         tmp_path / "models", "qwen3-0.6b.gguf")

@@ -974,6 +974,22 @@ def hub_sizing(resolution: hub.Resolution, *, transport: Any | None = None) -> h
     return hub.sizing_of(header, resolution.source)
 
 
+def hub_projector_check(
+    resolution: hub.Resolution, projector: hub.Projector, *, transport: Any | None = None,
+) -> hub.ProjectorCheck:
+    """Compatibilité d'un projecteur avec le modèle texte, lue sur les deux en-têtes distants."""
+    options: dict[str, Any] = {} if transport is None else {"transport": transport}
+
+    async def run() -> hub.ProjectorCheck:
+        text, image = await asyncio.gather(
+            hub.probe_header(resolution.source, resolution.variant, **options),
+            hub.probe_projector(resolution.source, projector, **options),
+        )
+        return hub.check_projector(image, text.embedding_length if text else None)
+
+    return asyncio.run(run())
+
+
 def _weights_name(files: Sequence[Any]) -> str | None:
     """Le fichier que charge llama-server : le GGUF, ou le premier shard de la série."""
     names = sorted(str(getattr(f, "name", "")) for f in files if getattr(f, "role", "") != "mmproj")

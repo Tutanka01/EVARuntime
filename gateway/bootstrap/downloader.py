@@ -592,8 +592,10 @@ def build_file_url(entry: catalog_mod.CatalogEntry, filename: str, *, endpoint: 
             "fichiers du catalogue — aucun fichier non listé n'est téléchargé"
         )
     # Sous-dossier du dépôt : chaque segment est un nom simple, le dernier est le fichier déclaré.
+    # Seule exception : un projecteur multimodal est préfixé sur disque (`hub.projector_local_name`),
+    # son nom distant restant le suffixe exact du nom local.
     segments = cfile.remote_path.split("/")
-    if segments[-1] != cfile.name or any(
+    if not _same_file(cfile, segments[-1]) or any(
         not segment or segment.startswith(".") for segment in segments
     ):
         raise DownloadError(
@@ -603,6 +605,18 @@ def build_file_url(entry: catalog_mod.CatalogEntry, filename: str, *, endpoint: 
     return (
         f"{endpoint.rstrip('/')}/{entry.repo_id}/resolve/{entry.revision}/"
         + urllib.parse.quote(cfile.remote_path)
+    )
+
+
+def _same_file(cfile: catalog_mod.CatalogFile, remote_name: str) -> bool:
+    """Le nom local désigne bien le fichier distant : identique, ou projecteur préfixé."""
+    if remote_name == cfile.name:
+        return True
+    return (
+        cfile.role == "mmproj"
+        and "mmproj" in remote_name.lower()
+        and remote_name.endswith(".gguf")
+        and cfile.name.endswith("-" + remote_name)
     )
 
 

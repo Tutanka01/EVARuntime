@@ -40,6 +40,8 @@ class Inputs:
     header_of: HeaderOf = drafts.cached_header
     extra: dict[str, Any] = field(default_factory=dict)
     loaded: bool = False
+    # Résumé du journal des événements (`events_api.advisor_summary`).
+    events: dict[str, Any] | None = None
 
 
 def gguf_summary(header: GgufHeader) -> dict[str, Any]:
@@ -155,8 +157,10 @@ def build(inputs: Inputs) -> dict[str, Any]:
         advanced=advanced,
         ram_total_gb=inputs.ram_total_gb,
         loaded=inputs.loaded,
+        events=inputs.events,
     )
-    findings = rules.evaluate(ctx) if header is not None else []
+    # Sans en-tête lisible, seules les règles du journal ont de quoi conclure.
+    findings = rules.evaluate(ctx) if header is not None else rules.evaluate(ctx, rules.EVENT_RULES)
     counts = {severity: 0 for severity in rules.SEVERITY_ORDER}
     for finding in findings:
         counts[finding.severity] += 1
@@ -178,6 +182,7 @@ def build(inputs: Inputs) -> dict[str, Any]:
         "measured": inputs.measured,
         "live": inputs.live,
         "usage": inputs.usage.to_dict() if inputs.usage else None,
+        "events": inputs.events,
         "drafts": {
             "local": [c.to_dict() for c in local],
             "advanced": [a.to_dict() for a in advanced],

@@ -705,12 +705,15 @@ def _hub_transport(env: _Env) -> Any | None:
 
 def _resolve_model(
     env: _Env, catalog: catalog_mod.Catalog, text: str, *, ask: bool, budget: float | None = None,
+    vision: bool | None = None,
 ) -> catalog_mod.CatalogEntry:
     """
     Identifiant du catalogue, modèle hors catalogue déjà téléchargé, ou dépôt Hugging Face.
 
     `ask` (terminal, sans `--yes`) : un dépôt qui publie plusieurs quantisations
-    les montre et laisse choisir, sauf si la référence en nomme déjà une.
+    les montre et laisse choisir, sauf si la référence en nomme déjà une ; un
+    dépôt qui publie un projecteur multimodal demande si la vision est voulue.
+    `vision` : `--vision` / `--no-vision` (None : question, ou défaut du dépôt).
     """
     text = text.strip()
     entry = catalog.get(text)
@@ -742,15 +745,70 @@ def _resolve_model(
             with console.status("Hugging Face : lecture de l'en-tête GGUF…"):
                 sizing = qs.hub_sizing(resolution, transport=_hub_transport(env))
             resolution = _ask_variant(resolution, catalog, budget, sizing)
+        resolution = _choose_vision(env, resolution, catalog, vision, ask=ask)
     except hub.HubError as exc:
         raise _ChoiceError(str(exc), exc.exit_code) from exc
     _show_resolution(resolution)
     return resolution.entry
 
 
+def _choose_vision(
+    env: _Env, resolution: hub.Resolution, catalog: catalog_mod.Catalog, vision: bool | None, *, ask: bool,
+) -> hub.Resolution:
+    """
+    La vision : le projecteur multimodal (mmproj) que publie le dépôt, avec les poids.
+
+    `--vision` / `--no-vision` tranchent. Sinon, en terminal, la question est
+    posée (oui par défaut) ; sans terminal ou avec `--yes`, la vision suit le
+    dépôt : activée quand il publie un projecteur compatible. Le projecteur est
+    vérifié sur son en-tête distant AVANT le téléchargement.
+    """
+    if vision is False:
+        return resolution
+    source = resolution.source
+    if resolution.catalogued:
+        if vision and "vision" not in resolution.entry.runtime.capabilities:
+            raise _ChoiceError(
+                f"« {resolution.entry.id} » est une entrée revue du catalogue, sans vision : "
+                "son contenu est fixé par le catalogue."
+            )
+        return resolution
+    if not source.projectors:
+        if vision:
+            raise _ChoiceError(
+                f"« {source.repo_id} » ne publie aucun projecteur multimodal (mmproj) : "
+                "la vision n'est pas disponible depuis ce dépôt.", 1,
+                hint="Relancez sans --vision, ou désignez un dépôt qui publie un mmproj.",
+            )
+        return resolution
+    projector = hub.pick_projector(source.projectors, None, source.repo_id)
+    with console.status("Hugging Face : lecture de l'en-tête du projecteur…"):
+        check = qs.hub_projector_check(resolution, projector, transport=_hub_transport(env))
+    if check.status == hub.PROJECTOR_INCOMPATIBLE:
+        if vision:
+            raise _ChoiceError(f"Projecteur {projector.label} de {source.repo_id} refusé : {check.detail}.", 1)
+        _notice(f"Projecteur {projector.label} écarté : {check.detail}. Le modèle sera servi en texte seul.")
+        return resolution
+    size = f"{projector.size_bytes / 1e9:.2f} Go"
+    if vision is None:
+        vision = typer.confirm(
+            f"Ce dépôt publie un projecteur vision ({projector.label}, {size}, chargé en mémoire GPU avec "
+            "le modèle). Activer la vision (images en entrée) ?",
+            default=True,
+        ) if ask else True
+    if not vision:
+        return resolution
+    console.print(
+        f"→ Vision : projecteur {projector.label} ({size}) — {check.detail}. "
+        "Chaque image consomme des centaines de tokens de contexte.",
+        markup=False, soft_wrap=True,
+    )
+    return hub.with_projector(resolution, projector, catalog)
+
+
 def _ask_model(
     env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog, budget: float,
-    recommended: catalog_mod.CatalogEntry | None, why: str,
+    recommended: catalog_mod.CatalogEntry | None, why: str, *, vision: bool | None = None,
 ) -> tuple[catalog_mod.CatalogEntry, str]:
     """Montre le catalogue, puis demande : numéro, identifiant ou dépôt Hugging Face. Redemande après un refus."""
     table, choices = _catalog_table(
@@ -776,7 +834,7 @@ def _ask_model(
                 if not 1 <= int(answer) <= len(choices):
                     raise _ChoiceError(f"numéro hors liste : {answer} (1 à {len(choices)})")
                 return choices[int(answer) - 1], "choisi"
-            return _resolve_model(env, catalog, answer, ask=True, budget=budget), "choisi"
+            return _resolve_model(env, catalog, answer, ask=True, budget=budget, vision=vision), "choisi"
         except _ChoiceError as exc:
             err_console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
 
@@ -792,19 +850,20 @@ def _warn_unless_fits(entry: catalog_mod.CatalogEntry, budget: float) -> None:
 def _choose_model(
     env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog,
     requested: Optional[str], *, backend: str, assume_yes: bool, interactive: bool,
+    vision: bool | None = None,
 ) -> catalog_mod.CatalogEntry:
     budget = _budget(env, host)
     ask = interactive and not assume_yes
     if requested:
         try:
-            entry = _resolve_model(env, catalog, requested, ask=ask, budget=budget)
+            entry = _resolve_model(env, catalog, requested, ask=ask, budget=budget, vision=vision)
         except _ChoiceError as exc:
             _fail(exc.full(), exc.code)
         why = "choisi par --model"
     else:
         recommended, why = _recommend(env, host, catalog, backend)
         if ask:
-            entry, why = _ask_model(env, host, catalog, budget, recommended, why)
+            entry, why = _ask_model(env, host, catalog, budget, recommended, why, vision=vision)
         elif recommended is None:
             _fail(
                 f"aucun modèle épinglé et permissif du catalogue ne tient dans {budget:.1f} Go : "
@@ -918,6 +977,11 @@ def setup(
         False, "--skip-smoke",
         help="Ne pas prouver le premier token : le modèle est enregistré mais reste désactivé.",
     ),
+    vision: Optional[bool] = typer.Option(
+        None, "--vision/--no-vision",
+        help="Dépôt Hugging Face : télécharger aussi son projecteur multimodal (mmproj) pour accepter "
+             "des images. Défaut : question en terminal, sinon activée quand le dépôt en publie un.",
+    ),
 ) -> None:
     """Du runtime au premier token : runtime épinglé, modèle vérifié, premier utilisateur et sa clé."""
     interactive = _interactive()
@@ -939,7 +1003,9 @@ def setup(
     # 1. Questions d'abord, pour que l'opérateur puisse s'absenter ensuite.
     host = _host_step(env)
     local_build = _offer_build(env, host, backend, assume_yes=yes, interactive=interactive)
-    entry = _choose_model(env, host, catalog, model, backend=backend, assume_yes=yes, interactive=interactive)
+    entry = _choose_model(
+        env, host, catalog, model, backend=backend, assume_yes=yes, interactive=interactive, vision=vision,
+    )
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
     username = user or qs.default_login()
@@ -1055,6 +1121,11 @@ def models_pull(
         ..., help="Identifiant du catalogue (evaruntime models list) ou dépôt Hugging Face org/nom[:quantisation].",
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accepte sans question une licence PERMISSIVE."),
+    vision: Optional[bool] = typer.Option(
+        None, "--vision/--no-vision",
+        help="Dépôt Hugging Face : télécharger aussi son projecteur multimodal (mmproj) pour accepter "
+             "des images. Défaut : question en terminal, sinon activée quand le dépôt en publie un.",
+    ),
 ) -> None:
     """Licence, téléchargement vérifié, enregistrement, premier token prouvé, puis activation."""
     interactive = _interactive()
@@ -1062,7 +1133,7 @@ def models_pull(
     _require_admin_secret(env)
     catalog = _load_catalog()
     try:
-        entry = _resolve_model(env, catalog, model_id, ask=interactive and not yes)
+        entry = _resolve_model(env, catalog, model_id, ask=interactive and not yes, vision=vision)
     except _ChoiceError as exc:
         _fail(exc.full(), exc.code)
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):

@@ -163,6 +163,81 @@ async def sizing_for(resolution: hub.Resolution, *, transport: Any | None = None
     return sizing
 
 
+# Verdicts sur les projecteurs : même immuabilité que l'en-tête (dépôt, révision, fichier).
+_projector_cache: OrderedDict[tuple[str, str, str, int | None], hub.ProjectorCheck] = OrderedDict()
+
+
+async def projector_checks(
+    resolution: hub.Resolution,
+    sizing: hub.Sizing,
+    *,
+    transport: Any | None = None,
+    only: hub.Projector | None = None,
+) -> dict[str, hub.ProjectorCheck]:
+    """
+    Verdict de compatibilité de chaque projecteur du dépôt (ou du seul `only`), par libellé.
+
+    Lus en parallèle sur leurs premiers mégaoctets ; un en-tête illisible donne
+    `unknown`, jamais une erreur : llama-server tranchera au chargement.
+    """
+    source = resolution.source
+    projectors = (only,) if only is not None else source.projectors
+
+    async def one(projector: hub.Projector) -> tuple[str, hub.ProjectorCheck]:
+        key = (source.repo_id.lower(), source.revision, projector.file.remote_path, sizing.embedding_length)
+        cached = _projector_cache.get(key)
+        if cached is not None:
+            _projector_cache.move_to_end(key)
+            return projector.label, cached
+        header = await hub.probe_projector(source, projector, transport=transport, parse=_parse_off_loop)
+        check = hub.check_projector(header, sizing.embedding_length)
+        if header is not None:
+            _projector_cache[key] = check
+            while len(_projector_cache) > _SIZING_CACHE_MAX:
+                _projector_cache.popitem(last=False)
+        return projector.label, check
+
+    return dict(await asyncio.gather(*(one(p) for p in projectors)))
+
+
+def vision_choices(
+    resolution: hub.Resolution, checks: Mapping[str, hub.ProjectorCheck],
+) -> dict[str, Any]:
+    """
+    Ce que la console demande à l'opérateur : la vision, avec quel projecteur, à quel prix.
+
+    `default_enabled` : cochée d'office quand un projecteur utilisable existe —
+    l'éditeur l'a publié pour ce modèle. Un projecteur `incompatible` n'est
+    jamais proposé par défaut. Une entrée revue du catalogue fixe elle-même son
+    projecteur : la question ne se pose pas (`available` faux).
+    """
+    source = resolution.source
+    items = []
+    for projector in source.projectors:
+        check = checks.get(projector.label) or hub.ProjectorCheck(
+            hub.PROJECTOR_UNKNOWN, "non vérifié avant téléchargement",
+        )
+        items.append({
+            "label": projector.label,
+            "file_name": projector.remote_name,
+            "size_bytes": projector.size_bytes,
+            **check.to_dict(),
+        })
+    usable = tuple(
+        p for p in source.projectors
+        if (checks.get(p.label) is None or checks[p.label].status != hub.PROJECTOR_INCOMPATIBLE)
+    )
+    recommended = hub.pick_projector(usable, None, source.repo_id) if usable else None
+    available = bool(usable) and not resolution.catalogued
+    return {
+        "available": available,
+        "default_enabled": available,
+        "recommended": recommended.label if recommended else None,
+        "task": source.task,
+        "projectors": items,
+    }
+
+
 def _license(entry: catalog_mod.CatalogEntry) -> dict[str, Any]:
     lic = entry.license
     return {
@@ -185,12 +260,16 @@ def describe(
     registered: Callable[[str], bool],
     directory: Path | None,
     outbound_proxy: str | None = None,
+    projectors: Mapping[str, hub.ProjectorCheck] | None = None,
 ) -> dict[str, Any]:
     """
     Le corps de `POST /admin/hub/resolve` : chaque quantisation, estimée à ce contexte.
 
     `outbound_proxy` : le proxy par lequel la gateway a joint le Hub (None : en
     direct), pour que la console montre le chemin réellement emprunté.
+    `projectors` : verdicts de `projector_checks`, pour la question de la vision.
+    Les estimations des quantisations sont en texte seul ; la console ajoute la
+    taille du projecteur retenu (`vision.projectors[].size_bytes`).
     """
     source = resolution.source
     ctx = ctx_size or hub.default_ctx_size(sizing, source)
@@ -247,6 +326,7 @@ def describe(
         "download_dir": str(directory) if directory else None,
         "download_problem": download_problem(directory),
         "outbound_proxy": outbound_proxy,
+        "vision": vision_choices(resolution, projectors or {}),
     }
 
 
@@ -332,6 +412,8 @@ class PullJob:
     # model : inscrit au registre (désactivé) ; draft : fichier seul, destiné au
     # speculative decoding d'un autre modèle.
     purpose: str = "model"
+    # Projecteur multimodal téléchargé avec les poids (libellé), None : texte seul.
+    projector: str | None = None
     status: str = "pending"       # pending | running | completed | failed | cancelled
     phase: str = "queued"         # queued | license | downloading | registering | done
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -360,6 +442,8 @@ class PullJob:
             "repo_id": self.repo_id,
             "revision": self.revision,
             "variant": self.variant,
+            "vision": self.projector is not None,
+            "projector": self.projector,
             "model_id": self.model_id,
             "ctx_size": self.ctx_size,
             "total_bytes": self.total_bytes,
@@ -524,6 +608,10 @@ def new_job(
         estimation_basis=estimation_basis,
         download_dir=str(directory),
         purpose=purpose,
+        projector=(
+            resolution.projector.label
+            if resolution.projector is not None and "vision" in entry.runtime.capabilities else None
+        ),
     )
 
 
@@ -537,5 +625,6 @@ __all__ = [
     "HUB_SUBDIR", "LICENSE_REFERENCE", "MAX_CTX_SIZE",
     "HubPullError", "HubPullRunner", "PullJob", "PullPlan",
     "describe", "download_dir", "download_problem", "hub_pull_runner", "load_catalog",
-    "models_root", "new_job", "outbound_transport", "proxy_of", "sizing_cache", "sizing_for", "with_ctx_size",
+    "models_root", "new_job", "outbound_transport", "projector_checks", "proxy_of", "sizing_cache", "sizing_for",
+    "vision_choices", "with_ctx_size",
 ]

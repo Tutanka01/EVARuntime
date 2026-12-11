@@ -293,6 +293,11 @@ class ServerManager:
                      permet à ModelManager de libérer le port et nettoyer son état
         idle_unload_enabled : active l'auto-déchargement après inactivité. Le
                      watchdog de crash reste actif même si cette option est False.
+
+    Attribut `on_event`, posé par le gestionnaire après construction : callback
+    `(kind, data)` des événements que seul ce manager voit, « crashed » (code de
+    sortie, diagnostic assaini) et « idle_unloaded ». Sans I/O ; une exception
+    y est journalisée et ignorée.
     """
 
     def __init__(
@@ -306,6 +311,8 @@ class ServerManager:
         self._model = model
         self._port = port
         self._on_unload = on_unload
+        # Branché par le gestionnaire après construction (voir docstring).
+        self.on_event: Callable[[str, dict], None] | None = None
         self._on_capacity_change = on_capacity_change
         self._idle_unload_enabled = idle_unload_enabled
 
@@ -1009,6 +1016,7 @@ class ServerManager:
                     "Inactivité détectée sur '%s' (%.0fs sans requête) — déchargement.",
                     self._model.id, idle_for,
                 )
+                self._emit_event("idle_unloaded", {"idle_seconds": round(idle_for, 1)})
                 await self.unload(reason=f"inactivité ({idle_for:.0f}s)")
                 break
 
@@ -1055,11 +1063,23 @@ class ServerManager:
             len(tail), tail_text,
         )
 
+        self._emit_event("crashed", {
+            "returncode": returncode, "diagnostic": self.last_crash_diagnostic,
+        })
         if self._on_unload:
             self._on_unload(self._model.id)
         if self._on_capacity_change:
             self._on_capacity_change()
         return True
+
+    def _emit_event(self, kind: str, data: dict) -> None:
+        """Transmet un événement au gestionnaire ; jamais bloquant ni fatal."""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(kind, data)
+        except Exception:  # noqa: BLE001 — un journal ne casse jamais le cycle de vie
+            log.exception("Événement '%s' de '%s' non transmis", kind, self._model.id)
 
     def _store_load_report(self, parser: LoadReportParser) -> None:
         """Conserve le relevé mémoire du chargement (voir `load_report`)."""

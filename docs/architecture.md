@@ -657,7 +657,13 @@ dépendent se taisent.
 2. `advisor/drafts.py` inventorie les drafts : fichiers de `ALLOWED_MODEL_DIRS`
    (en-têtes en cache par chemin, taille et mtime), familles connues des éditeurs
    pour Hugging Face, options avancées (EAGLE-3, DFlash) pour les cibles qui en
-   ont une publiée. `advisor/compat.py` vérifie chaque candidat.
+   ont une publiée. `advisor/compat.py` vérifie chaque candidat. Pour Hugging
+   Face, `advisor/discovery.py` complète la table : il lit l'éditeur, la famille
+   et la taille dans l'en-tête GGUF, interroge l'API de recherche du Hub (3
+   requêtes au plus, éditeur et ggml-org seulement) et rend de plus petits
+   modèles, vérifiés ensuite exactement comme ceux de la table (8 références au
+   plus, provenance `discovered`). `drafts.py` reste sans réseau : résolution,
+   lecture d'en-tête et recherche lui sont injectées par `advisor_api.py`.
 3. `advisor/rules.py` évalue des règles pures. Chaque règle peut produire des
    `Finding` (sévérité, confiance, détail, patch, action). Une règle qui lève une
    exception est journalisée (avec l'id du modèle) et ignorée.
@@ -675,8 +681,11 @@ dépendent se taisent.
 - **Compatibilité prouvée, pas supposée.** Un draft n'est proposé que si son
   en-tête GGUF passe la règle de llama.cpp. Pour Hugging Face, l'en-tête est lu à
   distance par plages (2, 8 puis 24 Mo) avant tout téléchargement, sans jeton,
-  dans les dépôts d'éditeurs seulement ; un dépôt saisi par l'opérateur passe par
-  la même résolution que `eva models pull`.
+  dans les dépôts d'éditeurs seulement ; un dépôt saisi par l'opérateur ou
+  découvert par recherche passe par la même résolution que `eva models pull`.
+  L'URL de recherche n'est construite que d'un éditeur et d'une famille validés
+  par expression régulière, vers l'hôte fixe du Hub ; chaque champ de la réponse
+  est validé, et un résultat d'un autre propriétaire que celui cherché est écarté.
 - **Un draft téléchargé n'est pas un modèle servi.** `POST /admin/hub/pulls` avec
   `purpose: "draft"` range et atteste le fichier sans l'enregistrer ; le job
   renvoie `artifact_path`.
@@ -775,6 +784,33 @@ l'écriture : chaque relevé écrit l'état courant en mémoire, sous un verrou,
 pour que la base reflète le dernier état quel que soit l'ordre des tâches. Un
 run persisté qui ne respecte plus le contrat de réponse est ignoré à la
 lecture. Rien de tout cela ne contient de prompt, de réponse ni d'utilisateur.
+
+### Journal des événements de modèle (migration 5)
+
+Le diagnostic d'un échec de chargement vivait sur l'exception, celui d'un crash
+sur l'instance `ServerManager`, détruite aussitôt. `model_events.py` (sans E/S)
+les fige au moment où ils arrivent : `load_ok`, `load_failed`, `crashed`,
+`evicted`, `idle_unloaded`, `config_changed`.
+
+- **Sondes** : `LocalModelManager.ensure_model_loaded` journalise une seule fois
+  par chargement réel (l'appelant qui crée le manager, pas ceux qui attendent),
+  l'éviction LRU avant `unload`, le `ServerManager` remonte crash et inactivité
+  par son callback `on_event`. `ClusterManager` journalise les chargements vus
+  par la gateway. L'origine (`admin`, `v1`, `benchmark`, `lab`, `watchdog`)
+  passe par un `ContextVar`, sans changer de signature.
+- **Jamais bloquant** : `record()` ne lève pas ; la persistance (`events_api`)
+  écrit en tâche de fond, sous un verrou qui sérialise écritures et
+  acquittements. Le statut lit un résumé en mémoire, réhydraté au démarrage.
+- **Données** : identifiant de modèle, identifiant technique de requête,
+  diagnostic déjà assaini (de nouveau borné, chemins et URL masqués) et une
+  liste fermée de clés techniques (`DATA_KEYS`). Jamais d'utilisateur ni de
+  prompt.
+- **Rétention** : appliquée à chaque insertion, 90 jours et 200 événements par
+  modèle. Compteurs Prometheus en mémoire, bornés à 512 modèles (série de
+  débordement au-delà), exposés pour les seuls modèles du registre.
+- **Conseiller** : `events_api.advisor_summary` résume les 24 dernières heures ;
+  les règles `stability.*` (`EVENT_RULES`) s'appliquent même quand l'en-tête
+  GGUF est illisible.
 
 ## Budget VRAM et éviction LRU
 

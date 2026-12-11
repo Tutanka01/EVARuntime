@@ -20,7 +20,7 @@ import stat
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AsyncGenerator, Awaitable, Callable, Sequence
 
@@ -587,6 +587,30 @@ MIGRATIONS: tuple[Migration, ...] = (
             " measured_at TEXT NOT NULL,"
             " payload     TEXT NOT NULL"
             ")",
+        ),
+    ),
+    Migration(
+        version=5,
+        description="Table model_events (journal des événements de cycle de vie des modèles)",
+        # Chargements, échecs, crashs, évictions, déchargements d'inactivité et
+        # changements de configuration, par modèle (`model_events.py`). Ni
+        # utilisateur ni prompt : identifiant de modèle, identifiant technique
+        # de requête, diagnostic déjà assaini et faits techniques (JSON).
+        statements=(
+            "CREATE TABLE IF NOT EXISTS model_events ("
+            " id              INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " created_at      TEXT NOT NULL,"
+            " model_id        TEXT NOT NULL,"
+            " kind            TEXT NOT NULL,"
+            " source          TEXT NOT NULL DEFAULT 'unknown',"
+            " detail          TEXT,"
+            " data            TEXT NOT NULL DEFAULT '{}',"
+            " acknowledged_at TEXT"
+            ")",
+            "CREATE INDEX IF NOT EXISTS idx_model_events_model "
+            "ON model_events(model_id, id)",
+            "CREATE INDEX IF NOT EXISTS idx_model_events_created "
+            "ON model_events(created_at)",
         ),
     ),
 )
@@ -1678,3 +1702,118 @@ async def list_load_reports() -> list[tuple[str, dict]]:
         except (TypeError, ValueError):
             logger.warning("Relevé mémoire illisible ignoré.")
     return out
+
+
+# ── Journal des événements de modèle (model_events.py) ───────────────────────
+#
+# Écritures rares (un chargement, un crash, une éviction) : connexion dédiée,
+# planifiée hors du chemin de requête par `events_api`. La rétention est
+# appliquée à chaque insertion — deux DELETE indexés, sur une table petite par
+# construction : au-delà de `MODEL_EVENTS_RETENTION_DAYS` jours, et au-delà
+# des `MODEL_EVENTS_KEEP_PER_MODEL` événements les plus récents d'un modèle.
+
+MODEL_EVENTS_RETENTION_DAYS = 90
+MODEL_EVENTS_KEEP_PER_MODEL = 200
+_INCIDENT_KINDS_SQL = "('load_failed', 'crashed')"
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+async def save_model_event(event: dict) -> None:
+    """Enregistre un événement (`ModelEvent.to_dict()`) puis applique la rétention."""
+    model_id = event["model_id"]
+    cutoff = _utc_iso(
+        datetime.now(timezone.utc) - timedelta(days=MODEL_EVENTS_RETENTION_DAYS)
+    )
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO model_events (created_at, model_id, kind, source, detail, data)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event["created_at"], model_id, event["kind"],
+                event.get("source") or "unknown", event.get("detail"),
+                json.dumps(event.get("data") or {}, separators=(",", ":")),
+            ),
+        )
+        await db.execute("DELETE FROM model_events WHERE created_at < ?", (cutoff,))
+        await db.execute(
+            """
+            DELETE FROM model_events
+            WHERE model_id = ? AND id NOT IN (
+                SELECT id FROM model_events WHERE model_id = ?
+                ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (model_id, model_id, MODEL_EVENTS_KEEP_PER_MODEL),
+        )
+        await db.commit()
+
+
+def _event_row(row: aiosqlite.Row) -> dict:
+    try:
+        data = json.loads(row["data"] or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    return {
+        "id": row["id"],
+        "created_at": row["created_at"],
+        "model_id": row["model_id"],
+        "kind": row["kind"],
+        "source": row["source"],
+        "detail": row["detail"],
+        "data": data if isinstance(data, dict) else {},
+        "acknowledged_at": row["acknowledged_at"],
+    }
+
+
+async def list_model_events(
+    model_id: str, limit: int = 50, since: str | None = None,
+) -> list[dict]:
+    """Événements d'un modèle, le plus récent d'abord (optionnellement depuis `since`)."""
+    query = "SELECT * FROM model_events WHERE model_id = ?"
+    params: list[object] = [model_id]
+    if since is not None:
+        query += " AND created_at >= ?"
+        params.append(since)
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    async with get_db() as db:
+        rows = await (await db.execute(query, params)).fetchall()
+    return [_event_row(row) for row in rows]
+
+
+async def acknowledge_model_events(model_id: str) -> int:
+    """Acquitte tous les événements non acquittés d'un modèle ; rend leur nombre."""
+    async with get_db() as db:
+        cursor = await db.execute(
+            "UPDATE model_events SET acknowledged_at = ? "
+            "WHERE model_id = ? AND acknowledged_at IS NULL",
+            (_utc_iso(datetime.now(timezone.utc)), model_id),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def unacked_incident_summaries() -> list[dict]:
+    """Par modèle : nombre d'incidents non acquittés et le plus récent (démarrage)."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            f"""
+            SELECT e.model_id, e.kind, e.created_at, c.n
+            FROM model_events e
+            JOIN (
+                SELECT model_id, COUNT(*) AS n, MAX(id) AS last_id
+                FROM model_events
+                WHERE acknowledged_at IS NULL AND kind IN {_INCIDENT_KINDS_SQL}
+                GROUP BY model_id
+            ) c ON c.last_id = e.id
+            """
+        )).fetchall()
+    return [
+        {"model_id": r["model_id"], "kind": r["kind"], "created_at": r["created_at"], "count": r["n"]}
+        for r in rows
+    ]

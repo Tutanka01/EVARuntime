@@ -448,13 +448,16 @@ curl -s -X POST "$GW/admin/hub/resolve" -H "Authorization: Bearer $ADMIN_SECRET"
   -H "Content-Type: application/json" -d '{"reference": "Qwen/Qwen3-8B", "ctx_size": 16384}'
 # → repo_id, repo_url, revision, kv_bytes_per_token, budget_gb, recommended,
 #   variants[] (label, size_bytes, estimated_gb, fits, max_ctx_size, degraded…),
-#   license, download_dir, download_problem
+#   license, download_dir, download_problem,
+#   vision (available, default_enabled, recommended,
+#           projectors[] : label, file_name, size_bytes, compat, detail)
 
 # 2. Télécharger la quantisation retenue (202 : job de fond)
 curl -s -X POST "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET" \
   -H "Content-Type: application/json" \
   -d '{"reference": "Qwen/Qwen3-8B-GGUF:Q4_K_M", "revision": "<revision de l'estimation>",
        "ctx_size": 16384, "accept_license": true}'
+# Avec la vision : "vision": true (projecteur conseillé), ou "projector": "BF16"
 
 # 3. Suivre, lister, annuler
 curl -s "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
@@ -467,6 +470,17 @@ le fichier est rangé et attesté de la même façon, mais **pas enregistré** c
 modèle servi. Le job terminé donne son chemin dans `artifact_path`, à reporter
 dans `speculative.draft_path` du modèle cible (c'est ce que fait la console). La
 vérification « modèle déjà enregistré » ne s'applique pas à ce mode.
+
+`"vision": true` télécharge aussi le **projecteur multimodal** (mmproj) du dépôt
+et enregistre le modèle avec la capability `vision`, `mmproj_path` et
+`mmproj_sha256`. Sans `projector`, c'est celui que l'estimation recommande
+(`vision.recommended`). `compat` vient de l'en-tête distant du projecteur :
+`incompatible` quand sa dimension de sortie diffère de celle du modèle texte
+(llama-server refuserait le couple) ou qu'il n'encode pas d'images ; `unknown`
+quand la dimension n'a pas pu être lue (vérifiée au chargement). Le projecteur
+compte dans l'estimation mémoire. Refusé en 422 : `projector` sans `vision`,
+vision pour un draft ou pour une entrée du catalogue sans vision, dépôt sans
+projecteur, projecteur absent ou incompatible.
 
 Refus avant tout octet téléchargé : révision changée depuis l'estimation (409),
 contexte supérieur à celui du modèle ou estimation au-delà du budget (422),
@@ -497,6 +511,9 @@ curl -s "$GW/admin/models/qwen3-32b/advice" -H "Authorization: Bearer $ADMIN_SEC
 curl -s -X POST "$GW/admin/models/qwen3-32b/drafts/search" \
   -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
   -d '{"reference": "Qwen/Qwen3-1.7B"}'     # corps facultatif : dépôt en plus des familles connues
+# → candidates[] (provenance : curated | operator | discovered), problems[],
+#   searched[] (recherches « éditeur · famille »), explanation (pourquoi rien
+#   d'utilisable, sinon null), alternatives[] (constats sans téléchargement)
 ```
 
 **Un constat** (`findings[]`) porte :
@@ -527,6 +544,7 @@ Familles de constats :
 | `acceleration.*` | tête MTP présente, draft compatible déjà sur disque, familles de drafts sur Hugging Face, EAGLE-3 publié pour ce modèle (commande de conversion), `ngram-mod` ; pour un draft en place : incompatible (bloquant), trop gros, cache KV en f16, taux d'acceptation bas ou haut |
 | `quality.*` | échantillonnage qui écrase celui recommandé par l'éditeur du GGUF, raisonnement mélangé au contenu |
 | `measurement.*` | aucune mesure réelle, ou mesure prise avec une autre configuration |
+| `stability.*` | d'après le [journal des incidents](#journal-des-incidents-dun-modèle) des 24 dernières heures : crashs répétés (cause probable d'après le signal : OOM killer pour SIGKILL, allocation refusée pour SIGABRT…), chargements en échec (dernier diagnostic), évictions LRU répétées |
 
 **Drafts : compatibilité vérifiée, jamais supposée.** llama-server refuse de
 démarrer si le draft n'a pas le vocabulaire de la cible : même type de
@@ -538,11 +556,65 @@ draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Les
 dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
 aucune conversion de tiers n'est retenue d'office.
 
+**Au-delà des familles connues.** La recherche sur Hugging Face part de trois
+sources, dans cet ordre : le dépôt saisi (`operator`), la table revue des
+familles (`curated`), puis une recherche sur le Hub (`discovered`). Celle-ci lit
+dans l'en-tête GGUF de la cible l'éditeur (`general.base_model.0.repo_url`, puis
+`general.organization`), la famille (nom du modèle de base coupé avant sa
+taille, puis `general.basename`) et la taille (`general.size_label`). Elle
+interroge au plus 3 fois l'API publique (`/api/models?author=…&search=…`, sans
+jeton, par le même transport et le même `DOWNLOAD_PROXY` que les
+téléchargements) : chez l'éditeur, ses dépôts de poids ; chez ggml-org, ses
+conversions GGUF. Les modèles au moins deux fois plus petits que la cible
+passent ensuite par le même chemin que ceux de la table (résolution éditeur
+puis ggml-org, lecture de l'en-tête distant, règle de llama.cpp). Au plus 8
+références sont vérifiées par recherche ; une référence découverte dont le
+fichier dépasse 25 % de la cible n'est pas lue à distance. Un dépôt qui n'existe
+qu'en conversion de tiers est cité dans `problems`, jamais proposé.
+
+**Rien d'utilisable ?** La réponse le dit (`explanation` : vocabulaire différent,
+trop gros, rien de vérifiable, ou aucune piste dans l'en-tête) et rend, dans
+`alternatives`, les accélérations qui ne demandent aucun téléchargement : tête
+MTP du fichier, tête EAGLE-3/DFlash publiée pour cette cible (commande de
+conversion), `ngram-mod`. Ce sont les mêmes constats que ceux du diagnostic,
+avec leur patch ; la console les propose sous la recherche.
+
 **Cache KV du draft.** llama.cpp donne au draft le **même contexte** que la cible,
 mais garde son cache en f16 quel que soit celui de la cible. Les conseils et la
 console règlent donc `draft_cache_type_k/v` : celui de la cible s'il est
 quantisé, `q8_0` sinon. La cible vérifiant chaque token proposé, ce réglage ne
 change pas la sortie, seulement le taux d'acceptation dans le pire des cas.
+
+#### Journal des incidents d'un modèle
+
+Un échec de chargement ou un crash de llama-server laisse une trace qui survit à
+l'incident : la console affiche **Incidents récents** dans l'espace de travail
+du modèle, et un badge rouge (« a crashé il y a 2 h ») dans la liste des
+modèles, jusqu'à ce qu'un opérateur **acquitte**. Le journal garde aussi les
+chargements réussis (durée), les évictions LRU (au profit de quel modèle), les
+déchargements d'inactivité et les changements de configuration (clés
+modifiées), avec leur origine : `admin` (console), `v1` (requête API),
+`benchmark`, `lab`, `watchdog` (crash ou inactivité constatés hors requête).
+
+```bash
+# Derniers événements, le plus récent d'abord (limit : 1 à 200, défaut 50)
+curl -s "$GW/admin/models/qwen3-32b/events?limit=20" -H "Authorization: Bearer $ADMIN_SECRET"
+# → [{id, created_at, kind, source, detail, data: {returncode, exit, exit_hint,
+#     load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node},
+#     acknowledged_at}]
+
+# Acquitter : le badge disparaît, les événements restent consultables
+curl -s -X POST "$GW/admin/models/qwen3-32b/events/ack" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+`GET /admin/status` porte, pour chaque modèle, `unacked_incidents` et
+`last_incident` (`kind`, `created_at`), lus en mémoire sans toucher à la base.
+`detail` est le diagnostic déjà assaini de llama-server (chemins et URL
+masqués) ; `request_id` permet de retrouver la requête dans les journaux du
+service. Aucun utilisateur, aucune clé, aucun prompt. Rétention : 90 jours, et
+200 événements par modèle au plus. En cluster, seuls les chargements vus par la
+gateway sont journalisés (succès, échec de placement ou du nœud) : les crashs
+sur un nœud restent dans les journaux du node-agent.
 
 **Ce que le diagnostic lit, et ce qu'il ne lit pas.** Le trafic vient de
 `usage_log`, limité au modèle : horodatage, durée, tokens et code HTTP, jamais
@@ -888,6 +960,7 @@ Métriques exposées (noms exacts) :
 | `eva_gpu_probe_success` | gauge | `node` | Dernier inventaire GPU exploitable (`1`) ou indisponible (`0`) |
 | `eva_gpu_memory_total_bytes` / `eva_gpu_memory_used_bytes` / `eva_gpu_memory_available_bytes` | gauge | `node`, `gpu_uuid` | Mémoire des seuls GPU sélectionnés par `CUDA_VISIBLE_DEVICES` |
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
+| `eva_model_load_failures_total` / `eva_model_crashes_total` / `eva_model_evictions_total` | counter | `model` | Échecs de chargement, crashs de llama-server en service, évictions LRU, depuis le démarrage de la gateway ([journal](#journal-des-incidents-dun-modèle)) |
 | `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le runtime épinglé, qui ne la publie plus |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |

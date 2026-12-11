@@ -507,3 +507,36 @@ def test_health_donne_le_detail_a_un_appelant_privilegie(client, admin_headers):
     assert "models_loaded" in body
     assert "vram_used_gb" in body
     assert "vram_available_gb" in body
+
+
+def test_prometheus_exposes_model_event_counters_per_registry_model(
+    client, admin_headers, monkeypatch,
+):
+    """Une série à 0 par modèle du registre, pour qu'une alerte `increase()` voie le premier incident."""
+    import model_events
+
+    class _Manager:
+        def status(self):
+            return {"vram_budget": {}, "models": [{"id": "calme", "state": "unloaded"},
+                                                  {"id": "fragile", "state": "unloaded"}]}
+
+    async def no_llama_metrics():
+        return {}
+
+    monkeypatch.setattr(metrics_mod, "model_manager", _Manager())
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", no_llama_metrics)
+    model_events.reset()
+    try:
+        for kind in (model_events.CRASHED, model_events.CRASHED, model_events.LOAD_FAILED):
+            model_events.record("fragile", kind, source="watchdog", with_request_id=False)
+        model_events.record("absent-du-registre", model_events.EVICTED, with_request_id=False)
+        body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    finally:
+        model_events.reset()
+
+    for name in ("eva_model_load_failures_total", "eva_model_crashes_total", "eva_model_evictions_total"):
+        assert f"# TYPE {name} counter" in body
+    assert 'eva_model_crashes_total{model="fragile"} 2' in body
+    assert 'eva_model_load_failures_total{model="fragile"} 1' in body
+    assert 'eva_model_crashes_total{model="calme"} 0' in body
+    assert "absent-du-registre" not in body

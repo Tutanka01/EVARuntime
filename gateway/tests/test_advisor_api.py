@@ -152,8 +152,15 @@ def test_recherche_hub_verifiee(setup, monkeypatch, tmp_path: Path) -> None:
     async def probe(source, variant, *, transport=None, parse=None):
         return same if source.repo_id == "Qwen/Qwen3-0.6B-GGUF" else other
 
+    searches: list[tuple[str, str]] = []
+
+    async def search(author, stem, *, transport=None):
+        searches.append((author, stem))
+        return [{"id": "ggml-org/Synthetic-1B-GGUF", "tags": ["gguf"]}]
+
     monkeypatch.setattr(advisor_api.hub, "resolve", resolve)
     monkeypatch.setattr(advisor_api.hub, "probe_header", probe)
+    monkeypatch.setattr(advisor_api.discovery, "hub_search", search)
     monkeypatch.setattr(advisor_api, "_hub_transport", lambda **_: None)
 
     resp = setup["client"].post(
@@ -168,3 +175,36 @@ def test_recherche_hub_verifiee(setup, monkeypatch, tmp_path: Path) -> None:
         "Qwen/Qwen3-0.6B-GGUF", "compatible", "Qwen/Qwen3-0.6B-GGUF:Q8_0",
     )
     assert any(c["compat"]["status"] == "incompatible" for c in body["candidates"])
+    assert first["provenance"] == "curated"
+    # Découverte : l'en-tête ne nomme pas d'éditeur, seul ggml-org est interrogé.
+    assert searches == [("ggml-org", "Synthetic")] and body["searched"] == ["ggml-org · Synthetic"]
+    assert "ggml-org/Synthetic-1B-GGUF" in seen
+    discovered = [c for c in body["candidates"] if c["provenance"] == "discovered"]
+    assert [c["repo_id"] for c in discovered] == ["ggml-org/Synthetic-1B-GGUF-GGUF"]
+    assert body["explanation"] is None and body["alternatives"] == []
+
+
+def test_recherche_sans_resultat_explique_et_propose(setup, monkeypatch) -> None:
+    async def resolve(reference, catalog, *, transport=None):
+        raise advisor_api.hub.NotFound("dépôt introuvable")
+
+    async def never(*_, **__):  # pragma: no cover
+        raise AssertionError
+
+    async def search(author, stem, *, transport=None):
+        return []
+
+    monkeypatch.setattr(advisor_api.hub, "resolve", resolve)
+    monkeypatch.setattr(advisor_api.hub, "probe_header", never)
+    monkeypatch.setattr(advisor_api.discovery, "hub_search", search)
+    monkeypatch.setattr(advisor_api, "_hub_transport", lambda **_: None)
+
+    resp = setup["client"].post("/admin/models/qwen3-8b/drafts/search", json={}, headers=_HEADERS)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["candidates"] == []
+    assert body["explanation"].startswith("aucun candidat n'a pu être vérifié")
+    ids = [a["id"] for a in body["alternatives"]]
+    assert "acceleration.ngram_mod" in ids
+    ngram = next(a for a in body["alternatives"] if a["id"] == "acceleration.ngram_mod")
+    assert ngram["patch"]["speculative"]["type"] == "ngram-mod"
