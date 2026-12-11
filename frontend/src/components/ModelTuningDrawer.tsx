@@ -82,6 +82,8 @@ function cleanSpeculative(
     draft_path: string;
     draft_sha256: string;
     draft_gpu_layers: string;
+    draft_cache_type_k: string;
+    draft_cache_type_v: string;
     ngram_n: string;
     ngram_m: string;
   }
@@ -106,6 +108,9 @@ function cleanSpeculative(
     base.draft_path = raw.draft_path.trim() || null;
     base.draft_sha256 = raw.draft_sha256.trim() || null;
     base.draft_gpu_layers = toIntOrNull(raw.draft_gpu_layers);
+    // Vide : défaut llama.cpp (f16), quel que soit le cache de la cible.
+    base.draft_cache_type_k = (raw.draft_cache_type_k || null) as KvCacheType | null;
+    base.draft_cache_type_v = (raw.draft_cache_type_v || null) as KvCacheType | null;
   }
   if (tunable.ngram_n) base.ngram_n = toIntOrNull(raw.ngram_n);
   if (tunable.ngram_m) base.ngram_m = toIntOrNull(raw.ngram_m);
@@ -158,6 +163,8 @@ export function ModelTuningDrawer({
   const [specDraftPath, setSpecDraftPath] = useState("");
   const [specDraftSha256, setSpecDraftSha256] = useState("");
   const [specDraftGpuLayers, setSpecDraftGpuLayers] = useState("");
+  const [specDraftCacheK, setSpecDraftCacheK] = useState("");
+  const [specDraftCacheV, setSpecDraftCacheV] = useState("");
   const [specNgramN, setSpecNgramN] = useState("");
   const [specNgramM, setSpecNgramM] = useState("");
 
@@ -211,6 +218,8 @@ export function ModelTuningDrawer({
             ? String(sp.draft_gpu_layers)
             : ""
         );
+        setSpecDraftCacheK(sp.draft_cache_type_k ?? "");
+        setSpecDraftCacheV(sp.draft_cache_type_v ?? "");
         setSpecNgramN(
           sp.ngram_n !== null && sp.ngram_n !== undefined ? String(sp.ngram_n) : ""
         );
@@ -225,6 +234,8 @@ export function ModelTuningDrawer({
         setSpecDraftPath("");
         setSpecDraftSha256("");
         setSpecDraftGpuLayers("");
+        setSpecDraftCacheK("");
+        setSpecDraftCacheV("");
         setSpecNgramN("");
         setSpecNgramM("");
       }
@@ -247,6 +258,8 @@ export function ModelTuningDrawer({
       setSpecDraftPath("");
       setSpecDraftSha256("");
       setSpecDraftGpuLayers("");
+      setSpecDraftCacheK("");
+      setSpecDraftCacheV("");
       setSpecNgramN("");
       setSpecNgramM("");
     }
@@ -280,6 +293,8 @@ export function ModelTuningDrawer({
         draft_path: specDraftPath,
         draft_sha256: specDraftSha256,
         draft_gpu_layers: specDraftGpuLayers,
+        draft_cache_type_k: specDraftCacheK,
+        draft_cache_type_v: specDraftCacheV,
         ngram_n: specNgramN,
         ngram_m: specNgramM,
       }),
@@ -291,6 +306,8 @@ export function ModelTuningDrawer({
       specDraftPath,
       specDraftSha256,
       specDraftGpuLayers,
+      specDraftCacheK,
+      specDraftCacheV,
       specNgramN,
       specNgramM,
     ]
@@ -366,6 +383,8 @@ export function ModelTuningDrawer({
           ? String(sp.draft_gpu_layers)
           : ""
       );
+      setSpecDraftCacheK(sp.draft_cache_type_k ?? "");
+      setSpecDraftCacheV(sp.draft_cache_type_v ?? "");
       setSpecNgramN(
         sp.ngram_n !== null && sp.ngram_n !== undefined ? String(sp.ngram_n) : ""
       );
@@ -1392,6 +1411,36 @@ export function ModelTuningDrawer({
                             onChange={(e) => setSpecDraftGpuLayers(e.target.value)}
                             placeholder="999"
                           />
+                        </Field>
+
+                        <Field
+                          label="draft_cache_type_k / _v"
+                          hint="--spec-draft-type-k/-v · vide = f16, quel que soit le cache de la cible"
+                          className="md:col-span-3"
+                        >
+                          <div className="grid grid-cols-2 gap-2">
+                            {(
+                              [
+                                [specDraftCacheK, setSpecDraftCacheK, "K"],
+                                [specDraftCacheV, setSpecDraftCacheV, "V"],
+                              ] as const
+                            ).map(([value, setter, label]) => (
+                              <Select
+                                key={label}
+                                mono
+                                value={value}
+                                aria-label={`Cache ${label} du draft`}
+                                onChange={(e) => setter(e.target.value)}
+                              >
+                                <option value="">{label} : f16 (défaut llama.cpp)</option>
+                                {KV_CACHE_TYPES.map((ct) => (
+                                  <option key={ct} value={ct}>
+                                    {label} : {ct}
+                                  </option>
+                                ))}
+                              </Select>
+                            ))}
+                          </div>
                         </Field>
 
                         <Field label="draft_sha256 (optionnel)" className="md:col-span-3">

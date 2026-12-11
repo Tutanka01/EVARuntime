@@ -343,6 +343,8 @@ class _ServeurFactice:
     def __init__(self, model_id: str = "drain-test") -> None:
         self._stderr_tail: deque[str] = deque(maxlen=30)
         self._model = type("_M", (), {"id": model_id})()
+        # Pas de chargement en cours : aucun relevé mémoire à alimenter.
+        self._load_parser = None
 
 
 def _drainer(programme: str) -> _ServeurFactice:

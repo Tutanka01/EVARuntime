@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -213,6 +213,9 @@ class SpeculativeParamsSchema(BaseModel):
     draft_path: Optional[str] = None
     draft_sha256: Optional[str] = None
     draft_gpu_layers: Optional[int] = Field(None, ge=0)
+    # --spec-draft-type-k/-v : sans elles, le cache du draft reste en f16.
+    draft_cache_type_k: Optional[Literal["f16", "bf16", "q8_0", "q5_0", "q4_0"]] = None
+    draft_cache_type_v: Optional[Literal["f16", "bf16", "q8_0", "q5_0", "q4_0"]] = None
     ngram_n: Optional[int] = Field(None, ge=1)
     ngram_m: Optional[int] = Field(None, ge=1)
 
@@ -552,6 +555,7 @@ class HardwareProfileResponse(BaseModel):
     cpu_cores: int
     gpu_name: str = ""
     platform_system: str = ""
+    ram_total_gb: Optional[float] = None
 
 
 class TuningPresetResponse(BaseModel):
@@ -707,10 +711,16 @@ class HubPullRequest(BaseModel):
     )
     ctx_size: int = Field(..., ge=512, le=1_048_576)
     accept_license: bool = Field(False, description="Acceptation explicite de la licence affichée")
+    purpose: Literal["model", "draft"] = Field(
+        "model",
+        description="draft : le fichier est téléchargé sans être inscrit au registre, "
+                    "pour servir de modèle draft à un autre",
+    )
 
 
 class HubPullJobResponse(BaseModel):
     job_id: str
+    purpose: Literal["model", "draft"] = "model"
     status: Literal["pending", "running", "completed", "failed", "cancelled"]
     phase: Literal["queued", "license", "downloading", "registering", "done"]
     reference: str
@@ -725,7 +735,164 @@ class HubPullJobResponse(BaseModel):
     estimation_basis: str
     vram_gb: Optional[float] = None
     download_dir: str
+    artifact_path: Optional[str] = Field(
+        None, description="Fichier téléchargé (premier shard), une fois le job terminé",
+    )
     cancel_requested: bool
     started_at: str
     finished_at: Optional[str] = None
     error: Optional[str] = None
+
+
+# ── Conseiller (GET /admin/models/{id}/advice) ────────────────────────────────
+
+class AdviceFinding(BaseModel):
+    """Un constat chiffré, avec sa correction prête à appliquer."""
+    id: str
+    category: Literal["memory", "context", "throughput", "acceleration", "quality", "measurement"]
+    severity: Literal["blocker", "warning", "opportunity", "info"]
+    title: str
+    detail: str
+    confidence: Literal["measured", "computed", "heuristic"] = Field(
+        ..., description="measured : relevé de llama-server ; computed : déduit de l'en-tête ; "
+                         "heuristic : bonne pratique à confirmer par une mesure",
+    )
+    patch: Optional[dict[str, Any]] = Field(
+        None,
+        description="Changement du registre : llama_params (fusionné dans la config courante), "
+                    "speculative (remplacé, null le désactive), vram_gb",
+    )
+    action: Optional[dict[str, Any]] = Field(
+        None, description="load_model | benchmark | search_hub_drafts | convert",
+    )
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    docs: Optional[str] = None
+    memory_delta_gb: Optional[float] = Field(
+        None, description="Variation de l'empreinte si le patch est appliqué",
+    )
+    fits_after: Optional[bool] = None
+
+
+class MemoryComponentResponse(BaseModel):
+    key: str
+    label: str
+    device_gb: float
+    host_gb: float
+    source: Literal["measured", "computed", "estimated"]
+    note: Optional[str] = None
+
+
+class MemoryPlanResponse(BaseModel):
+    components: list[MemoryComponentResponse]
+    device_gb: float
+    host_gb: float
+    footprint_gb: float
+    budget_gb: float
+    headroom_gb: float
+    fits: bool
+    unified: bool
+    ram_total_gb: Optional[float] = None
+    recommended_vram_gb: float
+    kv_bytes_per_token: Optional[float] = None
+    kv_source: Optional[Literal["measured", "computed", "estimated"]] = None
+    draft_kv_bytes_per_token: Optional[float] = None
+    measured_share: float
+    ctx_size: int
+    notes: list[str] = Field(default_factory=list)
+
+
+class DraftCompatResponse(BaseModel):
+    status: Literal["compatible", "incompatible", "unknown"]
+    confidence: Literal["verified", "partial", "none"]
+    reasons: list[str] = Field(default_factory=list)
+
+
+class DraftCandidateResponse(BaseModel):
+    origin: Literal["local", "hub"]
+    label: str
+    size_bytes: int
+    size_gb: float
+    size_ratio: float
+    useful: bool
+    compat: DraftCompatResponse
+    path: Optional[str] = None
+    reference: Optional[str] = None
+    repo_id: Optional[str] = None
+    revision: Optional[str] = None
+    quant: Optional[str] = None
+    license: Optional[str] = None
+    family: Optional[str] = None
+
+
+class AdvancedDraftOptionResponse(BaseModel):
+    method: Literal["eagle3", "dflash"]
+    repo_id: str
+    target_hint: str
+    spec_type: str
+    convert_command: str
+
+
+class DraftFamilyResponse(BaseModel):
+    key: str
+    bases: list[str]
+
+
+class AdviceDraftsResponse(BaseModel):
+    local: list[DraftCandidateResponse]
+    advanced: list[AdvancedDraftOptionResponse]
+    hub_families: list[DraftFamilyResponse]
+
+
+class UsageProfileResponse(BaseModel):
+    window_hours: int
+    requests: int
+    errors: int
+    significant: bool
+    peak_concurrency: int
+    p95_concurrency: float
+    p50_prompt_tokens: int
+    p95_prompt_tokens: int
+    p95_completion_tokens: int
+    max_total_tokens: int
+    generation_share: float
+
+
+class AdviceSummaryResponse(BaseModel):
+    blocker: int
+    warning: int
+    opportunity: int
+    info: int
+
+
+class ModelAdviceResponse(BaseModel):
+    model_id: str
+    generated_at: str
+    header_readable: bool
+    gguf: Optional[dict[str, Any]] = None
+    draft_gguf: Optional[dict[str, Any]] = None
+    hardware: dict[str, Any]
+    config: dict[str, Any]
+    memory: Optional[MemoryPlanResponse] = None
+    measured: Optional[dict[str, Any]] = Field(
+        None, description="Relevé du dernier chargement (buffers par appareil, caches KV)",
+    )
+    live: Optional[dict[str, Any]] = None
+    usage: Optional[UsageProfileResponse] = None
+    drafts: AdviceDraftsResponse
+    findings: list[AdviceFinding]
+    summary: AdviceSummaryResponse
+
+
+class DraftSearchRequest(BaseModel):
+    """Corps de POST /admin/models/{id}/drafts/search."""
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    reference: Optional[str] = Field(
+        None, min_length=3, max_length=300,
+        description="Dépôt supplémentaire à essayer (org/nom), en plus des familles connues",
+    )
+
+
+class DraftSearchResponse(BaseModel):
+    candidates: list[DraftCandidateResponse]
+    problems: list[str]

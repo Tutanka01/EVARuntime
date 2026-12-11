@@ -2465,9 +2465,11 @@ curl -s "$GW/admin/metrics/llama" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 # Exemple de réponse avec deux modèles chargés :
 # {
-#   "llama-3.3-70b-instruct": { "kv_cache_usage_ratio": 0.12, "tokens_per_second": 18.4, ... },
-#   "llama-3.1-8b-instruct":  { "kv_cache_usage_ratio": 0.05, "tokens_per_second": 62.1, ... }
+#   "llama-3.3-70b-instruct": { "tokens_per_second": 18.4, "busy_slots_per_decode": 1.7, "requests_deferred": 0.0, ... },
+#   "llama-3.1-8b-instruct":  { "tokens_per_second": 62.1, "busy_slots_per_decode": 0.4, "requests_deferred": 0.0, ... }
 # }
+# kv_cache_usage_ratio vaut null : le llama-server épinglé ne publie plus cette série
+# (détail des clés : docs/admin.md, « Métriques Prometheus »)
 ```
 
 ---

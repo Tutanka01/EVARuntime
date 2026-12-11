@@ -376,6 +376,21 @@ def test_pull_downloads_verifies_and_registers_the_model_disabled(gateway):
     assert [j["job_id"] for j in listed] == [job["job_id"]]
 
 
+def test_pull_as_draft_keeps_the_file_out_of_the_registry(gateway):
+    async def scenario(client):
+        started = await client.post("/admin/hub/pulls", json=pull_body(purpose="draft", ctx_size=4096))
+        assert started.status_code == 202, started.text
+        return started.json(), await wait_for(client, started.json()["job_id"])
+    started, job = run(scenario)
+
+    assert started["purpose"] == "draft" and started["artifact_path"] is None
+    assert job["status"] == "completed", job
+    weights = gateway.hub_dir / "Tiny-1B-Q4_0.gguf"
+    assert job["artifact_path"] == str(weights) and weights.is_file()
+    # Un draft n'est pas un modèle servable : rien n'entre au registre.
+    assert gateway.registry.get("tiny-1b-q4_0") is None
+
+
 def test_only_one_pull_at_a_time_and_cancel_keeps_the_partial(gateway, monkeypatch):
     big = sibling("Tiny-1B-Q6_K.gguf", gguf_bytes(512 * 1024))
     gateway.hub.repos["ggml-org/tiny-1b-gguf"] = {

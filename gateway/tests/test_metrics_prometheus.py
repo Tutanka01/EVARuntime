@@ -333,6 +333,32 @@ def test_prometheus_labels_escaped(client, admin_headers, monkeypatch):
             assert _SAMPLE_RE.match(line), f"Ligne mal formée : {line!r}"
 
 
+def test_prometheus_exposes_runtime_load_signals(client, admin_headers, monkeypatch):
+    """
+    Le runtime épinglé ne publie plus l'occupation KV : les signaux qui la
+    remplacent doivent sortir, et une valeur absente ne produit aucune ligne.
+    """
+    async def fake_collect():
+        return {
+            "m1": {
+                "kv_cache_usage_ratio": None,
+                "tokens_per_second": 40.0,
+                "busy_slots_per_decode": 2.5,
+                "prompt_cache_hit_ratio": 0.61,
+                "speculative_acceptance_ratio": 0.72,
+            }
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    # Contrôle positif : la section llama est bien rendue.
+    assert 'eva_llama_tokens_per_second{model="m1"} 40' in body
+    assert 'eva_llama_busy_slots_per_decode{model="m1"} 2.5' in body
+    assert 'eva_llama_prompt_cache_hit_ratio{model="m1"} 0.61' in body
+    assert 'eva_llama_speculative_acceptance_ratio{model="m1"} 0.72' in body
+    assert "eva_llama_kv_cache_usage_ratio{" not in body
+
+
 # ── Authentification ──────────────────────────────────────────────────────────
 
 def test_prometheus_requires_admin(client):

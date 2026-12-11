@@ -279,10 +279,19 @@ Métriques exposées (noms exacts) :
 | `eva_inference_ttft_seconds` | histogram | `model`, `node`, `outcome` | Temps entre la réception de la requête et le premier delta SSE significatif (`content`, `reasoning_content` ou `tool_calls`; queue et chargement inclus) |
 | `eva_model_load_seconds` | histogram | `model`, `node`, `outcome` | Durée d'un appel réel de chargement local ou distant |
 | `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue locale de capacité VRAM/ports |
-| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) |
+| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé (b13079), qui ne publie plus cette série |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
 | `eva_llama_requests_deferred` | gauge | `model` (+ `node`) | Requêtes en attente de slot |
+| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage : concurrence réellement servie, à comparer à `parallel` |
+| `eva_llama_prompt_cache_hit_ratio` | gauge | `model` (+ `node`) | Part des tokens de prompt servis par le cache de prompt (0–1) |
+| `eva_llama_speculative_acceptance_ratio` | gauge | `model` (+ `node`) | Part des tokens draftés acceptés par la cible (0–1) ; absente sans speculative decoding |
+
+Une alerte ou un tableau de bord construit sur `eva_llama_kv_cache_usage_ratio`
+ne reçoit plus d'échantillon : basez la saturation sur
+`eva_llama_requests_deferred > 0` et `eva_llama_busy_slots_per_decode` proche de
+`parallel`. Les noms des séries lues dans llama-server sont centralisés dans
+`gateway/llama_metrics.py`.
 
 Propriétés importantes :
 

@@ -41,6 +41,7 @@ class HardwareProfile:
     cpu_cores: int
     gpu_name: str = ""
     platform_system: str = ""
+    ram_total_gb: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,7 +51,20 @@ class HardwareProfile:
             "cpu_cores": self.cpu_cores,
             "gpu_name": self.gpu_name,
             "platform_system": self.platform_system,
+            "ram_total_gb": round(self.ram_total_gb, 1) if self.ram_total_gb else None,
         }
+
+
+def host_ram_total_gb() -> float | None:
+    """RAM physique de l'hôte (Linux, macOS), None si le système ne la donne pas."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if pages <= 0 or page_size <= 0:
+        return None
+    return pages * page_size / _GIB
 
 
 def detect_hardware_profile(
@@ -87,6 +101,7 @@ def detect_hardware_profile(
         cpu_cores=cpu_cores,
         gpu_name=gpu_name,
         platform_system=sys_name,
+        ram_total_gb=host_ram_total_gb(),
     )
 
 

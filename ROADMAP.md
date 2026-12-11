@@ -414,6 +414,53 @@ par `TST-004`, plus haut) :
 | `OPS-029` | P2 | Presets de tuning : `mtp` est proposé dès que l'en-tête GGUF déclare une tête MTP (`nextn_predict_layers` ou tenseurs `mtp`), sans vérifier que le llama-server épinglé sait l'exécuter pour cette architecture ; `jinja: false` ne désactive pas Jinja (actif par défaut côté llama-server). Les flags émis, eux, sont vérifiés contre le binaire épinglé (`test_llama_server_flags_pinned.py`) | Un preset MTP sur une architecture non prise en charge fait échouer le chargement (« failed to create MTP context ») | Preset MTP validé sur un vrai GGUF MTP par architecture, ou repli sur `ngram-mod` ; `jinja` à trois états si la désactivation devient nécessaire |
 | `OPS-030` | P3 | Console Hugging Face : pas de recette du premier token (le modèle est enregistré désactivé, activé à la main) ; estimation KV conservatrice pour la fenêtre glissante (Gemma 3) et l'attention hybride, comptées comme un cache plein ; historique des jobs en mémoire, perdu au redémarrage (le partiel, lui, reste) | Un modèle peut être activé sans preuve ; une quantisation qui tiendrait peut être annoncée « ne tient pas » | Recette du premier token lancée par la gateway avant activation ; KV par couche selon le motif SWA de l'architecture |
 
+### Conseiller de configuration par modèle (11 décembre 2026)
+
+Constat de départ : les réglages restaient des profils statiques (`tuning.py`),
+la console ne proposait ni draft compatible ni technique d'accélération, et
+plusieurs métriques affichaient « — » sans explication. Livré (comportement
+décrit dans [`docs/architecture.md`](docs/architecture.md#conseiller-de-configuration-advisor)
+et [`docs/admin.md`](docs/admin.md#diagnostic-et-conseils-par-modèle)) :
+
+- **Diagnostic par modèle** (`GET /admin/models/{id}/advice`, espace de travail
+  `#/models/<id>` de la console). Il croise l'en-tête GGUF, la configuration,
+  le relevé du dernier chargement, les métriques live et le trafic des 7
+  derniers jours. Chaque constat porte une sévérité, une confiance (mesuré,
+  calculé, heuristique) et, s'il y a lieu, le diff exact à appliquer, avec son
+  effet mémoire recalculé. Exemples : contexte découpé par slot alors que le
+  trafic dépasse la part d'un slot, `vram_gb` sous-déclaré, cache KV `q8_0`,
+  échantillonnage qui écrase celui de l'éditeur, draft incompatible (bloquant).
+- **Mémoire mesurée.** Le journal de chargement de llama-server est relevé
+  buffer par buffer et par périphérique (`load_report.py`). L'empreinte affichée
+  dit, poste par poste, ce qui est mesuré, calculé ou estimé.
+- **Drafts vérifiés avant téléchargement.** La règle de compatibilité de
+  llama.cpp est appliquée aux en-têtes GGUF : fichiers locaux, et dépôts
+  d'éditeurs sur Hugging Face, dont l'en-tête est lu à distance. Un pull
+  `purpose: "draft"` range le fichier sans l'enregistrer comme modèle.
+  `draft_cache_type_k/v` (`--spec-draft-type-k/-v`) quantise le cache du draft,
+  dimensionné au contexte de la cible et en f16 par défaut.
+- **Métriques au nom du runtime épinglé** (`llama_metrics.py`). Débit en
+  cluster, taux d'acceptation du draft et occupation lisaient des séries que
+  b13079 ne publie plus, et restaient vides. L'occupation KV est remplacée par
+  les slots occupés par passe, la plus longue séquence et le cache de prompt ;
+  trois jauges Prometheus en plus.
+
+Reste ouvert :
+
+| ID | Priorité | Constat | Conséquence | Acceptation minimale |
+|---|:---:|---|---|---|
+| `ADV-001` | P2 | Conseiller en mode local seulement (501 en cluster) : le relevé de chargement et l'inventaire des fichiers ne remontent pas des node agents | Pas de diagnostic pour les modèles placés sur des nœuds | Relevé et inventaire exposés par le node agent, même réponse qu'en local |
+| `ADV-002` | P2 | Relevé de chargement gardé en mémoire : perdu à chaque redémarrage de la gateway | Après un redémarrage, l'empreinte redevient calculée jusqu'au prochain chargement | Relevé persisté (migration SQLite) avec les paramètres du chargement |
+| `ADV-003` | P2 | Gains de vitesse non chiffrés : un conseil d'accélération (draft, EAGLE-3, `ngram-mod`, `ubatch_size`) renvoie vers un benchmark manuel | L'opérateur compare lui-même avant et après | Benchmark A/B lancé par le conseil, configuration actuelle contre patch, sur un prompt représentatif |
+| `ADV-004` | P3 | Familles de drafts et dépôts EAGLE-3/DFlash écrits en dur (`advisor/drafts.py`, vérifiés le 11 décembre 2026) | Une nouvelle famille de modèles n'a pas de suggestion Hugging Face tant que la table n'est pas mise à jour (la saisie libre d'un dépôt reste possible) | Revue de la table à chaque montée du pin llama.cpp, ou découverte par recherche Hub filtrée par éditeur |
+| `ADV-005` | P3 | Trois modèles mémoire coexistent : `tuning.py` (profils), `hub_pull.py` (estimation avant téléchargement) et `advisor/memory.py` (le seul qui sait remplacer le calcul par la mesure) | Deux écrans peuvent annoncer des empreintes différentes pour une même configuration | Profils et estimation Hub calculés par `advisor/memory.py` |
+| `ADV-006` | P3 | La concurrence est reconstruite à partir de la durée de bout en bout des requêtes, attente comprise | Le conseil `throughput.slots` peut surestimer le besoin de slots | Temps d'attente de slot enregistré par requête, ou concurrence lue dans les métriques live |
+| `ADV-007` | P3 | Pas encore de conseil pour `--moe-cache-mib`, ni pour les checkpoints de contexte et le cache SWA complet | Ces réglages restent à connaître et à poser à la main | Règles dédiées, vérifiées contre le llama-server épinglé |
+
+La suggestion MTP reprend la limite d'`OPS-029` : la présence d'une tête MTP dans
+le GGUF ne prouve pas que le runtime épinglé sait l'exécuter pour cette
+architecture.
+
 ## 5. Vision produit
 
 ### Pilier A — Warm Fleet

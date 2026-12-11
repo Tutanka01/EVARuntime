@@ -45,6 +45,8 @@ _SPEC_SAMPLE_VALUES = {
     "draft_path": "/models/draft.gguf",
     "draft_sha256": "a" * 64,
     "draft_gpu_layers": 20,
+    "draft_cache_type_k": "q8_0",
+    "draft_cache_type_v": "q8_0",
     "ngram_n": 12,
     "ngram_m": 32,
 }

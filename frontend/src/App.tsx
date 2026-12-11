@@ -27,7 +27,8 @@ const VALID_ROUTES: readonly RouteId[] = [
 ] as const;
 
 function parseHashRoute(): RouteId {
-  const raw = window.location.hash.replace(/^#\/?/, "").split("?")[0] ?? "";
+  // « #/models/<id> » : la route est le premier segment, la suite appartient à la vue.
+  const raw = window.location.hash.replace(/^#\/?/, "").split("?")[0]?.split("/")[0] ?? "";
   if ((VALID_ROUTES as readonly string[]).includes(raw)) {
     return raw as RouteId;
   }

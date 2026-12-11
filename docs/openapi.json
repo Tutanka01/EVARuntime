@@ -1,6 +1,227 @@
 {
   "components": {
     "schemas": {
+      "AdvancedDraftOptionResponse": {
+        "properties": {
+          "convert_command": {
+            "title": "Convert Command",
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "eagle3",
+              "dflash"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "repo_id": {
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "spec_type": {
+            "title": "Spec Type",
+            "type": "string"
+          },
+          "target_hint": {
+            "title": "Target Hint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "repo_id",
+          "target_hint",
+          "spec_type",
+          "convert_command"
+        ],
+        "title": "AdvancedDraftOptionResponse",
+        "type": "object"
+      },
+      "AdviceDraftsResponse": {
+        "properties": {
+          "advanced": {
+            "items": {
+              "$ref": "#/components/schemas/AdvancedDraftOptionResponse"
+            },
+            "title": "Advanced",
+            "type": "array"
+          },
+          "hub_families": {
+            "items": {
+              "$ref": "#/components/schemas/DraftFamilyResponse"
+            },
+            "title": "Hub Families",
+            "type": "array"
+          },
+          "local": {
+            "items": {
+              "$ref": "#/components/schemas/DraftCandidateResponse"
+            },
+            "title": "Local",
+            "type": "array"
+          }
+        },
+        "required": [
+          "local",
+          "advanced",
+          "hub_families"
+        ],
+        "title": "AdviceDraftsResponse",
+        "type": "object"
+      },
+      "AdviceFinding": {
+        "description": "Un constat chiffré, avec sa correction prête à appliquer.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "load_model | benchmark | search_hub_drafts | convert",
+            "title": "Action"
+          },
+          "category": {
+            "enum": [
+              "memory",
+              "context",
+              "throughput",
+              "acceleration",
+              "quality",
+              "measurement"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "measured : relevé de llama-server ; computed : déduit de l'en-tête ; heuristic : bonne pratique à confirmer par une mesure",
+            "enum": [
+              "measured",
+              "computed",
+              "heuristic"
+            ],
+            "title": "Confidence",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "docs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Docs"
+          },
+          "evidence": {
+            "additionalProperties": true,
+            "title": "Evidence",
+            "type": "object"
+          },
+          "fits_after": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fits After"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "memory_delta_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Variation de l'empreinte si le patch est appliqué",
+            "title": "Memory Delta Gb"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Changement du registre : llama_params (fusionné dans la config courante), speculative (remplacé, null le désactive), vram_gb",
+            "title": "Patch"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "warning",
+              "opportunity",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "category",
+          "severity",
+          "title",
+          "detail",
+          "confidence"
+        ],
+        "title": "AdviceFinding",
+        "type": "object"
+      },
+      "AdviceSummaryResponse": {
+        "properties": {
+          "blocker": {
+            "title": "Blocker",
+            "type": "integer"
+          },
+          "info": {
+            "title": "Info",
+            "type": "integer"
+          },
+          "opportunity": {
+            "title": "Opportunity",
+            "type": "integer"
+          },
+          "warning": {
+            "title": "Warning",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blocker",
+          "warning",
+          "opportunity",
+          "info"
+        ],
+        "title": "AdviceSummaryResponse",
+        "type": "object"
+      },
       "BenchmarkJobResponse": {
         "properties": {
           "cold_start_seconds": {
@@ -329,6 +550,231 @@
           "timeout_seconds"
         ],
         "title": "CapacityQueueStatusResponse",
+        "type": "object"
+      },
+      "DraftCandidateResponse": {
+        "properties": {
+          "compat": {
+            "$ref": "#/components/schemas/DraftCompatResponse"
+          },
+          "family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Family"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "license": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License"
+          },
+          "origin": {
+            "enum": [
+              "local",
+              "hub"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "quant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quant"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference"
+          },
+          "repo_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "size_gb": {
+            "title": "Size Gb",
+            "type": "number"
+          },
+          "size_ratio": {
+            "title": "Size Ratio",
+            "type": "number"
+          },
+          "useful": {
+            "title": "Useful",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "origin",
+          "label",
+          "size_bytes",
+          "size_gb",
+          "size_ratio",
+          "useful",
+          "compat"
+        ],
+        "title": "DraftCandidateResponse",
+        "type": "object"
+      },
+      "DraftCompatResponse": {
+        "properties": {
+          "confidence": {
+            "enum": [
+              "verified",
+              "partial",
+              "none"
+            ],
+            "title": "Confidence",
+            "type": "string"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "compatible",
+              "incompatible",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "confidence"
+        ],
+        "title": "DraftCompatResponse",
+        "type": "object"
+      },
+      "DraftFamilyResponse": {
+        "properties": {
+          "bases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Bases",
+            "type": "array"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "bases"
+        ],
+        "title": "DraftFamilyResponse",
+        "type": "object"
+      },
+      "DraftSearchRequest": {
+        "additionalProperties": false,
+        "description": "Corps de POST /admin/models/{id}/drafts/search.",
+        "properties": {
+          "reference": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dépôt supplémentaire à essayer (org/nom), en plus des familles connues",
+            "title": "Reference"
+          }
+        },
+        "title": "DraftSearchRequest",
+        "type": "object"
+      },
+      "DraftSearchResponse": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/DraftCandidateResponse"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "problems": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Problems",
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidates",
+          "problems"
+        ],
+        "title": "DraftSearchResponse",
         "type": "object"
       },
       "GatewayStatus": {
@@ -705,6 +1151,17 @@
             "title": "Platform System",
             "type": "string"
           },
+          "ram_total_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ram Total Gb"
+          },
           "total_vram_gb": {
             "title": "Total Vram Gb",
             "type": "number"
@@ -813,6 +1270,18 @@
       },
       "HubPullJobResponse": {
         "properties": {
+          "artifact_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fichier téléchargé (premier shard), une fois le job terminé",
+            "title": "Artifact Path"
+          },
           "cancel_requested": {
             "title": "Cancel Requested",
             "type": "boolean"
@@ -876,6 +1345,15 @@
               "done"
             ],
             "title": "Phase",
+            "type": "string"
+          },
+          "purpose": {
+            "default": "model",
+            "enum": [
+              "model",
+              "draft"
+            ],
+            "title": "Purpose",
             "type": "string"
           },
           "reference": {
@@ -961,6 +1439,16 @@
             "minimum": 512.0,
             "title": "Ctx Size",
             "type": "integer"
+          },
+          "purpose": {
+            "default": "model",
+            "description": "draft : le fichier est téléchargé sans être inscrit au registre, pour servir de modèle draft à un autre",
+            "enum": [
+              "model",
+              "draft"
+            ],
+            "title": "Purpose",
+            "type": "string"
           },
           "reference": {
             "description": "org/nom:quantisation, tel que rendu par l'estimation",
@@ -1601,6 +2089,297 @@
         "title": "LlamaParamsSchema",
         "type": "object"
       },
+      "MemoryComponentResponse": {
+        "properties": {
+          "device_gb": {
+            "title": "Device Gb",
+            "type": "number"
+          },
+          "host_gb": {
+            "title": "Host Gb",
+            "type": "number"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "source": {
+            "enum": [
+              "measured",
+              "computed",
+              "estimated"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "device_gb",
+          "host_gb",
+          "source"
+        ],
+        "title": "MemoryComponentResponse",
+        "type": "object"
+      },
+      "MemoryPlanResponse": {
+        "properties": {
+          "budget_gb": {
+            "title": "Budget Gb",
+            "type": "number"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryComponentResponse"
+            },
+            "title": "Components",
+            "type": "array"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "device_gb": {
+            "title": "Device Gb",
+            "type": "number"
+          },
+          "draft_kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Kv Bytes Per Token"
+          },
+          "fits": {
+            "title": "Fits",
+            "type": "boolean"
+          },
+          "footprint_gb": {
+            "title": "Footprint Gb",
+            "type": "number"
+          },
+          "headroom_gb": {
+            "title": "Headroom Gb",
+            "type": "number"
+          },
+          "host_gb": {
+            "title": "Host Gb",
+            "type": "number"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "kv_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "measured",
+                  "computed",
+                  "estimated"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Source"
+          },
+          "measured_share": {
+            "title": "Measured Share",
+            "type": "number"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "ram_total_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ram Total Gb"
+          },
+          "recommended_vram_gb": {
+            "title": "Recommended Vram Gb",
+            "type": "number"
+          },
+          "unified": {
+            "title": "Unified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "components",
+          "device_gb",
+          "host_gb",
+          "footprint_gb",
+          "budget_gb",
+          "headroom_gb",
+          "fits",
+          "unified",
+          "recommended_vram_gb",
+          "measured_share",
+          "ctx_size"
+        ],
+        "title": "MemoryPlanResponse",
+        "type": "object"
+      },
+      "ModelAdviceResponse": {
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "draft_gguf": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Gguf"
+          },
+          "drafts": {
+            "$ref": "#/components/schemas/AdviceDraftsResponse"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/AdviceFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "generated_at": {
+            "title": "Generated At",
+            "type": "string"
+          },
+          "gguf": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gguf"
+          },
+          "hardware": {
+            "additionalProperties": true,
+            "title": "Hardware",
+            "type": "object"
+          },
+          "header_readable": {
+            "title": "Header Readable",
+            "type": "boolean"
+          },
+          "live": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live"
+          },
+          "measured": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relevé du dernier chargement (buffers par appareil, caches KV)",
+            "title": "Measured"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryPlanResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/AdviceSummaryResponse"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageProfileResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "generated_at",
+          "header_readable",
+          "hardware",
+          "config",
+          "drafts",
+          "findings",
+          "summary"
+        ],
+        "title": "ModelAdviceResponse",
+        "type": "object"
+      },
       "ModelEntryCreate": {
         "additionalProperties": false,
         "description": "Corps de requête pour POST /admin/models.",
@@ -2110,6 +2889,42 @@
         "additionalProperties": false,
         "description": "Bloc speculative decoding optionnel (MTP, modèle draft, ou n-gram).",
         "properties": {
+          "draft_cache_type_k": {
+            "anyOf": [
+              {
+                "enum": [
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q5_0",
+                  "q4_0"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type K"
+          },
+          "draft_cache_type_v": {
+            "anyOf": [
+              {
+                "enum": [
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q5_0",
+                  "q4_0"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type V"
+          },
           "draft_gpu_layers": {
             "anyOf": [
               {
@@ -2386,6 +3201,69 @@
           "request_id"
         ],
         "title": "UsageEntry",
+        "type": "object"
+      },
+      "UsageProfileResponse": {
+        "properties": {
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "generation_share": {
+            "title": "Generation Share",
+            "type": "number"
+          },
+          "max_total_tokens": {
+            "title": "Max Total Tokens",
+            "type": "integer"
+          },
+          "p50_prompt_tokens": {
+            "title": "P50 Prompt Tokens",
+            "type": "integer"
+          },
+          "p95_completion_tokens": {
+            "title": "P95 Completion Tokens",
+            "type": "integer"
+          },
+          "p95_concurrency": {
+            "title": "P95 Concurrency",
+            "type": "number"
+          },
+          "p95_prompt_tokens": {
+            "title": "P95 Prompt Tokens",
+            "type": "integer"
+          },
+          "peak_concurrency": {
+            "title": "Peak Concurrency",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "significant": {
+            "title": "Significant",
+            "type": "boolean"
+          },
+          "window_hours": {
+            "title": "Window Hours",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_hours",
+          "requests",
+          "errors",
+          "significant",
+          "peak_concurrency",
+          "p95_concurrency",
+          "p50_prompt_tokens",
+          "p95_prompt_tokens",
+          "p95_completion_tokens",
+          "max_total_tokens",
+          "generation_share"
+        ],
+        "title": "UsageProfileResponse",
         "type": "object"
       },
       "UsageSummaryEntry": {
@@ -3233,7 +4111,7 @@
     },
     "/admin/metrics/llama": {
       "get": {
-        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nMétriques clés exposées par modèle :\n  llamacpp:kv_cache_usage_ratio   — occupation du cache KV (0–1)\n  llamacpp:requests_processing    — requêtes en cours d'inférence\n  llamacpp:requests_deferred      — requêtes en attente de slot\n  llamacpp:tokens_per_second      — vitesse de génération (tokens/s)\n  llamacpp:prompt_tokens_total    — tokens prompt traités depuis démarrage\n  llamacpp:tokens_predicted_total — tokens générés depuis démarrage",
+        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nClés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).\n`kv_cache_usage_ratio` n'est plus publié par llama-server b13079 : il vaut\nNone ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le\nremplacent pour dimensionner slots et contexte.",
         "operationId": "metrics_llama_admin_metrics_llama_get",
         "responses": {
           "200": {
@@ -3773,6 +4651,54 @@
         ]
       }
     },
+    "/admin/models/{model_id}/advice": {
+      "get": {
+        "description": "Rapport du conseiller pour un modèle du registre.\n\nMémoire poste par poste (mesurée au dernier chargement quand la\nconfiguration n'a pas changé, sinon calculée depuis l'en-tête GGUF), profil\nde trafic des 7 derniers jours, métriques live si le modèle est chargé,\ndrafts compatibles sur disque et constats triés du plus grave au moins grave.\nChaque constat porte, s'il y a lieu, le patch du registre qui le corrige et\nson effet sur l'empreinte mémoire.",
+        "operationId": "model_advice_admin_models__model_id__advice_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelAdviceResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Model Advice",
+        "tags": [
+          "advisor"
+        ]
+      }
+    },
     "/admin/models/{model_id}/benchmark": {
       "post": {
         "description": "Lance un benchmark synthétique & calibration VRAM asynchrone (1-clic)\nsur un modèle enregistré en mode local.",
@@ -3930,6 +4856,63 @@
         "summary": "Bootstrap Sync Model",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/drafts/search": {
+      "post": {
+        "description": "Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.\n\nChaque candidat est résolu comme `evaruntime models pull` (éditeur, puis\nggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF\nest lu à distance : le vocabulaire est comparé à celui de la cible selon la\nrègle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre\nla recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec\n`purpose: \"draft\"` s'en charge ensuite.",
+        "operationId": "search_hub_drafts_admin_models__model_id__drafts_search_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Search Hub Drafts",
+        "tags": [
+          "advisor"
         ]
       }
     },

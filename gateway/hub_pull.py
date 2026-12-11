@@ -329,12 +329,16 @@ class PullJob:
     estimated_gb: float
     estimation_basis: str
     download_dir: str
+    # model : inscrit au registre (désactivé) ; draft : fichier seul, destiné au
+    # speculative decoding d'un autre modèle.
+    purpose: str = "model"
     status: str = "pending"       # pending | running | completed | failed | cancelled
     phase: str = "queued"         # queued | license | downloading | registering | done
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     finished_at: str | None = None
     error: str | None = None
     vram_gb: float | None = None
+    artifact_path: str | None = None
     cancel_requested: bool = False
     _entry: catalog_mod.CatalogEntry | None = field(default=None, repr=False)
     _cancelled: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -349,6 +353,7 @@ class PullJob:
     def to_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
+            "purpose": self.purpose,
             "status": self.status,
             "phase": self.phase,
             "reference": self.reference,
@@ -363,6 +368,7 @@ class PullJob:
             "estimation_basis": self.estimation_basis,
             "vram_gb": self.vram_gb,
             "download_dir": self.download_dir,
+            "artifact_path": self.artifact_path,
             "cancel_requested": self.cancel_requested,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -466,11 +472,16 @@ class HubPullRunner:
             body = qs.registry_entry_for(
                 measured, plan.directory, plan.allowed_model_dirs, catalogued=plan.catalogued,
             )
-            await plan.register(body)
+            if job.purpose == "model":
+                await plan.register(body)
+            job.artifact_path = str(body["path"])
             job.vram_gb = float(body["vram_gb"])
             job.estimation_basis = measured.resources.estimation_basis
             job.status, job.phase = "completed", "done"
-            log.info("Hub : %s téléchargé et enregistré (désactivé)", job.model_id)
+            if job.purpose == "model":
+                log.info("Hub : %s téléchargé et enregistré (désactivé)", job.model_id)
+            else:
+                log.info("Hub : %s téléchargé comme draft (non inscrit au registre)", job.model_id)
         except asyncio.CancelledError:
             job.status, job.error = "cancelled", "Interrompu par l'arrêt de la gateway : le partiel est conservé."
             raise
@@ -498,7 +509,7 @@ hub_pull_runner = HubPullRunner()
 
 def new_job(
     resolution: hub.Resolution, entry: catalog_mod.CatalogEntry, *, ctx_size: int,
-    estimated_gb: float, estimation_basis: str, directory: Path,
+    estimated_gb: float, estimation_basis: str, directory: Path, purpose: str = "model",
 ) -> PullJob:
     return PullJob(
         job_id=f"pull-{uuid.uuid4().hex[:10]}",
@@ -512,6 +523,7 @@ def new_job(
         estimated_gb=estimated_gb,
         estimation_basis=estimation_basis,
         download_dir=str(directory),
+        purpose=purpose,
     )
 
 
