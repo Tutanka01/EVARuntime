@@ -383,7 +383,8 @@ chown -R root:"$SERVICE_USER" "$INSTALL_DIR"
 chmod -R 640 "$INSTALL_DIR"/*.py
 chmod 640 "$INSTALL_DIR/cluster"/*.py
 chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
-chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap"
+chmod 640 "$INSTALL_DIR/advisor"/*.py
+chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap" "$INSTALL_DIR/advisor"
 if [[ -d "$INSTALL_DIR/static" ]]; then
     find "$INSTALL_DIR/static" -type d -exec chmod 755 {} \;
     find "$INSTALL_DIR/static" -type f -exec chmod 644 {} \;

@@ -1,6 +1,7 @@
 """Le layout réellement déployé doit contenir tous les packages importés."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,7 @@ def test_layout_deploye_charge_bootstrap_et_la_politique_du_registre(tmp_path):
     assert (cible / "bootstrap" / "__init__.py").is_file()
     assert (cible / "bootstrap" / "catalog.yaml").is_file()
     assert (cible / "cluster" / "__init__.py").is_file()
+    assert (cible / "advisor" / "__init__.py").is_file()
     assert (cible / "requirements.lock").read_bytes() == (
         GATEWAY_ROOT / "requirements.lock"
     ).read_bytes()
@@ -84,15 +86,66 @@ def test_layout_deploye_charge_bootstrap_et_la_politique_du_registre(tmp_path):
     assert cli_contract.returncode == 0, cli_contract.stderr
 
 
+def test_layout_deploye_couvre_tous_les_packages_et_importe_main(tmp_path):
+    """
+    Tout package Python de `gateway/` doit être copié et `main` doit s'importer
+    uniquement depuis le répertoire déployé (sans retomber sur le checkout).
+    """
+    cible = tmp_path / "opt" / "llm-gateway"
+    result = _layout("deploy_sync_gateway_code", GATEWAY_ROOT, cible)
+    assert result.returncode == 0, result.stderr
+
+    packages = sorted(
+        entry.name
+        for entry in GATEWAY_ROOT.iterdir()
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and entry.name not in {"tests", "__pycache__"}
+        and (entry / "__init__.py").is_file()
+    )
+    assert {"advisor", "bootstrap", "cluster"}.issubset(packages)
+    for pkg in packages:
+        expected_py = {p.name for p in (GATEWAY_ROOT / pkg).glob("*.py")}
+        deployed_dir = cible / pkg
+        assert deployed_dir.is_dir(), f"package manquant dans le layout déployé : {pkg}/"
+        deployed_py = {p.name for p in deployed_dir.glob("*.py")}
+        assert deployed_py == expected_py, (
+            f"modules manquants ou en trop dans {pkg}/ : {expected_py ^ deployed_py}"
+        )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["EVARUNTIME_ENV_FILE"] = str(tmp_path / "env-absent")
+    imported = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "import main, advisor, advisor_api; "
+            "cible = Path.cwd().resolve(); "
+            "assert Path(main.__file__).resolve().parent == cible, main.__file__; "
+            "assert Path(advisor.__file__).resolve().parent.parent == cible, advisor.__file__; "
+            "assert Path(advisor_api.__file__).resolve().parent == cible, advisor_api.__file__",
+        ],
+        cwd=cible,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert imported.returncode == 0, imported.stderr
+
+
 def test_synchronisation_retire_un_module_obsolete(tmp_path):
     cible = tmp_path / "opt" / "llm-gateway"
     assert _layout("deploy_sync_gateway_code", GATEWAY_ROOT, cible).returncode == 0
-    obsolete = cible / "bootstrap" / "ancien_module.py"
-    obsolete.write_text("raise RuntimeError('obsolete')\n", encoding="utf-8")
+    obsolete_bootstrap = cible / "bootstrap" / "ancien_module.py"
+    obsolete_advisor = cible / "advisor" / "ancien_module.py"
+    obsolete_bootstrap.write_text("raise RuntimeError('obsolete')\n", encoding="utf-8")
+    obsolete_advisor.write_text("raise RuntimeError('obsolete')\n", encoding="utf-8")
 
     result = _layout("deploy_sync_gateway_code", GATEWAY_ROOT, cible)
     assert result.returncode == 0, result.stderr
-    assert not obsolete.exists(), "un module retiré de la release reste importable"
+    assert not obsolete_bootstrap.exists(), "un module retiré de la release reste importable"
+    assert not obsolete_advisor.exists(), "un module retiré de advisor/ reste importable"
 
 
 def test_installation_neuve_recoit_tous_les_artefacts_operateur(tmp_path):
@@ -129,6 +182,7 @@ def test_snapshot_et_rollback_restaurent_bootstrap(tmp_path):
         "deploy_sync_gateway_operational_files", GATEWAY_ROOT, installe
     ).returncode == 0
     original = (installe / "bootstrap" / "registry_writer.py").read_text(encoding="utf-8")
+    advisor_original = (installe / "advisor" / "report.py").read_text(encoding="utf-8")
     lock_original = (installe / "requirements.lock").read_bytes()
     smoke_original = (installe / "deploy" / "smoke_test.sh").read_text(encoding="utf-8")
 
@@ -138,6 +192,10 @@ def test_snapshot_et_rollback_restaurent_bootstrap(tmp_path):
         "raise RuntimeError('release cassée')\n", encoding="utf-8"
     )
     (installe / "bootstrap" / "module_nouveau.py").write_text("", encoding="utf-8")
+    (installe / "advisor" / "report.py").write_text(
+        "raise RuntimeError('release cassée')\n", encoding="utf-8"
+    )
+    (installe / "advisor" / "module_nouveau.py").write_text("", encoding="utf-8")
     (installe / "requirements.lock").write_text("release cassée\n", encoding="utf-8")
     (installe / "deploy" / "smoke_test.sh").write_text(
         "exit 99\n", encoding="utf-8"
@@ -147,6 +205,8 @@ def test_snapshot_et_rollback_restaurent_bootstrap(tmp_path):
     assert restore.returncode == 0, restore.stderr
     assert (installe / "bootstrap" / "registry_writer.py").read_text(encoding="utf-8") == original
     assert not (installe / "bootstrap" / "module_nouveau.py").exists()
+    assert (installe / "advisor" / "report.py").read_text(encoding="utf-8") == advisor_original
+    assert not (installe / "advisor" / "module_nouveau.py").exists()
     assert (installe / "requirements.lock").read_bytes() == lock_original
     assert (installe / "deploy" / "smoke_test.sh").read_text(encoding="utf-8") == smoke_original
 

@@ -2,7 +2,7 @@
 # code-layout-lib.sh — Layout du code Python déployé sur macOS
 #
 # Les scripts d'installation et de mise à jour doivent copier le même ensemble :
-# modules racine, package cluster et package bootstrap avec son catalogue. Garder
+# modules racine, packages cluster, bootstrap (avec son catalogue) et advisor. Garder
 # cette règle dans une fonction sourçable permet de l'exercer sans root ni hôte
 # systemd ; une copie oubliée ne doit plus être découverte après installation.
 
@@ -32,6 +32,10 @@ deploy_sync_gateway_code() {
         echo "Source gateway incomplète : package bootstrap/ ou catalog.yaml introuvable" >&2
         return 1
     }
+    [[ -d "$source_root/advisor" ]] || {
+        echo "Source gateway incomplète : package advisor/ introuvable dans $source_root" >&2
+        return 1
+    }
 
     mkdir -p "$target_root"
     cp "$source_root"/*.py "$target_root/"
@@ -39,15 +43,17 @@ deploy_sync_gateway_code() {
 
     # Remplacer les packages plutôt que les superposer : un module supprimé dans
     # une release ne doit pas rester importable dans la suivante.
-    rm -rf "$target_root/cluster" "$target_root/bootstrap"
-    mkdir -p "$target_root/cluster" "$target_root/bootstrap"
+    rm -rf "$target_root/cluster" "$target_root/bootstrap" "$target_root/advisor"
+    mkdir -p "$target_root/cluster" "$target_root/bootstrap" "$target_root/advisor"
     cp "$source_root/cluster"/*.py "$target_root/cluster/"
     cp "$source_root/bootstrap"/*.py "$target_root/bootstrap/"
     cp "$source_root/bootstrap/catalog.yaml" "$target_root/bootstrap/"
+    cp "$source_root/advisor"/*.py "$target_root/advisor/"
 
     rm -rf "$target_root/__pycache__" \
            "$target_root/cluster/__pycache__" \
-           "$target_root/bootstrap/__pycache__"
+           "$target_root/bootstrap/__pycache__" \
+           "$target_root/advisor/__pycache__"
 }
 
 
@@ -141,7 +147,8 @@ deploy_set_file_permissions() {
     chmod 640 "$install_dir"/*.py 2>/dev/null || true
     chmod 640 "$install_dir/cluster"/*.py 2>/dev/null || true
     chmod 640 "$install_dir/bootstrap"/*.py "$install_dir/bootstrap/catalog.yaml" 2>/dev/null || true
-    chmod 750 "$install_dir/cluster" "$install_dir/bootstrap" 2>/dev/null || true
+    chmod 640 "$install_dir/advisor"/*.py 2>/dev/null || true
+    chmod 750 "$install_dir/cluster" "$install_dir/bootstrap" "$install_dir/advisor" 2>/dev/null || true
 
     if [[ -d "$install_dir/static" ]]; then
         find "$install_dir/static" -type d -exec chmod 755 {} \;

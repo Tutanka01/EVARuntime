@@ -408,6 +408,7 @@ restore_code_snapshot() {
         "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
     [[ ! -d "$INSTALL_DIR/cluster" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/cluster"
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/bootstrap"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/advisor"
     [[ ! -d "$INSTALL_DIR/static" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/static"
     chmod 640 "$INSTALL_DIR"/*.py
     [[ ! -d "$INSTALL_DIR/cluster" ]] || chmod 750 "$INSTALL_DIR/cluster"
@@ -415,6 +416,8 @@ restore_code_snapshot() {
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || chmod 750 "$INSTALL_DIR/bootstrap"
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || \
         chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chmod 750 "$INSTALL_DIR/advisor"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chmod 640 "$INSTALL_DIR/advisor"/*.py
     chmod 644 "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 }
 
@@ -678,12 +681,13 @@ chown root:"$SERVICE_USER" "$INSTALL_DIR"/*.py \
     "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/cluster"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/bootstrap"
-chmod 640 "$INSTALL_DIR"/*.py "$INSTALL_DIR/cluster"/*.py
+chown -R root:"$SERVICE_USER" "$INSTALL_DIR/advisor"
+chmod 640 "$INSTALL_DIR"/*.py "$INSTALL_DIR/cluster"/*.py "$INSTALL_DIR/advisor"/*.py
 chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
-chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap"
+chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap" "$INSTALL_DIR/advisor"
 chmod 644 "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 
-info "Fichiers Python copiés (gateway + cluster/ + bootstrap/)."
+info "Fichiers Python copiés (gateway + cluster/ + bootstrap/ + advisor/)."
 
 # ── 3. Synchronisation des fichiers statiques ─────────────────────────────────
 
