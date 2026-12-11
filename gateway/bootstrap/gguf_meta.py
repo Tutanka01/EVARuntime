@@ -480,7 +480,23 @@ def inspect_gguf(path: str | os.PathLike[str]) -> GgufHeader:
         raise GgufError(f"GGUF illisible ({file_path}) : {exc}") from exc
 
 
-def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
+def parse_header_prefix(data: bytes, file_size: int, label: str) -> GgufHeader:
+    """
+    En-tête d'un GGUF distant dont on ne détient que les premiers octets.
+
+    Sert à dimensionner un modèle AVANT de le télécharger : les métadonnées
+    (architecture, couches, têtes KV) doivent tenir entières dans `data`, sinon
+    `GgufError`. La table des tenseurs, qui les suit, peut manquer : `tensors`
+    vaut alors None, et l'estimation n'en a pas besoin. Mêmes plafonds que
+    `inspect_gguf` : la fenêtre ne dépasse jamais `MAX_HEADER_BYTES`.
+    """
+    if file_size < 24 or len(data) < 24:
+        raise GgufError(f"GGUF trop court pour un en-tête ({min(file_size, len(data))} octets) — {label}")
+    window = min(len(data), file_size, MAX_HEADER_BYTES)
+    return _parse_header(_Reader(memoryview(data), window), label, file_size, tensors_optional=True)
+
+
+def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bool = False) -> GgufHeader:
     magic = reader.take(4)
     if magic == _MAGIC_BE:
         raise GgufError(f"GGUF big-endian non supporté — {path}")
@@ -508,7 +524,12 @@ def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
         )
 
     scalars, arrays, architecture = _read_metadata(reader, kv_count)
-    tensors = _read_tensor_infos(reader, tensor_count)
+    try:
+        tensors: TensorInventory | None = _read_tensor_infos(reader, tensor_count)
+    except GgufError:
+        if not tensors_optional:
+            raise
+        tensors = None
 
     def arch_field(name: str) -> Any:
         return scalars.get(f"{architecture}.{name}") if architecture else None

@@ -353,7 +353,12 @@ def terminal(wired, monkeypatch):
     def resolve(reference, catalog, *, transport=None):
         wired.proxies["hub"] = getattr(transport, "proxy", None)
         return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, transport=wired.hub))
+
+    def sizing(resolution, *, transport=None):
+        header = asyncio.run(hub.probe_header(resolution.source, resolution.variant, transport=wired.hub))
+        return hub.sizing_of(header, resolution.source)
     monkeypatch.setattr(qs, "resolve_hub_model", resolve)
+    monkeypatch.setattr(qs, "hub_sizing", sizing)
     return wired
 
 
@@ -403,7 +408,10 @@ def test_setup_installs_a_hugging_face_model_and_lets_pick_the_quantisation(term
 
     assert result.exit_code == 0, result.output
     assert "Qwen/Tiny-1B → ggml-org/Tiny-1B-GGUF" in result.output and "Hors catalogue" in result.output
-    assert "Quantisations de ggml-org/Tiny-1B-GGUF" in result.output and "Q4_0 ★" in result.output
+    # ★ : la plus fidèle qui tient (Q8_0), estimée d'après l'en-tête GGUF lu à distance.
+    assert "Quantisations de ggml-org/Tiny-1B-GGUF" in result.output and "Q8_0 ★" in result.output
+    assert "Mémoire est. (8192 tokens)" in result.output and "conseillée" in result.output
+    assert "En-tête GGUF illisible" not in result.output
     assert terminal.downloads == ["tiny-1b-q8_0"]
     assert terminal.references == ["evaruntime : acceptation interactive"]
     registered = next(

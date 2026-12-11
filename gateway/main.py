@@ -26,6 +26,7 @@ from admin import router as admin_router
 from auth import get_current_user
 from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
+from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
@@ -299,6 +300,9 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # Un téléchargement Hugging Face en cours tourne dans un thread : il
+    # s'arrête au bloc suivant et garde son partiel pour une reprise.
+    hub_pull_runner.shutdown()
     if _retention_task is not None:
         _retention_task.cancel()
         try:

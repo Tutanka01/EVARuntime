@@ -266,9 +266,32 @@ Trois règles y sont tenues :
   URL, un chemin ou l'affichage. Aucun jeton n'est envoyé ; une licence absente
   ou hors de la table de `catalog.py` devient `other`, non permissive.
 
-Le `vram_gb` d'une telle entrée est estimé d'après la taille du fichier au
-moment du choix, puis recalculé sur l'en-tête du GGUF vérifié
-(`quickstart.refine_estimate`) avant l'enregistrement.
+Avant téléchargement, `hub.probe_header` lit l'en-tête GGUF d'un fichier du
+dépôt sur ses premiers mégaoctets (requête `Range` sans jeton, chaque
+redirection revalidée en HTTPS public, lecture par paliers de 2, 8 puis 24 Mio,
+arrêtée dès que les métadonnées sont complètes ; la table des tenseurs peut
+manquer, `gguf_meta.parse_header_prefix`). Toutes les quantisations d'un dépôt
+partagent l'architecture : `hub.Sizing` en tire le coût du cache KV par token,
+puis la mémoire de chaque quantisation à un contexte donné
+(`(poids + KV × contexte + 1 Gio) × 1,2`, la formule de `refine_estimate`), le
+plus grand contexte qui tient dans un budget, et `recommend_variant` la plus
+fidèle qui tient (F16/BF16 seulement si le dépôt n'a rien d'autre). En-tête
+illisible : estimation d'après la taille des fichiers. Le `vram_gb` enregistré
+est recalculé sur l'en-tête du GGUF vérifié (`quickstart.refine_estimate`).
+
+La console fait le même parcours par `/admin/hub/*` (`gateway/hub_pull.py`),
+avec trois différences. La gateway ne télécharge que sous
+`<répertoire des modèles>/hub`, seul sous-dossier que le compte de service
+possède (`deploy_ensure_hub_models_dir`) : le reste de `/models` lui reste en
+lecture seule. Le téléchargement tourne dans un thread, sur sa propre boucle,
+pour que le hachage en flux ne touche jamais la boucle qui sert les requêtes ;
+l'annulation passe par un transport qui s'interrompt entre deux blocs et laisse
+le partiel à reprendre. Enfin, pas de recette du premier token : le modèle est
+enregistré `enabled: false` par la validation de `POST /admin/models`, et
+l'opérateur l'active. Tout ce qui peut être refusé l'est avant le départ du job
+(révision changée depuis l'estimation, contexte, budget, licence, identifiant
+déjà pris, dossier non inscriptible). Un seul job à la fois, historique borné en
+mémoire.
 
 La commande `evaruntime` est un lanceur généré par l'installeur
 (`gateway/deploy/cli-shim-lib.sh`) : il exporte le fichier de configuration du

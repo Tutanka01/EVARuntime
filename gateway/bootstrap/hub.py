@@ -31,6 +31,7 @@ envoyé ; un dépôt privé ou gated est refusé.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import re
@@ -40,7 +41,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from . import catalog as catalog_mod
-from . import downloader
+from . import downloader, gguf_meta, public_https
 
 DEFAULT_ENDPOINT = downloader.DEFAULT_ENDPOINT
 API_TIMEOUT_SECONDS = 30.0
@@ -86,6 +87,10 @@ class InvalidReference(HubError):
 
 class NotFound(HubError):
     pass
+
+
+class HubUnavailable(HubError):
+    """Le Hub n'a pas répondu, ou pas utilement (réseau, HTTP 5xx) : réessayer plus tard peut suffire."""
 
 
 class NoConversion(HubError):
@@ -317,7 +322,7 @@ async def _get_json(url: str, transport: downloader.HttpTransport) -> tuple[int,
         try:
             response = await transport.open(current, _API_HEADERS)
         except downloader.DownloadError as exc:
-            raise HubError(f"Hugging Face injoignable : {exc}") from exc
+            raise HubUnavailable(f"Hugging Face injoignable : {exc}") from exc
         try:
             if response.status in (301, 302, 303, 307, 308):
                 target = urllib.parse.urlsplit(
@@ -349,7 +354,7 @@ async def _model_info(repo_id: str, transport: downloader.HttpTransport, endpoin
     if status in (401, 403, 404):
         return None
     if status != 200:
-        raise HubError(f"Hugging Face a répondu HTTP {status} pour « {repo_id} » : réessayez plus tard")
+        raise HubUnavailable(f"Hugging Face a répondu HTTP {status} pour « {repo_id} » : réessayez plus tard")
     return parse_model_info(document)
 
 
@@ -424,13 +429,226 @@ def pick_variant(variants: Sequence[Variant], selector: str | None, repo_id: str
 
 def rough_estimate_gb(total_bytes: int) -> float:
     """
-    Mémoire estimée AVANT téléchargement : (poids × 1,1 + 1 Gio) × 1,2.
+    Mémoire estimée sans en-tête GGUF : (poids × 1,1 + 1 Gio) × 1,2.
 
     Le cache KV dépend de dimensions que seul l'en-tête GGUF donne ; 10 % des
-    poids en tiennent lieu jusqu'à ce que `quickstart.refine_estimate` relise le
-    fichier vérifié.
+    poids en tiennent lieu quand `probe_header` n'a rien pu lire, jusqu'à ce que
+    `quickstart.refine_estimate` relise le fichier vérifié.
     """
     return math.ceil((total_bytes * 1.1 + _GIB) * 1.2 / _GIB * 10) / 10
+
+
+# ── Dimensionnement avant téléchargement ──────────────────────────────────────
+#
+# Toutes les quantisations d'un dépôt partagent l'architecture : couches, têtes
+# KV et dimension de tête, donc le coût du cache KV par token. Un seul en-tête,
+# lu à distance sur les premiers mégaoctets d'un fichier, suffit à estimer
+# chaque quantisation et chaque contexte, sans rien télécharger.
+
+ESTIMATION_HEADER = "gguf_header"
+# Mêmes postes que `quickstart.refine_estimate` et le catalogue : 1 Gio de
+# surcoût runtime, puis 20 % de marge sur le total.
+RUNTIME_OVERHEAD_BYTES = _GIB
+SAFETY_MARGIN = 0.20
+# Paliers de lecture de l'en-tête distant : la plupart des métadonnées tiennent
+# en 2 Mio ; un vocabulaire de 256 k tokens avec ses fusions approche 10 Mio.
+HEADER_PROBE_STEPS: tuple[int, ...] = (2 * 1024 ** 2, 8 * 1024 ** 2, 24 * 1024 ** 2)
+MIN_CTX_SIZE = 2048
+CTX_STEP = 1024
+
+# Poids non quantisés : jamais conseillés quand le dépôt publie autre chose.
+# Ils doublent (au moins) la mémoire de Q8_0 et ralentissent le décodage, pour
+# un gain de fidélité que Q8_0 rend déjà imperceptible.
+UNQUANTIZED: frozenset[str] = frozenset({"F32", "F16", "BF16"})
+# Moins de ~3 bits par poids : le modèle tient, mais sa qualité se dégrade nettement.
+_DEGRADED_PREFIXES: tuple[str, ...] = ("IQ1", "IQ2", "Q2", "TQ1", "TQ2")
+
+
+def degraded(label: str) -> bool:
+    """Quantisation sous ~3 bits par poids : à n'utiliser que faute de mieux."""
+    return label.upper().startswith(_DEGRADED_PREFIXES)
+
+
+@dataclass(frozen=True)
+class Sizing:
+    """
+    Ce qui dimensionne toutes les quantisations d'un dépôt : le coût KV d'un token.
+
+    `kv_bytes_per_token` : cache K+V en f16 pour une séquence, d'après l'en-tête
+    GGUF. None quand l'en-tête est illisible : l'estimation retombe alors sur
+    `rough_estimate_gb`, et le contexte n'y change rien.
+    """
+    kv_bytes_per_token: int | None = None
+    context_length: int | None = None
+    architecture: str | None = None
+    is_moe: bool = False
+
+    @property
+    def basis(self) -> str:
+        return ESTIMATION_HEADER if self.kv_bytes_per_token else ESTIMATION_ROUGH
+
+    def estimate_gb(self, total_bytes: int, ctx_size: int, parallel: int = 1) -> float:
+        """(poids + KV × contexte × slots + 1 Gio) × 1,2, arrondi au dixième supérieur."""
+        if not self.kv_bytes_per_token:
+            return rough_estimate_gb(total_bytes)
+        kv = self.kv_bytes_per_token * ctx_size * parallel
+        total = (total_bytes + kv + RUNTIME_OVERHEAD_BYTES) * (1 + SAFETY_MARGIN)
+        return math.ceil(total / _GIB * 10) / 10
+
+    def max_ctx_size(self, total_bytes: int, budget_gb: float, parallel: int = 1) -> int | None:
+        """
+        Le plus grand contexte (multiple de 1 024, borné par celui du modèle) qui tient.
+
+        None quand le coût KV est inconnu ; 0 quand même `MIN_CTX_SIZE` ne tient pas.
+        """
+        if not self.kv_bytes_per_token:
+            return None
+        room = budget_gb * _GIB / (1 + SAFETY_MARGIN) - total_bytes - RUNTIME_OVERHEAD_BYTES
+        tokens = int(max(room, 0) // (self.kv_bytes_per_token * parallel))
+        if self.context_length:
+            tokens = min(tokens, self.context_length)
+        tokens -= tokens % CTX_STEP
+        # L'arrondi au dixième de `estimate_gb` peut faire déborder le candidat.
+        while tokens >= MIN_CTX_SIZE and self.estimate_gb(total_bytes, tokens, parallel) > budget_gb:
+            tokens -= CTX_STEP
+        return tokens if tokens >= MIN_CTX_SIZE else 0
+
+
+def sizing_from_header(header: gguf_meta.GgufHeader) -> Sizing:
+    estimate = gguf_meta.estimate_footprint(header, gguf_meta.EstimationInputs(
+        ctx_size=1, parallel=1, cache_type_k="f16", cache_type_v="f16",
+        runtime_overhead_bytes=RUNTIME_OVERHEAD_BYTES,
+    ))
+    return Sizing(
+        kv_bytes_per_token=estimate.kv_cache_bytes or None,
+        context_length=header.context_length,
+        architecture=_text(header.architecture, 64),
+        is_moe=header.is_moe,
+    )
+
+
+def sizing_of(header: gguf_meta.GgufHeader | None, source: RepoInfo) -> Sizing:
+    """Le dimensionnement d'un dépôt : d'après son en-tête, sinon grossier (contexte du Hub)."""
+    if header is None:
+        return Sizing(context_length=source.context_length)
+    sizing = sizing_from_header(header)
+    if sizing.context_length is None and source.context_length:
+        sizing = replace(sizing, context_length=source.context_length)
+    return sizing
+
+
+def default_ctx_size(sizing: Sizing, source: RepoInfo) -> int:
+    """Le contexte servi par défaut : 8 192, ou moins si le modèle n'en déclare pas autant."""
+    declared = sizing.context_length or source.context_length
+    return min(declared or DEFAULT_CTX_SIZE, DEFAULT_CTX_SIZE)
+
+
+def recommend_variant(
+    variants: Sequence[Variant], sizing: Sizing, budget_gb: float, ctx_size: int,
+) -> Variant | None:
+    """
+    La quantisation conseillée : la plus fidèle qui tient dans le budget à ce contexte.
+
+    À modèle égal, plus de poids sur disque, c'est plus de bits par poids, donc
+    plus de fidélité : la plus grosse qui tient l'emporte, Q8_0 au plus.
+    F16/BF16/F32 ne sont retenus que si le dépôt ne publie rien d'autre. None :
+    aucune ne tient.
+    """
+    quantized = [v for v in variants if v.label.upper() not in UNQUANTIZED]
+    candidates = quantized or list(variants)
+    fitting = [v for v in candidates if sizing.estimate_gb(v.total_bytes, ctx_size) <= budget_gb]
+    if not fitting:
+        return None
+    return max(fitting, key=lambda v: (v.total_bytes, v.label))
+
+
+async def _open_file(url: str, transport: downloader.HttpTransport, limit: int) -> downloader.HttpResponse:
+    """
+    GET des `limit` premiers octets d'un fichier du Hub, sans jeton.
+
+    `resolve/` renvoie vers le CDN du Hub : chaque saut est revalidé (HTTPS,
+    destination publique), comme dans le téléchargeur.
+    """
+    current = url
+    for _ in range(downloader.MAX_REDIRECTS + 1):
+        try:
+            current = public_https.validate_url(current)
+            response = await transport.open(
+                current, {"Accept-Encoding": "identity", "Range": f"bytes=0-{limit - 1}"},
+            )
+        except (public_https.PublicHttpsError, downloader.DownloadError) as exc:
+            raise HubUnavailable(f"en-tête GGUF illisible à distance : {exc}") from exc
+        if response.status not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("location")
+        await response.close()
+        if not location:
+            raise HubUnavailable("redirection sans destination pendant la lecture de l'en-tête GGUF")
+        current = urllib.parse.urljoin(current, location)
+    raise HubUnavailable("trop de redirections pendant la lecture de l'en-tête GGUF")
+
+
+async def probe_header(
+    source: RepoInfo,
+    variant: Variant,
+    *,
+    transport: downloader.HttpTransport | None = None,
+    endpoint: str = DEFAULT_ENDPOINT,
+    parse: Any = None,
+) -> gguf_meta.GgufHeader | None:
+    """
+    En-tête GGUF du premier fichier d'une quantisation, lu sur ses premiers mégaoctets.
+
+    Lecture par paliers (`HEADER_PROBE_STEPS`) : elle s'arrête dès que les
+    métadonnées sont complètes. Rien n'est écrit sur disque. None si le Hub ne
+    sert pas le fichier ou si l'en-tête ne tient pas dans le dernier palier :
+    l'estimation grossière prend alors le relais, sans erreur.
+
+    `parse` : l'analyse (CPU) de l'en-tête ; la gateway la pousse hors de sa
+    boucle d'événements. Par défaut, `gguf_meta.parse_header_prefix`.
+    """
+    transport = transport or downloader.UrllibTransport(timeout=API_TIMEOUT_SECONDS)
+    first = variant.files[0]
+    size = first.size_bytes or 0
+    limit = min(HEADER_PROBE_STEPS[-1], size) if size else HEADER_PROBE_STEPS[-1]
+    url = f"{endpoint.rstrip('/')}/{source.repo_id}/resolve/{source.revision}/{first.name}"
+    label = f"{source.repo_id}/{first.name}"
+
+    async def attempt(data: bytes) -> gguf_meta.GgufHeader | None:
+        try:
+            if parse is None:
+                return gguf_meta.parse_header_prefix(data, size or len(data), label)
+            return await parse(data, size or len(data), label)
+        except gguf_meta.GgufError:
+            return None
+
+    try:
+        response = await _open_file(url, transport, limit)
+    except HubUnavailable:
+        return None
+    try:
+        if response.status not in (200, 206):
+            return None
+        body = bytearray()
+        steps = [step for step in HEADER_PROBE_STEPS if step < limit] + [limit]
+        async for block in response.chunks():
+            body += block
+            if len(body) < steps[0]:
+                continue
+            header = await attempt(bytes(body))
+            if header is not None:
+                return header
+            while steps and len(body) >= steps[0]:
+                steps.pop(0)
+            if not steps:
+                return None
+        # Flux terminé avant le palier suivant : petit fichier, ou serveur avare.
+        return await attempt(bytes(body)) if body else None
+    except (downloader.DownloadError, OSError, http.client.HTTPException):
+        # Coupure en cours de lecture : l'estimation grossière prend le relais.
+        return None
+    finally:
+        await response.close()
 
 
 # ── Entrée ────────────────────────────────────────────────────────────────────
@@ -618,9 +836,11 @@ async def resolve(
 
 
 __all__ = [
-    "DEFAULT_CTX_SIZE", "ESTIMATION_ROUGH", "QUANT_PREFERENCE", "TRUSTED_CONVERTERS",
-    "HubError", "HubReference", "InvalidReference", "NoConversion", "NotFound",
-    "RepoInfo", "Resolution", "Variant",
-    "looks_like_reference", "parse_model_info", "parse_reference", "pick_variant",
-    "resolve", "rough_estimate_gb", "with_variant",
+    "DEFAULT_CTX_SIZE", "ESTIMATION_HEADER", "ESTIMATION_ROUGH", "QUANT_PREFERENCE", "TRUSTED_CONVERTERS",
+    "UNQUANTIZED",
+    "HubError", "HubReference", "HubUnavailable", "InvalidReference", "NoConversion", "NotFound",
+    "RepoInfo", "Resolution", "Sizing", "Variant",
+    "default_ctx_size", "degraded", "looks_like_reference", "parse_model_info", "parse_reference",
+    "pick_variant", "probe_header", "recommend_variant", "resolve", "rough_estimate_gb",
+    "sizing_from_header", "sizing_of", "with_variant",
 ]

@@ -600,22 +600,51 @@ def _show_resolution(resolution: hub.Resolution) -> None:
         )
 
 
-def _ask_variant(resolution: hub.Resolution, catalog: catalog_mod.Catalog, budget: float) -> hub.Resolution:
-    variants = resolution.source.variants
-    table = Table(title=f"Quantisations de {resolution.source.repo_id}")
-    for column in ("#", "Quantisation", "Taille", "Mémoire est.", "Adapté"):
+def _ask_variant(
+    resolution: hub.Resolution, catalog: catalog_mod.Catalog, budget: float, sizing: hub.Sizing,
+) -> hub.Resolution:
+    """
+    Les quantisations du dépôt, estimées au contexte servi, la plus fidèle qui tient en ★.
+
+    Même calcul que la console (`hub.Sizing`) : coût KV lu sur l'en-tête GGUF
+    distant, sinon estimation d'après la taille des fichiers.
+    """
+    source = resolution.source
+    variants = source.variants
+    ctx = hub.default_ctx_size(sizing, source)
+    recommended = hub.recommend_variant(variants, sizing, budget, ctx)
+    table = Table(title=f"Quantisations de {source.repo_id} — budget {budget:.1f} Go")
+    for column in ("#", "Quantisation", "Taille", f"Mémoire est. ({ctx} tokens)", "Contexte max", "Adapté"):
         table.add_column(column)
     for index, variant in enumerate(variants, 1):
-        estimate = hub.rough_estimate_gb(variant.total_bytes)
+        estimate = sizing.estimate_gb(variant.total_bytes, ctx)
+        max_ctx = sizing.max_ctx_size(variant.total_bytes, budget)
+        label = escape(variant.label) + (" ★" if variant is recommended else "")
+        if hub.degraded(variant.label):
+            label += " [dim](dégradée)[/dim]"
         table.add_row(
-            str(index),
-            escape(variant.label) + (" ★" if variant is resolution.variant else ""),
+            str(index), label,
             f"{variant.total_bytes / 1e9:.2f} Go", f"~{estimate:g} Go",
+            "?" if max_ctx is None else (f"{max_ctx:,}".replace(",", " ") if max_ctx else "—"),
             "oui" if estimate <= budget else "non",
         )
     console.print(table)
+    if recommended is not None:
+        console.print(
+            f"★ conseillée : la plus fidèle qui tient dans {budget:.1f} Go à {ctx} tokens "
+            "(une plus petite répond plus vite et laisse de la place aux autres modèles).",
+            markup=False, soft_wrap=True,
+        )
+    else:
+        _notice(f"Aucune quantisation de {source.repo_id} ne tient dans {budget:.1f} Go à {ctx} tokens.")
+    if sizing.basis == hub.ESTIMATION_ROUGH:
+        console.print(
+            "[dim]En-tête GGUF illisible à distance : estimation d'après la taille des fichiers, "
+            "affinée après téléchargement.[/dim]", soft_wrap=True,
+        )
+    default = (recommended or resolution.variant).label
     while True:
-        answer = typer.prompt("Quantisation (numéro ou nom)", default=resolution.variant.label).strip()
+        answer = typer.prompt("Quantisation (numéro ou nom)", default=default).strip()
         if answer.isdigit() and 1 <= int(answer) <= len(variants):
             answer = variants[int(answer) - 1].label
         try:
@@ -679,7 +708,9 @@ def _resolve_model(
         if ask and resolution.reference.selector is None and len(resolution.source.variants) > 1:
             if budget is None:
                 budget = _budget(env, _detect_host(env))
-            resolution = _ask_variant(resolution, catalog, budget)
+            with console.status("Hugging Face : lecture de l'en-tête GGUF…"):
+                sizing = qs.hub_sizing(resolution, transport=_hub_transport(env))
+            resolution = _ask_variant(resolution, catalog, budget, sizing)
     except hub.HubError as exc:
         raise _ChoiceError(str(exc), exc.exit_code) from exc
     _show_resolution(resolution)

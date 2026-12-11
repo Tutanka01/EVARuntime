@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Download,
   Plus,
   Search,
   Play,
@@ -25,6 +26,7 @@ import { Switch } from "../components/Switch";
 import { BusyConflictDialog, Modal } from "../components/Modal";
 import { ModelTuningDrawer } from "../components/ModelTuningDrawer";
 import { BenchmarkPanel } from "../components/BenchmarkPanel";
+import { HubPullDialog } from "../components/HubPullDialog";
 
 interface ModelsViewProps {
   status: GatewayStatus | null;
@@ -57,6 +59,7 @@ export function ModelsView({
   const [editingModel, setEditingModel] = useState<ModelStatus | null>(null);
   const [benchmarkModel, setBenchmarkModel] = useState<ModelStatus | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ModelStatus | null>(null);
+  const [hubOpen, setHubOpen] = useState(false);
   const [conflict, setConflict] = useState<PendingConflictAction | null>(null);
 
   useEffect(() => {
@@ -235,17 +238,28 @@ export function ModelsView({
           />
         </div>
 
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={() => {
-            setEditingModel(null);
-            setDrawerOpen(true);
-          }}
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Ajouter un modèle</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setHubOpen(true)}
+            title="Estimer puis télécharger un modèle GGUF depuis Hugging Face"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Hugging Face</span>
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              setEditingModel(null);
+              setDrawerOpen(true);
+            }}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Ajouter un modèle</span>
+          </Button>
+        </div>
       </div>
 
       {/* Main Catalog Panel with Integrated VRAM Budget Strip */}
@@ -306,17 +320,23 @@ export function ModelsView({
                         <p className="text-xs text-[var(--text-secondary)]">
                           Aucun modèle enregistré dans <code className="font-mono">models.yaml</code>.
                         </p>
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          onClick={() => {
-                            setEditingModel(null);
-                            setDrawerOpen(true);
-                          }}
-                        >
-                          <Plus className="w-3 h-3" />
-                          <span>Ajouter un premier modèle</span>
-                        </Button>
+                        <div className="flex items-center justify-center gap-2">
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            onClick={() => {
+                              setEditingModel(null);
+                              setDrawerOpen(true);
+                            }}
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Ajouter un premier modèle</span>
+                          </Button>
+                          <Button variant="secondary" size="xs" onClick={() => setHubOpen(true)}>
+                            <Download className="w-3 h-3" />
+                            <span>Depuis Hugging Face</span>
+                          </Button>
+                        </div>
                       </div>
                     ) : (
                       "Aucun modèle ne correspond à ce filtre."
@@ -526,6 +546,14 @@ export function ModelsView({
         editingModel={editingModel}
         onClose={() => setDrawerOpen(false)}
         onSaved={() => onRefreshStatus()}
+        onNotify={onNotify}
+      />
+
+      {/* Hugging Face : estimation par quantisation, téléchargement, enregistrement */}
+      <HubPullDialog
+        open={hubOpen}
+        onClose={() => setHubOpen(false)}
+        onRegistered={onRefreshStatus}
         onNotify={onNotify}
       />
 

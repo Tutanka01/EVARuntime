@@ -489,3 +489,87 @@ export interface ClusterResponse {
   nodes: ClusterNodeStatus[];
   info?: string;
 }
+
+// ── Hugging Face depuis la console (/admin/hub/*) ───────────────────────────
+
+export interface HubLicenseRef {
+  id: string;
+  url?: string | null;
+  repo_id?: string | null;
+  permissive: boolean;
+}
+
+export interface HubLicense {
+  base_model: HubLicenseRef;
+  fine_tune: HubLicenseRef;
+  permissive: boolean;
+  acceptance_required: boolean;
+  usage_terms?: string | null;
+  notes?: string | null;
+}
+
+export interface HubVariant {
+  label: string;
+  file_count: number;
+  size_bytes: number;
+  estimated_gb: number;
+  fits: boolean;
+  max_ctx_size: number | null;
+  degraded: boolean;
+  unquantized: boolean;
+  catalogued: boolean;
+  model_id: string;
+  registered: boolean;
+}
+
+export interface HubResolveResponse {
+  requested_repo_id: string;
+  repo_id: string;
+  repo_url: string;
+  revision: string;
+  converted: boolean;
+  architecture?: string | null;
+  is_moe: boolean;
+  context_length?: number | null;
+  estimation_basis: "gguf_header" | "file_size";
+  kv_bytes_per_token?: number | null;
+  runtime_overhead_bytes: number;
+  safety_margin: number;
+  budget_gb: number;
+  ctx_size: number;
+  default_variant: string;
+  recommended?: string | null;
+  variants: HubVariant[];
+  license: HubLicense;
+  download_dir?: string | null;
+  download_problem?: string | null;
+}
+
+export interface HubPullPayload {
+  reference: string;
+  revision: string;
+  ctx_size: number;
+  accept_license: boolean;
+}
+
+export interface HubPullJob {
+  job_id: string;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled";
+  phase: "queued" | "license" | "downloading" | "registering" | "done";
+  reference: string;
+  repo_id: string;
+  revision: string;
+  variant: string;
+  model_id: string;
+  ctx_size: number;
+  total_bytes: number;
+  downloaded_bytes: number;
+  estimated_gb: number;
+  estimation_basis: string;
+  vram_gb?: number | null;
+  download_dir: string;
+  cancel_requested: boolean;
+  started_at: string;
+  finished_at?: string | null;
+  error?: string | null;
+}

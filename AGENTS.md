@@ -60,6 +60,10 @@ count.
   `models pull`. Sends no token, validates every field returned by the Hub, and
   never auto-selects a third-party GGUF conversion (publisher, then `ggml-org`,
   otherwise the operator names one).
+- `gateway/hub_pull.py`: the same Hugging Face path for the admin console
+  (`/admin/hub/*`): per-quantisation estimate from the remote GGUF header,
+  then one background download at a time into `<models dir>/hub` (the only
+  models subfolder the service owns), registered `enabled: false`.
 - `gateway/bootstrap/runtime_pins.py`: pinned official `llama.cpp` release
   (tag, commit, size and SHA-256 of every asset). Change pins only with values
   read from the upstream release.

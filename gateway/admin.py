@@ -9,6 +9,7 @@ avec l'API OpenAI.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from dataclasses import dataclass, replace
@@ -17,10 +18,14 @@ from typing import Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 import database as db
+import hub_pull
 from auth import require_admin
 from benchmark import benchmark_runner
+from bootstrap import hub
+from bootstrap import quickstart as qs
 from bootstrap.gguf_meta import GgufError, inspect_gguf
 from cluster.cluster_manager import ClusterUnloadUncertainError
 from config import settings
@@ -37,6 +42,10 @@ from schemas import (
     BenchmarkJobResponse,
     BootstrapModelSync,
     GatewayStatus,
+    HubPullJobResponse,
+    HubPullRequest,
+    HubResolveRequest,
+    HubResolveResponse,
     KeyCreate,
     KeyCreateResponse,
     KeyResponse,
@@ -940,6 +949,246 @@ async def get_benchmark_job(
     return job.to_dict()
 
 
+# ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────
+
+def _require_local_hub() -> None:
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Le téléchargement depuis Hugging Face n'est disponible qu'en mode local : "
+                "en cluster, les modèles vivent sur les nœuds."
+            ),
+        )
+
+
+def _hub_transport(*, timeout: float | None = None):
+    try:
+        return hub_pull.outbound_transport(
+            str(settings.download_proxy or ""), os.environ, timeout=timeout,
+        )
+    except hub_pull.HubPullError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+async def _resolve_hub_reference(text: str, transport) -> hub.Resolution | JSONResponse:
+    """Résolution du Hub, ses refus traduits en HTTP. Sans conversion de confiance : 422 + candidates."""
+    try:
+        return await hub.resolve(hub.parse_reference(text), hub_pull.load_catalog(), transport=transport)
+    except hub.NoConversion as exc:
+        return JSONResponse(
+            status_code=422, content={"detail": str(exc), "candidates": list(exc.candidates)},
+        )
+    except hub.InvalidReference as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except hub.NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except hub.HubUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except hub.HubError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _register_hub_entry(raw: dict) -> None:
+    """Enregistre l'entrée d'un téléchargement terminé, par la validation de POST /admin/models."""
+    try:
+        # Aller-retour JSON : exactement ce que la CLI envoie à POST /admin/models.
+        body = ModelEntryCreate.model_validate_json(json.dumps(raw))
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise hub_pull.HubPullError(f"entrée de registre invalide : {first.get('msg', exc)}") from exc
+    try:
+        await _register_model_entry(body)
+    except HTTPException as exc:
+        raise hub_pull.HubPullError(str(exc.detail), exc.status_code) from exc
+
+
+@router.post(
+    "/hub/resolve",
+    response_model=HubResolveResponse,
+    responses={422: {"description": (
+        "Référence refusée ; sans GGUF de confiance, `candidates` liste les conversions de tiers"
+    )}},
+)
+async def resolve_hub_model(
+    body: HubResolveRequest,
+    _: None = Depends(require_admin),
+):
+    """
+    Estime un dépôt Hugging Face AVANT tout téléchargement.
+
+    Le dépôt GGUF est choisi comme par `evaruntime models pull` (éditeur, puis
+    ggml-org ; jamais un tiers d'office) et sa révision épinglée. L'en-tête GGUF
+    est lu à distance sur ses premiers mégaoctets : il donne le coût du cache KV
+    par token, donc la mémoire de chaque quantisation au contexte demandé, le
+    plus grand contexte qui tient, et la quantisation conseillée — la plus
+    fidèle qui tient dans le budget. Rien n'est écrit sur disque.
+    """
+    _require_local_hub()
+    transport = _hub_transport(timeout=hub.API_TIMEOUT_SECONDS)
+    resolution = await _resolve_hub_reference(body.reference, transport)
+    if isinstance(resolution, JSONResponse):
+        return resolution
+    sizing = await hub_pull.sizing_for(resolution, transport=transport)
+    return hub_pull.describe(
+        resolution,
+        sizing,
+        catalog=hub_pull.load_catalog(),
+        budget_gb=_max_model_capacity_gb() or 0.0,
+        ctx_size=body.ctx_size,
+        registered=lambda model_id: model_manager.registry.get(model_id) is not None,
+        directory=hub_pull.download_dir(settings.allowed_model_dirs or []),
+    )
+
+
+@router.post("/hub/pulls", response_model=HubPullJobResponse, status_code=202)
+async def start_hub_pull(
+    body: HubPullRequest,
+    _: None = Depends(require_admin),
+):
+    """
+    Télécharge une quantisation estimée par /admin/hub/resolve, puis l'enregistre désactivée.
+
+    Tout est vérifié AVANT le départ du job : même révision qu'à l'estimation,
+    contexte admis par le modèle, estimation dans le budget, identifiant libre,
+    licence acceptée. Le job (un seul à la fois) impose ensuite révision et
+    SHA-256, reprend un partiel, et enregistre le modèle `enabled: false` par la
+    validation de POST /admin/models. Aucune recette du premier token : activez
+    le modèle depuis la console, puis mesurez-le par le benchmark.
+    """
+    _require_local_hub()
+    if hub_pull.hub_pull_runner.is_running:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Un téléchargement est déjà en cours (job {hub_pull.hub_pull_runner.active_job_id}). "
+                "Attendez sa fin ou annulez-le."
+            ),
+        )
+    directory = hub_pull.download_dir(settings.allowed_model_dirs or [])
+    problem = hub_pull.download_problem(directory)
+    if problem is not None or directory is None:
+        raise HTTPException(status_code=409, detail=problem)
+    try:
+        selector = hub.parse_reference(body.reference).selector
+    except hub.InvalidReference as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if selector is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Précisez la quantisation : org/nom:QUANTISATION, telle que rendue par l'estimation.",
+        )
+
+    api_transport = _hub_transport(timeout=hub.API_TIMEOUT_SECONDS)
+    resolution = await _resolve_hub_reference(body.reference, api_transport)
+    if isinstance(resolution, JSONResponse):
+        return resolution
+    if resolution.source.revision != body.revision:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"« {resolution.source.repo_id} » a changé depuis l'estimation (révision "
+                f"{resolution.source.revision[:12]} au lieu de {body.revision[:12]}) : relancez l'estimation."
+            ),
+        )
+    sizing = await hub_pull.sizing_for(resolution, transport=api_transport)
+    if sizing.context_length and body.ctx_size > sizing.context_length:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Contexte {body.ctx_size} supérieur à celui du modèle ({sizing.context_length})."
+            ),
+        )
+    entry = hub_pull.with_ctx_size(resolution.entry, body.ctx_size)
+    if model_manager.registry.get(entry.id) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Le modèle « {entry.id} » est déjà enregistré : rien à télécharger.",
+        )
+    estimate = sizing.estimate_gb(resolution.variant.total_bytes, body.ctx_size)
+    budget = _max_model_capacity_gb()
+    if budget is not None and estimate > budget:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{resolution.variant.label} à {body.ctx_size} tokens : ~{estimate:g} Go estimés, "
+                f"au-delà du budget ({budget:.1f} Go). Choisissez une quantisation plus petite "
+                "ou un contexte plus court."
+            ),
+        )
+    catalog = hub_pull.load_catalog()
+    try:
+        needs_license = entry.license.operator_acceptance_required and not await asyncio.to_thread(
+            qs.license_recorded, catalog, entry, directory,
+        )
+    except qs.QuickstartError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if needs_license and not body.accept_license:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"La licence de « {entry.id} » ({entry.license.base_model.id}) doit être acceptée "
+                "explicitement avant le téléchargement."
+            ),
+        )
+
+    plan = hub_pull.PullPlan(
+        catalog=catalog,
+        entry=entry,
+        catalogued=resolution.catalogued,
+        directory=directory,
+        allowed_model_dirs=tuple(str(d) for d in settings.allowed_model_dirs or []),
+        record_license=needs_license,
+        transport=_hub_transport(),
+        register=_register_hub_entry,
+    )
+    job = hub_pull.new_job(
+        resolution, entry, ctx_size=body.ctx_size, estimated_gb=estimate,
+        estimation_basis=sizing.basis, directory=directory,
+    )
+    try:
+        hub_pull.hub_pull_runner.start(job, plan)
+    except hub_pull.HubPullError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    log.info("Admin : téléchargement Hugging Face lancé pour '%s' (job %s)", entry.id, job.job_id)
+    return job.to_dict()
+
+
+@router.get("/hub/pulls", response_model=list[HubPullJobResponse])
+async def list_hub_pulls(
+    _: None = Depends(require_admin),
+) -> list[dict]:
+    """Téléchargements récents, du plus récent au plus ancien (historique borné, en mémoire)."""
+    return hub_pull.hub_pull_runner.list_jobs()
+
+
+@router.get("/hub/pulls/{job_id}", response_model=HubPullJobResponse)
+async def get_hub_pull(
+    job_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """État et avancement (octets sur disque) d'un téléchargement."""
+    job = hub_pull.hub_pull_runner.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Téléchargement '{job_id}' introuvable.")
+    return job.to_dict()
+
+
+@router.delete("/hub/pulls/{job_id}", response_model=HubPullJobResponse)
+async def cancel_hub_pull(
+    job_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Annule un téléchargement en cours : il s'arrête au bloc suivant. Le partiel
+    est conservé ; relancé, le téléchargement le reprend.
+    """
+    job = hub_pull.hub_pull_runner.cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Téléchargement '{job_id}' introuvable.")
+    return job.to_dict()
+
+
 @router.get("/system/hardware", response_model=SystemHardwareResponse)
 async def get_system_hardware(
     _: None = Depends(require_admin),
@@ -988,6 +1237,11 @@ async def register_model(
     - vram_gb doit tenir sur au moins un hôte d'inférence connu
     - Le modèle n'est PAS chargé automatiquement après enregistrement
     """
+    return await _register_model_entry(body)
+
+
+async def _register_model_entry(body: ModelEntryCreate) -> dict:
+    """Validation et ajout au registre : le corps de POST /admin/models, partagé avec /admin/hub."""
     _refuse_registry_mutation_during_bootstrap()
     # En cluster les GGUF vivent sur les nœuds, pas nécessairement sur
     # l'orchestrateur. Le node-agent valide existence, lisibilité et intégrité

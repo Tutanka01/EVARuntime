@@ -613,3 +613,112 @@ class SystemHardwareResponse(BaseModel):
     llama_build: Optional[int] = None
     llama_version_raw: Optional[str] = None
     vram_budget: VramBudgetResponse
+
+
+# ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────
+
+class HubResolveRequest(BaseModel):
+    """Corps de requête pour POST /admin/hub/resolve."""
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    reference: str = Field(
+        ..., min_length=3, max_length=300,
+        description="Dépôt Hugging Face : org/nom, org/nom:quantisation ou l'URL de sa page",
+    )
+    ctx_size: Optional[int] = Field(
+        None, ge=512, le=1_048_576,
+        description="Contexte servi pour l'estimation (défaut : 8 192, borné par celui du modèle)",
+    )
+
+
+class HubLicenseRefResponse(BaseModel):
+    id: str
+    url: Optional[str] = None
+    repo_id: Optional[str] = None
+    permissive: bool
+
+
+class HubLicenseResponse(BaseModel):
+    base_model: HubLicenseRefResponse
+    fine_tune: HubLicenseRefResponse
+    permissive: bool
+    acceptance_required: bool
+    usage_terms: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class HubVariantResponse(BaseModel):
+    label: str
+    file_count: int
+    size_bytes: int
+    estimated_gb: float = Field(..., description="Mémoire estimée au contexte demandé (poids + KV + surcoût, ×1,2)")
+    fits: bool = Field(..., description="L'estimation tient dans le budget d'un hôte d'inférence")
+    max_ctx_size: Optional[int] = Field(
+        None, description="Plus grand contexte qui tient (0 : aucun) ; null si le coût KV est inconnu",
+    )
+    degraded: bool = Field(..., description="Moins de ~3 bits par poids : qualité nettement dégradée")
+    unquantized: bool
+    catalogued: bool = Field(..., description="Entrée revue du catalogue EVARuntime")
+    model_id: str
+    registered: bool
+
+
+class HubResolveResponse(BaseModel):
+    requested_repo_id: str
+    repo_id: str = Field(..., description="Dépôt GGUF retenu (une conversion si le dépôt demandé n'en a pas)")
+    repo_url: str = Field(..., description="Page du dépôt retenu sur Hugging Face")
+    revision: str
+    converted: bool
+    architecture: Optional[str] = None
+    is_moe: bool
+    context_length: Optional[int] = None
+    estimation_basis: Literal["gguf_header", "file_size"]
+    kv_bytes_per_token: Optional[int] = None
+    runtime_overhead_bytes: int
+    safety_margin: float
+    budget_gb: float
+    ctx_size: int
+    default_variant: str
+    recommended: Optional[str] = Field(None, description="La quantisation la plus fidèle qui tient ; null : aucune")
+    variants: list[HubVariantResponse]
+    license: HubLicenseResponse
+    download_dir: Optional[str] = None
+    download_problem: Optional[str] = None
+
+
+class HubPullRequest(BaseModel):
+    """Corps de requête pour POST /admin/hub/pulls."""
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    reference: str = Field(
+        ..., min_length=3, max_length=300,
+        description="org/nom:quantisation, tel que rendu par l'estimation",
+    )
+    revision: str = Field(
+        ..., pattern=r"^[0-9a-f]{40}$",
+        description="Révision lue par l'estimation : un dépôt modifié depuis est refusé",
+    )
+    ctx_size: int = Field(..., ge=512, le=1_048_576)
+    accept_license: bool = Field(False, description="Acceptation explicite de la licence affichée")
+
+
+class HubPullJobResponse(BaseModel):
+    job_id: str
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
+    phase: Literal["queued", "license", "downloading", "registering", "done"]
+    reference: str
+    repo_id: str
+    revision: str
+    variant: str
+    model_id: str
+    ctx_size: int
+    total_bytes: int
+    downloaded_bytes: int
+    estimated_gb: float
+    estimation_basis: str
+    vram_gb: Optional[float] = None
+    download_dir: str
+    cancel_requested: bool
+    started_at: str
+    finished_at: Optional[str] = None
+    error: Optional[str] = None
