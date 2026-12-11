@@ -184,8 +184,14 @@ def describe(
     ctx_size: int | None,
     registered: Callable[[str], bool],
     directory: Path | None,
+    outbound_proxy: str | None = None,
 ) -> dict[str, Any]:
-    """Le corps de `POST /admin/hub/resolve` : chaque quantisation, estimée à ce contexte."""
+    """
+    Le corps de `POST /admin/hub/resolve` : chaque quantisation, estimée à ce contexte.
+
+    `outbound_proxy` : le proxy par lequel la gateway a joint le Hub (None : en
+    direct), pour que la console montre le chemin réellement emprunté.
+    """
     source = resolution.source
     ctx = ctx_size or hub.default_ctx_size(sizing, source)
     recommended = hub.recommend_variant(source.variants, sizing, budget_gb, ctx)
@@ -240,6 +246,7 @@ def describe(
         "license": _license(license_entry),
         "download_dir": str(directory) if directory else None,
         "download_problem": download_problem(directory),
+        "outbound_proxy": outbound_proxy,
     }
 
 
@@ -252,6 +259,12 @@ def outbound_transport(
     except qs.QuickstartError as exc:
         raise HubPullError(str(exc), 503) from exc
     return qs.model_transport(found[0] if found else None, timeout=timeout)
+
+
+def proxy_of(transport: Any | None) -> str | None:
+    """Le proxy d'un transport rendu par `outbound_transport`, affichable ; None : connexion directe."""
+    proxy = getattr(transport, "proxy", None)
+    return None if proxy is None else str(proxy)
 
 
 # ── Job de téléchargement ─────────────────────────────────────────────────────
@@ -512,5 +525,5 @@ __all__ = [
     "HUB_SUBDIR", "LICENSE_REFERENCE", "MAX_CTX_SIZE",
     "HubPullError", "HubPullRunner", "PullJob", "PullPlan",
     "describe", "download_dir", "download_problem", "hub_pull_runner", "load_catalog",
-    "models_root", "new_job", "outbound_transport", "sizing_cache", "sizing_for", "with_ctx_size",
+    "models_root", "new_job", "outbound_transport", "proxy_of", "sizing_cache", "sizing_for", "with_ctx_size",
 ]

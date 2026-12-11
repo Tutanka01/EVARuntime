@@ -213,24 +213,42 @@ class LicenseBlock:
 
 @dataclass(frozen=True)
 class CatalogFile:
-    """Un fichier attendu, avec son empreinte. `sha256=None` = non épinglé."""
+    """
+    Un fichier attendu, avec son empreinte. `sha256=None` = non épinglé.
+
+    `name` est toujours un simple nom de fichier : celui écrit sur disque, à plat
+    dans le répertoire des modèles (les shards d'une série y restent voisins,
+    comme llama-server les attend). `source_path` : son chemin dans le dépôt
+    quand il est rangé en sous-dossier (`UD-Q4_K_XL/m-00001-of-00002.gguf`),
+    pour l'URL seulement. Seul `bootstrap.hub` le renseigne ; `catalog.yaml`
+    n'en déclare pas.
+    """
     name: str
     role: str
     sha256: str | None = None
     size_bytes: int | None = None
+    source_path: str | None = None
 
     @property
     def pinned(self) -> bool:
         return self.sha256 is not None
 
+    @property
+    def remote_path(self) -> str:
+        """Chemin du fichier dans le dépôt, pour `resolve/<révision>/<chemin>`."""
+        return self.source_path or self.name
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "role": self.role,
             "sha256": self.sha256,
             "size_bytes": self.size_bytes,
             "pinned": self.pinned,
         }
+        if self.source_path:
+            data["source_path"] = self.source_path
+        return data
 
 
 @dataclass(frozen=True)

@@ -274,6 +274,7 @@ def select_for_host(host: HostFacts, requested: str, *, allow_no_gpu: bool) -> S
 # ── Proxy sortant des téléchargements ─────────────────────────────────────────
 
 PROXY_ENV_VARS = ("https_proxy", "HTTPS_PROXY")      # même ordre que curl
+DOWNLOAD_PROXY_SOURCE = "DOWNLOAD_PROXY"              # origine annoncée d'un proxy déjà posé pour le service
 
 
 def outbound_proxy(
@@ -287,22 +288,37 @@ def outbound_proxy(
     git et pip ont déjà suivi pendant l'installation. Une valeur inutilisable
     arrête la commande : l'ignorer mènerait à un délai dépassé inexpliqué.
     """
-    candidates = [("DOWNLOAD_PROXY", configured)]
+    candidates = [(DOWNLOAD_PROXY_SOURCE, configured)]
     candidates += [(name, environ.get(name, "")) for name in PROXY_ENV_VARS]
     for name, value in candidates:
         if not (value or "").strip():
             continue
-        source = name if name == "DOWNLOAD_PROXY" else f"{name} de l'environnement"
+        source = name if name == DOWNLOAD_PROXY_SOURCE else f"{name} de l'environnement"
         try:
             return public_https.parse_proxy(value), source
         except public_https.PublicHttpsError as exc:
             remedy = (
-                "corrigez-la dans le fichier d'environnement du service" if name == "DOWNLOAD_PROXY"
+                "corrigez-la dans le fichier d'environnement du service" if name == DOWNLOAD_PROXY_SOURCE
                 else "renseignez DOWNLOAD_PROXY=http://hôte:port dans le fichier d'environnement "
                      f"du service, ou retirez {name} pour une connexion directe"
             )
             raise QuickstartError(f"{source} : {exc} — {remedy}") from exc
     return None
+
+
+def persist_download_proxy(env_file: Path, proxy: public_https.Proxy) -> bool:
+    """
+    `DOWNLOAD_PROXY` ← le proxy suivi par la commande, s'il n'y en a pas déjà un.
+
+    Le service ne voit pas le `https_proxy` de l'opérateur (systemd ne lit ni
+    /etc/environment ni le profil du shell) : sans cette clé, la console
+    d'administration (`/admin/hub/*`) téléchargerait en direct. True si le
+    fichier a changé — le service doit alors redémarrer pour la lire.
+    """
+    try:
+        return service_env.record_download_proxy(env_file, str(proxy))
+    except service_env.ServiceEnvError as exc:
+        raise QuickstartError(f"{env_file} non modifié : {exc}") from exc
 
 
 def runtime_transport(proxy: public_https.Proxy | None) -> Any | None:

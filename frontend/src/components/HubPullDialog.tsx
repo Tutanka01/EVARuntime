@@ -588,6 +588,20 @@ function ResolvedView({
           désactivé, à activer ensuite (aucune recette du premier token depuis la console).
         </p>
       )}
+      <p className="text-[11px] text-[var(--text-muted)]">
+        Réseau :{" "}
+        {info.outbound_proxy ? (
+          <>
+            via le proxy <span className="font-mono">{info.outbound_proxy}</span>
+          </>
+        ) : (
+          <>
+            connexion directe — derrière un proxy d&apos;entreprise, renseignez{" "}
+            <span className="font-mono">DOWNLOAD_PROXY</span> dans le fichier d&apos;environnement du service
+            puis redémarrez-le.
+          </>
+        )}
+      </p>
     </div>
   );
 }

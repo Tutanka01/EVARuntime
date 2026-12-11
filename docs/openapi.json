@@ -1104,6 +1104,18 @@
           "license": {
             "$ref": "#/components/schemas/HubLicenseResponse"
           },
+          "outbound_proxy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proxy HTTP par lequel la gateway joint Hugging Face (DOWNLOAD_PROXY, sinon https_proxy du service) ; null : connexion directe",
+            "title": "Outbound Proxy"
+          },
           "recommended": {
             "anyOf": [
               {

@@ -26,6 +26,7 @@ import admin
 import hub_pull
 import main
 from bootstrap import gguf_meta, hub
+from bootstrap import quickstart as qs
 from config import settings
 from model_registry import ModelRegistry
 from tests.test_bootstrap_hub import (
@@ -41,6 +42,7 @@ from tests.test_bootstrap_hub import (
 )
 
 _GIB = 1024 ** 3
+_REAL_OUTBOUND_TRANSPORT = hub_pull.outbound_transport
 SECRET = "A" * 40
 HEADERS = {"Authorization": f"Bearer {SECRET}"}
 # Tiny-1B (gguf_bytes) : 24 couches × 2 têtes KV × 64 de dimension × (2 + 2) octets f16.
@@ -236,7 +238,36 @@ def test_resolve_estimates_every_quantisation_and_recommends_one(gateway):
     assert by_label["BF16"]["unquantized"] and not by_label["Q4_0"]["registered"]
     assert body["license"]["acceptance_required"] and body["license"]["permissive"]
     assert body["download_dir"] == str(gateway.hub_dir) and body["download_problem"] is None
+    assert body["outbound_proxy"] is None                            # FakeHub : connexion directe
     assert not gateway.hub_dir.exists(), "l'estimation n'écrit rien"
+
+
+def test_resolve_goes_through_the_service_proxy_and_shows_it(gateway, monkeypatch):
+    """`DOWNLOAD_PROXY` du service → transport de la route → affiché par la console ; sinon « direct »."""
+    proxies = []
+
+    def model_transport(proxy, *, timeout=None):
+        proxies.append(proxy)
+        gateway.hub.proxy = proxy
+        return gateway.hub
+    monkeypatch.setattr(hub_pull, "outbound_transport", _REAL_OUTBOUND_TRANSPORT)
+    monkeypatch.setattr(qs, "model_transport", model_transport)
+    for name in qs.PROXY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    async def scenario(client):
+        return await client.post("/admin/hub/resolve", json={"reference": "Qwen/Tiny-1B"})
+
+    monkeypatch.setattr(settings, "download_proxy", "http://proxy.example.test:3128")
+    through = run(scenario)
+    assert through.status_code == 200, through.text
+    assert through.json()["outbound_proxy"] == "http://proxy.example.test:3128"
+    assert str(proxies[-1]) == "http://proxy.example.test:3128"
+
+    monkeypatch.setattr(settings, "download_proxy", "")
+    direct = run(scenario)
+    assert direct.status_code == 200, direct.text
+    assert direct.json()["outbound_proxy"] is None and proxies[-1] is None
 
 
 def test_resolve_lists_third_party_conversions_without_picking_one(gateway):

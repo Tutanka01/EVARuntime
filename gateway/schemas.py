@@ -684,6 +684,13 @@ class HubResolveResponse(BaseModel):
     license: HubLicenseResponse
     download_dir: Optional[str] = None
     download_problem: Optional[str] = None
+    outbound_proxy: Optional[str] = Field(
+        None,
+        description=(
+            "Proxy HTTP par lequel la gateway joint Hugging Face (DOWNLOAD_PROXY, sinon https_proxy "
+            "du service) ; null : connexion directe"
+        ),
+    )
 
 
 class HubPullRequest(BaseModel):

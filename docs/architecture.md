@@ -279,8 +279,17 @@ fidèle qui tient (F16/BF16 seulement si le dépôt n'a rien d'autre). En-tête
 illisible : estimation d'après la taille des fichiers. Le `vram_gb` enregistré
 est recalculé sur l'en-tête du GGUF vérifié (`quickstart.refine_estimate`).
 
+Un GGUF rangé en sous-dossier du dépôt garde deux noms : `CatalogFile.name`, le
+nom simple écrit à plat dans le répertoire des modèles, et
+`CatalogFile.source_path`, son chemin dans le dépôt, qui ne sert qu'à l'URL
+`resolve/<révision>/<chemin>`. `downloader.build_file_url` revérifie ce chemin
+(noms simples, terminé par `name`) avant toute requête, et le manifeste de
+provenance le conserve.
+
 La console fait le même parcours par `/admin/hub/*` (`gateway/hub_pull.py`),
-avec trois différences. La gateway ne télécharge que sous
+par le même proxy sortant (`DOWNLOAD_PROXY` du service, que les commandes de
+téléchargement y écrivent quand elles ont suivi le `https_proxy` de
+l'opérateur, invisible du service), avec trois différences. La gateway ne télécharge que sous
 `<répertoire des modèles>/hub`, seul sous-dossier que le compte de service
 possède (`deploy_ensure_hub_models_dir`) : le reste de `/models` lui reste en
 lecture seule. Le téléchargement tourne dans un thread, sur sa propre boucle,

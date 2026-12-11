@@ -36,6 +36,7 @@ import json
 import math
 import re
 import urllib.parse
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
@@ -63,6 +64,9 @@ _GIB = 1024 ** 3
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.gguf$")
+# Sous-dossier d'un dépôt (`UD-Q4_K_XL/`, `BF16/`) : un nom simple par niveau, peu de niveaux.
+_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+MAX_FOLDER_DEPTH = 3
 _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})$")
@@ -70,7 +74,8 @@ _QUANT_RE = re.compile(
     r"(?:^|[-._])((?:I?Q\d+(?:_[A-Z0-9]+)*)|BF16|F16|F32|MXFP4(?:_[A-Z0-9]+)*)$", re.IGNORECASE,
 )
 _URL_PREFIXES = ("https://huggingface.co/", "https://hf.co/", "huggingface.co/", "hf.co/")
-_AUXILIARY_MARKERS = ("mmproj", "imatrix")
+# Projecteur multimodal, matrice d'importance, modèle de brouillon DFlash : pas des poids à servir.
+_AUXILIARY_MARKERS = ("mmproj", "imatrix", "dflash")
 _EMBEDDING_TASKS = frozenset({"feature-extraction", "sentence-similarity", "text-ranking"})
 _API_HEADERS = {"Accept": "application/json", "Accept-Encoding": "identity"}
 
@@ -134,8 +139,11 @@ def parse_reference(text: str) -> HubReference:
     raw = raw.split("?", 1)[0].split("#", 1)[0].strip("/")
     path, _, selector = raw.partition(":")
     parts = path.split("/")
-    # URL d'un fichier : org/nom/blob/main/fichier.gguf.
+    # URL d'un fichier : org/nom/blob/main/[dossier/]fichier.gguf.
     if not selector and len(parts) >= 5 and parts[2] in ("blob", "resolve") and parts[-1].endswith(".gguf"):
+        selector = parts[-1]
+    # URL d'un dossier : org/nom/tree/main/UD-Q4_K_XL — le dossier désigne la quantisation.
+    if not selector and len(parts) >= 5 and parts[2] == "tree":
         selector = parts[-1]
     repo_id = "/".join(parts[:2])
     if len(parts) > 2 and parts[2] not in ("tree", "blob", "resolve"):
@@ -166,6 +174,12 @@ class Variant:
     def primary_name(self) -> str:
         return self.files[0].name
 
+    @property
+    def folder(self) -> str | None:
+        """Le sous-dossier du dépôt qui la range (`UD-Q4_K_XL`), ou None à la racine."""
+        path = self.files[0].source_path
+        return path.rsplit("/", 2)[-2] if path and "/" in path else None
+
 
 @dataclass(frozen=True)
 class RepoInfo:
@@ -180,7 +194,7 @@ class RepoInfo:
     task: str | None
     context_length: int | None
     variants: tuple[Variant, ...]
-    nested_gguf: int                # GGUF rangés en sous-dossiers, non pris en charge
+    gguf_files: int                 # GGUF listés par le Hub, utilisables ou non
 
     @property
     def owner(self) -> str:
@@ -218,12 +232,23 @@ def _positive_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _auxiliary(item: catalog_mod.CatalogFile) -> bool:
+    """Tête MTP (`mtp-…`, dossier `MTP/`), projecteur, matrice d'importance ou brouillon : écarté."""
+    segments = item.remote_path.lower().split("/")
+    if any(segment == "mtp" or segment.startswith("mtp-") for segment in segments):
+        return True
+    return any(marker in segment for segment in segments for marker in _AUXILIARY_MARKERS)
+
+
 def _variants(files: Sequence[catalog_mod.CatalogFile]) -> tuple[Variant, ...]:
+    kept = [item for item in files if not _auxiliary(item)]
+    # Les fichiers d'un dépôt atterrissent tous à plat dans le même répertoire local :
+    # un même nom dans deux dossiers (casse ignorée, comme sous macOS) est ambigu, donc écarté.
+    names = Counter(item.name.lower() for item in kept)
     singles: list[catalog_mod.CatalogFile] = []
     series: dict[str, list[catalog_mod.CatalogFile]] = {}
-    for item in files:
-        lowered = item.name.lower()
-        if lowered.startswith("mtp-") or any(marker in lowered for marker in _AUXILIARY_MARKERS):
+    for item in kept:
+        if names[item.name.lower()] > 1:
             continue
         shard = _SHARD_RE.match(item.name[: -len(".gguf")])
         if shard:
@@ -280,21 +305,27 @@ def parse_model_info(document: Any) -> RepoInfo:
     tags = document.get("tags")
 
     files: list[catalog_mod.CatalogFile] = []
-    nested = 0
+    gguf_files = 0
     siblings = document.get("siblings")
     for sibling in siblings if isinstance(siblings, list) else []:
-        name = sibling.get("rfilename") if isinstance(sibling, Mapping) else None
-        if not isinstance(name, str) or not name.endswith(".gguf"):
+        path = sibling.get("rfilename") if isinstance(sibling, Mapping) else None
+        if not isinstance(path, str) or not path.endswith(".gguf"):
             continue
-        if "/" in name:
-            nested += 1
-            continue
+        gguf_files += 1
+        *folders, name = path.split("/")
+        if len(folders) > MAX_FOLDER_DEPTH or not all(
+            _FOLDER_RE.match(folder) and ".." not in folder for folder in folders
+        ):
+            continue                                # chemin qui n'est pas une suite de noms simples
         lfs = sibling.get("lfs")
         lfs = lfs if isinstance(lfs, Mapping) else {}
         sha256, size = lfs.get("sha256"), _positive_int(lfs.get("size"))
         if not _FILE_RE.match(name) or not isinstance(sha256, str) or not _SHA256_RE.match(sha256) or size is None:
             continue                                # ni nom sûr, ni empreinte : inutilisable
-        files.append(catalog_mod.CatalogFile(name=name, role="weights", sha256=sha256, size_bytes=size))
+        files.append(catalog_mod.CatalogFile(
+            name=name, role="weights", sha256=sha256, size_bytes=size,
+            source_path=path if folders else None,
+        ))
 
     return RepoInfo(
         repo_id=repo_id,
@@ -308,7 +339,7 @@ def parse_model_info(document: Any) -> RepoInfo:
         task=_text(document.get("pipeline_tag"), 64),
         context_length=_positive_int(gguf.get("context_length")),
         variants=_variants(files),
-        nested_gguf=nested,
+        gguf_files=gguf_files,
     )
 
 
@@ -411,10 +442,15 @@ async def _community_conversions(
 # ── Choix de la quantisation ──────────────────────────────────────────────────
 
 def pick_variant(variants: Sequence[Variant], selector: str | None, repo_id: str) -> Variant:
+    """
+    La quantisation désignée : son libellé (`Q4_K_XL`), le nom de son premier
+    fichier, ou son sous-dossier (`UD-Q4_K_XL`, la forme que propose Hugging
+    Face pour llama.cpp). Sans sélecteur : la préférée présente, sinon la plus petite.
+    """
     if selector:
         wanted = selector.lower()
         for variant in variants:
-            if wanted in (variant.label.lower(), variant.primary_name.lower()):
+            if wanted in (variant.label.lower(), variant.primary_name.lower(), (variant.folder or "").lower()):
                 return variant
         raise HubError(
             f"« {selector} » n'existe pas dans {repo_id}. Disponibles : "
@@ -611,8 +647,11 @@ async def probe_header(
     first = variant.files[0]
     size = first.size_bytes or 0
     limit = min(HEADER_PROBE_STEPS[-1], size) if size else HEADER_PROBE_STEPS[-1]
-    url = f"{endpoint.rstrip('/')}/{source.repo_id}/resolve/{source.revision}/{first.name}"
-    label = f"{source.repo_id}/{first.name}"
+    url = (
+        f"{endpoint.rstrip('/')}/{source.repo_id}/resolve/{source.revision}/"
+        + urllib.parse.quote(first.remote_path)
+    )
+    label = f"{source.repo_id}/{first.remote_path}"
 
     async def attempt(data: bytes) -> gguf_meta.GgufHeader | None:
         try:
@@ -811,8 +850,9 @@ async def resolve(
         if found is None:
             community = await _community_conversions(info, transport, endpoint)
             reason = (
-                "ses GGUF sont rangés en sous-dossiers, ce qui n'est pas pris en charge"
-                if info.nested_gguf else "il ne contient pas de GGUF"
+                "aucun de ses GGUF n'est utilisable (chemin ou nom illisible, empreinte absente, "
+                "série de shards incomplète, ou fichier auxiliaire : projecteur, tête MTP, brouillon)"
+                if info.gguf_files else "il ne contient pas de GGUF"
             )
             message = (
                 f"« {info.repo_id} » : {reason}, et aucune conversion n'est publiée par son "
@@ -836,8 +876,8 @@ async def resolve(
 
 
 __all__ = [
-    "DEFAULT_CTX_SIZE", "ESTIMATION_HEADER", "ESTIMATION_ROUGH", "QUANT_PREFERENCE", "TRUSTED_CONVERTERS",
-    "UNQUANTIZED",
+    "DEFAULT_CTX_SIZE", "ESTIMATION_HEADER", "ESTIMATION_ROUGH", "MAX_FOLDER_DEPTH", "QUANT_PREFERENCE",
+    "TRUSTED_CONVERTERS", "UNQUANTIZED",
     "HubError", "HubReference", "HubUnavailable", "InvalidReference", "NoConversion", "NotFound",
     "RepoInfo", "Resolution", "Sizing", "Variant",
     "default_ctx_size", "degraded", "looks_like_reference", "parse_model_info", "parse_reference",

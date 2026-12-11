@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import struct
+import urllib.parse
 
 import pytest
 
@@ -119,7 +120,8 @@ class FakeHub:
                 "siblings": [{k: v for k, v in s.items() if k != "_body"} for s in document["siblings"]],
             }
             return FakeResponse(200, json.dumps(public).encode())
-        owner, name, _resolve, _revision, filename = path.strip("/").split("/")
+        owner, name, _resolve, _revision, *rest = path.strip("/").split("/")
+        filename = urllib.parse.unquote("/".join(rest))         # sous-dossier du dépôt compris
         document = self.repos.get(f"{owner}/{name}".lower(), {"siblings": []})
         for item in document["siblings"]:
             if item["rfilename"] == filename:
@@ -281,12 +283,10 @@ def test_with_variant_reuses_the_listing(catalog):
 def test_split_gguf_is_one_indivisible_variant(catalog):
     complete = [sibling(f"big-Q4_K_M-0000{i}-of-00003.gguf") for i in (1, 2, 3)]
     amputated = [sibling(f"big-Q8_0-0000{i}-of-00003.gguf") for i in (1, 3)]
-    nested = {"rfilename": "Q6_K/big-Q6_K.gguf", "size": 5, "lfs": {"sha256": "a" * 64, "size": 5}}
-    info = repo("a/big-GGUF", [*complete, *amputated, nested])
+    info = repo("a/big-GGUF", [*complete, *amputated])
     resolution = resolve("a/big-GGUF", catalog, FakeHub(info))
 
     assert [v.label for v in resolution.source.variants] == ["Q4_K_M"]
-    assert resolution.source.nested_gguf == 1
     entry = resolution.entry
     assert entry.id == "big-q4_k_m"
     assert [(f.name, f.role) for f in entry.files] == [
@@ -294,10 +294,111 @@ def test_split_gguf_is_one_indivisible_variant(catalog):
     ]
 
 
-def test_repo_with_only_nested_gguf_says_so(catalog):
-    nested = {"rfilename": "Q6_K/big-Q6_K.gguf", "size": 5, "lfs": {"sha256": "a" * 64, "size": 5}}
-    with pytest.raises(hub.NoConversion, match="sous-dossiers"):
-        resolve("a/big-GGUF", catalog, FakeHub(repo("a/big-GGUF", [nested])))
+# ── Dépôts rangés en sous-dossiers (unsloth : un dossier par quantisation) ────
+
+def _unsloth_like() -> dict:
+    """La forme de unsloth/Qwen4-35B-A3B-GGUF : shards par dossier, têtes MTP et brouillons à part."""
+    files = [
+        *(sibling(f"UD-Q4_K_XL/M-UD-Q4_K_XL-0000{i}-of-00002.gguf", gguf_bytes(2048) + bytes([i])) for i in (1, 2)),
+        *(sibling(f"UD-Q4_K_M/M-UD-Q4_K_M-0000{i}-of-00002.gguf", gguf_bytes(1024) + bytes([i])) for i in (1, 2)),
+        *(sibling(f"BF16/M-BF16-0000{i}-of-00002.gguf") for i in (1, 2)),
+        sibling("MTP/mtp-M-Q8_0.gguf"),
+        sibling("MTP/dflash-M-Q4_K_M.gguf"),            # brouillon : volerait le libellé Q4_K_M
+        sibling("mmproj-BF16.gguf"),
+    ]
+    return repo("unsloth/M-GGUF", files)
+
+
+def test_quantisations_in_subfolders_are_found_and_auxiliaries_left_out(catalog):
+    resolution = resolve("unsloth/M-GGUF", catalog, FakeHub(_unsloth_like()))
+    variants = {v.label: v for v in resolution.source.variants}
+
+    assert set(variants) == {"BF16", "Q4_K_M", "Q4_K_XL"}
+    assert variants["Q4_K_M"].folder == "UD-Q4_K_M", "le brouillon DFlash ne prend pas le libellé"
+    assert resolution.variant.label == "Q4_K_M"                       # préférence sans sélecteur
+    files = tuple(resolution.entry.files)
+    assert [(f.name, f.source_path, f.role) for f in files] == [
+        (f"M-UD-Q4_K_M-0000{i}-of-00002.gguf", f"UD-Q4_K_M/M-UD-Q4_K_M-0000{i}-of-00002.gguf", "weights_shard")
+        for i in (1, 2)
+    ]
+
+
+@pytest.mark.parametrize("reference", [
+    "unsloth/M-GGUF:UD-Q4_K_XL",                                      # forme proposée par Hugging Face
+    "unsloth/M-GGUF:Q4_K_XL",
+    "https://huggingface.co/unsloth/M-GGUF/tree/main/UD-Q4_K_XL",
+    "https://huggingface.co/unsloth/M-GGUF/blob/main/UD-Q4_K_XL/M-UD-Q4_K_XL-00001-of-00002.gguf",
+])
+def test_subfolder_quantisation_is_selected_by_folder_label_url_or_file(catalog, reference):
+    resolution = resolve(reference, catalog, FakeHub(_unsloth_like()))
+    assert resolution.variant.label == "Q4_K_XL" and resolution.entry.id == "m-ud-q4_k_xl"
+
+
+def test_subfolder_variant_is_downloaded_flat_from_its_remote_path(catalog, tmp_path):
+    """URL : le chemin dans le dépôt ; disque : le nom seul, les shards voisins pour llama-server."""
+    transport = FakeHub(_unsloth_like())
+    models = tmp_path / "models"
+    entry = qs.resolve_hub_model("unsloth/M-GGUF:UD-Q4_K_XL", catalog, transport=transport).entry
+    qs.record_license(catalog, entry, models, reference="test")
+
+    assert qs.download_model(catalog, entry, models, transport=transport) is True
+
+    for index in (1, 2):
+        name = f"M-UD-Q4_K_XL-0000{index}-of-00002.gguf"
+        assert (models / name).read_bytes() == gguf_bytes(2048) + bytes([index])
+        assert f"https://huggingface.co/unsloth/M-GGUF/resolve/{REVISION}/UD-Q4_K_XL/{name}" in transport.urls()
+    assert not (models / "UD-Q4_K_XL").exists()
+    manifest = json.loads((models / f"{entry.id}.provenance.json").read_text(encoding="utf-8"))
+    assert [f["source_path"] for f in manifest["files"]] == [
+        f"UD-Q4_K_XL/M-UD-Q4_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)
+    ]
+    body = qs.registry_entry_for(qs.refine_estimate(entry, models), models, [str(models)], catalogued=False)
+    assert body["path"] == str(models / "M-UD-Q4_K_XL-00001-of-00002.gguf")
+    assert body["vram_gb"] > 0 and qs.refine_estimate(entry, models).resources.estimation_basis == "gguf_header"
+
+
+@pytest.mark.parametrize("remote", [
+    "../M-UD-Q4_K_XL-00001-of-00002.gguf", "x/.hidden/M-UD-Q4_K_XL-00001-of-00002.gguf",
+    "x//M-UD-Q4_K_XL-00001-of-00002.gguf", "x/autre-nom.gguf",
+])
+def test_downloader_refuses_a_forged_remote_path(catalog, remote):
+    """Dernier maillon avant la requête : il ne se fie pas à `hub` pour le chemin distant."""
+    from dataclasses import replace
+
+    from bootstrap import downloader
+    entry = resolve("unsloth/M-GGUF:UD-Q4_K_XL", catalog, FakeHub(_unsloth_like())).entry
+    first, *rest = tuple(entry.files)
+    assert downloader.build_file_url(entry, first.name, endpoint="https://huggingface.co").endswith(
+        f"/{REVISION}/UD-Q4_K_XL/{first.name}"
+    )
+    forged = replace(entry, files=catalog_mod.FileSet(files=(replace(first, source_path=remote), *rest)))
+    with pytest.raises(downloader.DownloadError, match="refusé dans le dépôt"):
+        downloader.build_file_url(forged, first.name, endpoint="https://huggingface.co")
+
+
+def test_same_file_name_in_two_folders_is_ambiguous_and_left_out(catalog):
+    """Tout atterrit à plat : deux dossiers qui publient le même nom (casse ignorée) ne sont pas départagés."""
+    info = repo("a/m-GGUF", [
+        sibling("v1/m-Q4_K_M.gguf", gguf_bytes(600)), sibling("v2/M-q4_k_m.gguf", gguf_bytes(700)),
+        sibling("m-Q8_0.gguf"),
+    ])
+    assert [v.label for v in resolve("a/m-GGUF", catalog, FakeHub(info)).source.variants] == ["Q8_0"]
+
+
+@pytest.mark.parametrize("path", [
+    "../m-Q4_K_M.gguf", "a/../m-Q4_K_M.gguf", ".cache/m-Q4_K_M.gguf", "a//m-Q4_K_M.gguf",
+    "a/b/c/d/m-Q4_K_M.gguf", "un dossier/m-Q4_K_M.gguf",
+])
+def test_unsafe_subfolder_paths_are_never_used(catalog, path):
+    info = repo("a/m-GGUF", [sibling(path), sibling("ok/m-Q8_0.gguf")])
+    labels = [v.label for v in resolve("a/m-GGUF", catalog, FakeHub(info)).source.variants]
+    assert labels == ["Q8_0"], "contrôle positif : le chemin sûr, lui, est retenu"
+
+
+def test_repo_whose_gguf_are_all_unusable_says_so(catalog):
+    info = repo("a/big-GGUF", [sibling("../big-Q6_K.gguf"), sibling("MTP/mtp-big-Q8_0.gguf")])
+    with pytest.raises(hub.NoConversion, match="aucun de ses GGUF n'est utilisable"):
+        resolve("a/big-GGUF", catalog, FakeHub(info))
 
 
 # ── Catalogue ─────────────────────────────────────────────────────────────────

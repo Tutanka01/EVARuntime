@@ -289,10 +289,12 @@ class Settings(BaseSettings):
     # ── GPU ────────────────────────────────────────────────────────────────────
     cuda_visible_devices: str = "0"
 
-    # ── Téléchargements de l'opérateur (setup, runtime install, models pull) ──
+    # ── Téléchargements (setup, runtime install, models pull, /admin/hub/*) ──
     # Proxy HTTP sortant, `http://hôte:port`, sans identifiants. Vide : le
-    # `https_proxy` de l'environnement de la commande, sinon connexion directe.
-    # La gateway en service ne s'en sert jamais : ses appels restent internes.
+    # `https_proxy` de l'environnement du processus, sinon connexion directe.
+    # En service, seul le bouton Hugging Face de la console s'en sert ; systemd
+    # ne lui transmet pas le `https_proxy` de la VM, d'où cette clé, que les
+    # commandes de téléchargement posent quand elles ont suivi celui du shell.
     download_proxy: str = ""
 
     # ── Cluster multi-nœuds (opt-in avancé) ───────────────────────────────────

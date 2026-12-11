@@ -33,6 +33,7 @@ from tests.test_bootstrap_hub import BASE, FakeHub, repo, sibling, tiny_hub
 from tests.test_quickstart import GOOD_VERSION, NO_DEVICE, SECRET, FakeGateway, _script, place_release
 
 RAW_KEY = "sk-cle-brute-de-test"
+_REAL_PERSIST_PROXY = qs.persist_download_proxy
 
 
 def make_app() -> typer.Typer:
@@ -88,6 +89,7 @@ def wired(monkeypatch, tmp_path):
             gateway_host="127.0.0.1", gateway_port=8000, cuda_visible_devices="0",
         ),
         env_values={}, host=MAC, gateway=FakeGateway(),
+        persisted=[], persist_result=False,          # DOWNLOAD_PROXY posé pour le service
     )
 
     def wait_healthy(*, port=None, host=None):
@@ -122,6 +124,11 @@ def wired(monkeypatch, tmp_path):
         return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
     monkeypatch.setattr(qs, "install_prebuilt", install)
     monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b: False)
+
+    def persist(env_file, proxy):
+        state.persisted.append((env_file, str(proxy)))
+        return state.persist_result
+    monkeypatch.setattr(qs, "persist_download_proxy", persist)
     monkeypatch.setattr(qs, "license_recorded", lambda _c, _e, _d: state.license)
 
     def record(_c, _e, _d, *, reference):
@@ -711,6 +718,68 @@ def test_setup_without_proxy_stays_direct(wired):
     assert result.exit_code == 0, result.output
     assert "Proxy sortant" not in result.output
     assert wired.proxies == {"runtime": None, "model": None}
+
+
+def _unchanged_runtime(monkeypatch, wired) -> None:
+    """Runtime déjà en place : seul le proxy peut décider d'un redémarrage."""
+    def install(pin, root, *, probe, transport=None):
+        wired.pins.append(pin.backend)
+        return qs.RuntimeOutcome(root / "releases" / pin.release_name, "version: 1 (build 1)", False, False)
+    monkeypatch.setattr(qs, "install_prebuilt", install)
+
+
+def test_environment_proxy_is_saved_for_the_service_which_restarts(wired, monkeypatch, tmp_path):
+    """Le service ne voit pas le https_proxy de la VM : la commande le lui pose, puis le redémarre."""
+    _unchanged_runtime(monkeypatch, wired)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    wired.persist_result = True
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert wired.persisted == [(tmp_path / "env", PROXY_URL)]
+    assert "restart" in wired.events and "✓ Service — redémarré" in result.output
+
+
+def test_already_saved_proxy_restarts_nothing(wired, monkeypatch):
+    """Contrôle du précédent : même commande, DOWNLOAD_PROXY déjà en place → pas de redémarrage."""
+    _unchanged_runtime(monkeypatch, wired)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert len(wired.persisted) == 1 and "restart" not in wired.events
+
+
+def test_configured_proxy_is_not_written_again(wired):
+    wired.settings.download_proxy = PROXY_URL
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert "(DOWNLOAD_PROXY)" in result.output and wired.persisted == []
+
+
+def test_models_pull_saves_the_proxy_for_real_but_leaves_served_models_alone(wired, monkeypatch, tmp_path):
+    env_file = tmp_path / "env"
+    env_file.write_text("ADMIN_SECRET=x\n# DOWNLOAD_PROXY=http://proxy.example.org:3128\n", encoding="utf-8")
+    env_file.chmod(0o600)
+    monkeypatch.setattr(qs, "persist_download_proxy", _REAL_PERSIST_PROXY)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    entry = _smallest(catalog_mod.load_catalog())
+
+    result = run("models", "pull", entry.id, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert env_file.read_text(encoding="utf-8").endswith(f"DOWNLOAD_PROXY={PROXY_URL}\n")
+    assert f"DOWNLOAD_PROXY={PROXY_URL} enregistré dans {env_file}" in result.output
+    assert "restart" not in wired.events and "evaruntime restart" in result.output
+
+
+def test_proxy_that_cannot_be_saved_warns_but_the_command_goes_on(wired, monkeypatch):
+    def refused(env_file, proxy):
+        raise qs.QuickstartError(f"{env_file} non modifié : permissions trop ouvertes")
+    monkeypatch.setattr(qs, "persist_download_proxy", refused)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    result = run("setup", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert "DOWNLOAD_PROXY non enregistré" in result.output and "en direct" in result.output
+    assert str(wired.proxies["model"]) == PROXY_URL
 
 
 def test_unusable_proxy_stops_download_commands_only(wired, monkeypatch):

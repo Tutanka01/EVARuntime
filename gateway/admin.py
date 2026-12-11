@@ -1038,6 +1038,7 @@ async def resolve_hub_model(
         ctx_size=body.ctx_size,
         registered=lambda model_id: model_manager.registry.get(model_id) is not None,
         directory=hub_pull.download_dir(settings.allowed_model_dirs or []),
+        outbound_proxy=hub_pull.proxy_of(transport),
     )
 
 
