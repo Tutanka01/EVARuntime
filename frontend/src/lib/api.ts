@@ -8,7 +8,9 @@ import type {
   KeyCreatePayload,
   KeyCreateResponse,
   KeyRecord,
+  DraftSearchResponse,
   LlamaMetricsMap,
+  ModelAdvice,
   MetricsOverview,
   ModelEntryCreatePayload,
   ModelEntryUpdatePayload,
@@ -214,6 +216,15 @@ export const api = {
   listModels: () => request<ModelStatus[]>("/admin/models"),
 
   listModelFiles: () => request<ModelFilesResponse>("/admin/models/files"),
+
+  getModelAdvice: (modelId: string) =>
+    request<ModelAdvice>(`/admin/models/${encodeURIComponent(modelId)}/advice`),
+
+  searchHubDrafts: (modelId: string, reference?: string) =>
+    request<DraftSearchResponse>(
+      `/admin/models/${encodeURIComponent(modelId)}/drafts/search`,
+      { method: "POST", body: reference ? { reference } : {} }
+    ),
 
   inspectModelFile: (path: string) =>
     request<ModelInspectResponse>("/admin/models/inspect", {

@@ -52,6 +52,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from config import settings  # → node_agent/config.py
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from integrity import attest_model_artifacts
+import llama_metrics
 from llama_version import enforce_llama_min_build
 from model_registry import IntegrityError, ModelRegistry
 from server_manager import ModelState, ServerManager, format_url_host
@@ -994,26 +995,6 @@ class _AgentState:
             gpu_measurement=self._gpu_measurement.to_dict(),
         )
 
-    @staticmethod
-    def _parse_prometheus(text: str) -> dict[str, float]:
-        """
-        Parse minimaliste du format texte Prometheus des llama-server locaux.
-        Extrait les métriques scalaires sans labels (cohérent avec le parseur
-        de la gateway, gateway/metrics.py::_parse_prometheus).
-        """
-        result: dict[str, float] = {}
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "{" in line:
-                continue
-            parts = line.split()
-            if len(parts) == 2:
-                try:
-                    result[parts[0]] = float(parts[1])
-                except ValueError:
-                    pass
-        return result
-
     async def agent_metrics(self) -> dict:
         """
         Agrège les métriques Prometheus des llama-server READY de CE nœud en un
@@ -1054,16 +1035,7 @@ class _AgentState:
             )
             if resp.status_code != 200:
                 return None
-            raw = self._parse_prometheus(resp.text)
-            return {
-                "kv_cache_usage_ratio": raw.get("llamacpp:kv_cache_usage_ratio"),
-                "kv_cache_tokens": raw.get("llamacpp:kv_cache_tokens"),
-                "requests_processing": raw.get("llamacpp:requests_processing"),
-                "requests_deferred": raw.get("llamacpp:requests_deferred"),
-                "tokens_per_second": raw.get("llamacpp:tokens_per_second"),
-                "prompt_tokens_total": raw.get("llamacpp:prompt_tokens_total"),
-                "tokens_predicted_total": raw.get("llamacpp:tokens_predicted_total"),
-            }
+            return llama_metrics.shape(llama_metrics.parse_prometheus(resp.text))
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError):
             return None
         except Exception:

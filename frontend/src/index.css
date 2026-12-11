@@ -63,6 +63,17 @@
   --shadow-float: 0 12px 32px -8px rgba(9, 9, 11, 0.12), 0 2px 6px -1px rgba(9, 9, 11, 0.06);
   --shadow-drawer: -12px 0 40px -12px rgba(9, 9, 11, 0.18);
   --dot-grid: rgba(9, 9, 11, 0.06);
+
+  /* Séries catégorielles (ordre fixe, validé CVD) — couleur = entité, jamais rang. */
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-6: #008a17;
+  --series-7: #6a4ce2;
+  --series-8: #ec4647;
+  --series-track: #ececef;
 }
 
 html.dark {
@@ -117,6 +128,16 @@ html.dark {
   --shadow-float: 0 20px 48px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-drawer: -16px 0 48px -12px rgba(0, 0, 0, 0.72);
   --dot-grid: rgba(255, 255, 255, 0.045);
+
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-6: #0aac23;
+  --series-7: #9887ef;
+  --series-8: #eb6263;
+  --series-track: #222226;
 }
 
 @layer base {

@@ -173,8 +173,17 @@ qui ont un effet par type ; un réglage sans effet est refusé, à l'identique p
 registre et par le schéma admin (`speculative_inert_fields_error`, source unique).
 
 **Invariant VRAM :** `mtp` et `ngram-*` n'ajoutent **pas de VRAM** — `vram_gb` reste
-l'empreinte du modèle seul. Avec `draft`, `vram_gb` doit inclure le modèle draft.
-Absent, le bloc ne produit aucun flag.
+l'empreinte du modèle seul. Avec `draft`, `vram_gb` doit inclure le modèle draft :
+ses poids et son cache KV. llama.cpp donne au draft le contexte de la cible
+(`ctx_size`) et un cache f16 par défaut, quel que soit celui de la cible ;
+`draft_cache_type_k/v` (`--spec-draft-type-k/-v`, type `draft` seulement) le
+quantise. Absent, le bloc ne produit aucun flag.
+
+**Compatibilité du draft :** llama-server refuse de démarrer un draft dont le
+vocabulaire diffère de la cible (`common_speculative_are_compatible` : même type
+de tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à partir
+du token 5). `advisor/compat.py` applique la même règle aux en-têtes GGUF, avant
+tout chargement ou téléchargement (section « Conseiller de configuration »).
 
 **Compatibilité avec le llama-server épinglé :** `tests/fixtures/llama_server_flags.json`
 fige la sortie `--help` du binaire de `bootstrap/runtime_pins.py`
@@ -603,6 +612,87 @@ Usage opérationnel de la commande : [guide administrateur](admin.md#9-planifica
 Catalogue de modèles approuvés : [guide de déploiement](deployment.md#catalogue-de-modèles-approuvés-amorçage).
 
 ---
+
+## Conseiller de configuration (`advisor/`)
+
+Les profils de `tuning.py` sont des points de départ statiques. Le conseiller
+part du modèle tel qu'il est servi et en tire des constats chiffrés, chacun avec
+le diff de configuration qui le corrige. Il est exposé par
+`GET /admin/models/{id}/advice` et `POST /admin/models/{id}/drafts/search`
+(`advisor_api.py`), et affiché par l'espace de travail de la console
+(`#/models/<id>`). Mode local seulement : le relevé de chargement et l'inventaire
+des fichiers sont ceux de l'hôte de la gateway.
+
+### Sources, de la plus sûre à la moins sûre
+
+| Source | Module | Ce qu'elle apporte |
+|---|---|---|
+| Relevé du dernier chargement | `load_report.py` | Taille réelle de chaque buffer (poids, cache KV, calcul, états récurrents, draft), par périphérique ; coût exact d'un token de contexte |
+| Métriques live | `llama_metrics.py` | Débit, slots occupés par passe, requêtes en attente, cache de prompt, acceptation du draft |
+| Trafic | `advisor/usage.py` | Concurrence reconstruite, tailles de prompt et de génération (p50/p95), part de génération, sur 7 jours |
+| En-tête GGUF | `bootstrap/gguf_meta.py` | Architecture, couches, têtes KV, contexte entraîné, tokenizer et son empreinte, tête MTP, experts, sampling recommandé par l'éditeur |
+| Configuration | `models.yaml` | `llama_params`, `speculative`, `vram_gb` |
+
+**Relevé de chargement.** Pendant un chargement, `ServerManager` passe chaque
+ligne de stderr à `LoadReportParser`, jusqu'à la fin du chargement ; ensuite plus
+aucune ligne n'est analysée. Le relevé ne garde que des nombres et des noms de
+périphériques (`CUDA0`, `CPU_Mapped`…), jamais un chemin ni un texte libre. Il
+vit en mémoire (dernier relevé par modèle), avec les paramètres du chargement :
+perdu au redémarrage, il est repris au chargement suivant.
+
+**Trafic.** `database.get_model_traffic_samples` ne lit que l'horodatage, la
+durée, les tokens et le code HTTP d'un modèle : aucune colonne d'utilisateur ni
+de clé. La concurrence est reconstruite à partir de la fin et de la durée de
+chaque requête ; la durée inclut l'attente, c'est donc un majorant. En dessous de
+30 requêtes, le profil n'est pas jugé significatif et les règles qui en
+dépendent se taisent.
+
+### Pipeline
+
+1. `advisor/memory.py` calcule l'empreinte **poste par poste**, chaque poste avec
+   sa provenance : `measured` (relevé, à paramètres identiques pour ce poste),
+   `computed` (fait exact de l'en-tête), `estimated` (ordre de grandeur). La
+   mesure remplace le calcul poste par poste : changer `ctx_size` invalide la
+   taille mesurée du cache KV, pas son coût par token.
+2. `advisor/drafts.py` inventorie les drafts : fichiers de `ALLOWED_MODEL_DIRS`
+   (en-têtes en cache par chemin, taille et mtime), familles connues des éditeurs
+   pour Hugging Face, options avancées (EAGLE-3, DFlash) pour les cibles qui en
+   ont une publiée. `advisor/compat.py` vérifie chaque candidat.
+3. `advisor/rules.py` évalue des règles pures. Chaque règle peut produire des
+   `Finding` (sévérité, confiance, détail, patch, action). Une règle qui lève une
+   exception est journalisée (avec l'id du modèle) et ignorée.
+4. Chaque patch est rejoué dans le plan mémoire (`_with_impact`) :
+   `memory_delta_gb` et `fits_after` sont donc calculés, pas annoncés. Un gain
+   qui ferait sortir du budget est rétrogradé en `info`.
+5. `advisor/report.py` assemble la réponse. Il lit des fichiers : l'API l'appelle
+   par `asyncio.to_thread`, hors de la boucle d'événements.
+
+### Invariants
+
+- **Le conseiller n'écrit rien.** Un patch n'est qu'une proposition, appliquée par
+  `PATCH /admin/models/{id}`, avec la validation habituelle du registre. Un test
+  (`test_advisor_rules.py`) passe chaque patch généré dans `ModelEntryUpdate`.
+- **Compatibilité prouvée, pas supposée.** Un draft n'est proposé que si son
+  en-tête GGUF passe la règle de llama.cpp. Pour Hugging Face, l'en-tête est lu à
+  distance par plages (2, 8 puis 24 Mo) avant tout téléchargement, sans jeton,
+  dans les dépôts d'éditeurs seulement ; un dépôt saisi par l'opérateur passe par
+  la même résolution que `eva models pull`.
+- **Un draft téléchargé n'est pas un modèle servi.** `POST /admin/hub/pulls` avec
+  `purpose: "draft"` range et atteste le fichier sans l'enregistrer ; le job
+  renvoie `artifact_path`.
+
+### Ce que le conseiller ne fait pas
+
+- Il ne chiffre pas les gains de vitesse (draft, EAGLE-3, `ngram-mod`,
+  `ubatch_size`) : ils dépendent du contenu servi et se confirment par un
+  benchmark, proposé avec le conseil.
+- Avant le premier chargement, il ne compte pas les états récurrents des
+  architectures hybrides : ils n'apparaissent qu'avec le relevé. La fenêtre
+  glissante (SWA) est calculée d'après l'en-tête ou le motif connu de
+  l'architecture (`_SWA_DEFAULT_PATTERN`) ; une architecture absente des deux est
+  comptée en cache plein jusqu'au relevé.
+- Il ne fonctionne pas en cluster (501) : le relevé de chargement et
+  l'inventaire des fichiers devraient remonter des node agents.
 
 ## Budget VRAM et éviction LRU
 

@@ -422,7 +422,8 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 **Vues et fonctionnalités principales :**
 - **Overview** : requêtes et tokens 24 h, latences P50/P95/P99, budget VRAM (déclaré vs mesuré `nvidia-smi` + drift), débit live agrégé (`tok/s`), graphiques trafic/tokens et statuts HTTP.
 - **Models & Tuning Studio** :
-  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation KV cache, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
+  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation des slots (`busy_slots_per_decode` / `parallel`) et requêtes en attente, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
+  - **Diagnostic par modèle** (bouton *Diagnostic*, ou `#/models/<id>`, [détails](#diagnostic-et-conseils-par-modèle)) : ce qui bloque, ce qui est à corriger et ce qui peut être gagné, chaque conseil avec son diff de configuration, son effet mémoire et un bouton *Appliquer* ; empreinte mémoire poste par poste contre le budget ; recherche de drafts compatibles sur disque et sur Hugging Face, vérifiés avant tout téléchargement.
   - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
   - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
   - **Benchmark & Calibration 1-clic** (`POST /admin/models/{id}/benchmark`) : mesure TTFT, prefill/decode `tok/s`, taux d'acceptation speculative et pic VRAM réel, avec application en 1 clic de la VRAM calibrée et comparaison avant/après. Chaque run recalcule tout le prompt (cache de prompt de llama-server désactivé pour ces requêtes), donc deux runs restent comparables ; le cold start n'est mesuré que si le run charge lui-même le modèle (« déjà chargé » sinon). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
@@ -461,6 +462,12 @@ curl -s "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET"
 curl -s -X DELETE "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
 ```
 
+`"purpose": "draft"` télécharge un modèle **draft** pour le speculative decoding :
+le fichier est rangé et attesté de la même façon, mais **pas enregistré** comme
+modèle servi. Le job terminé donne son chemin dans `artifact_path`, à reporter
+dans `speculative.draft_path` du modèle cible (c'est ce que fait la console). La
+vérification « modèle déjà enregistré » ne s'applique pas à ce mode.
+
 Refus avant tout octet téléchargé : révision changée depuis l'estimation (409),
 contexte supérieur à celui du modèle ou estimation au-delà du budget (422),
 licence non acceptée (422), modèle déjà enregistré (409), dossier `hub/` non
@@ -470,6 +477,81 @@ désigner explicitement. La quantisation conseillée est la plus fidèle qui tie
 dans le budget au contexte demandé (F16/BF16 seulement si le dépôt n'a rien
 d'autre). Une annulation conserve le partiel : relancé, le téléchargement le
 reprend. L'historique des jobs (20 derniers) vit en mémoire de la gateway.
+
+### Diagnostic et conseils par modèle
+
+La console ouvre, pour chaque modèle, un espace de travail (`#/models/<id>`) qui
+lit son GGUF, sa configuration, sa dernière mesure de chargement, ses métriques
+live et son trafic des 7 derniers jours, et en tire des **constats actionnables**.
+Mode local seulement (501 en cluster).
+
+```bash
+# Diagnostic complet (rien n'est modifié ni chargé)
+curl -s "$GW/admin/models/qwen3-32b/advice" -H "Authorization: Bearer $ADMIN_SECRET"
+# → gguf (architecture, couches, contexte entraîné, tokenizer, sampling de l'éditeur),
+#   memory (empreinte poste par poste, budget, marge, vram_gb recommandé),
+#   measured (relevé du dernier chargement), live, usage, drafts, findings[], summary
+
+# Chercher des drafts sur Hugging Face : chaque candidat est vérifié sur son
+# en-tête GGUF distant AVANT téléchargement (vocabulaire, taille relative)
+curl -s -X POST "$GW/admin/models/qwen3-32b/drafts/search" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"reference": "Qwen/Qwen3-1.7B"}'     # corps facultatif : dépôt en plus des familles connues
+```
+
+**Un constat** (`findings[]`) porte :
+
+- une **sévérité** : `blocker` (le modèle ne démarrera pas, ou pas dans le
+  budget), `warning` (comportement inattendu ou risqué), `opportunity` (gain
+  chiffré, qui tient dans le budget), `info` (piste à connaître). Un gain qui
+  ferait sortir du budget est rétrogradé en `info`, avec la raison ;
+- une **confiance** : `measured` (relevé du chargement ou métriques live),
+  `computed` (déduit de l'en-tête GGUF et de la configuration), `heuristic`
+  (règle d'expérience, à confirmer par un benchmark) ;
+- un **patch** facultatif : le diff exact de `llama_params`, `speculative` ou
+  `vram_gb`, au format de `PATCH /admin/models/{id}`. La console l'applique tel
+  quel ; `memory_delta_gb` et `fits_after` donnent son effet sur l'empreinte,
+  recalculée avec le patch appliqué ;
+- une **action** facultative : charger pour mesurer, lancer un benchmark,
+  chercher un draft sur Hugging Face, ou copier une commande de conversion.
+
+Familles de constats :
+
+| Préfixe | Exemples |
+|---|---|
+| `memory.*` | ne tient pas (avec la combinaison la moins coûteuse qui tient : KV `q8_0`, experts MoE en RAM, contexte réduit), `vram_gb` sous- ou sur-déclaré, cache KV `q8_0`, experts MoE à ramener sur le GPU |
+| `context.*` | contexte découpé par slot sans `kv_unified` alors que le trafic dépasse la part d'un slot, contexte au-delà de celui d'entraînement, marge pour un contexte plus long |
+| `throughput.*` | concurrence observée supérieure à `parallel` (trafic ou `requests_deferred`), trafic dominé par de longs prompts (`ubatch_size`) |
+| `acceleration.*` | tête MTP présente, draft compatible déjà sur disque, familles de drafts sur Hugging Face, EAGLE-3 publié pour ce modèle (commande de conversion), `ngram-mod` ; pour un draft en place : incompatible (bloquant), trop gros, cache KV en f16, taux d'acceptation bas ou haut |
+| `quality.*` | échantillonnage qui écrase celui recommandé par l'éditeur du GGUF, raisonnement mélangé au contenu |
+| `measurement.*` | aucune mesure réelle, ou mesure prise avec une autre configuration |
+
+**Drafts : compatibilité vérifiée, jamais supposée.** llama-server refuse de
+démarrer si le draft n'a pas le vocabulaire de la cible : même type de
+tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à partir du
+token 5. Le conseiller applique cette règle sur les en-têtes GGUF : les fichiers
+de `ALLOWED_MODEL_DIRS` (sans les projecteurs ni les shards suivants), et, pour
+Hugging Face, l'en-tête lu à distance par plages, avant tout téléchargement. Un
+draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Les
+dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
+aucune conversion de tiers n'est retenue d'office.
+
+**Cache KV du draft.** llama.cpp donne au draft le **même contexte** que la cible,
+mais garde son cache en f16 quel que soit celui de la cible. Les conseils et la
+console règlent donc `draft_cache_type_k/v` : celui de la cible s'il est
+quantisé, `q8_0` sinon. La cible vérifiant chaque token proposé, ce réglage ne
+change pas la sortie, seulement le taux d'acceptation dans le pire des cas.
+
+**Ce que le diagnostic lit, et ce qu'il ne lit pas.** Le trafic vient de
+`usage_log`, limité au modèle : horodatage, durée, tokens et code HTTP, jamais
+l'utilisateur ni la clé. La mesure de chargement est un relevé chiffré du journal
+de llama-server (tailles de buffers par périphérique), sans chemin ni texte
+libre. Rien n'est écrit tant qu'aucun patch n'est appliqué.
+
+**Limites.** Les durées de requête mesurent la latence de bout en bout, pas le
+temps passé dans un slot : la concurrence reconstruite est un majorant. Les
+gains de vitesse (draft, EAGLE-3, `ngram-mod`, `ubatch_size`) ne sont pas
+chiffrés d'avance : ils se confirment par un benchmark, proposé avec le conseil.
 
 ### Registre des modèles (CLI)
 
@@ -647,14 +729,26 @@ via leur port respectif (localement uniquement) :
 # Port attribué dynamiquement (8081 = premier modèle chargé, 8082 = second, etc.)
 curl http://127.0.0.1:8081/metrics
 
-# Métriques intéressantes :
-# llamacpp:prompt_tokens_total        — tokens en entrée traités
-# llamacpp:tokens_predicted_total     — tokens générés
-# llamacpp:tokens_per_second          — débit en génération
-# llamacpp:kv_cache_usage_ratio       — taux d'utilisation du KV cache (0–1)
-# llamacpp:requests_processing        — requêtes en cours
-# llamacpp:requests_deferred          — requêtes en attente de slot
+# Métriques intéressantes (noms du llama-server épinglé, b13079) :
+# llamacpp:prompt_tokens_total                 — tokens de prompt traités
+# llamacpp:prompt_tokens_cached_total          — tokens de prompt servis par le cache
+# llamacpp:tokens_predicted_total              — tokens générés
+# llamacpp:predicted_tokens_seconds            — débit en génération
+# llamacpp:requests_processing                 — requêtes en cours
+# llamacpp:requests_deferred                   — requêtes en attente de slot
+# llamacpp:n_busy_slots_per_decode             — slots occupés par passe de décodage
+# llamacpp:n_tokens_max                        — plus longue séquence vue
+# llamacpp:spec_decode_num_draft_tokens_total  — tokens draftés (speculative)
+# llamacpp:spec_decode_num_accepted_tokens_total — tokens draftés acceptés
 ```
+
+> `llamacpp:kv_cache_usage_ratio` et `llamacpp:kv_cache_tokens` ne sont plus
+> publiés par le runtime épinglé. La gateway garde les clés JSON
+> `kv_cache_usage_ratio` / `kv_cache_tokens` pour les clients existants, mais
+> elles valent `null` ; `busy_slots_per_decode`, `n_tokens_max` et
+> `requests_deferred` les remplacent pour dimensionner slots et contexte. Les
+> anciens noms (`tokens_per_second`, `n_tokens_drafted_total`…) restent lus en
+> repli pour un runtime plus ancien.
 
 Ces métriques sont également disponibles en JSON via le gateway (indexées par model_id),
 ce qui évite d'avoir à ouvrir un accès direct à llama-server :
@@ -665,16 +759,24 @@ curl -s "$GW/admin/metrics/llama" \
 # Exemple de réponse avec deux modèles chargés :
 # {
 #   "llama-3.3-70b-instruct": {
-#     "kv_cache_usage_ratio": 0.12,
-#     "kv_cache_tokens": 3932,
+#     "kv_cache_usage_ratio": null,
+#     "kv_cache_tokens": null,
 #     "requests_processing": 1.0,
 #     "requests_deferred": 0.0,
 #     "tokens_per_second": 18.4,
+#     "prompt_tokens_seconds": 912.0,
 #     "prompt_tokens_total": 45230.0,
-#     "tokens_predicted_total": 12880.0
+#     "prompt_tokens_cached_total": 61004.0,
+#     "prompt_cache_hit_ratio": 0.574,
+#     "tokens_predicted_total": 12880.0,
+#     "n_tokens_max": 21342.0,
+#     "busy_slots_per_decode": 1.7,
+#     "speculative_acceptance_ratio": 0.71,
+#     "speculative_drafts_total": 2210.0,
+#     "speculative_mean_accepted": 3.4
 #   },
 #   "llama-3.1-8b-instruct": {
-#     "kv_cache_usage_ratio": 0.05,
+#     "tokens_per_second": 62.1,
 #     ...
 #   }
 # }
@@ -703,10 +805,13 @@ Métriques exposées (noms exacts) :
 | `eva_gpu_probe_success` | gauge | `node` | Dernier inventaire GPU exploitable (`1`) ou indisponible (`0`) |
 | `eva_gpu_memory_total_bytes` / `eva_gpu_memory_used_bytes` / `eva_gpu_memory_available_bytes` | gauge | `node`, `gpu_uuid` | Mémoire des seuls GPU sélectionnés par `CUDA_VISIBLE_DEVICES` |
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
-| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) |
+| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le runtime épinglé, qui ne la publie plus |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
 | `eva_llama_requests_deferred` | gauge | `model` (+ `node`) | Requêtes en attente de slot |
+| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage : la concurrence réellement servie, à comparer à `parallel` |
+| `eva_llama_prompt_cache_hit_ratio` | gauge | `model` (+ `node`) | Part des tokens de prompt servis par le cache de prompt (0–1) |
+| `eva_llama_speculative_acceptance_ratio` | gauge | `model` (+ `node`) | Part des tokens draftés acceptés par la cible (0–1), absente sans speculative decoding |
 
 Robuste par construction : chaque source indisponible (aucun modèle, pas de
 `nvidia-smi`, mode cluster, DB vide) est silencieusement omise, sauf le statut
@@ -1109,6 +1214,7 @@ en 422 au lieu d'être ignoré en silence :
 | `draft_p_min` | 0.0 | `--spec-draft-p-min` | — | — |
 | `ngram_n` | null | — | `--spec-ngram-mod-n-match` (≤ 1024) | `--spec-ngram-simple-size-n` (≤ 1024) |
 | `ngram_m` | null | — | — | `--spec-ngram-simple-size-m` (≤ 1024) |
+| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft` seulement) | — | — |
 
 Spécifiques à `draft` : `draft_path` (obligatoire, dans `ALLOWED_MODEL_DIRS`),
 `draft_sha256` (attestation fail-closed, recommandée) et `draft_gpu_layers`
@@ -1124,7 +1230,9 @@ sans lui, llama-server charge le draft **mais ne drafte jamais**.
 ```
 
 > **VRAM** : `mtp` et `ngram-*` n'ajoutent rien. Avec `draft`, inclure l'empreinte
-> du modèle draft dans `vram_gb`.
+> du modèle draft dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
+> contexte de la cible (`ctx_size`), en f16 sauf `draft_cache_type_k/v`. Le
+> [diagnostic](#diagnostic-et-conseils-par-modèle) chiffre les deux.
 > **Compatibilité llama.cpp** : la correspondance ci-dessus est celle du
 > llama-server épinglé (`gateway/bootstrap/runtime_pins.py`). Les anciens flags
 > `--draft-max`, `--draft-min`, `--spec-ngram-size-n/-m` et `--no-mmap` en ont été

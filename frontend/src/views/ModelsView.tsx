@@ -9,6 +9,7 @@ import {
   Gauge,
   Trash2,
   Loader2,
+  Stethoscope,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatDurationSeconds, formatGb } from "../lib/format";
@@ -27,6 +28,17 @@ import { BusyConflictDialog, Modal } from "../components/Modal";
 import { ModelTuningDrawer } from "../components/ModelTuningDrawer";
 import { BenchmarkPanel } from "../components/BenchmarkPanel";
 import { HubPullDialog } from "../components/HubPullDialog";
+import { ModelWorkspace } from "./ModelWorkspace";
+
+/** Modèle ouvert dans l'espace de travail : « #/models/<id> ». */
+function focusedModelId(): string | null {
+  const match = window.location.hash.match(/^#\/models\/([^?]+)/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
+function openModel(id: string | null) {
+  window.location.hash = id ? `#/models/${encodeURIComponent(id)}` : "#/models";
+}
 
 interface ModelsViewProps {
   status: GatewayStatus | null;
@@ -61,6 +73,13 @@ export function ModelsView({
   const [deleteTarget, setDeleteTarget] = useState<ModelStatus | null>(null);
   const [hubOpen, setHubOpen] = useState(false);
   const [conflict, setConflict] = useState<PendingConflictAction | null>(null);
+  const [focusId, setFocusId] = useState<string | null>(focusedModelId);
+
+  useEffect(() => {
+    const onHash = () => setFocusId(focusedModelId());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   useEffect(() => {
     if (status?.models) setModels(status.models);
@@ -210,8 +229,32 @@ export function ModelsView({
   const enabledCount = models.filter((m) => m.enabled).length;
   const disabledCount = models.length - enabledCount;
 
+  const focusModel = focusId ? models.find((m) => m.id === focusId) ?? null : null;
+
   return (
     <div className="space-y-4">
+      {focusModel ? (
+        <ModelWorkspace
+          model={focusModel}
+          busy={busyModelId === focusModel.id}
+          onBack={() => openModel(null)}
+          onLoad={() => handleLoad(focusModel.id)}
+          onUnload={() => handleUnload(focusModel.id, false)}
+          onOpenTuning={() => {
+            setEditingModel(focusModel);
+            setDrawerOpen(true);
+          }}
+          onOpenBenchmark={() => setBenchmarkModel(focusModel)}
+          onRefreshStatus={onRefreshStatus}
+          onNotify={onNotify}
+        />
+      ) : (
+      <>
+      {focusId && models.length > 0 && (
+        <div className="rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] px-4 py-2.5 text-xs text-[var(--signal-warn-text)]">
+          Le modèle « {focusId} » n&apos;est pas dans le registre.
+        </div>
+      )}
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
@@ -348,11 +391,12 @@ export function ModelsView({
                   const lm = llamaMetrics[m.id];
                   const tps =
                     lm?.predicted_tokens_seconds ?? lm?.tokens_per_second ?? null;
-                  const kvPct =
-                    lm?.kv_cache_usage_ratio !== null &&
-                    lm?.kv_cache_usage_ratio !== undefined
-                      ? lm.kv_cache_usage_ratio * 100
-                      : null;
+                  // llama-server b13079 ne publie plus l'occupation du cache KV :
+                  // l'occupation des slots par passe de décodage la remplace.
+                  const slots = m.llama_params?.parallel ?? 1;
+                  const busySlots = lm?.busy_slots_per_decode ?? null;
+                  const slotPct = busySlots !== null && slots > 0 ? (busySlots / slots) * 100 : null;
+                  const deferred = lm?.requests_deferred ?? 0;
                   const isBusy = busyModelId === m.id;
                   const isLoaded = m.state === "ready" || m.state === "loading";
 
@@ -366,9 +410,14 @@ export function ModelsView({
                       {/* Model identity & specs */}
                       <td className="px-4 py-3 max-w-md">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-mono font-semibold text-[var(--text-primary)]">
+                          <button
+                            type="button"
+                            onClick={() => openModel(m.id)}
+                            className="font-mono font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] hover:underline underline-offset-2 cursor-pointer"
+                            title="Ouvrir le diagnostic et les réglages de ce modèle"
+                          >
                             {m.id}
-                          </span>
+                          </button>
                           <SpeculativeBadge speculative={m.speculative} />
                           {m.node && <TechTag>{m.node}</TechTag>}
                         </div>
@@ -418,24 +467,30 @@ export function ModelsView({
 
                       {/* Live Telemetry */}
                       <td className="px-4 py-3 min-w-[150px]">
-                        {m.state === "ready" && (tps !== null || kvPct !== null) ? (
+                        {m.state === "ready" && (tps !== null || slotPct !== null) ? (
                           <div className="space-y-1.5 max-w-[165px]">
                             <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
                               <span className="font-medium text-[var(--text-primary)]">
                                 {tps !== null ? `${tps.toFixed(1)} t/s` : "—"}
                               </span>
-                              <span className="text-[var(--text-muted)]">
-                                KV {kvPct !== null ? `${kvPct.toFixed(0)}%` : "—"}
+                              <span
+                                className={
+                                  deferred > 0
+                                    ? "text-[var(--signal-warn-text)]"
+                                    : "text-[var(--text-muted)]"
+                                }
+                                title="Slots occupés par passe de décodage ; + requêtes en attente d'un slot"
+                              >
+                                {busySlots !== null ? `${busySlots.toFixed(1)}/${slots} slots` : "—"}
+                                {deferred > 0 ? ` +${deferred}` : ""}
                               </span>
                             </div>
-                            {kvPct !== null && (
+                            {slotPct !== null && (
                               <ProgressBar
-                                value={kvPct}
-                                variant={
-                                  kvPct > 85 ? "danger" : kvPct > 65 ? "warn" : "accent"
-                                }
+                                value={slotPct}
+                                variant={deferred > 0 ? "warn" : "accent"}
                                 size="xs"
-                                label={`KV ${m.id}`}
+                                label={`Slots ${m.id}`}
                               />
                             )}
                           </div>
@@ -497,14 +552,24 @@ export function ModelsView({
                           <Button
                             variant="secondary"
                             size="xs"
+                            onClick={() => openModel(m.id)}
+                            title="Diagnostic chiffré, correctifs applicables, drafts compatibles"
+                          >
+                            <Stethoscope className="w-3 h-3" />
+                            <span>Diagnostic</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
                             onClick={() => {
                               setEditingModel(m);
                               setDrawerOpen(true);
                             }}
-                            title="Optimiser & éditer les paramètres llama-server"
+                            title="Éditer à la main les paramètres llama-server"
+                            aria-label={`Réglage manuel de ${m.id}`}
+                            className="px-1.5"
                           >
                             <Sliders className="w-3 h-3" />
-                            <span>Tuning</span>
                           </Button>
 
                           <Button
@@ -539,6 +604,8 @@ export function ModelsView({
           </table>
         </div>
       </section>
+      </>
+      )}
 
       {/* Add / Optimize Drawer */}
       <ModelTuningDrawer

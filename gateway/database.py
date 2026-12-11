@@ -1515,3 +1515,29 @@ async def get_latency_samples(
             (f"-{period_hours}", limit),
         )).fetchall()
         return [r["duration_ms"] for r in rows]
+
+
+async def get_model_traffic_samples(
+    model: str,
+    period_hours: int = 168,
+    limit: int = 20_000,
+) -> list[dict]:
+    """
+    Requêtes récentes d'un modèle, réduites à des nombres, pour le conseiller.
+
+    Ni utilisateur ni clé : seuls l'horodatage de fin, la durée et les volumes
+    de tokens servent à estimer la concurrence et la taille des contextes.
+    """
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT timestamp, duration_ms, prompt_tokens, completion_tokens, status_code
+            FROM usage_log
+            WHERE timestamp >= datetime('now', ? || ' hours')
+              AND model = ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (f"-{period_hours}", model, limit),
+        )).fetchall()
+        return [dict(r) for r in rows]

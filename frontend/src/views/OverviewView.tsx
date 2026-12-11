@@ -607,7 +607,9 @@ export function OverviewView({
                   <th className="text-left px-4 py-2.5">État</th>
                   <th className="text-right px-4 py-2.5">VRAM</th>
                   <th className="text-right px-4 py-2.5">Decode</th>
-                  <th className="text-left px-4 py-2.5">KV Cache</th>
+                  <th className="text-left px-4 py-2.5" title="Slots occupés en moyenne par passe de décodage">
+                    Occupation
+                  </th>
                   <th className="text-right px-4 py-2.5">Slots</th>
                   <th className="text-right px-4 py-2.5">Cible</th>
                 </tr>
@@ -615,11 +617,11 @@ export function OverviewView({
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {loadedModels.map((m) => {
                   const lm = llamaMetrics[m.id];
+                  // b13079 ne publie plus l'occupation du cache KV : on suit celle des slots.
+                  const slots = m.llama_params?.parallel ?? 1;
+                  const busySlots = lm?.busy_slots_per_decode ?? null;
                   const kvPct =
-                    lm?.kv_cache_usage_ratio !== null &&
-                    lm?.kv_cache_usage_ratio !== undefined
-                      ? lm.kv_cache_usage_ratio * 100
-                      : null;
+                    busySlots !== null && slots > 0 ? Math.min(100, (busySlots / slots) * 100) : null;
                   const tps = lm?.predicted_tokens_seconds ?? lm?.tokens_per_second ?? null;
 
                   return (
@@ -660,7 +662,7 @@ export function OverviewView({
                                   kvPct > 85 ? "danger" : kvPct > 65 ? "warn" : "accent"
                                 }
                                 size="xs"
-                                label={`KV Cache ${m.id}`}
+                                label={`Occupation des slots ${m.id}`}
                               />
                             </div>
                             <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)] w-8 text-right">

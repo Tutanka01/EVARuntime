@@ -64,6 +64,8 @@ export interface SpeculativeParams {
   draft_path?: string | null;
   draft_sha256?: string | null;
   draft_gpu_layers?: number | null;
+  draft_cache_type_k?: KvCacheType | null;
+  draft_cache_type_v?: KvCacheType | null;
   ngram_n?: number | null;
   ngram_m?: number | null;
 }
@@ -216,6 +218,7 @@ export interface HardwareProfile {
   cpu_cores: number;
   gpu_name: string;
   platform_system: string;
+  ram_total_gb?: number | null;
 }
 
 export interface TuningPreset {
@@ -309,6 +312,7 @@ export interface StatusCodeStat {
 }
 
 export interface LlamaModelMetrics {
+  /** Plus publié par llama-server b13079 : toujours null sur le runtime épinglé. */
   kv_cache_usage_ratio: number | null;
   kv_cache_tokens: number | null;
   requests_processing: number | null;
@@ -317,8 +321,14 @@ export interface LlamaModelMetrics {
   predicted_tokens_seconds: number | null;
   prompt_tokens_seconds: number | null;
   prompt_tokens_total: number | null;
+  prompt_tokens_cached_total?: number | null;
+  prompt_cache_hit_ratio?: number | null;
   tokens_predicted_total: number | null;
+  n_tokens_max?: number | null;
+  busy_slots_per_decode?: number | null;
   speculative_acceptance_ratio: number | null;
+  speculative_drafts_total?: number | null;
+  speculative_mean_accepted?: number | null;
   node?: string;
 }
 
@@ -552,10 +562,14 @@ export interface HubPullPayload {
   revision: string;
   ctx_size: number;
   accept_license: boolean;
+  /** draft : téléchargé sans inscription au registre (modèle draft d'un autre). */
+  purpose?: "model" | "draft";
 }
 
 export interface HubPullJob {
   job_id: string;
+  purpose?: "model" | "draft";
+  artifact_path?: string | null;
   status: "pending" | "running" | "completed" | "failed" | "cancelled";
   phase: "queued" | "license" | "downloading" | "registering" | "done";
   reference: string;
@@ -574,4 +588,229 @@ export interface HubPullJob {
   started_at: string;
   finished_at?: string | null;
   error?: string | null;
+}
+
+// ── Conseiller (GET /admin/models/{id}/advice) ────────────────────────────────
+
+export type AdviceSeverity = "blocker" | "warning" | "opportunity" | "info";
+export type AdviceConfidence = "measured" | "computed" | "heuristic";
+export type AdviceCategory =
+  | "memory"
+  | "context"
+  | "throughput"
+  | "acceleration"
+  | "quality"
+  | "measurement";
+
+export interface AdvicePatch {
+  llama_params?: Partial<LlamaParams>;
+  speculative?: Partial<SpeculativeParams> | null;
+  vram_gb?: number;
+}
+
+export type AdviceAction =
+  | { kind: "load_model" }
+  | { kind: "benchmark" }
+  | { kind: "search_hub_drafts" }
+  | {
+      kind: "convert";
+      method: "eagle3" | "dflash";
+      repo_id: string;
+      target_hint: string;
+      spec_type: string;
+      convert_command: string;
+    };
+
+export interface AdviceFinding {
+  id: string;
+  category: AdviceCategory;
+  severity: AdviceSeverity;
+  title: string;
+  detail: string;
+  confidence: AdviceConfidence;
+  patch: AdvicePatch | null;
+  action: AdviceAction | null;
+  evidence: Record<string, unknown>;
+  docs: string | null;
+  memory_delta_gb: number | null;
+  fits_after: boolean | null;
+}
+
+export type MemorySource = "measured" | "computed" | "estimated";
+
+export interface MemoryComponent {
+  key: string;
+  label: string;
+  device_gb: number;
+  host_gb: number;
+  source: MemorySource;
+  note: string | null;
+}
+
+export interface MemoryPlan {
+  components: MemoryComponent[];
+  device_gb: number;
+  host_gb: number;
+  footprint_gb: number;
+  budget_gb: number;
+  headroom_gb: number;
+  fits: boolean;
+  unified: boolean;
+  ram_total_gb: number | null;
+  recommended_vram_gb: number;
+  kv_bytes_per_token: number | null;
+  kv_source: MemorySource | null;
+  draft_kv_bytes_per_token: number | null;
+  measured_share: number;
+  ctx_size: number;
+  notes: string[];
+}
+
+export interface DraftCompat {
+  status: "compatible" | "incompatible" | "unknown";
+  confidence: "verified" | "partial" | "none";
+  reasons: string[];
+}
+
+export interface DraftCandidate {
+  origin: "local" | "hub";
+  label: string;
+  size_bytes: number;
+  size_gb: number;
+  size_ratio: number;
+  useful: boolean;
+  compat: DraftCompat;
+  path: string | null;
+  reference: string | null;
+  repo_id: string | null;
+  revision: string | null;
+  quant: string | null;
+  license: string | null;
+  family: string | null;
+}
+
+export interface AdvancedDraftOption {
+  method: "eagle3" | "dflash";
+  repo_id: string;
+  target_hint: string;
+  spec_type: string;
+  convert_command: string;
+}
+
+export interface TokenizerFacts {
+  model: string | null;
+  pre: string | null;
+  n_tokens: number | null;
+  bos_id: number | null;
+  eos_id: number | null;
+  add_bos: boolean | null;
+  add_eos: boolean | null;
+  fingerprint: string | null;
+}
+
+export interface AdviceGguf {
+  architecture: string | null;
+  model_name: string | null;
+  basename: string | null;
+  size_label: string | null;
+  file_size_gb: number;
+  block_count: number | null;
+  context_length: number | null;
+  embedding_length: number | null;
+  head_count: number | null;
+  head_count_kv: number | null;
+  vocab_size: number | null;
+  is_moe: boolean;
+  expert_count: number | null;
+  expert_used_count: number | null;
+  expert_gb: number | null;
+  has_mtp: boolean;
+  nextn_predict_layers: number | null;
+  sliding_window: number | null;
+  swa_layer_count: number | null;
+  quantization_types: string[];
+  tokenizer: TokenizerFacts | null;
+  template: { thinking: boolean; reasoning_effort: boolean; tools: boolean } | null;
+  sampling: Record<string, number | string>;
+}
+
+export interface UsageProfile {
+  window_hours: number;
+  requests: number;
+  errors: number;
+  significant: boolean;
+  peak_concurrency: number;
+  p95_concurrency: number;
+  p50_prompt_tokens: number;
+  p95_prompt_tokens: number;
+  p95_completion_tokens: number;
+  max_total_tokens: number;
+  generation_share: number;
+}
+
+export interface MeasuredKvCache {
+  size_mib: number;
+  cells: number;
+  layers: number;
+  seqs: number;
+  streams: number;
+  type_k: string;
+  type_v: string;
+}
+
+export interface MeasuredModelMemory {
+  weights_device_mib: number;
+  weights_host_mib: number;
+  kv_device_mib: number;
+  kv_host_mib: number;
+  compute_device_mib: number;
+  compute_host_mib: number;
+  device_total_mib: number;
+  host_total_mib: number;
+  weights_by_buffer_mib: Record<string, number>;
+  kv_caches: MeasuredKvCache[];
+  kv_bytes_per_token: number | null;
+  layers_offloaded: number | null;
+  layers_total: number | null;
+  n_ctx: number | null;
+  n_ctx_seq: number | null;
+}
+
+export interface MeasuredLoad {
+  target: MeasuredModelMemory;
+  draft: MeasuredModelMemory | null;
+  device_total_mib: number;
+  host_total_mib: number;
+  measured_at: string;
+}
+
+export interface ModelAdvice {
+  model_id: string;
+  generated_at: string;
+  header_readable: boolean;
+  gguf: AdviceGguf | null;
+  draft_gguf: AdviceGguf | null;
+  hardware: Partial<HardwareProfile>;
+  config: {
+    vram_gb: number;
+    llama_params: LlamaParams;
+    speculative: Partial<SpeculativeParams> | null;
+    per_request_ctx: number;
+  };
+  memory: MemoryPlan | null;
+  measured: MeasuredLoad | null;
+  live: LlamaModelMetrics | null;
+  usage: UsageProfile | null;
+  drafts: {
+    local: DraftCandidate[];
+    advanced: AdvancedDraftOption[];
+    hub_families: { key: string; bases: string[] }[];
+  };
+  findings: AdviceFinding[];
+  summary: Record<AdviceSeverity, number>;
+}
+
+export interface DraftSearchResponse {
+  candidates: DraftCandidate[];
+  problems: string[];
 }

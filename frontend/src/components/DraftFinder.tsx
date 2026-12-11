@@ -1,0 +1,388 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, Download, Loader2, Search, X } from "lucide-react";
+import { api, ApiError } from "../lib/api";
+import { formatGb } from "../lib/format";
+import type {
+  AdvicePatch,
+  DraftCandidate,
+  DraftSearchResponse,
+  HubPullJob,
+  KvCacheType,
+  ModelAdvice,
+} from "../types/api";
+import { Badge, TechTag } from "./Badge";
+import { Button } from "./Button";
+import { Modal } from "./Modal";
+import { ProgressBar } from "./ProgressBar";
+
+// Contexte servant seulement à l'estimation du téléchargement : un draft
+// hérite du contexte de la cible au chargement.
+const DRAFT_PULL_CTX = 4096;
+const DRAFT_MAX_START = 8;
+
+type Notify = (kind: "success" | "error" | "warning" | "info", msg: string) => void;
+
+interface DraftFinderProps {
+  modelId: string;
+  advice: ModelAdvice;
+  busy: boolean;
+  searchRequest: number;
+  onUseDraft: (patch: AdvicePatch, label: string) => void;
+  onDownloaded: () => void;
+  onNotify: Notify;
+}
+
+function CompatBadge({ c }: { c: DraftCandidate }) {
+  if (c.compat.status === "incompatible") return <Badge tone="danger">vocabulaire différent</Badge>;
+  if (c.compat.status === "unknown") return <Badge tone="neutral">non vérifiable</Badge>;
+  if (!c.useful) return <Badge tone="warn">trop gros</Badge>;
+  return (
+    <Badge tone="ok">{c.compat.confidence === "verified" ? "compatible · vérifié" : "compatible"}</Badge>
+  );
+}
+
+const FULL_PRECISION = new Set(["f32", "f16", "bf16"]);
+
+/** Cache du draft : celui de la cible s'il est quantisé, q8_0 sinon (même règle que la gateway). */
+function draftCache(type: KvCacheType): KvCacheType {
+  return FULL_PRECISION.has(type) ? "q8_0" : type;
+}
+
+function draftPatch(path: string, advice: ModelAdvice): AdvicePatch {
+  return {
+    speculative: {
+      type: "draft",
+      draft_path: path,
+      draft_max: DRAFT_MAX_START,
+      draft_cache_type_k: draftCache(advice.config.llama_params.cache_type_k),
+      draft_cache_type_v: draftCache(advice.config.llama_params.cache_type_v),
+    },
+  };
+}
+
+function CandidateRow({
+  c,
+  action,
+}: {
+  c: DraftCandidate;
+  action: React.ReactNode;
+}) {
+  return (
+    <tr className="align-top">
+      <td className="py-2 pr-3">
+        <div className="font-mono text-[11.5px] text-[var(--text-primary)] break-all">{c.label}</div>
+        {c.compat.reasons.length > 0 && (
+          <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
+            {c.compat.reasons.join(" ; ")}
+          </p>
+        )}
+      </td>
+      <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
+        {formatGb(c.size_gb, 2)}
+      </td>
+      <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
+        {(c.size_ratio * 100).toFixed(c.size_ratio < 0.1 ? 1 : 0)} %
+      </td>
+      <td className="py-2 px-2 whitespace-nowrap">
+        <CompatBadge c={c} />
+        {c.license && (
+          <div className="mt-1">
+            <TechTag>{c.license}</TechTag>
+          </div>
+        )}
+      </td>
+      <td className="py-2 pl-2 text-right whitespace-nowrap">{action}</td>
+    </tr>
+  );
+}
+
+function CandidateTable({ children }: { children: React.ReactNode }) {
+  return (
+    <table className="w-full text-xs">
+      <thead>
+        <tr className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
+          <th className="text-left font-medium pb-1.5 pr-3">Candidat</th>
+          <th className="text-right font-medium pb-1.5 px-2">Taille</th>
+          <th className="text-right font-medium pb-1.5 px-2" title="Taille du draft rapportée à la cible">
+            / cible
+          </th>
+          <th className="text-left font-medium pb-1.5 px-2">Vérification</th>
+          <th className="pb-1.5 pl-2" />
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-[var(--border-subtle)]">{children}</tbody>
+    </table>
+  );
+}
+
+export function DraftFinder({
+  modelId,
+  advice,
+  busy,
+  searchRequest,
+  onUseDraft,
+  onDownloaded,
+  onNotify,
+}: DraftFinderProps) {
+  const [extraRef, setExtraRef] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [results, setResults] = useState<DraftSearchResponse | null>(null);
+  const [job, setJob] = useState<HubPullJob | null>(null);
+  const [licenseFor, setLicenseFor] = useState<DraftCandidate | null>(null);
+  const lastRequest = useRef(0);
+
+  const spec = advice.config.speculative;
+  const currentDraft = spec?.type === "draft" ? spec.draft_path : null;
+  const families = advice.drafts.hub_families;
+
+  async function search() {
+    setSearching(true);
+    try {
+      const res = await api.searchHubDrafts(modelId, extraRef.trim() || undefined);
+      setResults(res);
+      if (res.candidates.length === 0) {
+        onNotify("warning", "Aucun candidat trouvé sur Hugging Face.");
+      }
+    } catch (err) {
+      onNotify("error", err instanceof ApiError ? err.detail : "Recherche Hugging Face impossible.");
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  // Une action « Chercher sur Hugging Face » d'un constat déclenche la recherche.
+  useEffect(() => {
+    if (searchRequest > lastRequest.current) {
+      lastRequest.current = searchRequest;
+      void search();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchRequest]);
+
+  async function pull(c: DraftCandidate, acceptLicense: boolean) {
+    if (!c.reference || !c.revision) return;
+    try {
+      const started = await api.startHubPull({
+        reference: c.reference,
+        revision: c.revision,
+        ctx_size: DRAFT_PULL_CTX,
+        accept_license: acceptLicense,
+        purpose: "draft",
+      });
+      setLicenseFor(null);
+      setJob(started);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 422 && /licence/i.test(err.detail) && !acceptLicense) {
+        setLicenseFor(c);
+        return;
+      }
+      onNotify("error", err instanceof ApiError ? err.detail : "Téléchargement impossible.");
+    }
+  }
+
+  // Suivi du téléchargement en cours.
+  useEffect(() => {
+    if (!job || !["pending", "running"].includes(job.status)) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.getHubPull(job.job_id);
+        setJob(next);
+        if (next.status === "completed") {
+          onNotify("success", `${next.repo_id}:${next.variant} téléchargé : prêt à servir de draft.`);
+          onDownloaded();
+        } else if (next.status === "failed" || next.status === "cancelled") {
+          onNotify("error", next.error ?? "Téléchargement interrompu.");
+        }
+      } catch {
+        // Erreur passagère : nouvel essai au tour suivant.
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [job, onDownloaded, onNotify]);
+
+  const running = job !== null && ["pending", "running"].includes(job.status);
+  const local = advice.drafts.local;
+  const pct = job && job.total_bytes > 0 ? (job.downloaded_bytes / job.total_bytes) * 100 : 0;
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+        Un draft propose plusieurs tokens que la cible vérifie en une seule passe. Il doit avoir
+        exactement le vocabulaire de la cible (sinon llama-server refuse de démarrer) et être
+        10 à 20 fois plus petit qu&apos;elle. Chaque candidat ci-dessous est vérifié sur son
+        en-tête GGUF, avant tout téléchargement pour ceux de Hugging Face.
+      </p>
+
+      {/* Sur disque */}
+      <div>
+        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-1.5">
+          Sur disque
+        </h4>
+        {local.length === 0 ? (
+          <p className="text-xs text-[var(--text-muted)]">
+            Aucun GGUF compatible et plus petit dans les dossiers autorisés.
+          </p>
+        ) : (
+          <CandidateTable>
+            {local.map((c) => (
+              <CandidateRow
+                key={c.label}
+                c={c}
+                action={
+                  c.path === currentDraft ? (
+                    <Badge tone="accent">en service</Badge>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={busy || !c.useful || !c.path}
+                      onClick={() => c.path && onUseDraft(draftPatch(c.path, advice), c.label)}
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>Utiliser</span>
+                    </Button>
+                  )
+                }
+              />
+            ))}
+          </CandidateTable>
+        )}
+      </div>
+
+      {/* Hugging Face */}
+      <div>
+        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-1.5">
+          Hugging Face
+        </h4>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={extraRef}
+            onChange={(e) => setExtraRef(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !searching) void search();
+            }}
+            placeholder={
+              families.length > 0
+                ? `en plus de ${families.flatMap((f) => f.bases).slice(0, 2).join(", ")}… (org/nom)`
+                : "org/nom d'un dépôt à vérifier"
+            }
+            className="flex-1 min-w-[220px] h-7 px-2.5 text-[11.5px] font-mono rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--border-focus)] focus:outline-none"
+          />
+          <Button variant="secondary" size="xs" disabled={searching} onClick={() => void search()}>
+            {searching ? <Loader2 className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
+            <span>{searching ? "Vérification…" : "Chercher et vérifier"}</span>
+          </Button>
+        </div>
+
+        {job && (
+          <div className="mt-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono text-[var(--text-primary)] truncate">
+                {job.repo_id}:{job.variant}
+              </span>
+              <span className="font-mono text-[var(--text-muted)] shrink-0">
+                {job.status === "completed"
+                  ? "terminé"
+                  : job.status === "failed"
+                    ? "échec"
+                    : job.status === "cancelled"
+                      ? "annulé"
+                      : `${pct.toFixed(0)} %`}
+              </span>
+            </div>
+            {running && <ProgressBar value={pct} size="xs" label="Téléchargement du draft" />}
+            {job.status === "completed" && job.artifact_path && (
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={busy}
+                onClick={() =>
+                  job.artifact_path &&
+                  onUseDraft(draftPatch(job.artifact_path, advice), `${job.repo_id}:${job.variant}`)
+                }
+              >
+                <Check className="w-3 h-3" />
+                <span>Utiliser comme draft</span>
+              </Button>
+            )}
+            {running && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => api.cancelHubPull(job.job_id).then(setJob).catch(() => undefined)}
+              >
+                <X className="w-3 h-3" />
+                <span>Annuler</span>
+              </Button>
+            )}
+          </div>
+        )}
+
+        {results && results.candidates.length > 0 && (
+          <div className="mt-3">
+            <CandidateTable>
+              {results.candidates.map((c) => (
+                <CandidateRow
+                  key={c.label}
+                  c={c}
+                  action={
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={running || !c.useful}
+                      title={
+                        c.useful
+                          ? "Télécharge le fichier sans l'inscrire comme modèle servable"
+                          : "Candidat inutilisable comme draft"
+                      }
+                      onClick={() => void pull(c, false)}
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Télécharger</span>
+                    </Button>
+                  }
+                />
+              ))}
+            </CandidateTable>
+          </div>
+        )}
+        {results && results.problems.length > 0 && (
+          <ul className="mt-2 space-y-0.5 text-[10.5px] font-mono text-[var(--text-muted)]">
+            {results.problems.map((p) => (
+              <li key={p}>· {p}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <Modal
+        open={licenseFor !== null}
+        onClose={() => setLicenseFor(null)}
+        title="Licence à accepter"
+        subtitle={licenseFor?.reference ?? ""}
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setLicenseFor(null)}>
+              Annuler
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => licenseFor && void pull(licenseFor, true)}
+            >
+              Accepter et télécharger
+            </Button>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+          Ce modèle est publié sous la licence{" "}
+          <span className="font-mono text-[var(--text-primary)]">{licenseFor?.license ?? "?"}</span>,
+          qui demande une acceptation explicite. L&apos;acceptation est enregistrée au nom de la
+          console d&apos;administration, à côté du fichier téléchargé.
+        </p>
+      </Modal>
+    </div>
+  );
+}

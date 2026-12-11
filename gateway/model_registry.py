@@ -123,6 +123,7 @@ SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
     "draft": frozenset({
         "draft_max", "draft_min", "draft_p_min",
         "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
     }),
     "ngram-simple": frozenset({"ngram_n", "ngram_m"}),
     "ngram-mod": frozenset({"draft_max", "draft_min", "ngram_n"}),
@@ -135,6 +136,8 @@ SPEC_FIELD_DEFAULTS: Mapping[str, Any] = MappingProxyType({
     "draft_path": None,
     "draft_sha256": None,
     "draft_gpu_layers": None,
+    "draft_cache_type_k": None,
+    "draft_cache_type_v": None,
     "ngram_n": None,
     "ngram_m": None,
 })
@@ -439,6 +442,10 @@ class SpeculativeParams:
     draft_path: Path | None = None
     draft_sha256: str | None = None
     draft_gpu_layers: int | None = None
+    # Type du cache KV du draft (--spec-draft-type-k/-v). llama.cpp le laisse en
+    # f16 quel que soit le cache de la cible, pour un contexte aussi long.
+    draft_cache_type_k: str | None = None
+    draft_cache_type_v: str | None = None
     ngram_n: int | None = None  # longueur du n-gramme cherché (ngram-simple, ngram-mod)
     ngram_m: int | None = None  # longueur du m-gramme drafté (ngram-simple)
 
@@ -512,6 +519,10 @@ class SpeculativeParams:
                 raise ValueError(
                     f"draft_gpu_layers n'est admis que pour speculative.type='draft' (reçu type={self.type!r})"
                 )
+        for name in ("draft_cache_type_k", "draft_cache_type_v"):
+            value = getattr(self, name)
+            if value is not None and value not in _CACHE_TYPES:
+                raise ValueError(f"{name} invalide : {value!r}. Valeurs : {sorted(_CACHE_TYPES)}")
 
         if self.type in _NGRAM_SPEC_TYPES:
             for name in ("ngram_n", "ngram_m"):
@@ -567,6 +578,10 @@ def _speculative_args(s: SpeculativeParams) -> list[str]:
             args += ["--spec-draft-n-min", str(s.draft_min)]
         if s.draft_p_min:
             args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        if s.draft_cache_type_k is not None:
+            args += ["--spec-draft-type-k", s.draft_cache_type_k]
+        if s.draft_cache_type_v is not None:
+            args += ["--spec-draft-type-v", s.draft_cache_type_v]
         return args
     if s.type == "ngram-simple":
         args = ["--spec-type", "ngram-simple"]
@@ -841,6 +856,9 @@ class ModelDefinition:
                 spec_dict["draft_sha256"] = s.draft_sha256
             if s.draft_gpu_layers is not None:
                 spec_dict["draft_gpu_layers"] = s.draft_gpu_layers
+            for name in ("draft_cache_type_k", "draft_cache_type_v"):
+                if getattr(s, name) is not None:
+                    spec_dict[name] = getattr(s, name)
             if s.ngram_n is not None:
                 spec_dict["ngram_n"] = s.ngram_n
             if s.ngram_m is not None:

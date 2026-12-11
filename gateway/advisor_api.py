@@ -1,0 +1,162 @@
+"""
+Routes du conseiller de modèles.
+
+- `GET  /admin/models/{id}/advice` : rapport complet (mémoire mesurée ou
+  calculée, trafic, métriques live, drafts sur disque, constats chiffrés avec
+  leur patch). Lit des en-têtes GGUF locaux : mode local uniquement.
+- `POST /admin/models/{id}/drafts/search` : candidats drafts sur Hugging Face,
+  chacun vérifié sur son en-tête distant avant d'être proposé. Réseau sortant
+  par le même transport que les téléchargements (`DOWNLOAD_PROXY`).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, HTTPException
+
+import database as db
+import hub_pull
+import load_report
+from admin import _hub_transport, _max_model_capacity_gb, _scan_allowed_gguf_files
+from advisor import drafts, report, usage
+from auth import require_admin
+from bootstrap import hub
+from config import settings
+from metrics import _collect_llama_metrics_local
+from model_manager import model_manager
+from schemas import DraftSearchRequest, DraftSearchResponse, ModelAdviceResponse
+from tuning import detect_hardware_profile
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/admin", tags=["advisor"])
+
+USAGE_WINDOW_HOURS = 168
+DRAFT_SEARCH_TIMEOUT_SECONDS = 60.0
+
+
+def _require_local(feature: str) -> None:
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail=f"{feature} n'est disponible qu'en mode local : en cluster, les fichiers vivent sur les nœuds.",
+        )
+
+
+def _model_or_404(model_id: str):
+    model = model_manager.registry.get(model_id)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    return model
+
+
+def _speculative_dict(model) -> dict[str, Any] | None:
+    spec = model.speculative
+    if spec is None:
+        return None
+    out = {k: v for k, v in asdict(spec).items() if v is not None}
+    if out.get("draft_path") is not None:
+        out["draft_path"] = str(out["draft_path"])
+    return out
+
+
+@router.get("/models/{model_id}/advice", response_model=ModelAdviceResponse)
+async def model_advice(model_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Rapport du conseiller pour un modèle du registre.
+
+    Mémoire poste par poste (mesurée au dernier chargement quand la
+    configuration n'a pas changé, sinon calculée depuis l'en-tête GGUF), profil
+    de trafic des 7 derniers jours, métriques live si le modèle est chargé,
+    drafts compatibles sur disque et constats triés du plus grave au moins grave.
+    Chaque constat porte, s'il y a lieu, le patch du registre qui le corrige et
+    son effet sur l'empreinte mémoire.
+    """
+    _require_local("Le conseiller")
+    model = _model_or_404(model_id)
+
+    status_data = model_manager.status()
+    vram_budget = status_data.get("vram_budget") or {}
+    hw = detect_hardware_profile(
+        total_vram_gb=float(vram_budget.get("total_gb") or settings.total_vram_gb),
+        budget_net_gb=float(vram_budget.get("budget_net_gb") or settings.effective_vram_budget_gb()),
+        gpu_measurement=vram_budget.get("gpu_measurement"),
+    )
+    budget = _max_model_capacity_gb() or hw.budget_net_gb
+
+    stored = load_report.latest(model_id)
+    live = (await _collect_llama_metrics_local()).get(model_id)
+    try:
+        rows = await db.get_model_traffic_samples(model_id, USAGE_WINDOW_HOURS)
+        profile = usage.profile(rows, window_hours=USAGE_WINDOW_HOURS)
+    except Exception:  # noqa: BLE001 — sans journal d'usage, le rapport reste utile
+        log.exception("Conseiller : journal d'usage illisible pour '%s'", model_id)
+        profile = None
+
+    allowed = list(settings.allowed_model_dirs or [])
+
+    def _build() -> dict:
+        files = [Path(f["path"]) for f in _scan_allowed_gguf_files(allowed) if not f["is_mmproj"]]
+        return report.build(report.Inputs(
+            model_id=model_id,
+            path=Path(model.path),
+            vram_gb=float(model.vram_gb),
+            llama_params=asdict(model.llama_params),
+            speculative=_speculative_dict(model),
+            budget_gb=float(budget),
+            unified=hw.unified_memory,
+            hardware=hw.to_dict(),
+            ram_total_gb=hw.ram_total_gb,
+            mmproj_path=Path(model.mmproj_path) if model.mmproj_path else None,
+            measured=stored.to_dict() if stored else None,
+            live=live,
+            usage=profile,
+            local_files=files,
+        ))
+
+    return await asyncio.to_thread(_build)
+
+
+@router.post("/models/{model_id}/drafts/search", response_model=DraftSearchResponse)
+async def search_hub_drafts(
+    model_id: str,
+    body: DraftSearchRequest = Body(default_factory=DraftSearchRequest),
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.
+
+    Chaque candidat est résolu comme `evaruntime models pull` (éditeur, puis
+    ggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF
+    est lu à distance : le vocabulaire est comparé à celui de la cible selon la
+    règle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre
+    la recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec
+    `purpose: "draft"` s'en charge ensuite.
+    """
+    _require_local("La recherche de drafts")
+    model = _model_or_404(model_id)
+    header = await asyncio.to_thread(drafts.cached_header, Path(model.path))
+    if header is None:
+        raise HTTPException(status_code=422, detail="En-tête GGUF du modèle illisible : rien à comparer.")
+
+    transport = _hub_transport(timeout=hub.API_TIMEOUT_SECONDS)
+    catalog = hub_pull.load_catalog()
+
+    async def resolve(reference: str) -> hub.Resolution:
+        return await hub.resolve(hub.parse_reference(reference), catalog, transport=transport)
+
+    async def probe(source: hub.RepoInfo, variant: hub.Variant):
+        return await hub.probe_header(
+            source, variant, transport=transport, parse=hub_pull._parse_off_loop,
+        )
+
+    extra = (body.reference,) if body.reference else ()
+    candidates, problems = await drafts.hub_candidates(
+        header, resolve=resolve, probe=probe, extra_references=extra,
+        timeout=DRAFT_SEARCH_TIMEOUT_SECONDS,
+    )
+    return {"candidates": [c.to_dict() for c in candidates], "problems": problems}

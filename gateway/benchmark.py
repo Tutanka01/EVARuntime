@@ -36,7 +36,7 @@ import httpx
 
 from config import settings
 from gpu_inventory import probe_gpu_memory
-from metrics import _parse_prometheus
+import llama_metrics
 from server_manager import admin_load_error_message, describe_exit, exit_signal_hint
 
 log = logging.getLogger(__name__)
@@ -320,17 +320,9 @@ class BenchmarkRunner:
             )
             if resp.status_code != 200:
                 return None
-            raw = _parse_prometheus(resp.text)
-            drafted = (
-                raw.get("llamacpp:n_tokens_drafted_total")
-                or raw.get("llamacpp:speculative_draft_tokens_total")
+            return llama_metrics.speculative_acceptance(
+                llama_metrics.parse_prometheus(resp.text)
             )
-            accepted = (
-                raw.get("llamacpp:n_tokens_drafted_accepted_total")
-                or raw.get("llamacpp:speculative_accepted_tokens_total")
-            )
-            if drafted and drafted > 0 and accepted is not None:
-                return round(min(1.0, max(0.0, accepted / drafted)), 3)
         except Exception:
             pass
         return None

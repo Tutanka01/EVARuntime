@@ -27,6 +27,7 @@ import re
 import signal
 import time
 from collections import deque
+from datetime import datetime, timezone
 from collections.abc import Callable, Iterable
 from enum import Enum
 
@@ -35,6 +36,8 @@ import httpx
 from child_env import inherited_child_env
 from config import settings
 from integrity import attest_model_artifacts
+from load_report import LoadReportParser
+import load_report
 from model_registry import IntegrityError, ModelDefinition
 from telemetry import MODEL_LOAD_SECONDS
 
@@ -308,6 +311,9 @@ class ServerManager:
 
         # Buffer des dernières lignes stderr — alimenté par _drain_logs, lu au crash.
         self._stderr_tail: deque[str] = deque(maxlen=30)
+        # Relevé mémoire du chargement en cours (journal de llama-server) ;
+        # None hors chargement : une fois prêt, plus aucune ligne n'est analysée.
+        self._load_parser: LoadReportParser | None = None
         # Tâches de drainage des pipes : asyncio ne garde qu'une référence
         # faible vers une tâche ; sans celle-ci, une tâche de drainage pouvait
         # être ramassée par le GC en cours de route, et plus personne ne vidait
@@ -557,6 +563,10 @@ class ServerManager:
                 self._state = ModelState.READY
                 now = time.monotonic()
                 self._last_load_seconds = max(0.0, now - started_at)
+                # Relevé provisoire : le drainage n'a peut-être pas encore lu la
+                # fin du chargement ; il le complètera à la ligne « model loaded ».
+                if self._load_parser is not None:
+                    self._store_load_report(self._load_parser)
                 self._load_start_time = now
                 self._last_request_time = now
 
@@ -578,6 +588,7 @@ class ServerManager:
             outcome = "error"
             log.error("Échec du chargement du modèle '%s' : %s", self._model.id, exc)
             self._load_error = exc
+            self._load_parser = None
             await self._kill_process()
             async with self._state_lock:
                 self._state = ModelState.UNLOADED
@@ -603,6 +614,7 @@ class ServerManager:
 
         env = build_child_env()
 
+        self._load_parser = LoadReportParser()
         self._process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -633,6 +645,12 @@ class ServerManager:
         else:
             decoded = raw.decode(errors="replace").rstrip()
         self._stderr_tail.append(decoded)
+        parser = self._load_parser
+        if parser is not None:
+            parser.feed(decoded)
+            if parser.exhausted:
+                self._load_parser = None
+                self._store_load_report(parser)
         llama_log.debug(decoded)
 
     async def _drain_stream(self, stream: asyncio.StreamReader | None) -> None:
@@ -1010,6 +1028,20 @@ class ServerManager:
         if self._on_capacity_change:
             self._on_capacity_change()
         return True
+
+    def _store_load_report(self, parser: LoadReportParser) -> None:
+        """Conserve le relevé mémoire du chargement (voir `load_report`)."""
+        report = parser.report()
+        if report is None:
+            return
+        model_dict = self._model.to_dict() if hasattr(self._model, "to_dict") else {}
+        load_report.remember(
+            self._model.id,
+            report,
+            llama_params=model_dict.get("llama_params"),
+            speculative=model_dict.get("speculative"),
+            measured_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
 
     # ── Statut ────────────────────────────────────────────────────────────────
 

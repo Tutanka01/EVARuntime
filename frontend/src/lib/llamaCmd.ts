@@ -183,6 +183,9 @@ function speculativeArgs(s: SpeculativeParams): string[] {
       ];
       if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
       if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
+      // Sans ces flags, le cache du draft reste en f16 quel que soit celui de la cible.
+      if (s.draft_cache_type_k) args.push("--spec-draft-type-k", s.draft_cache_type_k);
+      if (s.draft_cache_type_v) args.push("--spec-draft-type-v", s.draft_cache_type_v);
       return args;
     }
     case "ngram-simple": {

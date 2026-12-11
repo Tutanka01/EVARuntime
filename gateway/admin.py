@@ -1101,7 +1101,7 @@ async def start_hub_pull(
             ),
         )
     entry = hub_pull.with_ctx_size(resolution.entry, body.ctx_size)
-    if model_manager.registry.get(entry.id) is not None:
+    if body.purpose == "model" and model_manager.registry.get(entry.id) is not None:
         raise HTTPException(
             status_code=409,
             detail=f"Le modèle « {entry.id} » est déjà enregistré : rien à télécharger.",
@@ -1145,7 +1145,7 @@ async def start_hub_pull(
     )
     job = hub_pull.new_job(
         resolution, entry, ctx_size=body.ctx_size, estimated_gb=estimate,
-        estimation_basis=sizing.basis, directory=directory,
+        estimation_basis=sizing.basis, directory=directory, purpose=body.purpose,
     )
     try:
         hub_pull.hub_pull_runner.start(job, plan)

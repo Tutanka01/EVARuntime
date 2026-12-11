@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 import database as db
 from admin import router as admin_router
+from advisor_api import router as advisor_router
 from auth import get_current_user
 from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
@@ -360,6 +361,7 @@ app.add_middleware(
 )
 
 app.include_router(admin_router)
+app.include_router(advisor_router)
 app.include_router(metrics_router)
 
 
