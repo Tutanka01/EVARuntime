@@ -289,6 +289,22 @@ class Settings(BaseSettings):
     # ── GPU ────────────────────────────────────────────────────────────────────
     cuda_visible_devices: str = "0"
 
+    # ── Auto-tune planifié (labo de performance, mode local, opt-in) ──────────
+    # L'ordonnanceur (`perf_scheduler.py`) lance l'auto-tune existant quand la
+    # gateway est inactive et que l'heure est parmi les plus calmes des 7
+    # derniers jours. Il ne s'applique jamais : la recommandation reste à
+    # appliquer à la main. Une requête cliente sur le modèle mesuré annule la
+    # mesure (ce client reçoit 503 + Retry-After, le suivant est servi).
+    autotune_schedule_enabled: bool = False
+    # Modèles visés (CSV ou tableau JSON). Vide = tous les modèles activés.
+    # Même contrainte d'annotation que `allowed_model_dirs`.
+    autotune_schedule_models: str | list[str] = Field(default_factory=list)
+    # Jours minimum entre deux auto-tunes d'un même modèle (sauf configuration
+    # changée depuis le dernier).
+    autotune_schedule_min_interval_days: int = 7
+    # Minutes sans aucune requête avant de lancer une mesure.
+    autotune_schedule_quiet_minutes: int = 30
+
     # ── Téléchargements (setup, runtime install, models pull, /admin/hub/*) ──
     # Proxy HTTP sortant, `http://hôte:port`, sans identifiants. Vide : le
     # `https_proxy` de l'environnement du processus, sinon connexion directe.
@@ -361,6 +377,8 @@ class Settings(BaseSettings):
         "cluster_unload_timeout",
         "cluster_health_interval",
         "cluster_health_failures_to_offline",
+        "autotune_schedule_min_interval_days",
+        "autotune_schedule_quiet_minutes",
         mode="before",
     )
     @classmethod
@@ -486,6 +504,29 @@ class Settings(BaseSettings):
     @classmethod
     def split_allowed_model_dirs(cls, v: object) -> object:
         return split_list_setting(v, "ALLOWED_MODEL_DIRS")
+
+    @field_validator("autotune_schedule_models", mode="before")
+    @classmethod
+    def split_autotune_schedule_models(cls, v: object) -> object:
+        return split_list_setting(v, "AUTOTUNE_SCHEDULE_MODELS")
+
+    @field_validator("autotune_schedule_min_interval_days")
+    @classmethod
+    def validate_autotune_interval(cls, v: int) -> int:
+        if not 1 <= v <= 365:
+            raise ValueError(
+                f"autotune_schedule_min_interval_days doit être compris entre 1 et 365, reçu : {v}"
+            )
+        return v
+
+    @field_validator("autotune_schedule_quiet_minutes")
+    @classmethod
+    def validate_autotune_quiet(cls, v: int) -> int:
+        if not 5 <= v <= 1440:
+            raise ValueError(
+                f"autotune_schedule_quiet_minutes doit être compris entre 5 et 1440, reçu : {v}"
+            )
+        return v
 
     @field_validator("cluster_health_interval", "cluster_health_failures_to_offline")
     @classmethod

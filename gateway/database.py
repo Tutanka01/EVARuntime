@@ -533,6 +533,26 @@ async def _ensure_anonymized_at(db: aiosqlite.Connection) -> None:
     await db.execute("ALTER TABLE users ADD COLUMN anonymized_at TEXT")
 
 
+_USAGE_SHAPE_COLUMNS = ("cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms")
+
+
+async def _ensure_usage_shape_columns(db: aiosqlite.Connection) -> None:
+    """
+    Garantit les colonnes de forme de requête de `usage_log` (nombres seulement).
+
+    `PRAGMA table_info` plutôt qu'un `ALTER` aveugle : SQLite rejette un
+    « duplicate column name », et une base partiellement migrée à la main ne
+    doit pas bloquer le démarrage. Colonnes nullables, sans valeur par défaut :
+    les lignes existantes (et celles que le runtime ne chronomètre pas) restent
+    NULL, jamais un zéro qui passerait pour une mesure.
+    """
+    rows = await (await db.execute("PRAGMA table_info(usage_log)")).fetchall()
+    present = {row["name"] for row in rows}
+    for column in _USAGE_SHAPE_COLUMNS:
+        if column not in present:
+            await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} INTEGER")
+
+
 # Liste ordonnée des migrations. Ajouter une entrée en fin de tuple, jamais
 # réécrire une entrée déjà livrée (une base en production l'a déjà appliquée).
 MIGRATIONS: tuple[Migration, ...] = (
@@ -612,6 +632,16 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX IF NOT EXISTS idx_model_events_created "
             "ON model_events(created_at)",
         ),
+    ),
+    Migration(
+        version=6,
+        description="Colonnes usage_log.cached_tokens/prompt_ms/predicted_ms/ttft_ms (forme de requête)",
+        # Quatre nombres par requête, rapportés par llama-server : tokens du
+        # prompt servis par le cache, durée de traitement du prompt, durée de
+        # génération, délai avant le premier token. Ni prompt, ni réponse, ni
+        # texte libre ; NULL quand le runtime ne les a pas fournis. Elles
+        # servent au profil de trafic du conseiller (`advisor/usage.py`).
+        apply=_ensure_usage_shape_columns,
     ),
 )
 
@@ -1200,21 +1230,33 @@ async def log_usage(
     duration_ms: int,
     status_code: int,
     request_id: str,
+    *,
+    cached_tokens: int | None = None,
+    prompt_ms: int | None = None,
+    predicted_ms: int | None = None,
+    ttft_ms: int | None = None,
 ) -> None:
-    """Une ligne d'usage, sur la connexion partagée d'écriture (autocommit)."""
+    """
+    Une ligne d'usage, sur la connexion partagée d'écriture (autocommit).
+
+    Les quatre derniers champs (forme de la requête) sont des entiers déjà
+    bornés par l'appelant, ou None quand le runtime ne les a pas rapportés.
+    """
     async with _hot_db("write") as db:
         await db.execute(
             """
             INSERT INTO usage_log
                 (user_id, api_key_id, model,
                  prompt_tokens, completion_tokens, total_tokens,
-                 duration_ms, status_code, request_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 duration_ms, status_code, request_id,
+                 cached_tokens, prompt_ms, predicted_ms, ttft_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, key_id, model,
                 prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
                 duration_ms, status_code, request_id,
+                cached_tokens, prompt_ms, predicted_ms, ttft_ms,
             ),
         )
 
@@ -1575,13 +1617,16 @@ async def get_model_traffic_samples(
     """
     Requêtes récentes d'un modèle, réduites à des nombres, pour le conseiller.
 
-    Ni utilisateur ni clé : seuls l'horodatage de fin, la durée et les volumes
-    de tokens servent à estimer la concurrence et la taille des contextes.
+    Ni utilisateur ni clé : seuls l'horodatage de fin, la durée, les volumes de
+    tokens et la forme de la requête (tokens servis par le cache, temps de
+    prompt, de génération et du premier token, NULL si non rapportés) servent à
+    estimer la concurrence, la taille des contextes et l'attente réelle.
     """
     async with get_db() as db:
         rows = await (await db.execute(
             """
-            SELECT timestamp, duration_ms, prompt_tokens, completion_tokens, status_code
+            SELECT timestamp, duration_ms, prompt_tokens, completion_tokens, status_code,
+                   cached_tokens, prompt_ms, predicted_ms, ttft_ms
             FROM usage_log
             WHERE timestamp >= datetime('now', ? || ' hours')
               AND model = ?
@@ -1591,6 +1636,27 @@ async def get_model_traffic_samples(
             (f"-{period_hours}", model, limit),
         )).fetchall()
         return [dict(r) for r in rows]
+
+
+async def get_hourly_request_counts(period_hours: int = 168) -> dict[int, int]:
+    """
+    Requêtes par heure de la journée (UTC, 0–23), tous modèles confondus.
+
+    Lecture seule, pour l'auto-tune planifié (`perf_scheduler.py`) : un simple
+    histogramme, sans utilisateur, clé ni modèle. Les heures sans requête sont
+    absentes du résultat.
+    """
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT CAST(strftime('%H', timestamp) AS INTEGER) AS hour, COUNT(*) AS n
+            FROM usage_log
+            WHERE timestamp >= datetime('now', ? || ' hours')
+            GROUP BY hour
+            """,
+            (f"-{period_hours}",),
+        )).fetchall()
+    return {int(r["hour"]): int(r["n"]) for r in rows if r["hour"] is not None}
 
 
 # ── Mesures de performance (benchmark, labo) et relevés mémoire ──────────────
@@ -1771,14 +1837,20 @@ def _event_row(row: aiosqlite.Row) -> dict:
 
 
 async def list_model_events(
-    model_id: str, limit: int = 50, since: str | None = None,
+    model_id: str, limit: int = 50, since: str | None = None, kind: str | None = None,
 ) -> list[dict]:
-    """Événements d'un modèle, le plus récent d'abord (optionnellement depuis `since`)."""
+    """
+    Événements d'un modèle, le plus récent d'abord (optionnellement depuis
+    `since`, optionnellement d'un seul `kind`).
+    """
     query = "SELECT * FROM model_events WHERE model_id = ?"
     params: list[object] = [model_id]
     if since is not None:
         query += " AND created_at >= ?"
         params.append(since)
+    if kind is not None:
+        query += " AND kind = ?"
+        params.append(kind)
     query += " ORDER BY id DESC LIMIT ?"
     params.append(int(limit))
     async with get_db() as db:

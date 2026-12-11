@@ -220,6 +220,10 @@ def _parse_timestamp(value: Any, champ: str) -> datetime:
 
 # ── Empreinte des paramètres de service ───────────────────────────────────────
 
+# Champs de `LlamaParams` exclus de l'empreinte quand ils valent None (cf.
+# `params_fingerprint`). `calibration.CalibrationParams.target` suit la même règle.
+FINGERPRINT_OMIT_WHEN_NONE = ("cache_ram_mib",)
+
 def params_fingerprint(llama_params: Mapping[str, Any] | None) -> str:
     """
     Empreinte `sha256:<hex>` des paramètres de service EFFECTIFS d'un modèle.
@@ -240,7 +244,14 @@ def params_fingerprint(llama_params: Mapping[str, Any] | None) -> str:
         raise RegistryWriterError(
             f"llama_params inexploitables pour le calcul d'empreinte : {exc}"
         ) from exc
-    payload = json.dumps(asdict(effective), sort_keys=True, separators=(",", ":"))
+    fields = asdict(effective)
+    # Réglages ajoutés après coup, dont l'absence (None) n'émet aucun flag :
+    # omis du hachage tant qu'ils sont absents, pour que l'ajout du champ au
+    # registre n'invalide pas les calibrations déjà faites.
+    for key in FINGERPRINT_OMIT_WHEN_NONE:
+        if fields.get(key) is None:
+            fields.pop(key, None)
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

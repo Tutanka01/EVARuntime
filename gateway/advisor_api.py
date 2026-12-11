@@ -70,6 +70,25 @@ def _is_loaded(model_id: str) -> bool:
     return bool(is_loaded(model_id)) if is_loaded is not None else False
 
 
+def _config_effect(
+    model_id: str, rows: list[dict], events: dict | None,
+) -> usage.ConfigEffect | None:
+    """Trafic avant/après le dernier changement de configuration du journal, s'il y en a un."""
+    changes = (events or {}).get("config_changes") or []
+    if not rows or not changes:
+        return None
+    try:
+        return usage.config_effect(
+            rows,
+            changed_at=changes[0]["created_at"],
+            since=changes[1]["created_at"] if len(changes) > 1 else None,
+            changed_keys=changes[0].get("changed_keys") or [],
+        )
+    except Exception:  # noqa: BLE001 — la vérification est un plus, jamais un prérequis
+        log.exception("Conseiller : comparaison avant/après illisible pour '%s'", model_id)
+        return None
+
+
 async def gather_inputs(model_id: str) -> report.Inputs:
     """
     Tout ce que le conseiller croise pour un modèle, collecté sur la boucle.
@@ -91,6 +110,7 @@ async def gather_inputs(model_id: str) -> report.Inputs:
 
     stored = load_report.latest(model_id)
     live = (await _collect_llama_metrics_local()).get(model_id)
+    rows: list[dict] = []
     try:
         rows = await db.get_model_traffic_samples(model_id, USAGE_WINDOW_HOURS)
         profile = usage.profile(rows, window_hours=USAGE_WINDOW_HOURS)
@@ -98,6 +118,7 @@ async def gather_inputs(model_id: str) -> report.Inputs:
         log.exception("Conseiller : journal d'usage illisible pour '%s'", model_id)
         profile = None
     events = await events_api.advisor_summary(model_id)
+    effect = _config_effect(model_id, rows, events)
 
     return report.Inputs(
         model_id=model_id,
@@ -115,6 +136,12 @@ async def gather_inputs(model_id: str) -> report.Inputs:
         usage=profile,
         loaded=_is_loaded(model_id),
         events=events,
+        config_effect=effect,
+        idle_timeout_seconds=(
+            model.idle_timeout_seconds
+            if model.idle_timeout_seconds is not None
+            else settings.idle_timeout_seconds
+        ),
     )
 
 

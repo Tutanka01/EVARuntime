@@ -88,6 +88,11 @@ def test_llama_params_new_flags_emitted_when_set():
         {"reasoning_format": "unknown"},
         {"slot_prompt_similarity": 1.5},
         {"slot_prompt_similarity": -0.1},
+        {"cache_ram_mib": -2},
+        {"cache_ram_mib": 1024 * 1024 + 1},
+        {"cache_ram_mib": 512.5},
+        {"cache_ram_mib": True},
+        {"cache_ram_mib": "8192"},
         {"temp": -0.1},
         {"top_p": 0.0},
         {"top_p": 1.2},
@@ -100,6 +105,31 @@ def test_llama_params_new_flags_emitted_when_set():
 def test_llama_params_new_fields_validation(kwargs):
     with pytest.raises(ValueError):
         LlamaParams(**kwargs)
+
+
+def _entry(llama_params: dict | None = None):
+    return _make_reg()._parse_entry({
+        "id": "ram-cap", "path": "/models/m.gguf", "vram_gb": 8.0,
+        **({"llama_params": llama_params} if llama_params is not None else {}),
+    })
+
+
+def test_cache_ram_is_left_to_llama_server_unless_configured():
+    model = _entry()
+    assert model.llama_params.cache_ram_mib is None
+    assert "--cache-ram" not in _cmd(model)
+    # Rien n'est écrit dans le YAML tant que le réglage n'existe pas.
+    assert "cache_ram_mib" not in model.to_dict()["llama_params"]
+
+
+@pytest.mark.parametrize("value", [-1, 0, 512, 8192, 1024 * 1024])
+def test_cache_ram_is_emitted_and_round_trips(value):
+    model = _entry({"cache_ram_mib": value})
+    cmd = _cmd(model)
+    assert cmd[cmd.index("--cache-ram") + 1] == str(value)
+    saved = model.to_dict()["llama_params"]
+    assert saved["cache_ram_mib"] == value
+    assert _entry(saved).llama_params.cache_ram_mib == value
 
 
 # ── SpeculativeParams (draft + ngram) ─────────────────────────────────────────
@@ -233,6 +263,91 @@ def test_speculative_cross_field_rejection():
         SpeculativeParams(type="mtp", ngram_n=8)
 
 
+# ── Têtes EAGLE-3 et DFlash (docs/speculative.md du tag épinglé) ──────────────
+
+_HEAD_TYPES = {"eagle3": "draft-eagle3", "dflash": "draft-dflash"}
+
+
+@pytest.mark.parametrize(("spec_type", "flag"), sorted(_HEAD_TYPES.items()))
+def test_head_types_launch_with_their_native_spec_type(tmp_path: Path, spec_type: str, flag: str):
+    allowed = tmp_path / "models"
+    allowed.mkdir()
+    head = allowed / "head.gguf"
+    head.write_bytes(b"GGUF")
+    model = _make_reg([allowed])._parse_entry({
+        "id": "qwen3-4b", "path": str(allowed / "main.gguf"), "vram_gb": 8.0,
+        "speculative": {
+            "type": spec_type, "draft_path": str(head), "draft_max": 15,
+            "draft_gpu_layers": 99, "draft_cache_type_k": "q8_0", "draft_cache_type_v": "q8_0",
+        },
+    })
+    cmd = _cmd(model)
+    assert cmd[cmd.index("--spec-type") + 1] == flag
+    assert "draft-simple" not in cmd
+    assert cmd[cmd.index("--spec-draft-model") + 1] == str(head)
+    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "15"
+    assert cmd[cmd.index("--spec-draft-ngl") + 1] == "99"
+    assert cmd[cmd.index("--spec-draft-type-k") + 1] == "q8_0"
+    assert "--spec-draft-n-min" not in cmd and "--spec-draft-p-min" not in cmd
+    # Le round-trip YAML garde le type et le chemin.
+    saved = model.to_dict()["speculative"]
+    assert (saved["type"], saved["draft_path"]) == (spec_type, str(head))
+
+
+@pytest.mark.parametrize("spec_type", sorted(_HEAD_TYPES))
+def test_head_types_keep_the_draft_path_guards(tmp_path: Path, spec_type: str):
+    allowed = tmp_path / "models"
+    allowed.mkdir()
+    outside = tmp_path / "evil.gguf"
+    outside.write_bytes(b"GGUF")
+    with pytest.raises(ValueError, match="répertoire autorisé"):
+        _make_reg([allowed])._parse_entry({
+            "id": "m", "path": str(allowed / "main.gguf"), "vram_gb": 8.0,
+            "speculative": {"type": spec_type, "draft_path": str(outside)},
+        })
+    with pytest.raises(ValueError, match="draft_path est obligatoire"):
+        SpeculativeParams(type=spec_type)
+    # Positif : sans le type, le même chemin reste refusé là où il n'a pas de sens.
+    with pytest.raises(ValueError, match="draft_path n'est admis"):
+        SpeculativeParams(type="ngram-mod", draft_path=Path("/models/head.gguf"))
+
+
+@pytest.mark.parametrize(
+    ("spec_type", "kwargs", "inert"),
+    [
+        # La documentation n'associe ni n-min ni p-min à ces types.
+        ("eagle3", {"draft_min": 2}, "draft_min"),
+        ("eagle3", {"draft_p_min": 0.5}, "draft_p_min"),
+        ("dflash", {"draft_min": 2}, "draft_min"),
+        ("dflash", {"ngram_n": 4}, "ngram_n"),
+    ],
+)
+def test_head_types_reject_settings_the_doc_does_not_cover(spec_type, kwargs, inert):
+    with pytest.raises(ValueError, match=inert):
+        SpeculativeParams(type=spec_type, draft_path=Path("/models/head.gguf"), **kwargs)
+
+
+@pytest.mark.parametrize("spec_type", sorted(_HEAD_TYPES))
+def test_head_sha256_integrity_fail_closed(tmp_path: Path, spec_type: str):
+    reset_integrity_cache()
+    main_gguf = tmp_path / "main.gguf"
+    head = tmp_path / "head.gguf"
+    main_gguf.write_bytes(b"main-weights")
+    head.write_bytes(b"head-weights")
+    reg = _make_reg([tmp_path])
+
+    def model(sha: str):
+        return reg._parse_entry({
+            "id": "m", "path": str(main_gguf), "vram_gb": 8.0,
+            "speculative": {"type": spec_type, "draft_path": str(head), "draft_sha256": sha},
+        })
+
+    asyncio.run(attest_model_artifacts(model(hashlib.sha256(b"head-weights").hexdigest())))
+    with pytest.raises(IntegrityError, match="draft"):
+        asyncio.run(attest_model_artifacts(model("0" * 64)))
+    reset_integrity_cache()
+
+
 # ── Attestation SHA-256 fail-closed sur le modèle draft ───────────────────────
 
 def test_draft_sha256_integrity_fail_closed(tmp_path: Path):
@@ -364,6 +479,11 @@ def test_unified_memory_vram_budget_dgx_spark(tmp_path: Path):
     [
         {"type": "mtp", "draft_max": 8, "draft_min": 2, "draft_p_min": 0.5},
         {"type": "draft", "draft_path": "/models/d.gguf", "draft_gpu_layers": 20},
+        {"type": "eagle3", "draft_path": "/models/h.gguf", "draft_max": 8, "draft_gpu_layers": 20},
+        {"type": "dflash", "draft_path": "/models/h.gguf", "draft_max": 15},
+        {"type": "eagle3"},
+        {"type": "dflash", "draft_path": "/models/h.gguf", "draft_min": 2},
+        {"type": "eagle3", "draft_path": "/models/h.gguf", "draft_p_min": 0.5},
         {"type": "ngram-simple", "ngram_n": 12, "ngram_m": 48},
         {"type": "ngram-mod", "draft_max": 64, "draft_min": 48, "ngram_n": 24},
         {"type": "ngram-cache"},
@@ -394,3 +514,23 @@ def test_admin_schema_and_registry_agree_on_speculative(payload):
     except ValidationError:
         schema_ok = False
     assert schema_ok == registry_ok
+
+
+@pytest.mark.parametrize("value", [-1, 0, 4096, 1024 * 1024])
+def test_admin_schema_and_registry_agree_on_cache_ram(value):
+    from schemas import LlamaParamsSchema
+
+    assert LlamaParamsSchema(cache_ram_mib=value).cache_ram_mib == value
+    assert LlamaParams(cache_ram_mib=value).cache_ram_mib == value
+
+
+@pytest.mark.parametrize("value", [-2, 1024 * 1024 + 1, 1.5, "8192", True])
+def test_admin_schema_and_registry_refuse_the_same_cache_ram(value):
+    from pydantic import ValidationError
+
+    from schemas import LlamaParamsSchema
+
+    with pytest.raises(ValueError):
+        LlamaParams(cache_ram_mib=value)
+    with pytest.raises(ValidationError):
+        LlamaParamsSchema(cache_ram_mib=value)

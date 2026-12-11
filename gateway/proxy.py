@@ -250,6 +250,35 @@ async def _discard_opened(opened: _OpenedStream) -> None:
         log.debug("Fermeture du stream upstream ignorée : %s", exc)
 
 
+# Borne des nombres de « forme de requête » (tokens, millisecondes) : au-delà,
+# la valeur est jugée aberrante et ignorée plutôt que stockée.
+_SHAPE_MAX = 2**31 - 1
+
+
+def _bounded_int(value: object) -> int | None:
+    """Entier positif ou nul borné, ou None : une valeur mal formée n'est jamais une erreur."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not 0 <= value <= _SHAPE_MAX:  # NaN et infinis échouent aussi ce test
+        return None
+    return int(round(value))
+
+
+def _request_shape(timings: object) -> dict[str, int | None]:
+    """
+    Nombres rapportés par llama-server pour UNE requête (objet `timings` de la
+    réponse déjà décodée) : tokens du prompt servis par le cache (`cache_n`),
+    durée de traitement du prompt et durée de génération, en millisecondes.
+    Rien d'autre n'est conservé : ni texte, ni contenu.
+    """
+    data = timings if isinstance(timings, dict) else {}
+    return {
+        "cached_tokens": _bounded_int(data.get("cache_n")),
+        "prompt_ms": _bounded_int(data.get("prompt_ms")),
+        "predicted_ms": _bounded_int(data.get("predicted_ms")),
+    }
+
+
 def _schedule_usage_log(
     *,
     user: dict,
@@ -259,6 +288,7 @@ def _schedule_usage_log(
     completion_tokens: int,
     status_code: int,
     start_time: float,
+    shape: dict[str, int | None] | None = None,
 ) -> asyncio.Task:
     """
     Planifie la ligne d'usage terminale d'une requête streaming, en
@@ -280,6 +310,7 @@ def _schedule_usage_log(
         duration_ms=int((time.monotonic() - start_time) * 1000),
         status_code=status_code,
         request_id=request_id,
+        **(shape or {}),
     ), name="log_usage_stream")
 
 
@@ -830,8 +861,11 @@ async def _non_stream_proxy(
         return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
     usage: dict = {}
+    shape: dict[str, int | None] = {}
     if isinstance(data, dict):
         data["model"] = manager.model.id
+        # Forme de la requête, lue dans le corps déjà décodé (aucun second parse).
+        shape = _request_shape(data.get("timings"))
 
         # Supporte le format OpenAI {"usage": {...}} ET le format natif llama.cpp
         # /completion qui retourne {"tokens_predicted": N, "tokens_evaluated": M}.
@@ -849,6 +883,7 @@ async def _non_stream_proxy(
         duration_ms=duration_ms,
         status_code=response.status_code,
         request_id=request_id,
+        **shape,
     ), name="log_usage")
 
     if large:
@@ -1128,9 +1163,14 @@ async def _stream_proxy(
     terminal_logged = False
     ttft_recorded = False
     ttft_start = start_time if telemetry_start_time is None else telemetry_start_time
+    # Forme de la requête pour `usage_log` : `timings` du dernier chunk qui en
+    # porte (llama-server le pose sur le chunk final), et délai du premier
+    # token depuis `start_time` (comme `duration_ms`, chargement du modèle exclu).
+    timings: object = None
+    ttft_ms: int | None = None
 
     def _record_ttft(chunk: dict) -> None:
-        nonlocal ttft_recorded
+        nonlocal ttft_recorded, ttft_ms
         if ttft_recorded:
             return
         meaningful = any(
@@ -1141,15 +1181,17 @@ async def _stream_proxy(
         )
         if not meaningful:
             return
+        now = time.monotonic()
         TTFT_SECONDS.observe(
-            max(0.0, time.monotonic() - ttft_start),
+            max(0.0, now - ttft_start),
             model=manager.model.id,
             node=getattr(manager, "telemetry_node", "local"),
         )
+        ttft_ms = _bounded_int((now - start_time) * 1000)
         ttft_recorded = True
 
     def _rewrite_line(line: str) -> str:
-        nonlocal prompt_tokens, completion_tokens
+        nonlocal prompt_tokens, completion_tokens, timings
         if not line.startswith("data: ") or line == "data: [DONE]":
             return line
         try:
@@ -1163,6 +1205,8 @@ async def _stream_proxy(
         if usage := chunk.get("usage"):
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
+        if chunk.get("timings") is not None:
+            timings = chunk["timings"]
         _record_ttft(chunk)
         return "data: " + json.dumps(chunk, ensure_ascii=False)
 
@@ -1246,6 +1290,7 @@ async def _stream_proxy(
                     completion_tokens=completion_tokens,
                     status_code=status_code,
                     start_time=start_time,
+                    shape={**_request_shape(timings), "ttft_ms": ttft_ms},
                 )
                 # Sous annulation, la tâche fire-and-forget risque de ne jamais
                 # tourner (loop en cours d'arrêt, task group en teardown) : on

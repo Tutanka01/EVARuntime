@@ -488,21 +488,37 @@ async def get_status(_: None = Depends(require_admin)) -> dict:
     transitions bootstrap-sync en cours (un `rolling_back` y explique un 409
     sur les mutations du registre).
     """
+    status = model_manager.status()
+    _overlay_idle_timeout(status["models"])
     return {
         "status": "ok",
-        **model_manager.status(),
+        **status,
         "bootstrap_transitions": bootstrap_transitions_status(),
     }
 
 
 # ── Registre des modèles ──────────────────────────────────────────────────────
 
+def _overlay_idle_timeout(entries: list[dict]) -> list[dict]:
+    """
+    Aligne `idle_timeout_seconds` du statut sur le registre (comme `vram_gb`) :
+    le manager chargé garde la définition capturée au chargement, et une
+    entrée déchargée n'en porte pas. Un PATCH y est donc visible aussitôt.
+    """
+    for entry in entries:
+        model = model_manager.registry.get(entry["id"])
+        entry["idle_timeout_seconds"] = (
+            getattr(model, "idle_timeout_seconds", None) if model else None
+        )
+    return entries
+
+
 @router.get("/models", response_model=list[ModelStatusResponse])
 async def list_models(_: None = Depends(require_admin)) -> list[dict]:
     """
     Liste tous les modèles du registre avec leur état live (chargé / déchargé).
     """
-    return model_manager.status()["models"]
+    return _overlay_idle_timeout(model_manager.status()["models"])
 
 
 @router.post("/models/{model_id}/bootstrap-sync")
@@ -1323,6 +1339,8 @@ async def _register_model_entry(body: ModelEntryCreate) -> dict:
             entry_dict["mmproj_sha256"] = body.mmproj_sha256
         if body.load_timeout_seconds is not None:
             entry_dict["load_timeout_seconds"] = body.load_timeout_seconds
+        if body.idle_timeout_seconds is not None:
+            entry_dict["idle_timeout_seconds"] = body.idle_timeout_seconds
         if body.speculative is not None:
             entry_dict["speculative"] = body.speculative.model_dump()
         if body.sha256 is not None:
@@ -1349,6 +1367,7 @@ async def _register_model_entry(body: ModelEntryCreate) -> dict:
         "speculative": model_dict.get("speculative"),
         "mmproj_path": str(model.mmproj_path) if model.mmproj_path else None,
         "load_timeout_seconds": model.load_timeout_seconds,
+        "idle_timeout_seconds": model.idle_timeout_seconds,
         "sha256_configured": bool(model.sha256),
     }
 
@@ -1385,6 +1404,7 @@ async def update_model(
         "mmproj_path",
         "mmproj_sha256",
         "load_timeout_seconds",
+        "idle_timeout_seconds",
         "sha256",
     }
     updates = body.model_dump(exclude_unset=True)
@@ -1466,7 +1486,7 @@ async def update_model(
         _warn_kv_cache(model_id, model.vram_gb, lp_schema)
 
     # Récupérer l'état live
-    status_list = model_manager.status()["models"]
+    status_list = _overlay_idle_timeout(model_manager.status()["models"])
     entry = next((m for m in status_list if m["id"] == model_id), None)
     return entry or {"id": model_id, "state": "unloaded", **model.__dict__}
 

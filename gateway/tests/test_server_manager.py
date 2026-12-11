@@ -461,6 +461,108 @@ async def test_idle_unload_disabled_keeps_watchdog_without_idle_eviction(monkeyp
     assert unloaded == ["m1"]
 
 
+# ── idle_timeout_seconds par modèle ───────────────────────────────────────────
+
+async def _wait_unloaded(mgr, attempts: int = 200) -> None:
+    for _ in range(attempts):
+        if mgr.state == ModelState.UNLOADED:
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_idle_timeout_per_model_overrides_longer_global(monkeypatch):
+    """Réglage du modèle plus court que le global : c'est lui qui décharge."""
+    monkeypatch.setattr(settings, "idle_timeout_seconds", 3600)
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    mgr._model.idle_timeout_seconds = 0.02
+    patch_process_and_health(mgr, monkeypatch)
+
+    await mgr.ensure_loaded()
+    await _wait_unloaded(mgr)
+
+    assert mgr.state == ModelState.UNLOADED
+    assert unloaded == ["m1"]
+
+
+@pytest.mark.anyio
+async def test_idle_timeout_per_model_longer_than_global_keeps_model(monkeypatch):
+    """Réglage du modèle plus long que le global (0,02 s) : le modèle reste chargé.
+
+    Contrôle positif : le même modèle, réglage retiré (None → global), se
+    décharge dans `test_idle_timeout_none_falls_back_to_global`.
+    """
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    mgr._model.idle_timeout_seconds = 3600
+    patch_process_and_health(mgr, monkeypatch)
+
+    await mgr.ensure_loaded()
+    await asyncio.sleep(0.1)  # 5 × le global de la fixture
+
+    assert mgr.state == ModelState.READY
+    assert unloaded == []
+    await mgr.unload()
+
+
+@pytest.mark.anyio
+async def test_idle_timeout_none_falls_back_to_global(monkeypatch):
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    mgr._model.idle_timeout_seconds = None
+    patch_process_and_health(mgr, monkeypatch)
+
+    await mgr.ensure_loaded()
+    await _wait_unloaded(mgr)
+
+    assert mgr.state == ModelState.UNLOADED
+    assert unloaded == ["m1"]
+
+
+@pytest.mark.anyio
+async def test_idle_timeout_zero_never_unloads_but_crash_is_still_detected(monkeypatch):
+    """0 = jamais déchargé pour inactivité ; le watchdog de crash reste actif."""
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    mgr._model.idle_timeout_seconds = 0
+    patch_process_and_health(mgr, monkeypatch)
+
+    await mgr.ensure_loaded()
+    await asyncio.sleep(0.15)  # bien au-delà du global de la fixture (0,02 s)
+
+    assert mgr.state == ModelState.READY
+    assert unloaded == []
+
+    # Positif : le moniteur tourne bien (il voit le crash), donc l'absence
+    # d'éviction ci-dessus n'est pas due à une tâche morte.
+    mgr._process.returncode = 1
+    await _wait_unloaded(mgr)
+    assert mgr.state == ModelState.UNLOADED
+    assert unloaded == ["m1"]
+
+
+@pytest.mark.anyio
+async def test_idle_timeout_per_model_still_protects_pinned_model(monkeypatch):
+    """Réglage court + requête active : jamais déchargé ; libéré après unpin."""
+    monkeypatch.setattr(settings, "idle_timeout_seconds", 3600)
+    unloaded = []
+    mgr = make_manager(on_unload=lambda mid: unloaded.append(mid))
+    mgr._model.idle_timeout_seconds = 0.02
+    patch_process_and_health(mgr, monkeypatch)
+
+    await mgr.ensure_loaded()
+    mgr.pin()
+    await asyncio.sleep(0.1)
+    assert mgr.state == ModelState.READY
+    assert unloaded == []
+
+    mgr.unpin()
+    await _wait_unloaded(mgr)
+    assert mgr.state == ModelState.UNLOADED
+    assert unloaded == ["m1"]
+
+
 def test_llama_url_brackets_ipv6_health_host(monkeypatch):
     monkeypatch.setattr(settings, "llama_server_host", "::1")
     mgr = make_manager()

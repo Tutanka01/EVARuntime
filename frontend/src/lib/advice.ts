@@ -9,6 +9,7 @@ import type {
   SpeculativeParams,
 } from "../types/api";
 import type { BadgeTone } from "../components/Badge";
+import { isDraftFileType } from "./llamaCmd";
 
 export const SEVERITY_META: Record<
   AdviceSeverity,
@@ -115,7 +116,9 @@ export interface DiffRow {
 
 function speculativeSummary(s: Partial<SpeculativeParams> | null | undefined): string {
   if (!s || !s.type) return "désactivé";
-  if (s.type === "draft") return `draft (${formatParamValue(s.draft_path ?? "?")})`;
+  if (s.type === "draft" || s.type === "eagle3" || s.type === "dflash") {
+    return `${s.type} (${formatParamValue(s.draft_path ?? "?")})`;
+  }
   return s.type;
 }
 
@@ -143,7 +146,9 @@ export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): Di
       const keys = new Set([...Object.keys(next), ...Object.keys(current ?? {})]);
       keys.delete("type");
       // Le résumé « désactivé → draft (fichier) » nomme déjà le fichier.
-      if (next.type === "draft" && current?.type !== "draft") keys.delete("draft_path");
+      if (isDraftFileType(next.type ?? "disabled") && current?.type !== next.type) {
+        keys.delete("draft_path");
+      }
       for (const key of keys) {
         const before = current ? (current as Record<string, unknown>)[key] : undefined;
         const after = (next as Record<string, unknown>)[key];
@@ -161,6 +166,16 @@ export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): Di
       field: "vram_gb",
       before: `${config.vram_gb}`,
       after: `${patch.vram_gb}`,
+    });
+  }
+  if (
+    patch.idle_timeout_seconds !== undefined &&
+    patch.idle_timeout_seconds !== config.idle_timeout_seconds
+  ) {
+    rows.push({
+      field: "idle_timeout_seconds",
+      before: config.idle_timeout_seconds == null ? "défaut" : `${config.idle_timeout_seconds} s`,
+      after: `${patch.idle_timeout_seconds} s`,
     });
   }
   return rows;
@@ -184,6 +199,9 @@ export function buildUpdatePayload(
     payload.speculative = (patch.speculative ?? null) as SpeculativeParams | null;
   }
   if (patch.vram_gb !== undefined) payload.vram_gb = patch.vram_gb;
+  if (patch.idle_timeout_seconds !== undefined) {
+    payload.idle_timeout_seconds = patch.idle_timeout_seconds;
+  }
   return payload;
 }
 

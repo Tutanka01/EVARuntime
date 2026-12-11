@@ -223,6 +223,207 @@
         "title": "AdviceSummaryResponse",
         "type": "object"
       },
+      "AutotuneScheduleModelResponse": {
+        "description": "Dernier auto-tune connu d'un modèle candidat de l'ordonnanceur.",
+        "properties": {
+          "config_changed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Changed"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
+          "last_autotune_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Autotune At"
+          },
+          "last_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Experiment Id"
+          },
+          "last_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "manual",
+                  "scheduled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Origin"
+          },
+          "last_scheduled_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Experiment Id"
+          },
+          "last_scheduled_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Status"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id"
+        ],
+        "title": "AutotuneScheduleModelResponse",
+        "type": "object"
+      },
+      "AutotuneScheduleResponse": {
+        "description": "État de l'auto-tune planifié (GET /admin/autotune/schedule), lecture seule.",
+        "properties": {
+          "backoff_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backoff Until"
+          },
+          "current_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Experiment Id"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "last_decision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Decision"
+          },
+          "last_decision_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Decision At"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/AutotuneScheduleModelResponse"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "next_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Model"
+          },
+          "quiet_hours_utc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quiet Hours Utc"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "running"
+        ],
+        "title": "AutotuneScheduleResponse",
+        "type": "object"
+      },
       "BenchmarkJobResponse": {
         "properties": {
           "aggregate_tokens_per_second": {
@@ -618,6 +819,753 @@
         "title": "CapacityQueueStatusResponse",
         "type": "object"
       },
+      "ConfigCard": {
+        "additionalProperties": false,
+        "description": "Fiche de configuration : une configuration, ce qu'elle a mesuré, sans rien d'identifiant.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ConfigCardConfig"
+          },
+          "created_at": {
+            "maxLength": 40,
+            "title": "Created At",
+            "type": "string"
+          },
+          "hardware": {
+            "$ref": "#/components/schemas/ConfigCardHardware"
+          },
+          "measurements": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigCardMeasurement"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "title": "Measurements",
+            "type": "array"
+          },
+          "model": {
+            "$ref": "#/components/schemas/ConfigCardModel"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ConfigCardRuntime"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "created_at",
+          "runtime",
+          "hardware",
+          "model",
+          "config",
+          "measurements"
+        ],
+        "title": "ConfigCard",
+        "type": "object"
+      },
+      "ConfigCardConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "draft": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardDraft"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llama_params": {
+            "additionalProperties": true,
+            "title": "Llama Params",
+            "type": "object"
+          },
+          "requires_draft": {
+            "default": false,
+            "description": "Le speculative de la fiche s'appuie sur un fichier draft non transféré",
+            "title": "Requires Draft",
+            "type": "boolean"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardSpeculative"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vram_gb": {
+            "exclusiveMinimum": 0.0,
+            "maximum": 100000.0,
+            "title": "Vram Gb",
+            "type": "number"
+          }
+        },
+        "required": [
+          "vram_gb"
+        ],
+        "title": "ConfigCardConfig",
+        "type": "object"
+      },
+      "ConfigCardDraft": {
+        "additionalProperties": false,
+        "description": "Identité d'un draft d'après son en-tête : jamais son chemin ni son empreinte.",
+        "properties": {
+          "architecture": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Architecture"
+          },
+          "file_size_bytes": {
+            "anyOf": [
+              {
+                "maximum": 9.223372036854776e+18,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Size Bytes"
+          },
+          "general_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Name"
+          },
+          "quantization": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Quantization",
+            "type": "array"
+          },
+          "size_label": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Label"
+          }
+        },
+        "title": "ConfigCardDraft",
+        "type": "object"
+      },
+      "ConfigCardHardware": {
+        "additionalProperties": false,
+        "properties": {
+          "cpu_cores": {
+            "maximum": 100000.0,
+            "minimum": 1.0,
+            "title": "Cpu Cores",
+            "type": "integer"
+          },
+          "gpu_names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Gpu Names",
+            "type": "array"
+          },
+          "os_family": {
+            "default": "",
+            "maxLength": 32,
+            "title": "Os Family",
+            "type": "string"
+          },
+          "total_vram_gb": {
+            "maximum": 100000.0,
+            "minimum": 0.0,
+            "title": "Total Vram Gb",
+            "type": "number"
+          },
+          "unified_memory": {
+            "title": "Unified Memory",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total_vram_gb",
+          "unified_memory",
+          "cpu_cores"
+        ],
+        "title": "ConfigCardHardware",
+        "type": "object"
+      },
+      "ConfigCardMeasurement": {
+        "additionalProperties": false,
+        "description": "Fait mesuré sur la machine d'origine : indicatif, jamais repris comme vérité locale.",
+        "properties": {
+          "aggregate_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aggregate Tps"
+          },
+          "concurrency_streams": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency Streams"
+          },
+          "decode_tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardStat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disturbed": {
+            "default": false,
+            "title": "Disturbed",
+            "type": "boolean"
+          },
+          "drift_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drift Pct"
+          },
+          "fidelity_floor_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Floor Pct"
+          },
+          "measured_at": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured At"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardObjective"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prefill": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigCardPrefill"
+            },
+            "maxItems": 16,
+            "title": "Prefill",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "benchmark",
+              "experiment"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "ConfigCardMeasurement",
+        "type": "object"
+      },
+      "ConfigCardMemory": {
+        "additionalProperties": false,
+        "properties": {
+          "device_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Total Mib"
+          },
+          "host_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Total Mib"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "layers_offloaded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Offloaded"
+          },
+          "layers_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Total"
+          }
+        },
+        "title": "ConfigCardMemory",
+        "type": "object"
+      },
+      "ConfigCardModel": {
+        "additionalProperties": false,
+        "properties": {
+          "architecture": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Architecture",
+            "type": "string"
+          },
+          "basename": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basename"
+          },
+          "file_size_bytes": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "File Size Bytes",
+            "type": "integer"
+          },
+          "general_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Name"
+          },
+          "quantization": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Quantization",
+            "type": "array"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Empreinte attestée au registre, jamais calculée",
+            "title": "Sha256"
+          },
+          "size_label": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Label"
+          }
+        },
+        "required": [
+          "architecture",
+          "file_size_bytes"
+        ],
+        "title": "ConfigCardModel",
+        "type": "object"
+      },
+      "ConfigCardObjective": {
+        "additionalProperties": false,
+        "properties": {
+          "cache_ratio": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Ratio"
+          },
+          "completion_tokens": {
+            "anyOf": [
+              {
+                "maximum": 10000000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completion Tokens"
+          },
+          "key": {
+            "enum": [
+              "latency",
+              "decode",
+              "prefill",
+              "throughput"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "anyOf": [
+              {
+                "maximum": 10000000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Tokens"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ConfigCardObjective",
+        "type": "object"
+      },
+      "ConfigCardPrefill": {
+        "additionalProperties": false,
+        "properties": {
+          "tokens": {
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardStat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tokens"
+        ],
+        "title": "ConfigCardPrefill",
+        "type": "object"
+      },
+      "ConfigCardRuntime": {
+        "additionalProperties": false,
+        "properties": {
+          "llama_cpp_release": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Cpp Release"
+          }
+        },
+        "title": "ConfigCardRuntime",
+        "type": "object"
+      },
+      "ConfigCardSpeculative": {
+        "additionalProperties": false,
+        "description": "Type et réglages du speculative decoding, sans fichier draft.",
+        "properties": {
+          "draft_cache_type_k": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type K"
+          },
+          "draft_cache_type_v": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type V"
+          },
+          "draft_gpu_layers": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Gpu Layers"
+          },
+          "draft_max": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Max"
+          },
+          "draft_min": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Min"
+          },
+          "draft_p_min": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft P Min"
+          },
+          "ngram_m": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram M"
+          },
+          "ngram_n": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram N"
+          },
+          "type": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "ConfigCardSpeculative",
+        "type": "object"
+      },
+      "ConfigCardStat": {
+        "additionalProperties": false,
+        "properties": {
+          "max": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max"
+          },
+          "median": {
+            "title": "Median",
+            "type": "number"
+          },
+          "min": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min"
+          },
+          "n": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "N"
+          },
+          "spread_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spread Pct"
+          }
+        },
+        "required": [
+          "median"
+        ],
+        "title": "ConfigCardStat",
+        "type": "object"
+      },
       "DraftCandidateResponse": {
         "properties": {
           "compat": {
@@ -890,6 +1838,18 @@
       },
       "ExperimentObjectiveResponse": {
         "properties": {
+          "cache_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "« latency » : part du prompt servie par le cache dans le trafic observé (0..1)",
+            "title": "Cache Ratio"
+          },
           "completion_tokens": {
             "title": "Completion Tokens",
             "type": "integer"
@@ -970,6 +1930,28 @@
       },
       "ExperimentRecommendationResponse": {
         "properties": {
+          "alters_output": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alters Output"
+          },
+          "fidelity_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Pct"
+          },
           "gain_pct": {
             "anyOf": [
               {
@@ -984,6 +1966,17 @@
           "label": {
             "title": "Label",
             "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
           },
           "patch": {
             "additionalProperties": true,
@@ -1059,6 +2052,18 @@
       },
       "ExperimentResponse": {
         "properties": {
+          "drift_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Écart (%) entre la première mesure de la référence et le contrôle final",
+            "title": "Drift Pct"
+          },
           "error": {
             "anyOf": [
               {
@@ -1073,6 +2078,18 @@
           "experiment_id": {
             "title": "Experiment Id",
             "type": "string"
+          },
+          "fidelity_floor_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Accord (%) de deux passes de fidélité de la référence",
+            "title": "Fidelity Floor Pct"
           },
           "finished_at": {
             "anyOf": [
@@ -1123,6 +2140,22 @@
           },
           "objective": {
             "$ref": "#/components/schemas/ExperimentObjectiveResponse"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "manual",
+                  "scheduled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Lancée depuis la console (manual) ou par l'ordonnanceur (scheduled) ; absente des runs persistés avant son introduction",
+            "title": "Origin"
           },
           "phase": {
             "title": "Phase",
@@ -1221,6 +2254,18 @@
       },
       "ExperimentTrialResponse": {
         "properties": {
+          "alters_output": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fidélité sous le plancher de plus de 5 points",
+            "title": "Alters Output"
+          },
           "cold_start_seconds": {
             "anyOf": [
               {
@@ -1275,6 +2320,18 @@
               }
             ],
             "title": "Estimated Vram Gb"
+          },
+          "fidelity_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Accord des réponses gloutonnes avec celles de t0 (%)",
+            "title": "Fidelity Pct"
           },
           "finished_at": {
             "anyOf": [
@@ -1339,6 +2396,18 @@
             ],
             "title": "Reference"
           },
+          "resampled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconde passe prise parce que le verdict était serré",
+            "title": "Resampled"
+          },
           "score": {
             "anyOf": [
               {
@@ -1385,6 +2454,7 @@
               {
                 "enum": [
                   "baseline",
+                  "control",
                   "faster",
                   "slower",
                   "same",
@@ -1398,6 +2468,18 @@
               }
             ],
             "title": "Verdict"
+          },
+          "warm_cached_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens resservis par le cache sur les tours chauds (0..1)",
+            "title": "Warm Cached Share"
           },
           "workload": {
             "anyOf": [
@@ -2707,6 +3789,19 @@
             "title": "Batch Size",
             "type": "integer"
           },
+          "cache_ram_mib": {
+            "anyOf": [
+              {
+                "maximum": 1048576.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Ram Mib"
+          },
           "cache_type_k": {
             "default": "q8_0",
             "enum": [
@@ -3108,6 +4203,28 @@
             "title": "Notes",
             "type": "array"
           },
+          "prompt_cache_configured": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Cache Configured"
+          },
+          "prompt_cache_mib": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Cache Mib"
+          },
           "ram_total_gb": {
             "anyOf": [
               {
@@ -3306,6 +4423,19 @@
             "title": "Id",
             "type": "string"
           },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
+          },
           "llama_params": {
             "$ref": "#/components/schemas/LlamaParamsSchema"
           },
@@ -3425,6 +4555,19 @@
               }
             ],
             "title": "Enabled"
+          },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
           },
           "llama_params": {
             "anyOf": [
@@ -3753,6 +4896,17 @@
             ],
             "title": "Idle Seconds"
           },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
+          },
           "last_incident": {
             "anyOf": [
               {
@@ -3979,7 +5133,7 @@
       },
       "SpeculativeParamsSchema": {
         "additionalProperties": false,
-        "description": "Bloc speculative decoding optionnel (MTP, modèle draft, ou n-gram).",
+        "description": "Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash, ou n-gram).",
         "properties": {
           "draft_cache_type_k": {
             "anyOf": [
@@ -4099,6 +5253,8 @@
             "enum": [
               "mtp",
               "draft",
+              "eagle3",
+              "dflash",
               "ngram-simple",
               "ngram-cache",
               "ngram-mod"
@@ -4297,6 +5453,24 @@
       },
       "UsageProfileResponse": {
         "properties": {
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens de prompt servie par le cache de prompt (0 à 1)",
+            "title": "Cache Hit Ratio"
+          },
+          "concurrency_from_timings": {
+            "default": false,
+            "description": "La concurrence reconstruite vient surtout de lignes chronométrées",
+            "title": "Concurrency From Timings",
+            "type": "boolean"
+          },
           "errors": {
             "title": "Errors",
             "type": "integer"
@@ -4313,6 +5487,18 @@
             "title": "P50 Prompt Tokens",
             "type": "integer"
           },
+          "p50_wait_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Attente médiane : durée - traitement du prompt - génération",
+            "title": "P50 Wait Ms"
+          },
           "p95_completion_tokens": {
             "title": "P95 Completion Tokens",
             "type": "integer"
@@ -4325,9 +5511,32 @@
             "title": "P95 Prompt Tokens",
             "type": "integer"
           },
+          "p95_wait_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95 Wait Ms"
+          },
           "peak_concurrency": {
             "title": "Peak Concurrency",
             "type": "integer"
+          },
+          "prefill_time_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part du temps de calcul passée à traiter le prompt (0 à 1)",
+            "title": "Prefill Time Share"
           },
           "requests": {
             "title": "Requests",
@@ -4336,6 +5545,11 @@
           "significant": {
             "title": "Significant",
             "type": "boolean"
+          },
+          "timed_requests": {
+            "default": 0,
+            "title": "Timed Requests",
+            "type": "integer"
           },
           "window_hours": {
             "title": "Window Hours",
@@ -4892,6 +6106,64 @@
         "title": "WorkloadConcurrencyResponse",
         "type": "object"
       },
+      "WorkloadConversationResponse": {
+        "description": "Conversation synthétique à cache de prompt actif (labo seulement).",
+        "properties": {
+          "turns": {
+            "title": "Turns",
+            "type": "integer"
+          },
+          "warm_cached_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens de prompt resservis par le cache, tours chauds (0..1)",
+            "title": "Warm Cached Share"
+          },
+          "warm_cached_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warm Cached Tokens"
+          },
+          "warm_processed_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warm Processed Tokens"
+          },
+          "warm_ttft_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "turns"
+        ],
+        "title": "WorkloadConversationResponse",
+        "type": "object"
+      },
       "WorkloadPrefillPointResponse": {
         "properties": {
           "exact": {
@@ -4947,6 +6219,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/WorkloadConcurrencyResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conversation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadConversationResponse"
               },
               {
                 "type": "null"
@@ -5028,9 +6310,48 @@
             "title": "Concurrency",
             "type": "integer"
           },
+          "concurrency_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "traffic",
+                  "slots"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Niveau de concurrence tiré du trafic observé (p95) ou de tous les slots",
+            "title": "Concurrency Source"
+          },
           "concurrency_tokens": {
             "title": "Concurrency Tokens",
             "type": "integer"
+          },
+          "conversation_turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tours du scénario de conversation (0 : non exécuté)",
+            "title": "Conversation Turns"
+          },
+          "conversation_words": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Words"
           },
           "decode_repeats": {
             "title": "Decode Repeats",
@@ -5149,6 +6470,33 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/admin/autotune/schedule": {
+      "get": {
+        "description": "État de l'auto-tune planifié (lecture seule) : activé ou non, dernière\ndécision et sa raison, prochain modèle éligible, dernière mesure par modèle,\ntels que vus au dernier tick de l'ordonnanceur. Aucune action possible ici :\nla configuration passe par l'environnement (`AUTOTUNE_SCHEDULE_*`).",
+        "operationId": "get_autotune_schedule_admin_autotune_schedule_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutotuneScheduleResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Autotune Schedule",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
     "/admin/benchmarks/{job_id}": {
       "get": {
         "description": "État courant et résultats d'un benchmark.",
@@ -6329,6 +7677,112 @@
         "summary": "Bootstrap Sync Model",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/config-card": {
+      "get": {
+        "description": "Fiche de configuration du modèle : identité du GGUF d'après son en-tête,\nconfiguration courante et mesures de CETTE configuration (benchmark et\nexpérience les plus récents).\n\nElle ne contient ni chemin, ni identifiant de modèle, ni trafic, ni\nidentifiant de machine. Le SHA-256 n'y figure que s'il est attesté au\nregistre (jamais calculé ici). 409 si la configuration actuelle n'a pas été\nmesurée.",
+        "operationId": "export_config_card_admin_models__model_id__config_card_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigCard"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export Config Card",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/config-card/trial": {
+      "post": {
+        "description": "Essaie la configuration d'une fiche importée comme variante d'une expérience A/B.\n\nL'identité est vérifiée d'abord (409) : deux SHA-256 attestés égaux, ou, faute\nde preuve par hash, même architecture et même taille de fichier. Une fiche\ndont le speculative suppose un fichier draft est essayée sans cette partie ; la\nnote de l'expérience dit ce qui a été appliqué et ignoré. Les chiffres de la\nfiche ne sont jamais repris : l'expérience mesure ici, avec la validation, le\ncontrôle mémoire et la réservation d'une expérience A/B ordinaire.",
+        "operationId": "trial_config_card_admin_models__model_id__config_card_trial_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Trial Config Card",
+        "tags": [
+          "performance"
         ]
       }
     },

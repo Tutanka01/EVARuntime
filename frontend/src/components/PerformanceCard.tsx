@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
+  Download,
   FlaskConical,
   Gauge,
   History,
@@ -8,6 +9,7 @@ import {
   Square,
   TrendingDown,
   TrendingUp,
+  Upload,
   Wand2,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
@@ -15,6 +17,7 @@ import { formatDateTime, formatGb, formatMs, formatPct } from "../lib/format";
 import type {
   AdvicePatch,
   BenchmarkJob,
+  ConfigCard,
   Experiment,
   ExperimentKind,
   ExperimentObjectiveKey,
@@ -85,6 +88,9 @@ const BENCH_PHASES: Record<string, string> = {
   decode: "Génération",
   prefill: "Prompt",
   concurrency: "Concurrence",
+  resampling: "Seconde passe (verdict serré)",
+  conversation: "Conversation (cache de prompt)",
+  fidelity: "Fidélité des réponses",
   done: "Terminé",
 };
 
@@ -92,6 +98,7 @@ const BENCH_ORDER = ["queued", "loading", "warmup", "decode", "prefill", "concur
 
 const VERDICT: Record<TrialVerdict, { label: string; tone: "ok" | "danger" | "neutral" | "info" | "warn" }> = {
   baseline: { label: "référence", tone: "info" },
+  control: { label: "contrôle", tone: "info" },
   faster: { label: "plus rapide", tone: "ok" },
   slower: { label: "plus lent", tone: "danger" },
   same: { label: "équivalent", tone: "neutral" },
@@ -233,8 +240,12 @@ function ExperimentView({
   const live = running(exp.status);
   const current = exp.trials.find((t) => t.status === "running");
   const done = exp.trials.filter((t) => t.status !== "pending" && t.status !== "running").length;
-  const total = exp.kind === "autotune" ? exp.max_trials : exp.trials.length;
+  // Auto-tune : le budget, plus le contrôle final.
+  const total = exp.kind === "autotune" ? exp.max_trials + 1 : exp.trials.length;
   const showAggregate = exp.workload_spec.concurrency > 1;
+  const showCache = exp.trials.some((t) => t.warm_cached_share != null);
+  // Même seuil que le labo : 10 points sous la configuration actuelle.
+  const baseCache = exp.trials[0]?.warm_cached_share;
   const busyRefusal = exp.status === "failed" && /forcez/i.test(exp.error ?? "");
 
   return (
@@ -245,6 +256,27 @@ function ExperimentView({
             {exp.kind === "autotune" ? "Optimisation" : exp.kind === "ab" ? "Comparaison A/B" : "Mesure de référence"}
           </span>{" "}
           · objectif : {exp.objective.description}
+          {exp.objective.cache_ratio != null && (
+            <span title="Part des tokens de prompt servie par le cache dans le trafic observé : seul le reste compte dans le temps de réponse">
+              {" "}· cache de prompt du trafic {(exp.objective.cache_ratio * 100).toFixed(0)} %
+            </span>
+          )}
+          {(showAggregate || exp.workload_spec.concurrency_source === "traffic") && (
+            <span title="Flux simultanés de la passe de concurrence">
+              {" "}· {exp.workload_spec.concurrency} flux
+              {exp.workload_spec.concurrency_source === "traffic" ? " (p95 du trafic)" : " (tous les slots)"}
+            </span>
+          )}
+          {exp.drift_pct != null && (
+            <span title="Écart entre la première mesure de la configuration actuelle et le contrôle final">
+              {" "}· dérive {exp.drift_pct.toFixed(1)} %
+            </span>
+          )}
+          {exp.fidelity_floor_pct != null && (
+            <span title="Accord de deux passes de fidélité de la configuration actuelle">
+              {" "}· plancher de fidélité {exp.fidelity_floor_pct.toFixed(1)} %
+            </span>
+          )}
         </div>
         {live ? (
           <Button variant="secondary" size="xs" disabled={cancelling} onClick={onCancel}>
@@ -298,6 +330,14 @@ function ExperimentView({
                 <th className="text-right font-medium px-2 py-1.5" title="Écart de score sur la configuration actuelle">
                   Δ objectif
                 </th>
+                <th className="text-right font-medium px-2 py-1.5" title="Accord des réponses gloutonnes avec la configuration actuelle">
+                  Fidélité
+                </th>
+                {showCache && (
+                  <th className="text-right font-medium px-2 py-1.5" title="Part des tokens resservis par le cache de prompt sur les tours d'une conversation">
+                    Cache
+                  </th>
+                )}
                 <th className="text-right font-medium px-2 py-1.5">Génér. t/s</th>
                 <th className="text-right font-medium px-2 py-1.5">Prompt t/s</th>
                 {showAggregate && <th className="text-right font-medium px-2 py-1.5">Débit t/s</th>}
@@ -338,6 +378,30 @@ function ExperimentView({
                           <Delta value={t.delta_pct} />
                         )}
                       </td>
+                      <td className="px-2 py-1.5 text-right font-mono tabular-nums">
+                        {t.fidelity_pct == null ? (
+                          <span className="text-[var(--text-faint)]">—</span>
+                        ) : t.alters_output ? (
+                          <span title="Réponses modifiées au-delà du plancher de fidélité">
+                            <Badge tone="warn">{t.fidelity_pct.toFixed(0)} % · réponses modifiées</Badge>
+                          </span>
+                        ) : (
+                          `${t.fidelity_pct.toFixed(0)} %`
+                        )}
+                      </td>
+                      {showCache && (
+                        <td className="px-2 py-1.5 text-right font-mono tabular-nums">
+                          {t.warm_cached_share == null ? (
+                            <span className="text-[var(--text-faint)]">—</span>
+                          ) : baseCache != null && t.warm_cached_share < baseCache - 0.1 ? (
+                            <span title="Cache de prompt dégradé par rapport à la configuration actuelle">
+                              <Badge tone="warn">{(t.warm_cached_share * 100).toFixed(0)} % · cache dégradé</Badge>
+                            </span>
+                          ) : (
+                            `${(t.warm_cached_share * 100).toFixed(0)} %`
+                          )}
+                        </td>
+                      )}
                       <td className="px-2 py-1.5 text-right font-mono tabular-nums">{trialMetric(t, "decode")}</td>
                       <td className="px-2 py-1.5 text-right font-mono tabular-nums">{trialMetric(t, "prefill")}</td>
                       {showAggregate && (
@@ -362,6 +426,9 @@ function ExperimentView({
             <span className="font-semibold">{exp.recommendation.label}</span>
             {exp.recommendation.gain_pct != null && (
               <span className="text-[var(--signal-ok-text)]"> · +{exp.recommendation.gain_pct.toFixed(1)} % mesuré</span>
+            )}
+            {exp.recommendation.note && (
+              <div className="text-[10.5px] text-[var(--signal-warn-text)]">{exp.recommendation.note}</div>
             )}
           </div>
           <Button
@@ -403,6 +470,7 @@ export function PerformanceCard({
   const [budget, setBudget] = useState<(typeof BUDGETS)[number]["id"]>("6");
   const lastRequest = useRef<number | null>(null);
   const lastBody = useRef<ExperimentRequest | null>(null);
+  const cardInput = useRef<HTMLInputElement | null>(null);
 
   const modelId = model.id;
   const benchId = bench?.job_id ?? null;
@@ -524,6 +592,46 @@ export function PerformanceCard({
     }
   }, [request, startBenchmark]);
 
+  // Fiche exportée : configuration et mesures de CE modèle, sans chemin ni identifiant.
+  async function exportCard() {
+    try {
+      const card = await api.getConfigCard(modelId);
+      const blob = new Blob([JSON.stringify(card, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "fiche-configuration.json";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      onNotify("error", err instanceof ApiError ? err.detail : "Export de la fiche impossible.");
+    }
+  }
+
+  // Fiche importée : simple variante à mesurer ici, ses chiffres ne sont pas repris.
+  async function tryCard(file: File | undefined) {
+    if (!file) return;
+    setStarting(true);
+    try {
+      const card = JSON.parse(await file.text()) as ConfigCard;
+      setExp(await api.trialConfigCard(modelId, card));
+      onFinished();
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof ApiError
+          ? err.detail
+          : err instanceof SyntaxError
+            ? "Ce fichier n'est pas une fiche JSON valide."
+            : "Impossible d'essayer la fiche."
+      );
+    } finally {
+      setStarting(false);
+    }
+  }
+
   async function cancel() {
     if (!exp) return;
     setCancelling(true);
@@ -592,6 +700,36 @@ export function PerformanceCard({
             <Wand2 className="w-3 h-3" />
             <span>Optimiser</span>
           </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={measuring}
+            onClick={() => void exportCard()}
+            title="Exporter la fiche : configuration et mesures de ce modèle, sans chemin ni identifiant"
+          >
+            <Download className="w-3 h-3" />
+            <span>Exporter la fiche</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={measuring || !model.enabled}
+            onClick={() => cardInput.current?.click()}
+            title="Mesurer ici la configuration d'une fiche : ses chiffres ne sont pas repris"
+          >
+            <Upload className="w-3 h-3" />
+            <span>Essayer une fiche</span>
+          </Button>
+          <input
+            ref={cardInput}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              void tryCard(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
           <Button variant="ghost" size="xs" onClick={onOpenHistory} title="Historique et calibration VRAM">
             <History className="w-3 h-3" />
           </Button>

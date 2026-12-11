@@ -287,6 +287,14 @@ Réponse attendue :
 }
 ```
 
+> **`usage.prompt_tokens` et le cache de prompt.** Le compte inclut les tokens du
+> prompt que le serveur a resservis depuis son cache : un prompt qui commence comme
+> le précédent (même prompt système, même historique) n'en recalcule que la fin.
+> La réponse peut porter un objet `timings` de llama-server (extension, relayé tel
+> quel). La gateway n'en conserve que quatre nombres dans son historique d'usage
+> (tokens servis par le cache, temps de traitement du prompt, temps de génération,
+> délai du premier token) : jamais le texte de la requête ni de la réponse.
+
 > **Première requête lente ?** C'est normal. Si le modèle n'est pas encore en mémoire,
 > il lui faut 60 à 90 secondes pour se charger (modèle 70B) ou 10 à 20 secondes (8B).
 > Les requêtes suivantes seront nettement plus rapides. Ce mécanisme est détaillé

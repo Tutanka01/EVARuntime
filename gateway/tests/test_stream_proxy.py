@@ -473,6 +473,10 @@ async def test_stream_client_disconnect_unpins(restore_http_client, usage_record
     assert len(usage_recorder.rows) == 1, "exactement UNE ligne d'usage terminale"
     assert usage_recorder.rows[0]["status_code"] == 499
     assert usage_recorder.rows[0]["request_id"] == "req-1"
+    # Déconnecté avant le chunk final : aucun chronométrage, jamais un zéro.
+    assert usage_recorder.rows[0]["cached_tokens"] is None
+    assert usage_recorder.rows[0]["prompt_ms"] is None
+    assert usage_recorder.rows[0]["predicted_ms"] is None
 
 
 # ── 2. Erreur upstream en plein stream → chunk SSE d'erreur + unpin ───────────
@@ -999,6 +1003,89 @@ async def test_usage_and_ttft_still_captured_with_event_framing(
     assert usage_recorder.rows[0]["prompt_tokens"] == 4
     assert usage_recorder.rows[0]["completion_tokens"] == 9
     assert telemetry.TTFT_SECONDS.snapshot().series, "TTFT enregistré"
+
+
+# ── 8 bis. Forme de la requête (`timings` de llama-server) dans usage_log ─────
+
+_SHAPE_KEYS = ("cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms")
+
+
+async def _relay_shape(timings_json: str | None, usage_recorder) -> tuple[dict, bytes]:
+    """Relaie un stream complet dont le chunk final porte `timings_json` ; rend (ligne, octets)."""
+    final = '{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}'
+    if timings_json is not None:
+        final += f',"timings":{timings_json}'
+    final += "}"
+    body = _sse_stream(
+        'data: {"choices":[{"delta":{"content":"a"}}]}',
+        "data: " + final,
+        "data: [DONE]",
+    )
+    manager = FakeManager()
+    opened = await _open_upstream(
+        httpx.MockTransport(lambda request: httpx.Response(200, content=body)), manager,
+    )
+    chunks = [
+        chunk
+        async for chunk in proxy._stream_proxy(
+            user=USER, request_id="req-shape", start_time=time.monotonic(),
+            manager=manager, opened=opened,
+        )
+    ]
+    await usage_recorder.flush()
+    assert len(usage_recorder.rows) == 1
+    return usage_recorder.rows[0], b"".join(chunks)
+
+
+@pytest.mark.anyio
+async def test_stream_records_request_shape_from_final_timings(restore_http_client, usage_recorder):
+    row, relayed = await _relay_shape(
+        '{"cache_n":80,"prompt_n":20,"prompt_ms":120.4,"predicted_n":20,'
+        '"predicted_ms":700.6,"predicted_per_second":28.5}',
+        usage_recorder,
+    )
+    assert row["cached_tokens"] == 80
+    assert row["prompt_ms"] == 120
+    assert row["predicted_ms"] == 701
+    assert isinstance(row["ttft_ms"], int) and 0 <= row["ttft_ms"] < 60_000
+    # Les tokens facturés restent ceux de `usage` (qui COMPTE les tokens en cache).
+    assert row["prompt_tokens"] == 100 and row["completion_tokens"] == 20
+    # Le client reçoit le chunk final tel quel, timings compris (modèle réécrit à part).
+    assert '"timings": {"cache_n": 80, "prompt_n": 20, "prompt_ms": 120.4' in relayed.decode()
+
+
+@pytest.mark.anyio
+async def test_stream_without_timings_records_none_but_keeps_ttft(
+    restore_http_client, usage_recorder,
+):
+    row, relayed = await _relay_shape(None, usage_recorder)
+    assert row["cached_tokens"] is None
+    assert row["prompt_ms"] is None
+    assert row["predicted_ms"] is None
+    assert isinstance(row["ttft_ms"], int)  # le premier token est vu sans `timings`
+    assert row["prompt_tokens"] == 100
+    assert "timings" not in relayed.decode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "timings_json",
+    [
+        '{"cache_n":-5,"prompt_ms":"abc","predicted_ms":null}',
+        '{"cache_n":true,"prompt_ms":NaN,"predicted_ms":Infinity}',
+        '{"cache_n":1e99,"prompt_ms":[1],"predicted_ms":{"a":1}}',
+        "[1,2,3]",
+        '"texte"',
+        "12",
+    ],
+)
+async def test_stream_malformed_timings_become_none_never_an_error(
+    restore_http_client, usage_recorder, timings_json,
+):
+    row, relayed = await _relay_shape(timings_json, usage_recorder)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (None, None, None)
+    assert row["status_code"] == 200 and row["prompt_tokens"] == 100
+    assert "data: [DONE]" in relayed.decode()
 
 
 # ── 9. Invalidation du placement : seulement sur backend injoignable ─────────

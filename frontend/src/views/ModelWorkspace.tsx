@@ -16,7 +16,7 @@ import {
   buildUpdatePayload,
   formatParamValue,
 } from "../lib/advice";
-import { formatDateTime, formatExactInt, formatGb, formatPct } from "../lib/format";
+import { formatDateTime, formatExactInt, formatGb, formatMs, formatPct } from "../lib/format";
 import { buildLlamaCommandPreview } from "../lib/llamaCmd";
 import type {
   AdviceFinding,
@@ -497,6 +497,16 @@ export function ModelWorkspace({
                   {memory.ram_total_gb !== null && (
                     <Row label="RAM de l'hôte" value={formatGb(memory.ram_total_gb)} />
                   )}
+                  {memory.prompt_cache_mib != null && (
+                    <Row
+                      label="Cache de prompt (RAM hôte, plafond hors empreinte)"
+                      value={
+                        memory.prompt_cache_mib < 0
+                          ? "sans limite"
+                          : `jusqu'à ${(memory.prompt_cache_mib / 1024).toLocaleString("fr-FR", { maximumFractionDigits: 1 })} Gio`
+                      }
+                    />
+                  )}
                   {memory.notes.map((n) => (
                     <p key={n} className="mt-1 text-[10.5px] text-[var(--text-muted)]">
                       {n}
@@ -569,6 +579,20 @@ export function ModelWorkspace({
                     <Stat label="Prompt médian" value={formatExactInt(usage.p50_prompt_tokens)} />
                     <Stat label="Prompt p95" value={formatExactInt(usage.p95_prompt_tokens)} />
                     <Stat label="Plus longue" value={formatExactInt(usage.max_total_tokens)} />
+                    {usage.cache_hit_ratio !== null && (
+                      <Stat
+                        label="Cache de prompt"
+                        value={formatPct(usage.cache_hit_ratio)}
+                        hint="Part des tokens de prompt servis par le cache, sur les requêtes chronométrées par llama-server"
+                      />
+                    )}
+                    {usage.p95_wait_ms !== null && (
+                      <Stat
+                        label="Attente (p95)"
+                        value={formatMs(usage.p95_wait_ms)}
+                        hint="Durée de la requête moins traitement du prompt et génération : attente d'un slot, réseau"
+                      />
+                    )}
                   </div>
                   {!usage.significant && (
                     <p className="mt-2 text-[10.5px] text-[var(--text-muted)]">

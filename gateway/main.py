@@ -27,12 +27,14 @@ from advisor_api import router as advisor_router
 from auth import get_current_user
 from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
+import config_cards_api
 import events_api
 from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
 import perf_api
+from perf_scheduler import scheduler as autotune_scheduler
 from model_manager import model_manager
 from model_registry import IntegrityError
 from proxy import (
@@ -281,6 +283,8 @@ async def lifespan(app: FastAPI):
     # sous trafic. 0 désactive la rétention usage_log.
     global _retention_task
     _retention_task = asyncio.create_task(_retention_loop(), name="rgpd-retention")
+    # Auto-tune planifié (opt-in, mode local) : lance le labo en heure calme.
+    autotune_scheduler.start()
 
     log.info("Mode déploiement : CLUSTER_MODE=%s", settings.cluster_mode)
     await model_manager.start_health_monitor()
@@ -312,6 +316,8 @@ async def lifespan(app: FastAPI):
     # Un téléchargement Hugging Face en cours tourne dans un thread : il
     # s'arrête au bloc suivant et garde son partiel pour une reprise.
     hub_pull_runner.shutdown()
+    # L'ordonnanceur s'arrête avant le labo : il ne relance rien pendant l'arrêt.
+    await autotune_scheduler.stop()
     # Une mesure en cours est interrompue avant le déchargement des modèles :
     # le labo rend sa réservation, sans recharger le modèle.
     await perf_api.stop_measurements()
@@ -377,6 +383,7 @@ app.include_router(admin_router)
 app.include_router(advisor_router)
 app.include_router(events_api.router)
 app.include_router(perf_api.router)
+app.include_router(config_cards_api.router)
 app.include_router(metrics_router)
 
 

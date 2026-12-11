@@ -16,7 +16,7 @@ from typing import Any, Callable, Mapping, Sequence
 from bootstrap.gguf_meta import GgufHeader
 
 from . import drafts, memory, rules
-from .usage import UsageProfile
+from .usage import ConfigEffect, UsageProfile
 
 HeaderOf = Callable[[Path], "GgufHeader | None"]
 
@@ -42,6 +42,11 @@ class Inputs:
     loaded: bool = False
     # Résumé du journal des événements (`events_api.advisor_summary`).
     events: dict[str, Any] | None = None
+    # Trafic chronométré avant/après le dernier changement de configuration.
+    config_effect: ConfigEffect | None = None
+    # Inactivité avant déchargement EFFECTIVE (réglage du modèle, sinon global ;
+    # 0 = jamais). None : inconnue, la règle ne propose alors aucune valeur.
+    idle_timeout_seconds: int | None = None
 
 
 def gguf_summary(header: GgufHeader) -> dict[str, Any]:
@@ -158,6 +163,8 @@ def build(inputs: Inputs) -> dict[str, Any]:
         ram_total_gb=inputs.ram_total_gb,
         loaded=inputs.loaded,
         events=inputs.events,
+        config_effect=inputs.config_effect,
+        idle_timeout_seconds=inputs.idle_timeout_seconds,
     )
     # Sans en-tête lisible, seules les règles du journal ont de quoi conclure.
     findings = rules.evaluate(ctx) if header is not None else rules.evaluate(ctx, rules.EVENT_RULES)
@@ -177,6 +184,7 @@ def build(inputs: Inputs) -> dict[str, Any]:
             "llama_params": dict(inputs.llama_params),
             "speculative": dict(spec) if spec else None,
             "per_request_ctx": ctx.per_seq_ctx,
+            "idle_timeout_seconds": inputs.idle_timeout_seconds,
         },
         "memory": plan.to_dict() if plan else None,
         "measured": inputs.measured,

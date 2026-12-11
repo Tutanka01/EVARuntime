@@ -191,3 +191,21 @@ def test_shipped_env_example_is_loadable(monkeypatch) -> None:
     s = Settings(_env_file=example)
     assert isinstance(s.allowed_model_dirs, list)
     assert isinstance(s.cors_allow_origins, list)
+
+
+# ── AUTOTUNE_SCHEDULE_MODELS ──────────────────────────────────────────────────
+
+def test_autotune_schedule_models_csv_from_environment(monkeypatch) -> None:
+    s = _settings(monkeypatch, AUTOTUNE_SCHEDULE_MODELS="qwen3-8b, llama-3b")
+    assert s.autotune_schedule_models == ["qwen3-8b", "llama-3b"]
+
+
+def test_autotune_schedule_models_empty_value_means_every_model(monkeypatch) -> None:
+    """La valeur livrée par les modèles d'environnement ne doit pas tuer le service."""
+    s = _settings(monkeypatch, AUTOTUNE_SCHEDULE_MODELS="")
+    assert s.autotune_schedule_models == []
+
+
+def test_autotune_schedule_models_json_array_from_environment(monkeypatch) -> None:
+    s = _settings(monkeypatch, AUTOTUNE_SCHEDULE_MODELS='["a", "b"]')
+    assert s.autotune_schedule_models == ["a", "b"]

@@ -31,7 +31,13 @@ from benchmark import benchmark_runner
 from config import settings
 from model_manager import model_manager
 from perf_lab import Variant, perf_lab
-from schemas import BenchmarkJobResponse, ExperimentRequest, ExperimentResponse
+from perf_scheduler import scheduler as autotune_scheduler
+from schemas import (
+    AutotuneScheduleResponse,
+    BenchmarkJobResponse,
+    ExperimentRequest,
+    ExperimentResponse,
+)
 
 log = logging.getLogger(__name__)
 
@@ -288,6 +294,17 @@ async def cancel_experiment(
     if not perf_lab.cancel(experiment_id):
         raise HTTPException(status_code=409, detail="Cette expérience n'est plus en cours.")
     return exp.to_dict()
+
+
+@router.get("/autotune/schedule", response_model=AutotuneScheduleResponse)
+async def get_autotune_schedule(_: None = Depends(require_admin)) -> dict:
+    """
+    État de l'auto-tune planifié (lecture seule) : activé ou non, dernière
+    décision et sa raison, prochain modèle éligible, dernière mesure par modèle,
+    tels que vus au dernier tick de l'ordonnanceur. Aucune action possible ici :
+    la configuration passe par l'environnement (`AUTOTUNE_SCHEDULE_*`).
+    """
+    return autotune_scheduler.state()
 
 
 # ── Persistance (branchée par le lifespan de main.py) ─────────────────────────

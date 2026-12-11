@@ -21,13 +21,33 @@ Protocole :
    mémoire calculé ne tient pas n'est pas lancée.
 3. Le score suit l'objectif (`perf_workload.Objective`). Une variante ne
    « gagne » que si son gain dépasse le bruit mesuré : la demi-étendue des
-   répétitions de A et de B, et 3 % au minimum.
-4. La réservation est rendue dans un `finally` ; le relevé mémoire de la
+   répétitions de A et de B, et 3 % au minimum. Un écart proche du seuil
+   (entre sa moitié et son double) déclenche une seconde passe sur l'instance
+   encore chargée, et le verdict porte sur les échantillons réunis.
+4. Chaque essai (hors `baseline`) passe aussi une épreuve de fidélité : des
+   prompts fixes complétés en glouton, comparés token à token à ceux de la
+   configuration actuelle. Le plancher est l'accord de deux passes de
+   celle-ci ; une variante en dessous de plus de 5 points « modifie les
+   réponses » et n'est jamais retenue par l'auto-tune.
+5. La charge se termine par une courte conversation à cache de prompt actif :
+   la part des tokens resservis par le cache sur les tours chauds. Une
+   variante qui la fait chuter de plus de 10 points sous celle de la
+   configuration actuelle « casse le cache de prompt » : signalée, et jamais
+   retenue par l'auto-tune.
+6. Après la dernière variante, la configuration actuelle est remesurée
+   (essai de contrôle) : l'écart à la première mesure est la dérive (chauffe,
+   voisin GPU), ajoutée au seuil des verdicts finaux contre la référence.
+7. La réservation est rendue dans un `finally` ; le relevé mémoire de la
    configuration du registre est restauré ; si le modèle servait avant, il est
    rechargé avec la configuration du registre.
 
 Rien n'est appliqué automatiquement : la recommandation est un patch que
 l'opérateur applique depuis la console (`PATCH /admin/models/{id}`).
+
+Origine : `manual` (console) ou `scheduled` (`perf_scheduler.py`, fenêtre
+calme). Une expérience planifiée cède à la première requête cliente sur son
+modèle : elle est annulée, le modèle rendu sans rechargement ; ce client-là
+reçoit le 503 + Retry-After de la réservation, le suivant est servi.
 """
 from __future__ import annotations
 
@@ -37,7 +57,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -54,16 +74,39 @@ from server_manager import admin_load_error_message
 log = logging.getLogger(__name__)
 
 KINDS = ("baseline", "ab", "autotune")
+ORIGINS = ("manual", "scheduled")
 MAX_EXPERIMENTS = 20
 DEFAULT_MAX_TRIALS = 6
 MAX_TRIALS = 12
 MAX_VARIANTS = 4
 # Gain minimal pour conclure, même quand les répétitions sont parfaitement stables.
 MIN_GAIN_PCT = 3.0
+# Épreuve de fidélité : prompts fixes, tokens générés par prompt, et écart au
+# plancher (accord de deux passes de la référence) au-delà duquel la variante
+# modifie les réponses du modèle.
+FIDELITY_PROMPTS = 24
+FIDELITY_TOKENS = 16
+FIDELITY_TOLERANCE_PTS = 5.0
+# Baisse de la part servie par le cache (tours chauds de la conversation) sous
+# celle de t0 au-delà de laquelle la variante casse le cache de prompt.
+CACHE_TOLERANCE = 0.10
+_FIDELITY_INSTRUCTIONS = (
+    "Explain in one sentence what a key-value cache is.",
+    "List three prime numbers greater than ten.",
+    "Translate into French: the server is ready to accept requests.",
+    "What is the capital city of Japan?",
+    "Complete the sequence: 2, 4, 8, 16,",
+    "Write a short title for an article about GPU scheduling.",
+)
+_FIDELITY_WORDS = (8, 16, 32, 64, 128, 256, 512)
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# Réponse d'une épreuve de fidélité : ids de tokens (si le runtime les rend) et texte.
+_Output = tuple[list[int] | None, str]
 
 
 @dataclass
@@ -71,7 +114,7 @@ class Trial:
     trial_id: str
     label: str
     patch: dict[str, Any]
-    source: str  # baseline | manual | advisor:<constat> | search
+    source: str  # baseline | manual | advisor:<constat> | search | control
     dimension: str | None = None
     status: str = "pending"  # pending | running | completed | failed | skipped
     phase: str | None = None
@@ -85,8 +128,12 @@ class Trial:
     score: float | None = None
     noise_pct: float | None = None
     delta_pct: float | None = None  # écart de score sur la configuration actuelle (t0)
-    verdict: str | None = None  # baseline | faster | slower | same | failed | skipped
+    verdict: str | None = None  # baseline | control | faster | slower | same | failed | skipped
     reference: str | None = None  # essai contre lequel le verdict a été rendu
+    resampled: bool | None = None  # seconde passe prise sur un verdict serré
+    fidelity_pct: float | None = None  # accord des réponses avec celles de t0
+    alters_output: bool | None = None
+    warm_cached_share: float | None = None  # part servie par le cache, tours chauds (0..1)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +156,10 @@ class Trial:
             "delta_pct": self.delta_pct,
             "verdict": self.verdict,
             "reference": self.reference,
+            "resampled": self.resampled,
+            "fidelity_pct": self.fidelity_pct,
+            "alters_output": self.alters_output,
+            "warm_cached_share": self.warm_cached_share,
         }
 
 
@@ -134,6 +185,14 @@ class Experiment:
     notes: list[str] = field(default_factory=list)
     llama_params: dict[str, Any] | None = None
     speculative: dict[str, Any] | None = None
+    drift_pct: float | None = None
+    fidelity_floor_pct: float | None = None
+    origin: str = "manual"  # manual | scheduled
+    # Annulée parce qu'un client demandait le modèle (planifiée seulement).
+    yielded: bool = field(default=False, repr=False)
+    # Prompts de fidélité et réponses de t0 : internes, jamais sérialisés.
+    fidelity_prompts: list[str] = field(default_factory=list, repr=False)
+    fidelity_reference: list[_Output] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +215,9 @@ class Experiment:
             "notes": list(self.notes),
             "llama_params": self.llama_params,
             "speculative": self.speculative,
+            "drift_pct": self.drift_pct,
+            "fidelity_floor_pct": self.fidelity_floor_pct,
+            "origin": self.origin,
         }
 
 
@@ -182,19 +244,102 @@ def _noise_pct(objective: str, result: perf_workload.WorkloadResult) -> float:
     return round(max(spreads, default=0.0) / 2.0, 2)
 
 
-def judge(reference: Trial, candidate: Trial) -> tuple[float | None, str]:
-    """Écart du candidat sur la référence, et verdict au-delà du bruit."""
+def _threshold(reference: Trial, candidate: Trial, drift_pct: float | None = None) -> float:
+    return max(
+        MIN_GAIN_PCT,
+        (reference.noise_pct or 0.0) + (candidate.noise_pct or 0.0),
+        drift_pct or 0.0,
+    )
+
+
+def judge(
+    reference: Trial, candidate: Trial, drift_pct: float | None = None,
+) -> tuple[float | None, str]:
+    """Écart du candidat sur la référence, et verdict au-delà du bruit (et de la dérive)."""
     if candidate.status != "completed" or candidate.score is None:
         return None, "failed" if candidate.status == "failed" else "skipped"
     if not reference.score:
         return None, "same"
     delta = (candidate.score - reference.score) / reference.score * 100.0
-    threshold = max(MIN_GAIN_PCT, (reference.noise_pct or 0.0) + (candidate.noise_pct or 0.0))
+    threshold = _threshold(reference, candidate, drift_pct)
     if delta > threshold:
         return round(delta, 1), "faster"
     if delta < -threshold:
         return round(delta, 1), "slower"
     return round(delta, 1), "same"
+
+
+def _undecided(reference: Trial, candidate: Trial) -> bool:
+    """Écart entre la moitié et le double du seuil : verdict trop fragile pour 3 passes."""
+    if not reference.score or candidate.score is None:
+        return False
+    delta = abs(candidate.score - reference.score) / reference.score * 100.0
+    threshold = _threshold(reference, candidate)
+    return threshold / 2 <= delta <= threshold * 2
+
+
+# ── Fidélité ─────────────────────────────────────────────────────────────────
+
+def fidelity_prompts(room_tokens: int) -> list[str]:
+    """Prompts fixes de l'épreuve de fidélité, tous sous `room_tokens` tokens."""
+    # Mot technique synthétique : 3 tokens au plus, marge comprise.
+    max_words = max(8, (room_tokens - FIDELITY_TOKENS) // 3)
+    prompts = list(_FIDELITY_INSTRUCTIONS)
+    for i in range(FIDELITY_PROMPTS - len(prompts)):
+        words = min(_FIDELITY_WORDS[i % len(_FIDELITY_WORDS)], max_words)
+        prompts.append(perf_workload.synthetic_text(words, seed=perf_workload.SEED + 100 + i))
+    return prompts
+
+
+async def fidelity_pass(
+    client: httpx.AsyncClient, server_mgr: Any, prompts: Sequence[str],
+) -> list[_Output]:
+    """Complétions gloutonnes déterministes de `prompts`, une par une."""
+    outputs: list[_Output] = []
+    for prompt in prompts:
+        resp = await client.post(
+            server_mgr.llama_url("/completion"),
+            json={
+                "prompt": prompt,
+                "n_predict": FIDELITY_TOKENS,
+                "temperature": 0.0,
+                "top_k": 1,
+                "seed": perf_workload.SEED,
+                "cache_prompt": False,
+                "stream": False,
+                "return_tokens": True,
+            },
+            headers={**server_mgr.auth_headers(), "Content-Type": "application/json"},
+        )
+        if resp.status_code != 200:
+            raise perf_workload.LlamaHTTPError(resp.status_code, resp.text[:300])
+        body = resp.json()
+        tokens = body.get("tokens")
+        if not isinstance(tokens, list) or not all(
+            isinstance(t, int) and not isinstance(t, bool) for t in tokens
+        ):
+            tokens = None
+        outputs.append((tokens, str(body.get("content") or "")))
+    return outputs
+
+
+def agreement_pct(reference: Sequence[_Output], candidate: Sequence[_Output]) -> float:
+    """Moyenne, sur les prompts, du préfixe commun rapporté à la longueur de référence."""
+    scores: list[float] = []
+    for (ref_ids, ref_text), (cand_ids, cand_text) in zip(reference, candidate):
+        ref, cand = (ref_ids, cand_ids) if ref_ids is not None and cand_ids is not None else (
+            ref_text, cand_text,
+        )
+        if not ref:
+            scores.append(1.0 if not cand else 0.0)
+            continue
+        common = 0
+        for a, b in zip(ref, cand):
+            if a != b:
+                break
+            common += 1
+        scores.append(common / len(ref))
+    return round(sum(scores) / len(scores) * 100.0, 1) if scores else 100.0
 
 
 # ── Le labo ──────────────────────────────────────────────────────────────────
@@ -254,6 +399,16 @@ class PerfLab:
         task.cancel()
         return True
 
+    def _yield_to_traffic(self, exp: Experiment) -> None:
+        """Rappel de contention d'une expérience planifiée : une seule annulation."""
+        if exp.yielded or not self.cancel(exp.experiment_id):
+            return
+        exp.yielded = True
+        log.info(
+            "Expérience planifiée '%s' annulée : un client demande '%s'.",
+            exp.experiment_id, exp.model_id,
+        )
+
     async def shutdown(self, timeout: float = 10.0) -> None:
         """Arrêt de la gateway : annule l'expérience et attend la libération (borné)."""
         task = self._active_task
@@ -279,6 +434,7 @@ class PerfLab:
         max_trials: int = DEFAULT_MAX_TRIALS,
         force: bool = False,
         other_measure: str | None = None,
+        origin: str = "manual",
     ) -> Experiment:
         """
         Prépare l'expérience (validation complète, plan de recherche) et la lance.
@@ -292,6 +448,8 @@ class PerfLab:
             raise RuntimeError(other_measure)
         if kind not in KINDS:
             raise ValueError(f"Type d'expérience inconnu : {kind!r}.")
+        if origin not in ORIGINS:
+            raise ValueError(f"Origine d'expérience inconnue : {origin!r}.")
         registry: ModelRegistry = model_manager.registry
         model = registry.get(model_id)
         if model is None:
@@ -345,6 +503,7 @@ class PerfLab:
             force=force,
             llama_params=model_dict.get("llama_params"),
             speculative=model_dict.get("speculative"),
+            origin=origin,
         )
         exp.trials.append(Trial("t0", "Configuration actuelle", {}, "baseline"))
         for i, variant in enumerate(variants, start=1):
@@ -356,7 +515,18 @@ class PerfLab:
         configs = [base_params] + [
             search.effective(base_params, base_spec, patch)[0] for patch in candidates
         ]
-        exp.spec = perf_workload.spec_for(configs, representative_prompt=chosen.prompt_tokens)
+        usage = inputs.usage
+        significant = bool(usage is not None and getattr(usage, "significant", False))
+        exp.spec = perf_workload.spec_for(
+            configs,
+            representative_prompt=chosen.prompt_tokens,
+            traffic_concurrency=getattr(usage, "p95_concurrency", None) if significant else None,
+            conversation=True,
+        )
+        if kind != "baseline":
+            exp.fidelity_prompts = fidelity_prompts(
+                min(perf_workload.per_slot_context(c) for c in configs),
+            )
         if any(str((v.patch.get("speculative") or {}).get("type", "")).startswith("ngram") for v in variants):
             exp.notes.append(
                 "Speculative n-gramme : son gain vient des passages répétés du trafic réel "
@@ -424,7 +594,14 @@ class PerfLab:
         exp.status = "running"
         try:
             exp.phase = "reserving"
-            exp.was_loaded = await model_manager.reserve(exp.model_id, token, force=exp.force)
+            # Une expérience planifiée cède au premier client (`_yield_to_traffic`) ;
+            # une manuelle garde la réservation, l'appel reste celui d'avant.
+            extra: dict[str, Any] = {}
+            if exp.origin == "scheduled":
+                extra["on_contention"] = lambda: self._yield_to_traffic(exp)
+            exp.was_loaded = await model_manager.reserve(
+                exp.model_id, token, force=exp.force, **extra,
+            )
             reserved = True
 
             baseline = exp.trials[0]
@@ -440,12 +617,18 @@ class PerfLab:
                 baseline_report = stored
 
             if exp.kind == "autotune":
-                await self._autotune(model_manager, exp, token, replan, dims, base_params, base_spec)
-            else:
+                best, label = await self._autotune(
+                    model_manager, exp, token, replan, dims, base_params, base_spec,
+                )
+                await self._control(model_manager, exp, token, replan)
+                self._recommend(exp, best, label=label)
+            elif exp.kind == "ab":
                 for trial in exp.trials[1:]:
-                    await self._run_trial(model_manager, exp, trial, token, replan)
+                    await self._run_trial(model_manager, exp, trial, token, replan, reference=baseline)
                     trial.delta_pct, trial.verdict = judge(baseline, trial)
                     trial.reference = baseline.trial_id
+                    self._breaks_cache(exp, trial)
+                await self._control(model_manager, exp, token, replan)
                 self._recommend_best(exp)
 
             exp.status = "completed"
@@ -454,7 +637,10 @@ class PerfLab:
             cancelled = True
             exp.status = "failed"
             exp.phase = "cancelled"
-            exp.error = "Expérience annulée."
+            exp.error = (
+                "Mesure planifiée interrompue : un client a demandé le modèle, "
+                "rendu aussitôt." if exp.yielded else "Expérience annulée."
+            )
             raise
         except Exception as exc:  # noqa: BLE001 — l'expérience rapporte, le service survit
             log.error("Expérience '%s' (%s) échouée : %s", exp.experiment_id, exp.model_id, exc)
@@ -510,7 +696,10 @@ class PerfLab:
         trial: Trial,
         token: object,
         replan: report.Replan,
+        *,
+        reference: Trial | None = None,
     ) -> None:
+        """Charge, mesure et décharge un essai ; `reference` : verdict à confirmer s'il est serré."""
         registry: ModelRegistry = model_manager.registry
         model = registry.get(exp.model_id)
         if model is None:
@@ -550,11 +739,26 @@ class PerfLab:
 
                 async with self._client() as client:
                     result = await perf_workload.run(client, server, exp.spec, on_phase=on_phase)
+                    self._score(exp, trial, result)
+                    if result.conversation_error:
+                        exp.notes.append(
+                            f"Scénario de conversation non mesuré pour « {trial.label} » : "
+                            f"{result.conversation_error}"
+                        )
+                    if reference is not None and _undecided(reference, trial):
+                        # Verdict serré : une seconde passe sur l'instance encore
+                        # chargée, puis jugement sur tous les échantillons.
+                        trial.phase = "resampling"
+                        extra = await perf_workload.run(
+                            client, server, replace(exp.spec, warmup=False, conversation_turns=0),
+                        )
+                        self._score(exp, trial, perf_workload.pooled(result, extra))
+                        trial.resampled = True
+                    if trial.score is not None and exp.fidelity_prompts:
+                        trial.phase = "fidelity"
+                        await self._fidelity(client, server, exp, trial)
             finally:
                 server.unpin()
-            trial.workload = result.to_dict()
-            trial.score = exp.objective.score(result)
-            trial.noise_pct = _noise_pct(exp.objective.key, result)
             trial.memory = benchmark.memory_summary(
                 exp.model_id, definition.to_dict().get("llama_params"),
             )
@@ -581,6 +785,78 @@ class PerfLab:
             except RuntimeError:
                 pass
 
+    @staticmethod
+    def _score(exp: Experiment, trial: Trial, result: perf_workload.WorkloadResult) -> None:
+        trial.workload = result.to_dict()
+        trial.score = exp.objective.score(result)
+        trial.noise_pct = _noise_pct(exp.objective.key, result)
+        trial.warm_cached_share = (result.conversation or {}).get("warm_cached_share")
+
+    @staticmethod
+    def _breaks_cache(exp: Experiment, trial: Trial, consequence: str = "") -> bool:
+        """Part servie par le cache sous celle de t0 de plus de 10 points : note, et True."""
+        baseline = exp.trials[0]
+        if trial.warm_cached_share is None or baseline.warm_cached_share is None:
+            return False
+        if trial.warm_cached_share >= baseline.warm_cached_share - CACHE_TOLERANCE:
+            return False
+        exp.notes.append(
+            f"« {trial.label} » dégrade le cache de prompt : sur une conversation, "
+            f"{round(trial.warm_cached_share * 100)} % des tokens resservis par le cache "
+            f"contre {round(baseline.warm_cached_share * 100)} % pour la configuration actuelle"
+            f"{consequence}."
+        )
+        return True
+
+    @staticmethod
+    async def _fidelity(
+        client: httpx.AsyncClient, server: Any, exp: Experiment, trial: Trial,
+    ) -> None:
+        """Épreuve de fidélité ; un échec laisse les champs vides, jamais l'essai en échec."""
+        is_reference = trial is exp.trials[0]
+        if not is_reference and exp.fidelity_reference is None:
+            return  # référence non mesurée : déjà signalé
+        try:
+            outputs = await fidelity_pass(client, server, exp.fidelity_prompts)
+            if is_reference:
+                again = await fidelity_pass(client, server, exp.fidelity_prompts)
+                exp.fidelity_floor_pct = agreement_pct(outputs, again)
+                exp.fidelity_reference = outputs
+        except Exception as exc:  # noqa: BLE001 — la vitesse reste mesurée
+            message = admin_load_error_message(exc)
+            exp.notes.append(
+                "Fidélité des réponses non mesurée"
+                + (" : " if is_reference else f" pour « {trial.label} » : ")
+                + message
+            )
+            return
+        trial.fidelity_pct = agreement_pct(exp.fidelity_reference, outputs)
+        floor = exp.fidelity_floor_pct if exp.fidelity_floor_pct is not None else 100.0
+        trial.alters_output = trial.fidelity_pct < floor - FIDELITY_TOLERANCE_PTS
+
+    async def _control(
+        self, model_manager: Any, exp: Experiment, token: object, replan: report.Replan,
+    ) -> None:
+        """Remesure la configuration actuelle après les variantes : la dérive."""
+        baseline = exp.trials[0]
+        if not any(t.status == "completed" for t in exp.trials[1:]):
+            return
+        control = Trial(
+            f"t{len(exp.trials)}", "Contrôle : configuration actuelle remesurée", {}, "control",
+        )
+        exp.trials.append(control)
+        await self._run_trial(model_manager, exp, control, token, replan)
+        if control.status != "completed" or not control.score or not baseline.score:
+            exp.notes.append(
+                "La mesure de contrôle a échoué : la dérive entre le début et la fin de "
+                "l'expérience n'a pas pu être mesurée, les verdicts n'en tiennent pas compte."
+            )
+            return
+        delta = (control.score - baseline.score) / baseline.score * 100.0
+        exp.drift_pct = round(abs(delta), 1)
+        control.delta_pct, control.verdict = round(delta, 1), "control"
+        control.reference = baseline.trial_id
+
     async def _autotune(
         self,
         model_manager: Any,
@@ -590,7 +866,8 @@ class PerfLab:
         dims: Sequence[search.Dimension],
         base_params: Mapping[str, Any],
         base_spec: Mapping[str, Any] | None,
-    ) -> None:
+    ) -> tuple[Trial, str | None]:
+        """Recherche par coordonnées : le meilleur essai et le libellé de ses options."""
         baseline = exp.trials[0]
         current = baseline
         current_patch: dict[str, Any] = {}
@@ -619,13 +896,25 @@ class PerfLab:
                 )
                 exp.trials.append(trial)
                 option_of[trial.trial_id] = option.label
-                await self._run_trial(model_manager, exp, trial, token, replan)
+                await self._run_trial(
+                    model_manager, exp, trial, token, replan, reference=current,
+                )
                 if trial.status == "skipped":
                     continue
                 budget -= 1
                 trial.delta_pct, _ = judge(baseline, trial)
                 _, trial.verdict = judge(current, trial)
                 trial.reference = current.trial_id
+                faster = trial.verdict == "faster"
+                if self._breaks_cache(exp, trial, " : option écartée" if faster else "") and faster:
+                    continue
+                if trial.verdict == "faster" and trial.alters_output:
+                    exp.notes.append(
+                        f"« {trial.label} » est plus rapide mais modifie les réponses du modèle "
+                        f"(fidélité {trial.fidelity_pct} % pour un plancher de "
+                        f"{exp.fidelity_floor_pct} %) : option écartée."
+                    )
+                    continue
                 if trial.verdict == "faster" and (best is None or (trial.score or 0) > (best.score or 0)):
                     best = trial
             if best is not None:
@@ -637,14 +926,21 @@ class PerfLab:
                     "explorées (relancez avec un budget plus grand)."
                 )
                 break
-        self._recommend(exp, current, label=" + ".join(chosen) or None)
+        return current, " + ".join(chosen) or None
 
     def _recommend_best(self, exp: Experiment) -> None:
-        winners = [t for t in exp.trials[1:] if t.verdict == "faster"]
+        baseline = exp.trials[0]
+        variants = [t for t in exp.trials[1:] if t.source != "control"]
+        before = [t for t in variants if t.verdict == "faster"]
+        # Verdicts finaux contre la référence : la dérive mesurée s'ajoute au seuil.
+        for trial in variants:
+            if trial.status == "completed":
+                trial.delta_pct, trial.verdict = judge(baseline, trial, exp.drift_pct)
+        winners = [t for t in variants if t.verdict == "faster"] or before
         if winners:
             self._recommend(exp, max(winners, key=lambda t: t.score or 0.0))
         else:
-            self._recommend(exp, exp.trials[0])
+            self._recommend(exp, baseline)
 
     @staticmethod
     def _recommend(exp: Experiment, trial: Trial, *, label: str | None = None) -> None:
@@ -657,7 +953,15 @@ class PerfLab:
                     "mesure : la configuration actuelle est conservée."
                 )
             return
-        gain, _ = judge(baseline, trial)
+        gain, verdict = judge(baseline, trial, exp.drift_pct)
+        if exp.drift_pct is not None and verdict != "faster":
+            exp.recommendation = None
+            exp.notes.append(
+                f"Recommandation retirée : « {label or trial.label} » ({gain or 0.0:+.1f} %) ne bat "
+                "plus la configuration actuelle au-delà du bruit et de la dérive mesurée "
+                f"({exp.drift_pct} % d'écart entre la première mesure et le contrôle final)."
+            )
+            return
         patch = dict(trial.patch)
         if trial.estimated_vram_gb is not None and exp.trials and baseline.estimated_vram_gb:
             if trial.estimated_vram_gb > baseline.estimated_vram_gb:
@@ -667,6 +971,13 @@ class PerfLab:
             "label": label or trial.label,
             "patch": patch,
             "gain_pct": gain,
+            "fidelity_pct": trial.fidelity_pct,
+            "alters_output": trial.alters_output,
+            "note": (
+                "Ce gain s'accompagne d'un changement mesuré des réponses du modèle "
+                f"(fidélité {trial.fidelity_pct} % pour un plancher de "
+                f"{exp.fidelity_floor_pct} %)."
+            ) if trial.alters_output else None,
         }
 
 

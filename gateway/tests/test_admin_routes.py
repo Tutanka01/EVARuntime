@@ -412,6 +412,73 @@ def test_update_model_valid_vram_gb_is_applied(
     assert temp_registry.get("test-model").vram_gb == 12.5
 
 
+# ── idle_timeout_seconds par modèle : création, PATCH, statut ────────────────
+
+def test_register_model_persists_idle_timeout_and_shows_it_in_the_status(
+    client, admin_headers, temp_registry, tmp_path,
+):
+    entry = _gguf_entry(tmp_path, idle_timeout_seconds=900)
+    response = client.post("/admin/models", json=entry, headers=admin_headers)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["idle_timeout_seconds"] == 900
+    assert temp_registry.get("test-model").idle_timeout_seconds == 900
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["test-model"]["idle_timeout_seconds"] == 900
+    # Positif : un modèle sans réglage dit « global » (null), il n'hérite de rien.
+    other = _gguf_entry(tmp_path, id="other-model")
+    assert client.post("/admin/models", json=other, headers=admin_headers).status_code == 201
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["other-model"]["idle_timeout_seconds"] is None
+
+
+def test_update_model_idle_timeout_alone_does_not_unload_the_model(
+    client, admin_headers, temp_registry, tmp_path, monkeypatch,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    unloads: list[str] = []
+
+    async def fake_unload(model_id, force=False):
+        unloads.append(model_id)
+
+    monkeypatch.setattr(admin, "_unload_for_admin", fake_unload)
+
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": 0}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["idle_timeout_seconds"] == 0
+    assert temp_registry.get("test-model").idle_timeout_seconds == 0
+    assert unloads == [], "pas de relance : le réglage est lu au prochain chargement"
+
+    # Contrôle positif : un changement de paramètres de lancement, lui, décharge.
+    response = client.patch(
+        "/admin/models/test-model", json={"llama_params": {"ctx_size": 8192}}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert unloads == ["test-model"]
+
+    # `null` remet le réglage au global.
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": None}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert temp_registry.get("test-model").idle_timeout_seconds is None
+    assert response.json()["idle_timeout_seconds"] is None
+
+
+@pytest.mark.parametrize("value", [-1, 86_401, "300", 1.5, True])
+def test_update_model_refuses_invalid_idle_timeout(
+    client, admin_headers, temp_registry, tmp_path, value,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": value}, headers=admin_headers,
+    )
+    assert response.status_code == 422
+    assert temp_registry.get("test-model").idle_timeout_seconds is None
+
+
 # ── 5. delete_model / delete_user / revoke_key sur ID inconnu ────────────────
 
 def test_delete_model_unknown_id_returns_404(client, admin_headers, temp_registry):
