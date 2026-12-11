@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  ApiError,
   clearStoredToken,
   getStoredToken,
+  isAuthRefusal,
   setAuthExpiredListener,
 } from "./lib/api";
+import { Button } from "./components/Button";
+import { hasOpenLayer } from "./components/Modal";
 import type { GatewayStatus } from "./types/api";
 import { AuthGate } from "./components/AuthGate";
 import { Layout, type RouteId } from "./components/Layout";
@@ -57,6 +61,11 @@ export function App() {
   const [status, setStatus] = useState<GatewayStatus | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  // Battement du sondage de 15 s : seule la vue d'ensemble (métriques live) le suit.
+  const [pollTick, setPollTick] = useState(0);
+  // Reprise de session impossible sans que le secret soit en cause (gateway
+  // redémarrée, 502 nginx…) : le secret est conservé, on propose de réessayer.
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -92,7 +101,8 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setCommandOpen((prev) => !prev);
+        // Pas de palette par-dessus une modale ou un tiroir ouvert.
+        setCommandOpen((prev) => (prev ? false : !hasOpenLayer()));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -135,12 +145,14 @@ export function App() {
   }, []);
 
   // Resume sessionStorage token on mount
-  useEffect(() => {
+  const resumeSession = useCallback(() => {
     const existing = getStoredToken();
     if (!existing) {
       setCheckingSession(false);
       return;
     }
+    setCheckingSession(true);
+    setResumeError(null);
     api
       .verifyToken(existing)
       .then((st) => {
@@ -148,12 +160,22 @@ export function App() {
         setLastUpdated(new Date());
         setAuthed(true);
       })
-      .catch(() => {
-        clearStoredToken();
+      .catch((err) => {
+        if (err instanceof ApiError && !isAuthRefusal(err.status, err.body)) {
+          setResumeError(err.detail);
+        } else if (err instanceof ApiError) {
+          clearStoredToken();
+        } else {
+          setResumeError("Gateway injoignable.");
+        }
         setAuthed(false);
       })
       .finally(() => setCheckingSession(false));
   }, []);
+
+  useEffect(() => {
+    resumeSession();
+  }, [resumeSession]);
 
   const refreshStatus = useCallback(() => {
     setRefreshing(true);
@@ -178,6 +200,7 @@ export function App() {
           .then((st) => {
             setStatus(st);
             setLastUpdated(new Date());
+            setPollTick((n) => n + 1);
           })
           .catch(() => {});
       }
@@ -195,12 +218,37 @@ export function App() {
     setStatus(null);
     setCommandOpen(false);
     setSessionExpired(false);
+    setResumeError(null);
+    setToasts([]);
   }, []);
 
   if (checkingSession) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)] font-mono">
         Initialisation EVARuntime…
+      </div>
+    );
+  }
+
+  if (!authed && resumeError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] p-6">
+        <div className="max-w-sm w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 space-y-3">
+          <h1 className="text-sm font-semibold text-[var(--text-primary)]">Gateway injoignable</h1>
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            La session est conservée, mais la gateway ne répond pas pour l&apos;instant (redémarrage en
+            cours ?).
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] break-words">{resumeError}</p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" size="sm" onClick={handleLock}>
+              Changer de secret
+            </Button>
+            <Button variant="primary" size="sm" onClick={resumeSession}>
+              Réessayer
+            </Button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -240,7 +288,7 @@ export function App() {
           <OverviewView
             status={status}
             theme={theme}
-            refreshTick={refreshTick}
+            refreshTick={refreshTick + pollTick}
             onNavigateModels={() => navigate("models")}
           />
         )}

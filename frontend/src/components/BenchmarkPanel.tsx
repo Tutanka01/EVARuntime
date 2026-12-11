@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Play,
   Gauge,
@@ -33,6 +33,25 @@ const PHASES = [
 ] as const;
 
 const PHASE_ORDER = ["queued", ...PHASES.map((p) => p.key)];
+
+const PHASE_LABEL: Record<string, string> = {
+  queued: "En file",
+  resampling: "Seconde passe",
+  conversation: "Conversation",
+  fidelity: "Fidélité",
+  ...Object.fromEntries(PHASES.map((p) => [p.key, p.label])),
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  pending: "En file",
+  running: "En cours",
+  completed: "Terminé",
+  failed: "Échec",
+};
+
+function isLive(job: BenchmarkJob | null | undefined): boolean {
+  return job?.status === "pending" || job?.status === "running";
+}
 
 function phaseProgressPct(job: BenchmarkJob | null): number {
   if (!job) return 0;
@@ -81,24 +100,28 @@ export function BenchmarkPanel({
   const [starting, setStarting] = useState(false);
   const [applyingVram, setApplyingVram] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const pollRef = useRef<number | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  // Mesure suivie, distincte de celle affichée : consulter une ligne de
+  // l'historique ne doit pas interrompre le suivi d'une mesure en cours.
+  const [runningId, setRunningId] = useState<string | null>(null);
 
   const modelId = model?.id ?? null;
 
   useEffect(() => {
-    if (!modelId) {
-      setHistory([]);
-      setActiveJob(null);
-      setError(null);
-      return;
-    }
+    setHistory([]);
+    setActiveJob(null);
+    setRunningId(null);
+    setError(null);
+    if (!modelId) return;
     let cancelled = false;
+    setLoadingHistory(true);
     api
       .listModelBenchmarks(modelId)
       .then((list) => {
         if (cancelled) return;
         setHistory(list);
         setActiveJob(list[0] ?? null);
+        setRunningId(list.find(isLive)?.job_id ?? null);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -108,6 +131,9 @@ export function BenchmarkPanel({
               : "Impossible de charger l'historique des benchmarks."
           );
         }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false);
       });
     return () => {
       cancelled = true;
@@ -115,28 +141,19 @@ export function BenchmarkPanel({
   }, [modelId]);
 
   useEffect(() => {
-    if (pollRef.current !== null) {
-      window.clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-    if (
-      !activeJob ||
-      (activeJob.status !== "pending" && activeJob.status !== "running")
-    ) {
-      return;
-    }
-
-    const jobId = activeJob.job_id;
-    pollRef.current = window.setInterval(() => {
+    if (!runningId) return;
+    const jobId = runningId;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       api
         .getBenchmarkJob(jobId)
         .then((updated) => {
-          setActiveJob(updated);
+          setHistory((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
+          setActiveJob((prev) => (prev?.job_id === updated.job_id ? updated : prev));
           if (updated.status === "completed" || updated.status === "failed") {
-            if (pollRef.current !== null) {
-              window.clearInterval(pollRef.current);
-              pollRef.current = null;
-            }
+            setRunningId(null);
             if (modelId) {
               api.listModelBenchmarks(modelId).then(setHistory).catch(() => {});
             }
@@ -150,16 +167,13 @@ export function BenchmarkPanel({
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     }, 1000);
-
-    return () => {
-      if (pollRef.current !== null) {
-        window.clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
-    };
-  }, [activeJob?.job_id, activeJob?.status, modelId, onNotify]);
+    return () => window.clearInterval(timer);
+  }, [runningId, modelId, onNotify]);
 
   async function handleStart() {
     if (!model) return;
@@ -168,6 +182,7 @@ export function BenchmarkPanel({
     try {
       const job = await api.startBenchmark(model.id);
       setActiveJob(job);
+      setRunningId(job.job_id);
       setHistory((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)]);
     } catch (err) {
       const msg =
@@ -198,8 +213,10 @@ export function BenchmarkPanel({
     }
   }
 
-  const isRunning =
-    activeJob?.status === "pending" || activeJob?.status === "running";
+  // Bouton « Lancer » : bloqué tant qu'une mesure est suivie, quelle que soit
+  // la ligne affichée. Étapes animées : seulement pour la mesure affichée.
+  const isRunning = runningId !== null;
+  const activeLive = isLive(activeJob);
 
   return (
     <Modal
@@ -269,9 +286,9 @@ export function BenchmarkPanel({
                       Échec
                     </Badge>
                   )}
-                  {isRunning && (
-                    <Badge tone="info" dot pulse mono>
-                      {activeJob.phase}
+                  {activeLive && (
+                    <Badge tone="info" dot pulse>
+                      {PHASE_LABEL[activeJob.phase] ?? activeJob.phase}
                     </Badge>
                   )}
                 </div>
@@ -299,7 +316,7 @@ export function BenchmarkPanel({
                   const reached =
                     activeJob.status === "completed" ||
                     (curIdx >= stepIdx && curIdx !== -1);
-                  const current = isRunning && activeJob.phase === p.key;
+                  const current = activeLive && activeJob.phase === p.key;
                   return (
                     <div
                       key={p.key}
@@ -336,7 +353,7 @@ export function BenchmarkPanel({
               <>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-[var(--border-subtle)]">
                   <div className="p-3.5 bg-[var(--bg-surface)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Decode</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Génération</div>
                     <div className="flex items-baseline gap-2 mt-1 flex-wrap">
                       <span className="text-base font-semibold font-mono tabular-nums text-[var(--text-primary)]">
                         {activeJob.decode_tokens_per_second !== null &&
@@ -349,7 +366,7 @@ export function BenchmarkPanel({
                   </div>
 
                   <div className="p-3.5 bg-[var(--bg-surface)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Prefill</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Prompt</div>
                     <div className="text-base font-semibold font-mono tabular-nums text-[var(--text-primary)] mt-1">
                       {activeJob.prefill_tokens_per_second !== null &&
                       activeJob.prefill_tokens_per_second !== undefined
@@ -359,7 +376,7 @@ export function BenchmarkPanel({
                   </div>
 
                   <div className="p-3.5 bg-[var(--bg-surface)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Short TTFT</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Premier token (court)</div>
                     <div className="flex items-baseline gap-2 mt-1 flex-wrap">
                       <span className="text-base font-semibold font-mono tabular-nums text-[var(--text-primary)]">
                         {formatMs(activeJob.short_ttft_ms)}
@@ -369,7 +386,7 @@ export function BenchmarkPanel({
                   </div>
 
                   <div className="p-3.5 bg-[var(--bg-surface)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Long TTFT</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Premier token (long)</div>
                     <div className="text-base font-semibold font-mono tabular-nums text-[var(--text-primary)] mt-1">
                       {formatMs(activeJob.long_ttft_ms)}
                     </div>
@@ -377,7 +394,7 @@ export function BenchmarkPanel({
 
                   <div className="p-3.5 bg-[var(--bg-surface)]">
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      Speculative acc.
+                      Acceptation draft
                     </div>
                     <div className="text-sm font-semibold font-mono tabular-nums text-[var(--text-primary)] mt-1">
                       {formatPct(activeJob.speculative_acceptance_ratio)}
@@ -385,7 +402,7 @@ export function BenchmarkPanel({
                   </div>
 
                   <div className="p-3.5 bg-[var(--bg-surface)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Cold start</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">Démarrage à froid</div>
                     <div className="text-sm font-semibold font-mono tabular-nums text-[var(--text-primary)] mt-1">
                       {activeJob.cold_start_seconds !== null &&
                       activeJob.cold_start_seconds !== undefined
@@ -435,7 +452,9 @@ export function BenchmarkPanel({
                 )}
 
                 {activeJob.recommended_vram_gb !== null &&
-                  activeJob.recommended_vram_gb !== undefined && (
+                  activeJob.recommended_vram_gb !== undefined &&
+                  // Déjà la valeur déclarée : rien à appliquer.
+                  Math.abs(activeJob.recommended_vram_gb - (model?.vram_gb ?? 0)) >= 0.05 && (
                     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
                       <div className="text-xs text-[var(--text-secondary)]">
                         Appliquer le budget VRAM calibré (
@@ -443,6 +462,10 @@ export function BenchmarkPanel({
                           {activeJob.recommended_vram_gb.toFixed(1)} Go
                         </strong>
                         ) dans <code className="font-mono">models.yaml</code> ?
+                        <p className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                          Pic mesuré sur toute la mémoire GPU : si d&apos;autres modèles étaient
+                          chargés pendant la mesure, ils y sont comptés.
+                        </p>
                       </div>
                       <Button
                         variant="primary"
@@ -463,7 +486,14 @@ export function BenchmarkPanel({
           </div>
         )}
 
-        {!activeJob && (
+        {loadingHistory && !activeJob && (
+          <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--text-muted)]">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            Lecture de l&apos;historique…
+          </div>
+        )}
+
+        {!activeJob && !loadingHistory && !error && (
           <div className="text-center py-10 rounded-lg border border-dashed border-[var(--border-strong)] text-[var(--text-muted)] text-xs space-y-1.5">
             <Gauge className="w-5 h-5 mx-auto text-[var(--text-faint)]" />
             <p className="font-medium text-[var(--text-primary)]">
@@ -488,9 +518,9 @@ export function BenchmarkPanel({
                   <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
                     <th className="text-left px-3 py-2">Date</th>
                     <th className="text-left px-3 py-2">Statut</th>
-                    <th className="text-right px-3 py-2">Decode</th>
-                    <th className="text-right px-3 py-2">Prefill</th>
-                    <th className="text-right px-3 py-2">Short TTFT</th>
+                    <th className="text-right px-3 py-2">Génération</th>
+                    <th className="text-right px-3 py-2">Prompt</th>
+                    <th className="text-right px-3 py-2">1er token</th>
                     <th className="text-right px-3 py-2">Débit agrégé</th>
                     <th className="text-right px-3 py-2">Pic VRAM</th>
                     <th className="text-right px-3 py-2">Spec.</th>
@@ -518,9 +548,9 @@ export function BenchmarkPanel({
                                 : "info"
                           }
                           dot
-                          mono
+                          pulse={isLive(j)}
                         >
-                          {j.status}
+                          {STATUS_LABEL[j.status] ?? j.status}
                         </Badge>
                       </td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums font-medium">

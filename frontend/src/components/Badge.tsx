@@ -80,40 +80,29 @@ export function TechTag({
   );
 }
 
+const MODEL_STATE: Record<string, { label: string; tone: BadgeTone; pulse?: boolean; hint: string }> = {
+  ready: { label: "En service", tone: "ok", hint: "llama-server répond (ready)" },
+  loading: { label: "Chargement", tone: "info", pulse: true, hint: "Démarrage de llama-server (loading)" },
+  unloading: { label: "Déchargement", tone: "warn", pulse: true, hint: "Drain puis arrêt (unloading)" },
+  unload_uncertain: {
+    label: "Arrêt incertain",
+    tone: "danger",
+    hint: "Le backend n'a pas confirmé l'arrêt : VRAM peut-être encore occupée (unload_uncertain)",
+  },
+};
+
 export function ModelStateBadge({ state }: { state: string }) {
-  const s = state.toLowerCase();
-  if (s === "ready") {
-    return (
-      <Badge tone="ok" dot mono>
-        READY
-      </Badge>
-    );
-  }
-  if (s === "loading") {
-    return (
-      <Badge tone="info" dot pulse mono>
-        LOADING
-      </Badge>
-    );
-  }
-  if (s === "unloading") {
-    return (
-      <Badge tone="warn" dot pulse mono>
-        UNLOADING
-      </Badge>
-    );
-  }
-  if (s === "unload_uncertain") {
-    return (
-      <Badge tone="danger" dot mono>
-        UNCERTAIN
-      </Badge>
-    );
-  }
+  const meta = MODEL_STATE[state.toLowerCase()] ?? {
+    label: "Non chargé",
+    tone: "neutral" as BadgeTone,
+    hint: "Chargé à la première requête (unloaded)",
+  };
   return (
-    <Badge tone="neutral" dot mono>
-      UNLOADED
-    </Badge>
+    <span title={meta.hint} className="inline-flex">
+      <Badge tone={meta.tone} dot pulse={meta.pulse}>
+        {meta.label}
+      </Badge>
+    </span>
   );
 }
 

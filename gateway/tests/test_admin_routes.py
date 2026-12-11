@@ -613,3 +613,29 @@ def test_revoke_key_known_prefix_succeeds_and_key_becomes_inactive(
         f"/admin/keys/{key_row['key_prefix']}", headers=admin_headers,
     )
     assert second_response.status_code == 404
+
+
+# ── PATCH /admin/users : effacement de email et notes ─────────────────────────
+
+def test_patch_user_clears_email_and_notes(client, admin_headers, temp_db):
+    """null ou chaîne vide efface email/notes ; un champ omis reste inchangé."""
+    import asyncio
+
+    import database as db
+
+    asyncio.run(db.init_db())
+    asyncio.run(db.create_user(username="alice", email="alice@example.org", notes="note"))
+
+    response = client.patch(
+        "/admin/users/alice", json={"email": None, "notes": "  "}, headers=admin_headers
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["email"] is None
+    assert body["notes"] is None
+    # Contrôle positif : les champs non envoyés sont conservés.
+    assert body["rpm_limit"] > 0 and body["is_active"] is True
+
+    # is_active=null n'efface rien (colonne non nullable) : requête vide → 422.
+    response = client.patch("/admin/users/alice", json={"is_active": None}, headers=admin_headers)
+    assert response.status_code == 422

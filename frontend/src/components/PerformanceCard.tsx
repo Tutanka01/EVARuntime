@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatDateTime, formatGb, formatMs, formatPct } from "../lib/format";
+import { labRecommendationApplied } from "../lib/advice";
 import type {
   AdvicePatch,
   BenchmarkJob,
@@ -23,6 +24,7 @@ import type {
   ExperimentObjectiveKey,
   ExperimentRequest,
   ExperimentTrial,
+  ModelAdvice,
   ModelStatus,
   TrialVerdict,
 } from "../types/api";
@@ -43,6 +45,8 @@ export type PerfRequest =
 interface PerformanceCardProps {
   model: ModelStatus;
   request: PerfRequest | null;
+  /** Configuration en service : une recommandation déjà appliquée n'est plus proposée. */
+  config: ModelAdvice["config"] | null;
   onOpenHistory: () => void;
   onApplyRecommendation: (patch: AdvicePatch, label: string) => void;
   onFinished: () => void;
@@ -226,12 +230,14 @@ function trialMetric(t: ExperimentTrial, key: "decode" | "prefill" | "aggregate"
 
 function ExperimentView({
   exp,
+  config,
   onApply,
   onCancel,
   onRetryForced,
   cancelling,
 }: {
   exp: Experiment;
+  config: ModelAdvice["config"] | null;
   onApply: (patch: AdvicePatch, label: string) => void;
   onCancel: () => void;
   onRetryForced: () => void;
@@ -240,13 +246,15 @@ function ExperimentView({
   const live = running(exp.status);
   const current = exp.trials.find((t) => t.status === "running");
   const done = exp.trials.filter((t) => t.status !== "pending" && t.status !== "running").length;
-  // Auto-tune : le budget, plus le contrôle final.
-  const total = exp.kind === "autotune" ? exp.max_trials + 1 : exp.trials.length;
+  // Auto-tune et A/B : max_trials (référence + variantes) plus le contrôle final.
+  const total = exp.kind === "baseline" ? exp.trials.length : exp.max_trials + 1;
   const showAggregate = exp.workload_spec.concurrency > 1;
   const showCache = exp.trials.some((t) => t.warm_cached_share != null);
   // Même seuil que le labo : 10 points sous la configuration actuelle.
   const baseCache = exp.trials[0]?.warm_cached_share;
   const busyRefusal = exp.status === "failed" && /forcez/i.test(exp.error ?? "");
+  const applied =
+    exp.recommendation != null && config != null && labRecommendationApplied(exp.recommendation.patch, config);
 
   return (
     <div className="space-y-2.5">
@@ -431,14 +439,21 @@ function ExperimentView({
               <div className="text-[10.5px] text-[var(--signal-warn-text)]">{exp.recommendation.note}</div>
             )}
           </div>
-          <Button
-            variant="primary"
-            size="xs"
-            onClick={() => onApply(exp.recommendation!.patch, exp.recommendation!.label)}
-          >
-            <Check className="w-3 h-3" />
-            <span>Appliquer</span>
-          </Button>
+          {applied ? (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--signal-ok-text)]">
+              <Check className="w-3 h-3" />
+              Appliquée — en service
+            </span>
+          ) : (
+            <Button
+              variant="primary"
+              size="xs"
+              onClick={() => onApply(exp.recommendation!.patch, exp.recommendation!.label)}
+            >
+              <Check className="w-3 h-3" />
+              <span>Appliquer</span>
+            </Button>
+          )}
         </div>
       )}
 
@@ -454,6 +469,7 @@ function ExperimentView({
 export function PerformanceCard({
   model,
   request,
+  config,
   onOpenHistory,
   onApplyRecommendation,
   onFinished,
@@ -468,7 +484,10 @@ export function PerformanceCard({
   const [pending, setPending] = useState<PendingExperiment | null>(null);
   const [objective, setObjective] = useState<Objective>("auto");
   const [budget, setBudget] = useState<(typeof BUDGETS)[number]["id"]>("6");
+  const [loaded, setLoaded] = useState(false);
+  const [listError, setListError] = useState(false);
   const lastRequest = useRef<number | null>(null);
+  const inFlight = useRef(false);
   const lastBody = useRef<ExperimentRequest | null>(null);
   const cardInput = useRef<HTMLInputElement | null>(null);
 
@@ -477,33 +496,54 @@ export function PerformanceCard({
   const expId = exp?.experiment_id ?? null;
   const benchRunning = running(bench?.status);
   const expRunning = running(exp?.status);
-  const measuring = benchRunning || expRunning || starting;
+  const reserved = model.reserved_by_lab === true;
+  const measuring = benchRunning || expRunning || starting || reserved;
 
-  // Dernière mesure et dernière expérience, y compris celles d'avant un redémarrage.
+  // Dernière mesure et dernière expérience, y compris celles d'avant un
+  // redémarrage. Relu quand le labo prend ou rend le modèle : une expérience
+  // lancée par l'ordonnanceur apparaît alors avec sa progression.
   useEffect(() => {
-    let cancelled = false;
     setBench(null);
     setCompleted(null);
     setExp(null);
+    setLoaded(false);
+  }, [modelId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let failed = false;
     Promise.all([
-      api.listModelBenchmarks(modelId).catch(() => [] as BenchmarkJob[]),
-      api.listExperiments(modelId).catch(() => [] as Experiment[]),
+      api.listModelBenchmarks(modelId).catch(() => {
+        failed = true;
+        return null;
+      }),
+      api.listExperiments(modelId).catch(() => {
+        failed = true;
+        return null;
+      }),
     ]).then(([benches, exps]) => {
       if (cancelled) return;
-      setBench(benches.find((b) => running(b.status)) ?? benches[0] ?? null);
-      setCompleted(benches.find((b) => b.status === "completed") ?? null);
-      setExp(exps[0] ?? null);
+      if (benches) {
+        setBench(benches.find((b) => running(b.status)) ?? benches[0] ?? null);
+        setCompleted(benches.find((b) => b.status === "completed") ?? null);
+      }
+      if (exps) setExp(exps[0] ?? null);
+      setListError(failed);
+      setLoaded(true);
     });
     return () => {
       cancelled = true;
     };
-  }, [modelId]);
+  }, [modelId, reserved]);
 
   // Suivi d'une mesure en cours.
   useEffect(() => {
     if (!benchRunning || !benchId) return;
     const id = benchId;
     const timer = window.setInterval(() => {
+      // Une réponse lente ne doit pas croiser la suivante (toast « terminé » en double).
+      if (inFlight.current) return;
+      inFlight.current = true;
       api
         .getBenchmarkJob(id)
         .then((job) => {
@@ -516,7 +556,10 @@ export function PerformanceCard({
             onNotify("error", job.error ?? "Mesure échouée.");
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight.current = false;
+        });
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [benchId, benchRunning, onFinished, onNotify]);
@@ -525,6 +568,8 @@ export function PerformanceCard({
     if (!expRunning || !expId) return;
     const id = expId;
     const timer = window.setInterval(() => {
+      if (inFlight.current) return;
+      inFlight.current = true;
       api
         .getExperiment(id)
         .then((next) => {
@@ -542,7 +587,10 @@ export function PerformanceCard({
             onFinished();
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight.current = false;
+        });
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [expId, expRunning, onFinished, onNotify]);
@@ -659,8 +707,9 @@ export function PerformanceCard({
   const showExp = exp && (expRunning || !bench || exp.started_at > (bench.started_at ?? ""));
   const estimate = useMemo(() => {
     if (!pending) return 0;
-    const trials = pending.kind === "autotune" ? Number(budget) : 1 + pending.variants.length;
-    return trials;
+    // Contrôle final compris : la configuration actuelle est remesurée en dernier.
+    if (pending.kind === "baseline") return 1;
+    return (pending.kind === "autotune" ? Number(budget) : 1 + pending.variants.length) + 1;
   }, [pending, budget]);
 
   return (
@@ -772,7 +821,20 @@ export function PerformanceCard({
           </div>
         )}
 
-        {!lastBench && !failedBench && !benchRunning && !exp && (
+        {!loaded && (
+          <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            Lecture des mesures…
+          </div>
+        )}
+
+        {loaded && listError && (
+          <p className="text-[11px] text-[var(--signal-warn-text)]">
+            Historique des mesures indisponible pour l&apos;instant.
+          </p>
+        )}
+
+        {loaded && !listError && !lastBench && !failedBench && !benchRunning && !exp && (
           <div className="flex items-start gap-2.5 text-xs text-[var(--text-secondary)]">
             <Gauge className="w-4 h-4 mt-px shrink-0 text-[var(--text-faint)]" />
             <p className="leading-relaxed">
@@ -788,6 +850,7 @@ export function PerformanceCard({
           <div className={lastBench || failedBench ? "pt-3 border-t border-[var(--border-subtle)]" : undefined}>
             <ExperimentView
               exp={exp}
+              config={config}
               cancelling={cancelling}
               onCancel={() => void cancel()}
               onApply={onApplyRecommendation}

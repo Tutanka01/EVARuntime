@@ -82,8 +82,13 @@ export class ApiError extends Error {
     this.body = body;
   }
 
+  /**
+   * 409 levé parce que des requêtes sont encore actives après le drain : seul
+   * cas où « Réessayer » ou « Forcer » peuvent aboutir. Les autres 409
+   * (modèle réservé par le labo, transition bootstrap) sont des erreurs simples.
+   */
   get isBusyConflict(): boolean {
-    return this.status === 409;
+    return this.status === 409 && /requête|ne peut pas être déchargé/i.test(this.detail);
   }
 }
 
@@ -109,6 +114,15 @@ function extractErrorDetail(body: unknown, fallback: string): string {
     if (typeof record.message === "string") return record.message;
   }
   return fallback;
+}
+
+const AUTH_REFUSAL_DETAILS = new Set(["Accès refusé.", "Secret admin incorrect."]);
+
+export function isAuthRefusal(status: number, body: unknown): boolean {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  const detail = body && typeof body === "object" ? (body as Record<string, unknown>).detail : null;
+  return typeof detail === "string" && AUTH_REFUSAL_DETAILS.has(detail);
 }
 
 interface RequestOptions {
@@ -138,17 +152,6 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     credentials: "same-origin",
   });
 
-  if (
-    (resp.status === 401 || resp.status === 403) &&
-    !opts.skipAuthExpiredHook &&
-    !path.includes("/benchmark") &&
-    !path.includes("/experiments") &&
-    !path.includes("/load")
-  ) {
-    clearStoredToken();
-    authExpiredListener?.();
-  }
-
   const contentType = resp.headers.get("content-type") ?? "";
   let parsed: unknown = null;
   if (contentType.includes("application/json")) {
@@ -163,6 +166,13 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     } catch {
       parsed = null;
     }
+  }
+
+  // Seul le refus du secret admin (auth.require_admin) verrouille la session :
+  // un 403 métier (modèle désactivé…) reste une erreur affichée sur place.
+  if (!opts.skipAuthExpiredHook && isAuthRefusal(resp.status, parsed)) {
+    clearStoredToken();
+    authExpiredListener?.();
   }
 
   const allowedNonOk = opts.acceptNonOkStatuses ?? [];

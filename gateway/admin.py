@@ -1683,6 +1683,9 @@ async def get_user(
     return user
 
 
+_CLEARABLE_USER_FIELDS = ("email", "notes")
+
+
 @router.patch("/users/{username}", response_model=UserResponse)
 async def update_user(
     username: str,
@@ -1694,7 +1697,15 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
 
-    updates = body.model_dump(exclude_none=True)
+    # exclude_unset : un champ envoyé à null (ou vide) efface email et notes ;
+    # avec exclude_none, la console ne pouvait jamais vider ces deux champs.
+    updates = body.model_dump(exclude_unset=True)
+    for key in _CLEARABLE_USER_FIELDS:
+        if key in updates and not (updates[key] or "").strip():
+            updates[key] = None
+    updates = {
+        k: v for k, v in updates.items() if v is not None or k in _CLEARABLE_USER_FIELDS
+    }
     if not updates:
         raise HTTPException(status_code=422, detail="Aucun champ à mettre à jour.")
 

@@ -1133,7 +1133,8 @@ eva usage-report --month 2025-03 --summary
 # │ carol        │       15 │        18,200 │         41,022 │      59,222 │            4100 │
 # └──────────────┴──────────┴───────────────┴────────────────┴─────────────┴─────────────────┘
 
-# API REST — résumé mars 2025
+# API REST — résumé mars 2025. Une date de fin seule (`to_date=2025-03-31`)
+# inclut toute la journée (UTC) ; une date-heure reste une borne exacte.
 curl -s "$GW/admin/usage/summary?from_date=2025-03-01&to_date=2025-03-31" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 ```
@@ -1736,7 +1737,7 @@ Toutes les routes `/admin/*` sont restreintes aux IP du réseau privé par nginx
 | `POST` | `/admin/users` | Créer un utilisateur |
 | `GET` | `/admin/users` | Lister tous les utilisateurs |
 | `GET` | `/admin/users/{username}` | Détail d'un utilisateur |
-| `PATCH` | `/admin/users/{username}` | Modifier un utilisateur |
+| `PATCH` | `/admin/users/{username}` | Modifier un utilisateur (`email` ou `notes` à `null` ou vide : effacés) |
 | `DELETE` | `/admin/users/{username}` | **Anonymiser** un utilisateur — RGPD, **irréversible**. La ligne et l'historique `usage_log` sont conservés, les données personnelles effacées, les clés révoquées ([détail](#anonymiser-un-utilisateur-droit-à-leffacement-rgpd)) |
 
 ### Clés API

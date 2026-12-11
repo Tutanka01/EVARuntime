@@ -10,6 +10,7 @@ import {
   Search,
   UserX,
   Plus,
+  Loader2,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
@@ -61,6 +62,8 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
   const [creatingKey, setCreatingKey] = useState(false);
   const [revealedKey, setRevealedKey] = useState<KeyCreateResponse | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [revokeArmed, setRevokeArmed] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState<string | null>(null);
 
   // Anonymize modal
   const [anonUser, setAnonUser] = useState<UserRecord | null>(null);
@@ -69,15 +72,21 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
 
   function loadAll() {
     setLoading(true);
+    // Un échec garde la liste affichée (et le dit) au lieu de la vider.
     Promise.all([
-      api.listUsers().catch(() => []),
-      api.getUserMetrics("30d").catch(() => []),
+      api.listUsers().catch((err) => {
+        onNotify("error", err instanceof ApiError ? err.detail : "Liste des utilisateurs indisponible.");
+        return null;
+      }),
+      api.getUserMetrics("30d").catch(() => null),
     ])
       .then(([uList, mList]) => {
-        setUsers(uList);
-        const map: Record<string, UserPeriodMetric> = {};
-        for (const m of mList) map[m.username] = m;
-        setMetricsByUser(map);
+        if (uList) setUsers(uList);
+        if (mList) {
+          const map: Record<string, UserPeriodMetric> = {};
+          for (const m of mList) map[m.username] = m;
+          setMetricsByUser(map);
+        }
       })
       .finally(() => setLoading(false));
   }
@@ -141,11 +150,12 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
     try {
       if (editingUser) {
         await api.updateUser(editingUser.username, {
-          email: fEmail.trim() || undefined,
+          // null efface la valeur (un champ vidé doit l'être vraiment).
+          email: fEmail.trim() || null,
           is_active: fActive,
           rpm_limit: rpm,
           monthly_token_limit: monthly,
-          notes: fNotes.trim() || undefined,
+          notes: fNotes.trim() || null,
         });
         onNotify("success", `Utilisateur « ${editingUser.username} » mis à jour.`);
       } else {
@@ -203,7 +213,10 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
     try {
       const created = await api.createUserKey(keysUser.username, {
         name: newKeyName.trim() || null,
-        expires_at: newKeyExpiry.trim() || null,
+        // Fin de la journée choisie (heure locale) : une date seule expirait à 00:00 UTC.
+        expires_at: newKeyExpiry.trim()
+          ? new Date(`${newKeyExpiry.trim()}T23:59:59`).toISOString()
+          : null,
       });
       setRevealedKey(created);
       setNewKeyName("");
@@ -221,8 +234,15 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
     }
   }
 
+  // Révocation en deux clics (« Révoquer » puis « Confirmer ») : une clé de
+  // production ne se coupe pas sur un clic égaré.
   async function handleRevokeKey(prefix: string) {
     if (!keysUser) return;
+    if (revokeArmed !== prefix) {
+      setRevokeArmed(prefix);
+      return;
+    }
+    setRevoking(prefix);
     try {
       await api.revokeKey(prefix);
       onNotify("success", `Clé « ${prefix} » révoquée immédiatement.`);
@@ -233,6 +253,9 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
         "error",
         err instanceof ApiError ? err.detail : "Échec de la révocation."
       );
+    } finally {
+      setRevoking(null);
+      setRevokeArmed(null);
     }
   }
 
@@ -260,10 +283,16 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
 
   function handleCopyKey() {
     if (!revealedKey) return;
-    navigator.clipboard?.writeText(revealedKey.api_key).then(() => {
+    const fail = () =>
+      onNotify("warning", "Copie impossible ici (HTTP non sécurisé ?) : sélectionnez la clé et copiez-la à la main.");
+    if (!navigator.clipboard) {
+      fail();
+      return;
+    }
+    navigator.clipboard.writeText(revealedKey.api_key).then(() => {
       setCopiedKey(true);
       setTimeout(() => setCopiedKey(false), 1800);
-    });
+    }, fail);
   }
 
   return (
@@ -555,7 +584,10 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
         onClose={() => {
           setKeysUser(null);
           setRevealedKey(null);
+          setRevokeArmed(null);
         }}
+        // Clé brute affichée : elle serait perdue sur un Échap ou un clic à côté.
+        dismissible={revealedKey === null}
         title={`Clés API — ${keysUser?.username ?? ""}`}
         subtitle="Stockage SHA-256 uniquement : la clé brute n'est affichée qu'une seule fois."
         size="lg"
@@ -585,9 +617,14 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
               <div className="p-2.5 rounded-md bg-[var(--bg-terminal)] text-emerald-300 font-mono text-xs break-all select-all border border-white/10">
                 {revealedKey.api_key}
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)]">
-                Cette valeur brute ne pourra plus jamais être récupérée après fermeture.
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Cette valeur brute ne pourra plus jamais être récupérée après fermeture.
+                </p>
+                <Button variant="secondary" size="xs" onClick={() => setRevealedKey(null)}>
+                  J&apos;ai copié la clé
+                </Button>
+              </div>
             </div>
           )}
 
@@ -671,12 +708,14 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                         {k.name ?? "—"}
                       </td>
                       <td className="px-3 py-2.5">
-                        {k.is_active ? (
+                        {!k.is_active ? (
+                          <Badge tone="neutral">Révoquée</Badge>
+                        ) : k.expires_at && new Date(k.expires_at).getTime() < Date.now() ? (
+                          <Badge tone="warn">Expirée</Badge>
+                        ) : (
                           <Badge tone="ok" dot>
                             Active
                           </Badge>
-                        ) : (
-                          <Badge tone="neutral">Révoquée</Badge>
                         )}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
@@ -687,14 +726,26 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                       </td>
                       <td className="px-3 py-2.5 text-right">
                         {k.is_active && (
-                          <Button
-                            variant="danger-ghost"
-                            size="xs"
-                            onClick={() => handleRevokeKey(k.key_prefix)}
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Révoquer</span>
-                          </Button>
+                          <div className="inline-flex items-center gap-1">
+                            {revokeArmed === k.key_prefix && revoking === null && (
+                              <Button variant="ghost" size="xs" onClick={() => setRevokeArmed(null)}>
+                                Annuler
+                              </Button>
+                            )}
+                            <Button
+                              variant={revokeArmed === k.key_prefix ? "danger" : "danger-ghost"}
+                              size="xs"
+                              disabled={revoking !== null}
+                              onClick={() => handleRevokeKey(k.key_prefix)}
+                            >
+                              {revoking === k.key_prefix ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3 h-3" />
+                              )}
+                              <span>{revokeArmed === k.key_prefix ? "Confirmer" : "Révoquer"}</span>
+                            </Button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -710,12 +761,13 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
       <Modal
         open={anonUser !== null}
         onClose={() => setAnonUser(null)}
+        dismissible={!anonymizing}
         title={`Anonymiser « ${anonUser?.username ?? ""} » (RGPD — DEC-001)`}
         subtitle="Action irréversible : efface les données personnelles tout en préservant l'audit."
         size="md"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setAnonUser(null)}>
+            <Button variant="secondary" disabled={anonymizing} onClick={() => setAnonUser(null)}>
               Annuler
             </Button>
             <Button

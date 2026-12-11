@@ -91,6 +91,8 @@ export function FindingCard({ finding, config, busy, onApply, onAction }: Findin
   const Icon = SEVERITY_ICON[finding.severity];
   const confidence = CONFIDENCE_META[finding.confidence];
   const diff = finding.patch ? patchDiff(finding.patch, config) : [];
+  // Un patch sans effet sur la configuration courante n'a rien à appliquer.
+  const applicable = finding.patch !== null && diff.length > 0;
   const delta = formatDeltaGb(finding.memory_delta_gb);
   const action = actionLabel(finding);
   const convert = finding.action?.kind === "convert" ? finding.action : null;
@@ -144,9 +146,9 @@ export function FindingCard({ finding, config, busy, onApply, onAction }: Findin
             </div>
           )}
 
-          {(finding.patch || action || finding.docs) && (
+          {(applicable || action || finding.docs) && (
             <footer className="mt-2.5 flex flex-wrap items-center gap-2">
-              {finding.patch && (
+              {applicable && (
                 <Button
                   variant={finding.severity === "info" ? "secondary" : "primary"}
                   size="xs"
@@ -178,7 +180,7 @@ export function FindingCard({ finding, config, busy, onApply, onAction }: Findin
               {finding.fits_after === false && (
                 <Badge tone="danger">ne tient plus dans le budget</Badge>
               )}
-              {finding.patch && patchReloads(finding.patch) && (
+              {applicable && finding.patch && patchReloads(finding.patch) && (
                 <span className="text-[10px] text-[var(--text-muted)]">relance llama-server</span>
               )}
               {finding.docs && (
@@ -215,25 +217,33 @@ export function ApplyDialog({ finding, config, modelId, busy, onCancel, onConfir
   const rows = patchDiff(finding.patch, config);
   const delta = formatDeltaGb(finding.memory_delta_gb);
   const reloads = patchReloads(finding.patch);
+  const nothing = rows.length === 0;
   return (
     <Modal
       open
       onClose={onCancel}
+      dismissible={!busy}
       title={finding.title}
       subtitle={`Modification de « ${modelId} » dans models.yaml`}
       size="md"
       footer={
         <>
-          <Button variant="secondary" onClick={onCancel}>
+          <Button variant="secondary" disabled={busy} onClick={onCancel}>
             Annuler
           </Button>
-          <Button variant="primary" disabled={busy} onClick={onConfirm}>
+          <Button variant="primary" disabled={busy || nothing} onClick={onConfirm}>
             {reloads ? <RefreshCw className="w-3.5 h-3.5" /> : <Check className="w-3.5 h-3.5" />}
             <span>Appliquer</span>
           </Button>
         </>
       }
     >
+      {nothing ? (
+        <p className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <Check className="w-3.5 h-3.5 text-[var(--signal-ok-text)]" />
+          Ces réglages sont déjà ceux de la configuration en service : rien à appliquer.
+        </p>
+      ) : (
       <div className="space-y-3">
         <div className="px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
           <DiffTable rows={rows} />
@@ -256,7 +266,7 @@ export function ApplyDialog({ finding, config, modelId, busy, onCancel, onConfir
           ) : (
             <li>Aucun redémarrage : seule l&apos;admission par l&apos;ordonnanceur change.</li>
           )}
-          {finding.patch.vram_gb === undefined && finding.patch.llama_params && (
+          {finding.patch.vram_gb === undefined && patchReloads(finding.patch) && (
             <li>
               vram_gb n&apos;est pas modifié : le diagnostic suivant indiquera s&apos;il faut
               l&apos;ajuster.
@@ -264,6 +274,7 @@ export function ApplyDialog({ finding, config, modelId, busy, onCancel, onConfir
           )}
         </ul>
       </div>
+      )}
     </Modal>
   );
 }

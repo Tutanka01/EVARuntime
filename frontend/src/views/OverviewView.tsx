@@ -85,18 +85,20 @@ export function OverviewView({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    // Rafraîchi toutes les 15 s : un échec ponctuel garde les valeurs déjà
+    // affichées au lieu de les remplacer par des zéros.
     Promise.all([
-      api.getMetricsOverview().catch(() => null),
-      api.getTimeseries(period).catch(() => []),
-      api.getStatusCodes(period).catch(() => []),
-      api.getLlamaMetrics().catch(() => ({})),
+      api.getMetricsOverview().catch(() => undefined),
+      api.getTimeseries(period).catch(() => undefined),
+      api.getStatusCodes(period).catch(() => undefined),
+      api.getLlamaMetrics().catch(() => undefined),
     ])
       .then(([ov, ts, sc, lm]) => {
         if (cancelled) return;
-        setOverview(ov);
-        setSeries(ts);
-        setStatusCodes(sc);
-        setLlamaMetrics(lm);
+        if (ov !== undefined) setOverview(ov);
+        if (ts !== undefined) setSeries(ts);
+        if (sc !== undefined) setStatusCodes(sc);
+        if (lm !== undefined) setLlamaMetrics(lm);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -105,6 +107,8 @@ export function OverviewView({
       cancelled = true;
     };
   }, [period, refreshTick]);
+
+  const seriesKey = useMemo(() => JSON.stringify(series), [series]);
 
   // Traffic & Tokens chart — restrained Vercel/Linear precision styling
   useEffect(() => {
@@ -238,7 +242,10 @@ export function OverviewView({
       trafficChartRef.current?.destroy();
       trafficChartRef.current = null;
     };
-  }, [series, period, theme]);
+    // Clé de contenu : le sondage renvoie souvent les mêmes séries, qu'il ne
+    // faut pas redessiner (l'animation rejouerait toutes les 15 s).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seriesKey, period, theme]);
 
   const budget = status?.vram_budget ?? overview?.models.vram_budget;
   const models = status?.models ?? overview?.models.models ?? [];

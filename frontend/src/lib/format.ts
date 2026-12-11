@@ -1,8 +1,9 @@
 export function formatCompactNumber(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  // Seuils sur la valeur arrondie : 999 950 s'affiche « 1.00M », pas « 1000.0k ».
+  if (abs >= 999_995_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 999_950) return `${(value / 1_000_000).toFixed(2)}M`;
   if (abs >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
   return new Intl.NumberFormat("fr-FR").format(Math.round(value));
 }

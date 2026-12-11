@@ -17,7 +17,7 @@ import {
   formatParamValue,
 } from "../lib/advice";
 import { formatDateTime, formatExactInt, formatGb, formatMs, formatPct } from "../lib/format";
-import { buildLlamaCommandPreview } from "../lib/llamaCmd";
+import { buildLlamaCommandPreview, isDraftFileType } from "../lib/llamaCmd";
 import type {
   AdviceFinding,
   AdvicePatch,
@@ -82,8 +82,13 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
 function Row({ label, value, mono = true }: { label: string; value: React.ReactNode; mono?: boolean }) {
   return (
     <div className="flex items-baseline justify-between gap-3 py-0.5 text-[11.5px]">
-      <span className="text-[var(--text-muted)] shrink-0">{label}</span>
-      <span className={`text-right text-[var(--text-primary)] truncate ${mono ? "font-mono" : ""}`}>
+      <span className="text-[var(--text-muted)] min-w-0 truncate" title={label}>
+        {label}
+      </span>
+      <span
+        className={`text-right text-[var(--text-primary)] shrink-0 max-w-[60%] truncate ${mono ? "font-mono" : ""}`}
+        title={typeof value === "string" ? value : undefined}
+      >
         {value}
       </span>
     </div>
@@ -157,6 +162,18 @@ export function ModelWorkspace({
     reload();
   }, [onRefreshStatus, reload]);
 
+  // Configuration du registre : un réglage manuel, une calibration VRAM ou une
+  // modification par la CLI change cette clé et relance le diagnostic. Sans
+  // elle, « Appliquer » construirait llama_params depuis une config périmée et
+  // écraserait le réglage manuel.
+  const configSig = JSON.stringify([
+    model.llama_params,
+    model.speculative,
+    model.vram_gb,
+    model.idle_timeout_seconds,
+    model.enabled,
+  ]);
+
   // Recalcul à l'ouverture, sur demande, et quand l'état du modèle change
   // (un chargement terminé apporte les mesures réelles).
   useEffect(() => {
@@ -179,7 +196,7 @@ export function ModelWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [model.id, model.state, nonce]);
+  }, [model.id, model.state, nonce, configSig]);
 
   const grouped = useMemo(() => {
     const out = new Map<string, AdviceFinding[]>();
@@ -240,11 +257,66 @@ export function ModelWorkspace({
   const params = advice?.config.llama_params;
   const isLoaded = model.state === "ready" || model.state === "loading";
   const reserved = model.reserved_by_lab === true;
+  // Le labo tient le modèle : toute modification serait refusée (409).
+  const locked = applying || busy || reserved;
   // Sans diagnostic possible (en-tête illisible), le journal est la seule piste : en tête aussi.
-  const incidentsFirst = (model.unacked_incidents ?? 0) > 0 || advice?.header_readable === false;
+  // Diagnostic indisponible (erreur, mode cluster) : le journal reste affiché, en tête.
+  const incidentsFirst =
+    (model.unacked_incidents ?? 0) > 0 || advice?.header_readable === false || (error !== null && !advice);
   const eventsCard = (
-    <ModelEventsCard model={model} onAcknowledged={onAcknowledged} onNotify={onNotify} />
+    <ModelEventsCard
+      model={model}
+      refreshKey={nonce}
+      onAcknowledged={onAcknowledged}
+      onNotify={onNotify}
+    />
   );
+
+  const diagnosticCard = advice ? (
+    <Card
+      title="Diagnostic"
+      aside={
+        <div className="flex items-center gap-1.5">
+          {SEVERITY_ORDER.filter((s) => advice.summary[s] > 0).map((s) => (
+            <Badge key={s} tone={SEVERITY_META[s].tone} dot>
+              {severityCount(s, advice.summary[s])}
+            </Badge>
+          ))}
+        </div>
+      }
+    >
+      {advice.findings.length === 0 ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          Rien à signaler : configuration cohérente avec le fichier, le matériel et le trafic.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {SEVERITY_ORDER.filter((s) => grouped.has(s)).map((s) => (
+            <div key={s} className="space-y-2">
+              <h3 className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-faint)]">
+                {SEVERITY_META[s].label}
+              </h3>
+              {grouped.get(s)!.map((f) => (
+                <FindingCard
+                  key={f.id}
+                  finding={f}
+                  config={advice.config}
+                  busy={locked}
+                  onApply={setApplyTarget}
+                  onAction={handleAction}
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="mt-3 text-[10.5px] text-[var(--text-faint)]">
+        Diagnostic du {formatDateTime(advice.generated_at)} · trafic des{" "}
+        {Math.round((usage?.window_hours ?? 168) / 24)} derniers jours ·{" "}
+        {measured ? `mesures du ${formatDateTime(measured.measured_at)}` : "sans mesure de chargement"}
+      </p>
+    </Card>
+  ) : null;
 
   const command = useMemo(() => {
     if (!advice) return "";
@@ -369,9 +441,14 @@ export function ModelWorkspace({
       {incidentsFirst && eventsCard}
 
       {advice && !advice.header_readable && (
-        <div className="rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] px-4 py-3 text-xs text-[var(--signal-warn-text)]">
-          L&apos;en-tête GGUF de ce modèle est illisible : aucun diagnostic n&apos;est possible.
-        </div>
+        <>
+          <div className="rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] px-4 py-3 text-xs text-[var(--signal-warn-text)]">
+            L&apos;en-tête GGUF de ce modèle est illisible : seul le journal des événements peut
+            être analysé.
+          </div>
+          {/* Les règles du journal (crashs, échecs de chargement…) restent évaluées. */}
+          {advice.findings.length > 0 && diagnosticCard}
+        </>
       )}
 
       {advice && advice.header_readable && (
@@ -381,6 +458,7 @@ export function ModelWorkspace({
             <PerformanceCard
               model={model}
               request={perfRequest}
+              config={advice.config}
               onOpenHistory={onOpenBenchmark}
               onApplyRecommendation={(patch, label) =>
                 setApplyTarget(synthesizedFinding(patch, `Recommandation du labo : ${label}`, "lab.recommendation"))
@@ -388,49 +466,7 @@ export function ModelWorkspace({
               onFinished={onMeasured}
               onNotify={onNotify}
             />
-            <Card
-              title="Diagnostic"
-              aside={
-                <div className="flex items-center gap-1.5">
-                  {SEVERITY_ORDER.filter((s) => advice.summary[s] > 0).map((s) => (
-                    <Badge key={s} tone={SEVERITY_META[s].tone} dot>
-                      {severityCount(s, advice.summary[s])}
-                    </Badge>
-                  ))}
-                </div>
-              }
-            >
-              {advice.findings.length === 0 ? (
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Rien à signaler : configuration cohérente avec le fichier, le matériel et le trafic.
-                </p>
-              ) : (
-                <div className="space-y-4">
-                  {SEVERITY_ORDER.filter((s) => grouped.has(s)).map((s) => (
-                    <div key={s} className="space-y-2">
-                      <h3 className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-faint)]">
-                        {SEVERITY_META[s].label}
-                      </h3>
-                      {grouped.get(s)!.map((f) => (
-                        <FindingCard
-                          key={f.id}
-                          finding={f}
-                          config={advice.config}
-                          busy={applying || busy}
-                          onApply={setApplyTarget}
-                          onAction={handleAction}
-                        />
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
-              <p className="mt-3 text-[10.5px] text-[var(--text-faint)]">
-                Diagnostic du {formatDateTime(advice.generated_at)} · trafic des{" "}
-                {Math.round((usage?.window_hours ?? 168) / 24)} derniers jours ·{" "}
-                {measured ? `mesures du ${formatDateTime(measured.measured_at)}` : "sans mesure de chargement"}
-              </p>
-            </Card>
+            {diagnosticCard}
 
             <div id="acceleration">
               <Card
@@ -448,10 +484,17 @@ export function ModelWorkspace({
                 <DraftFinder
                   modelId={model.id}
                   advice={advice}
-                  busy={applying || busy}
+                  busy={locked}
                   searchRequest={hubSearch}
                   onUseDraft={(patch, label) =>
-                    setApplyTarget(synthesizedFinding(patch, `Utiliser ${label} comme draft`))
+                    setApplyTarget(
+                      synthesizedFinding(
+                        patch,
+                        isDraftFileType(patch.speculative?.type ?? "disabled")
+                          ? `Utiliser ${label} comme draft`
+                          : `Activer le speculative decoding ${label}`
+                      )
+                    )
                   }
                   onDownloaded={reload}
                   onNotify={onNotify}
@@ -499,7 +542,7 @@ export function ModelWorkspace({
                   )}
                   {memory.prompt_cache_mib != null && (
                     <Row
-                      label="Cache de prompt (RAM hôte, plafond hors empreinte)"
+                      label="Cache de prompt (RAM hôte)"
                       value={
                         memory.prompt_cache_mib < 0
                           ? "sans limite"

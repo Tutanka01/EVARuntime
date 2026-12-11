@@ -26,7 +26,12 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
   const [toDate, setToDate] = useState("");
   const [limit, setLimit] = useState("200");
 
-  const [summary, setSummary] = useState<UsageSummaryEntry[]>([]);
+  const [allSummary, setSummary] = useState<UsageSummaryEntry[]>([]);
+  // Filtres effectivement appliqués au dernier chargement (pas ceux en cours de saisie).
+  const [applied, setApplied] = useState<{ username: string; limit: number }>({
+    username: "",
+    limit: 200,
+  });
   const [entries, setEntries] = useState<UsageEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -74,6 +79,7 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
       .then(([sum, logs]) => {
         setSummary(sum);
         setEntries(logs);
+        setApplied({ username: u.trim(), limit: parsedLimit });
       })
       .finally(() => setLoading(false));
   }
@@ -97,6 +103,14 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
   }
 
   const hasFilters = Boolean(username.trim() || fromDate || toDate || limit !== "200");
+
+  // L'API du résumé ne filtre pas par utilisateur : le filtre s'applique ici,
+  // pour que les totaux, le tableau et l'export disent la même chose que le journal.
+  const summary = useMemo(
+    () => (applied.username ? allSummary.filter((s) => s.username === applied.username) : allSummary),
+    [allSummary, applied.username]
+  );
+  const truncated = entries.length >= applied.limit;
 
   const totals = useMemo(() => {
     const reqs = summary.reduce((a, s) => a + s.request_count, 0);
@@ -161,7 +175,12 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
           r.request_id ?? "",
         ])
       );
-      onNotify("success", `Export CSV téléchargé (${entries.length} requêtes).`);
+      onNotify(
+        truncated ? "warning" : "success",
+        truncated
+          ? `Export CSV limité aux ${entries.length} requêtes les plus récentes : augmentez la limite pour tout exporter.`
+          : `Export CSV téléchargé (${entries.length} requêtes).`
+      );
     }
   }
 
@@ -191,7 +210,7 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
           />
         </Field>
 
-        <Field label="Date fin" className="lg:col-span-3">
+        <Field label="Date fin (incluse)" className="lg:col-span-3">
           <Input
             mono
             type="date"
@@ -281,6 +300,13 @@ export function UsageView({ refreshTick, onNotify }: UsageViewProps) {
           <span>Exporter CSV</span>
         </Button>
       </div>
+
+      {tab === "logs" && truncated && (
+        <p className="text-[11px] text-[var(--signal-warn-text)]">
+          Journal limité aux {formatExactInt(entries.length)} requêtes les plus récentes de la période :
+          augmentez la limite (10 000 max.) ou réduisez la période pour tout voir.
+        </p>
+      )}
 
       {/* Data Table */}
       <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
