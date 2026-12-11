@@ -1689,8 +1689,8 @@ Le script effectue automatiquement :
 1. Création de l'utilisateur système `llmservice` (sans shell, sans home)
 2. Ajout au groupe `render,video` pour l'accès GPU
 3. Création des répertoires (`/opt/llm-gateway`, `/var/lib/llm-gateway`, `/var/log/llm-gateway`, `/etc/llm-gateway`)
-4. Copie du code source (`gateway`, `cluster/` et `bootstrap/` avec son
-   catalogue) et création du virtualenv Python
+4. Copie du code source (`gateway`, `cluster/`, `bootstrap/` avec son
+   catalogue et `advisor/`) et création du virtualenv Python
 5. Installation des dépendances Python
 6. **Génération automatique des secrets** (`INTERNAL_API_KEY`, `ADMIN_SECRET`)
    dans `/etc/llm-gateway/env`, avec `TOTAL_VRAM_GB` mesuré (somme des
@@ -2516,8 +2516,8 @@ Ce que fait le script :
 1. Refuse un checkout sale puis exécute `git pull --ff-only` (rien sur un
    checkout figé)
 2. Synchronise les modules racine, `cluster/`, `bootstrap/` avec son catalogue,
-   les contraintes `requirements.txt` et le `requirements.lock` vérifié vers
-   `/opt/llm-gateway/`
+   `advisor/`, les contraintes `requirements.txt` et le `requirements.lock`
+   vérifié vers `/opt/llm-gateway/`
 3. Synchronise le répertoire `static/` (dashboard HTML…)
 4. Construit un **nouveau venv**, installe uniquement les versions et empreintes
    de `requirements.lock`, puis exige `pip check`; l'ancien venv reste intact

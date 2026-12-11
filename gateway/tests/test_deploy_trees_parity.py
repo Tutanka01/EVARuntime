@@ -1177,9 +1177,11 @@ def test_macos_update_rollback_sur_echec_pip_et_sort_non_nul(tmp_path: Path) -> 
     install = base / "gateway"
     (install / "cluster").mkdir(parents=True)
     (install / "bootstrap").mkdir(parents=True)
+    (install / "advisor").mkdir(parents=True)
     (install / "static").mkdir(parents=True)
     (install / "venv" / "bin").mkdir(parents=True)
     (install / "main.py").write_text("# version-originale\n", encoding="utf-8")
+    (install / "advisor" / "report.py").write_text("# advisor-original\n", encoding="utf-8")
     (install / "requirements.txt").write_text("old\n", encoding="utf-8")
     (install / "requirements.lock").write_text("old\n", encoding="utf-8")
     (install / "static" / "dashboard.html").write_text("old-ui\n", encoding="utf-8")
@@ -1220,6 +1222,7 @@ def test_macos_update_rollback_sur_echec_pip_et_sort_non_nul(tmp_path: Path) -> 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "ROLLBACK transactionnel" in proc.stdout
     assert (install / "main.py").read_text(encoding="utf-8") == "# version-originale\n"
+    assert (install / "advisor" / "report.py").read_text(encoding="utf-8") == "# advisor-original\n"
     assert (install / "static" / "dashboard.html").read_text(encoding="utf-8") == "old-ui\n"
     assert (install / "venv" / "marker.txt").read_text(encoding="utf-8") == "old-venv\n"
 

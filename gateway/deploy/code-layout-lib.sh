@@ -2,7 +2,7 @@
 # Layout du code Python déployé sous /opt/llm-gateway.
 #
 # Les scripts d'installation et de mise à jour doivent copier le même ensemble :
-# modules racine, package cluster et package bootstrap avec son catalogue. Garder
+# modules racine, packages cluster, bootstrap (avec son catalogue) et advisor. Garder
 # cette règle dans une fonction sourçable permet de l'exercer sans root ni hôte
 # systemd ; une copie oubliée ne doit plus être découverte après installation.
 
@@ -32,6 +32,10 @@ deploy_sync_gateway_code() {
         echo "Source gateway incomplète : package bootstrap/ ou catalog.yaml introuvable" >&2
         return 1
     }
+    [[ -d "$source_root/advisor" ]] || {
+        echo "Source gateway incomplète : package advisor/ introuvable dans $source_root" >&2
+        return 1
+    }
 
     mkdir -p "$target_root"
     cp "$source_root"/*.py "$target_root/"
@@ -39,15 +43,17 @@ deploy_sync_gateway_code() {
 
     # Remplacer les packages plutôt que les superposer : un module supprimé dans
     # une release ne doit pas rester importable dans la suivante.
-    rm -rf "$target_root/cluster" "$target_root/bootstrap"
-    mkdir -p "$target_root/cluster" "$target_root/bootstrap"
+    rm -rf "$target_root/cluster" "$target_root/bootstrap" "$target_root/advisor"
+    mkdir -p "$target_root/cluster" "$target_root/bootstrap" "$target_root/advisor"
     cp "$source_root/cluster"/*.py "$target_root/cluster/"
     cp "$source_root/bootstrap"/*.py "$target_root/bootstrap/"
     cp "$source_root/bootstrap/catalog.yaml" "$target_root/bootstrap/"
+    cp "$source_root/advisor"/*.py "$target_root/advisor/"
 
     rm -rf "$target_root/__pycache__" \
            "$target_root/cluster/__pycache__" \
-           "$target_root/bootstrap/__pycache__"
+           "$target_root/bootstrap/__pycache__" \
+           "$target_root/advisor/__pycache__"
 }
 
 
@@ -117,6 +123,8 @@ deploy_snapshot_gateway_code() {
         cp -a "$installed_root/cluster" "$snapshot_root/cluster"
     [[ ! -d "$installed_root/bootstrap" ]] || \
         cp -a "$installed_root/bootstrap" "$snapshot_root/bootstrap"
+    [[ ! -d "$installed_root/advisor" ]] || \
+        cp -a "$installed_root/advisor" "$snapshot_root/advisor"
     [[ ! -d "$installed_root/deploy" ]] || \
         cp -a "$installed_root/deploy" "$snapshot_root/deploy"
 }
@@ -134,15 +142,18 @@ deploy_restore_gateway_code() {
 
     cp "$snapshot_root"/*.py "$installed_root/"
     cp "$snapshot_root/requirements.txt" "$snapshot_root/requirements.lock" "$installed_root/"
-    rm -rf "$installed_root/cluster" "$installed_root/bootstrap"
+    rm -rf "$installed_root/cluster" "$installed_root/bootstrap" "$installed_root/advisor"
     [[ ! -d "$snapshot_root/cluster" ]] || \
         cp -a "$snapshot_root/cluster" "$installed_root/cluster"
     [[ ! -d "$snapshot_root/bootstrap" ]] || \
         cp -a "$snapshot_root/bootstrap" "$installed_root/bootstrap"
+    [[ ! -d "$snapshot_root/advisor" ]] || \
+        cp -a "$snapshot_root/advisor" "$installed_root/advisor"
     rm -rf "$installed_root/deploy"
     [[ ! -d "$snapshot_root/deploy" ]] || \
         cp -a "$snapshot_root/deploy" "$installed_root/deploy"
     rm -rf "$installed_root/__pycache__" \
            "$installed_root/cluster/__pycache__" \
-           "$installed_root/bootstrap/__pycache__"
+           "$installed_root/bootstrap/__pycache__" \
+           "$installed_root/advisor/__pycache__"
 }
