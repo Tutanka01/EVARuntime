@@ -106,10 +106,17 @@ export function App() {
 
   const notify = useCallback((kind: ToastKind, message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5000);
+    // L'auto-fermeture (success/info) est gérée par ToastStack, qui met le
+    // minuteur en pause au survol ; error/warning restent jusqu'à fermeture.
+    setToasts((prev) => {
+      const next = [...prev, { id, kind, message }];
+      if (next.length <= 4) return next;
+      // Pile bornée à 4 : on retire d'abord le plus ancien toast
+      // auto-fermable, sinon le plus ancien tout court.
+      const victim = next.findIndex((t) => t.kind !== "error" && t.kind !== "warning");
+      next.splice(victim >= 0 && victim < next.length - 1 ? victim : 0, 1);
+      return next;
+    });
   }, []);
 
   const dismissToast = useCallback((id: string) => {
