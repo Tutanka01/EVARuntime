@@ -21,6 +21,7 @@ Le ModelManager crée et détruit les instances dynamiquement.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
@@ -162,6 +163,29 @@ class ModelLoadError(RuntimeError):
     def __init__(self, message: str, diagnostic: str | None = None) -> None:
         super().__init__(message)
         self.diagnostic = diagnostic
+
+
+# Échecs d'exec qui désignent le binaire lui-même (absent, non exécutable…).
+_BINARY_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ENOTDIR})
+
+
+def build_spawn_failure(model_id: str, exc: OSError) -> ModelLoadError:
+    """
+    llama-server n'a même pas pu être lancé (OPS-031).
+
+    Le message (client) reste générique. Le diagnostic (admin) donne la cause
+    système sans chemin, et le réglage à vérifier quand c'est le binaire qui
+    est en cause : sans cette traduction, l'`OSError` brute sortait en 500.
+    """
+    reason = exc.strerror or type(exc).__name__
+    diagnostic = f"lancement de llama-server impossible : {reason}"
+    if exc.errno in _BINARY_ERRNOS:
+        diagnostic += " ; vérifiez LLAMA_SERVER_BIN (`evaruntime doctor`)"
+    return ModelLoadError(
+        f"Le modèle '{model_id}' n'a pas démarré : le processus llama-server "
+        "n'a pas pu être lancé.",
+        diagnostic=diagnostic,
+    )
 
 
 def load_failure_diagnostic(tail: Iterable[str]) -> str | None:
@@ -615,13 +639,21 @@ class ServerManager:
         env = build_child_env()
 
         self._load_parser = LoadReportParser()
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            # Journal serveur : le chemin y figure déjà (ligne « Lancement »).
+            log.error(
+                "llama-server '%s' non lancé (%s) : %s", self._model.id, cmd[0], exc,
+            )
+            self._load_parser = None
+            raise build_spawn_failure(self._model.id, exc) from exc
 
         # Drainer les DEUX pipes : un pipe plein (64 KB) bloque llama-server.
         for pipe in (self._process.stderr, self._process.stdout):

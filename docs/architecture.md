@@ -1046,6 +1046,12 @@ Le tail complet part dans le journal de la gateway au niveau ERROR. Le client
 reçoit un `503` au message générique, sans stderr ni chemin de fichier : le
 diagnostic se fait donc dans `journalctl -u llm-gateway`.
 
+Un llama-server qui ne peut même pas être lancé (binaire absent, non
+exécutable : `OSError` de `create_subprocess_exec`) suit le même contrat :
+`build_spawn_failure` en fait un `ModelLoadError`, donc un `503` générique côté
+client, et un diagnostic admin qui donne la cause système et renvoie vers
+`LLAMA_SERVER_BIN`, sans chemin (OPS-031).
+
 ---
 
 ## Décision clé : subprocess vs service séparé
