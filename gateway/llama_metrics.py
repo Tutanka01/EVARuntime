@@ -16,6 +16,7 @@ Module pur : aucun I/O, aucun import de configuration.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 # ── Séries publiées par llama-server b13079 (`/metrics`, préfixe llamacpp:) ──
@@ -68,7 +69,12 @@ def parse_prometheus(text: str) -> dict[str, float]:
     return result
 
 
-def _get(raw: dict[str, float], name: str) -> float | None:
+def value(raw: Mapping[str, float], name: str) -> float | None:
+    """Valeur d'une série au nom courant, ou à défaut sous un ancien nom."""
+    return _get(raw, name)
+
+
+def _get(raw: Mapping[str, float], name: str) -> float | None:
     value = raw.get(name)
     if value is not None:
         return value

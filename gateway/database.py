@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -561,6 +562,31 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX IF NOT EXISTS idx_usage_user_time_tokens "
             "ON usage_log(user_id, timestamp, total_tokens)",
             "DROP INDEX IF EXISTS idx_usage_user_time",
+        ),
+    ),
+    Migration(
+        version=4,
+        description="Tables perf_runs et load_reports (mesures de performance persistées)",
+        # Mesures du benchmark et du labo, et dernier relevé mémoire de
+        # llama-server par modèle (ADV-002). Ni utilisateur ni prompt : des
+        # identifiants de modèle, des paramètres de lancement et des nombres.
+        statements=(
+            "CREATE TABLE IF NOT EXISTS perf_runs ("
+            " id          TEXT PRIMARY KEY,"
+            " kind        TEXT NOT NULL CHECK (kind IN ('benchmark', 'experiment')),"
+            " model_id    TEXT NOT NULL,"
+            " status      TEXT NOT NULL,"
+            " started_at  TEXT NOT NULL,"
+            " finished_at TEXT,"
+            " payload     TEXT NOT NULL"
+            ")",
+            "CREATE INDEX IF NOT EXISTS idx_perf_runs_model "
+            "ON perf_runs(model_id, kind, started_at)",
+            "CREATE TABLE IF NOT EXISTS load_reports ("
+            " model_id    TEXT PRIMARY KEY,"
+            " measured_at TEXT NOT NULL,"
+            " payload     TEXT NOT NULL"
+            ")",
         ),
     ),
 )
@@ -1541,3 +1567,114 @@ async def get_model_traffic_samples(
             (f"-{period_hours}", model, limit),
         )).fetchall()
         return [dict(r) for r in rows]
+
+
+# ── Mesures de performance (benchmark, labo) et relevés mémoire ──────────────
+#
+# Écritures rares (une par mesure terminée, une par chargement de modèle) :
+# connexion dédiée, hors du chemin chaud. Les payloads sont les dicts JSON
+# déjà servis par l'API admin ; ils ne contiennent ni utilisateur ni prompt.
+
+PERF_RUNS_KEEP_PER_MODEL = 50
+_PERF_KINDS = ("benchmark", "experiment")
+
+
+async def save_perf_run(kind: str, run: dict) -> None:
+    """Enregistre (ou remplace) une mesure terminée ; rétention bornée par modèle."""
+    if kind not in _PERF_KINDS:
+        raise ValueError(f"Type de mesure inconnu : {kind!r}")
+    run_id = run.get("job_id") or run.get("experiment_id")
+    model_id = run.get("model_id")
+    if not run_id or not model_id:
+        raise ValueError("Mesure sans identifiant ni modèle : non enregistrée.")
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO perf_runs
+                (id, kind, model_id, status, started_at, finished_at, payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id, kind, model_id, str(run.get("status") or "unknown"),
+                str(run.get("started_at") or datetime.now(timezone.utc).isoformat()),
+                run.get("finished_at"), json.dumps(run, separators=(",", ":")),
+            ),
+        )
+        await db.execute(
+            """
+            DELETE FROM perf_runs
+            WHERE model_id = ? AND kind = ? AND id NOT IN (
+                SELECT id FROM perf_runs WHERE model_id = ? AND kind = ?
+                ORDER BY started_at DESC LIMIT ?
+            )
+            """,
+            (model_id, kind, model_id, kind, PERF_RUNS_KEEP_PER_MODEL),
+        )
+        await db.commit()
+
+
+async def list_perf_runs(model_id: str, kind: str, limit: int = 30) -> list[dict]:
+    """Mesures persistées d'un modèle, la plus récente d'abord."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT payload FROM perf_runs
+            WHERE model_id = ? AND kind = ?
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (model_id, kind, int(limit)),
+        )).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        try:
+            out.append(json.loads(row["payload"]))
+        except (TypeError, ValueError):
+            logger.warning("Mesure de performance illisible ignorée.")
+    return out
+
+
+async def get_perf_run(run_id: str) -> dict | None:
+    """Une mesure persistée par son identifiant (job ou expérience)."""
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT payload FROM perf_runs WHERE id = ?", (run_id,),
+        )).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["payload"])
+    except (TypeError, ValueError):
+        logger.warning("Mesure de performance illisible ignorée.")
+        return None
+
+
+async def save_load_report(model_id: str, measured_at: str, payload: dict) -> None:
+    """Dernier relevé mémoire de llama-server pour un modèle (un par modèle)."""
+    async with get_db() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO load_reports (model_id, measured_at, payload) VALUES (?, ?, ?)",
+            (model_id, measured_at, json.dumps(payload, separators=(",", ":"))),
+        )
+        await db.commit()
+
+
+async def delete_load_report(model_id: str) -> None:
+    async with get_db() as db:
+        await db.execute("DELETE FROM load_reports WHERE model_id = ?", (model_id,))
+        await db.commit()
+
+
+async def list_load_reports() -> list[tuple[str, dict]]:
+    """Tous les relevés persistés, pour réhydrater `load_report` au démarrage."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT model_id, payload FROM load_reports ORDER BY measured_at"
+        )).fetchall()
+    out: list[tuple[str, dict]] = []
+    for row in rows:
+        try:
+            out.append((row["model_id"], json.loads(row["payload"])))
+        except (TypeError, ValueError):
+            logger.warning("Relevé mémoire illisible ignoré.")
+    return out

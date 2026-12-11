@@ -31,6 +31,7 @@ from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
+import perf_api
 from model_manager import model_manager
 from model_registry import IntegrityError
 from proxy import (
@@ -266,6 +267,9 @@ async def lifespan(app: FastAPI):
     # ouverture ici plutôt qu'à la première requête, fermées au shutdown.
     await db.open_shared_db()
     log.info("Base de données initialisée : %s", settings.db_path)
+    # Mesures de performance et relevés mémoire : réhydratés depuis SQLite,
+    # puis persistés à chaque nouvelle mesure (ADV-002).
+    await perf_api.start_persistence()
 
     # ── Rétention RGPD (usage_log + sauvegardes pre-migration) ────────────────
     # Une passe au démarrage (borne aussi les fichiers hérités d'avant ce
@@ -304,6 +308,9 @@ async def lifespan(app: FastAPI):
     # Un téléchargement Hugging Face en cours tourne dans un thread : il
     # s'arrête au bloc suivant et garde son partiel pour une reprise.
     hub_pull_runner.shutdown()
+    # Une mesure en cours est interrompue avant le déchargement des modèles :
+    # le labo rend sa réservation, sans recharger le modèle.
+    await perf_api.stop_measurements()
     if _retention_task is not None:
         _retention_task.cancel()
         try:
@@ -327,6 +334,7 @@ async def lifespan(app: FastAPI):
     remaining = await drain_pending(settings.shutdown_background_flush_seconds)
     if remaining:
         log.info("Flush des tâches d'arrière-plan : %d encore en cours.", remaining)
+    perf_api.detach_persistence()
     # Après le flush : les dernières lignes d'usage passent par la connexion
     # partagée d'écriture.
     await db.close_shared_db()
@@ -362,6 +370,7 @@ app.add_middleware(
 
 app.include_router(admin_router)
 app.include_router(advisor_router)
+app.include_router(perf_api.router)
 app.include_router(metrics_router)
 
 

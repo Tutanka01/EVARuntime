@@ -39,6 +39,7 @@ class Inputs:
     local_files: Sequence[Path] = ()
     header_of: HeaderOf = drafts.cached_header
     extra: dict[str, Any] = field(default_factory=dict)
+    loaded: bool = False
 
 
 def gguf_summary(header: GgufHeader) -> dict[str, Any]:
@@ -82,8 +83,17 @@ def _file_size(path: Path | None) -> int | None:
         return None
 
 
-def build(inputs: Inputs) -> dict[str, Any]:
-    """Rapport complet. Bloquant : à appeler via `asyncio.to_thread`."""
+Replan = Callable[[Mapping[str, Any]], "memory.MemoryPlan | None"]
+
+
+def planner(inputs: Inputs) -> tuple[GgufHeader | None, Replan]:
+    """
+    En-tête de la cible et fonction de recalcul mémoire pour un patch.
+
+    `replan(patch)` rend le plan mémoire de la configuration courante modifiée
+    par `patch` (même forme que les patchs des constats), ou None si l'en-tête
+    est illisible. Bloquant (lecture d'en-têtes) : hors boucle asyncio.
+    """
     header = inputs.header_of(inputs.path)
     spec = inputs.speculative
     draft_path = Path(spec["draft_path"]) if spec and spec.get("draft_path") else None
@@ -106,6 +116,16 @@ def build(inputs: Inputs) -> dict[str, Any]:
             speculative=new_spec, draft_header=new_draft, mmproj_bytes=mmproj_bytes,
             measured=inputs.measured,
         )
+
+    return header, replan
+
+
+def build(inputs: Inputs) -> dict[str, Any]:
+    """Rapport complet. Bloquant : à appeler via `asyncio.to_thread`."""
+    header, replan = planner(inputs)
+    spec = inputs.speculative
+    draft_path = Path(spec["draft_path"]) if spec and spec.get("draft_path") else None
+    draft_header = inputs.header_of(draft_path) if draft_path else None
 
     plan = replan({})
     local: list[drafts.DraftCandidate] = []
@@ -134,6 +154,7 @@ def build(inputs: Inputs) -> dict[str, Any]:
         local_drafts=local,
         advanced=advanced,
         ram_total_gb=inputs.ram_total_gb,
+        loaded=inputs.loaded,
     )
     findings = rules.evaluate(ctx) if header is not None else []
     counts = {severity: 0 for severity in rules.SEVERITY_ORDER}

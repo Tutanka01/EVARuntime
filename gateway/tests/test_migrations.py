@@ -500,7 +500,7 @@ async def _init_at_version(monkeypatch, version: int) -> None:
         monkeypatch.setattr(db, "MIGRATIONS", full)
 
 
-def test_migration_3_is_declared_last_and_is_pure_sql() -> None:
+def test_migration_3_is_pure_sql() -> None:
     migration = db.MIGRATIONS[2]
     assert migration.version == 3
     assert migration.apply is None
@@ -520,7 +520,7 @@ async def test_migration_3_replaces_quota_index_on_existing_db(temp_db, monkeypa
 
     await db.init_db()
 
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == db.SCHEMA_VERSION
     indexes = _usage_indexes(temp_db)
     assert "idx_usage_user_time_tokens" in indexes
     assert "idx_usage_user_time" not in indexes
@@ -535,7 +535,7 @@ async def test_migration_3_is_idempotent(temp_db, monkeypatch) -> None:
     await _init_at_version(monkeypatch, 2)
     await db.init_db()
     await db.init_db()
-    assert _user_version(temp_db) == 3
+    assert _user_version(temp_db) == db.SCHEMA_VERSION
     assert len(_backups(temp_db)) == 1
 
 

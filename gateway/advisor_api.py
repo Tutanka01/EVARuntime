@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -64,19 +64,19 @@ def _speculative_dict(model) -> dict[str, Any] | None:
     return out
 
 
-@router.get("/models/{model_id}/advice", response_model=ModelAdviceResponse)
-async def model_advice(model_id: str, _: None = Depends(require_admin)) -> dict:
-    """
-    Rapport du conseiller pour un modèle du registre.
+def _is_loaded(model_id: str) -> bool:
+    is_loaded = getattr(model_manager, "is_model_loaded", None)
+    return bool(is_loaded(model_id)) if is_loaded is not None else False
 
-    Mémoire poste par poste (mesurée au dernier chargement quand la
-    configuration n'a pas changé, sinon calculée depuis l'en-tête GGUF), profil
-    de trafic des 7 derniers jours, métriques live si le modèle est chargé,
-    drafts compatibles sur disque et constats triés du plus grave au moins grave.
-    Chaque constat porte, s'il y a lieu, le patch du registre qui le corrige et
-    son effet sur l'empreinte mémoire.
+
+async def gather_inputs(model_id: str) -> report.Inputs:
     """
-    _require_local("Le conseiller")
+    Tout ce que le conseiller croise pour un modèle, collecté sur la boucle.
+
+    Partagé avec le labo de performance (`perf_lab.py`), qui en tire le profil
+    de trafic, le plan mémoire de chaque variante et les patchs à mesurer.
+    Les fichiers GGUF du répertoire autorisé sont listés plus tard, hors boucle.
+    """
     model = _model_or_404(model_id)
 
     status_data = model_manager.status()
@@ -97,26 +97,47 @@ async def model_advice(model_id: str, _: None = Depends(require_admin)) -> dict:
         log.exception("Conseiller : journal d'usage illisible pour '%s'", model_id)
         profile = None
 
+    return report.Inputs(
+        model_id=model_id,
+        path=Path(model.path),
+        vram_gb=float(model.vram_gb),
+        llama_params=asdict(model.llama_params),
+        speculative=_speculative_dict(model),
+        budget_gb=float(budget),
+        unified=hw.unified_memory,
+        hardware=hw.to_dict(),
+        ram_total_gb=hw.ram_total_gb,
+        mmproj_path=Path(model.mmproj_path) if model.mmproj_path else None,
+        measured=stored.to_dict() if stored else None,
+        live=live,
+        usage=profile,
+        loaded=_is_loaded(model_id),
+    )
+
+
+def local_gguf_files() -> list[Path]:
+    """Fichiers GGUF des répertoires autorisés (drafts candidats). Bloquant."""
     allowed = list(settings.allowed_model_dirs or [])
+    return [Path(f["path"]) for f in _scan_allowed_gguf_files(allowed) if not f["is_mmproj"]]
+
+
+@router.get("/models/{model_id}/advice", response_model=ModelAdviceResponse)
+async def model_advice(model_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Rapport du conseiller pour un modèle du registre.
+
+    Mémoire poste par poste (mesurée au dernier chargement quand la
+    configuration n'a pas changé, sinon calculée depuis l'en-tête GGUF), profil
+    de trafic des 7 derniers jours, métriques live si le modèle est chargé,
+    drafts compatibles sur disque et constats triés du plus grave au moins grave.
+    Chaque constat porte, s'il y a lieu, le patch du registre qui le corrige et
+    son effet sur l'empreinte mémoire.
+    """
+    _require_local("Le conseiller")
+    inputs = await gather_inputs(model_id)
 
     def _build() -> dict:
-        files = [Path(f["path"]) for f in _scan_allowed_gguf_files(allowed) if not f["is_mmproj"]]
-        return report.build(report.Inputs(
-            model_id=model_id,
-            path=Path(model.path),
-            vram_gb=float(model.vram_gb),
-            llama_params=asdict(model.llama_params),
-            speculative=_speculative_dict(model),
-            budget_gb=float(budget),
-            unified=hw.unified_memory,
-            hardware=hw.to_dict(),
-            ram_total_gb=hw.ram_total_gb,
-            mmproj_path=Path(model.mmproj_path) if model.mmproj_path else None,
-            measured=stored.to_dict() if stored else None,
-            live=live,
-            usage=profile,
-            local_files=files,
-        ))
+        return report.build(replace(inputs, local_files=local_gguf_files()))
 
     return await asyncio.to_thread(_build)
 

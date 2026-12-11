@@ -425,6 +425,9 @@ class ModelStatusResponse(BaseModel):
     # exposé que par GET /admin/cluster.
     node: Optional[str] = None
     active_requests: Optional[int] = None
+    # Local : modèle réservé par le labo de performance (mesure exclusive en
+    # cours, clients refusés en 503 + Retry-After).
+    reserved_by_lab: Optional[bool] = None
 
 
 class GpuVramSampleResponse(BaseModel):
@@ -587,6 +590,74 @@ class ModelFilesResponse(BaseModel):
     files: list[ModelFileEntry] = Field(default_factory=list)
 
 
+class WorkloadStatResponse(BaseModel):
+    """Répétitions d'une mesure : médiane, étendue et dispersion relative (%)."""
+    median: float
+    min: float
+    max: float
+    n: int
+    spread_pct: float
+
+
+class WorkloadSpecResponse(BaseModel):
+    decode_tokens: int
+    decode_repeats: int
+    prefill_sizes: list[int]
+    prefill_repeats: int
+    concurrency: int
+    concurrency_tokens: int
+    warmup: bool
+
+
+class WorkloadPrefillPointResponse(BaseModel):
+    tokens: int
+    requested_tokens: int
+    # False : runtime sans prompt en tokens, taille approchée par un texte.
+    exact: bool
+    tps: Optional[WorkloadStatResponse] = None
+    ttft_ms: Optional[WorkloadStatResponse] = None
+
+
+class WorkloadConcurrencyResponse(BaseModel):
+    streams: int
+    aggregate_tps: float
+    per_stream_tps: Optional[WorkloadStatResponse] = None
+    ttft_ms: Optional[WorkloadStatResponse] = None
+    wall_s: float
+
+
+class WorkloadSpeculativeResponse(BaseModel):
+    drafted: int
+    accepted: int
+    acceptance: float
+    source: Literal["timings", "metrics"]
+
+
+class WorkloadResultResponse(BaseModel):
+    """Charge déterministe exécutée contre llama-server (`perf_workload.py`)."""
+    spec: WorkloadSpecResponse
+    decode_tps: Optional[WorkloadStatResponse] = None
+    ttft_ms: Optional[WorkloadStatResponse] = None
+    prefill: list[WorkloadPrefillPointResponse] = Field(default_factory=list)
+    concurrency: Optional[WorkloadConcurrencyResponse] = None
+    speculative: Optional[WorkloadSpeculativeResponse] = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    foreign_requests: int = 0
+    disturbed: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class MeasuredMemoryResponse(BaseModel):
+    """Relevé mémoire du chargement (journal de llama-server), en Mio."""
+    device_total_mib: Optional[float] = None
+    host_total_mib: Optional[float] = None
+    kv_bytes_per_token: Optional[float] = None
+    layers_offloaded: Optional[int] = None
+    layers_total: Optional[int] = None
+    measured_at: Optional[str] = None
+
+
 class BenchmarkJobResponse(BaseModel):
     job_id: str
     model_id: str
@@ -605,8 +676,127 @@ class BenchmarkJobResponse(BaseModel):
     vram_peak_gb: Optional[float] = None
     recommended_vram_gb: Optional[float] = None
     speculative_acceptance_ratio: Optional[float] = None
+    decode_spread_pct: Optional[float] = None
+    aggregate_tokens_per_second: Optional[float] = None
+    concurrency_streams: Optional[int] = None
+    foreign_requests: int = 0
+    workload: Optional[WorkloadResultResponse] = None
+    memory: Optional[MeasuredMemoryResponse] = None
+    notes: list[str] = Field(default_factory=list)
     delta_decode_pct: Optional[float] = None
     delta_ttft_pct: Optional[float] = None
+    llama_params: Optional[dict] = None
+    speculative: Optional[dict] = None
+
+
+# ── Labo de performance (/admin/models/{id}/experiments) ──────────────────────
+
+class ExperimentPatchRequest(BaseModel):
+    """Patch d'une variante : même forme que le patch d'un constat du conseiller."""
+    model_config = ConfigDict(extra="forbid")
+
+    llama_params: Optional[dict[str, Any]] = Field(
+        None, description="Paramètres fusionnés dans la configuration courante",
+    )
+    speculative: Optional[dict[str, Any]] = Field(
+        None, description="Bloc speculative complet ; null explicite le désactive",
+    )
+    vram_gb: Optional[float] = Field(
+        None,
+        description=(
+            "Ignoré pendant la mesure (le labo calcule la réservation de chaque essai) ; "
+            "repris tel quel dans la recommandation"
+        ),
+    )
+
+
+class ExperimentVariantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(..., min_length=1, max_length=120)
+    patch: ExperimentPatchRequest
+
+
+class ExperimentRequest(BaseModel):
+    """Corps de POST /admin/models/{id}/experiments."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["baseline", "ab", "autotune"]
+    variants: list[ExperimentVariantRequest] = Field(default_factory=list, max_length=4)
+    objective: Literal["auto", "latency", "decode", "prefill", "throughput"] = "auto"
+    max_trials: int = Field(6, ge=2, le=12, description="Budget d'essais de l'auto-tune")
+    force: bool = Field(
+        False,
+        description="Réserver le modèle même si des requêtes restent actives après le drain",
+    )
+
+
+class ExperimentObjectiveResponse(BaseModel):
+    key: Literal["latency", "decode", "prefill", "throughput"]
+    prompt_tokens: int
+    completion_tokens: int
+    description: str
+
+
+class ExperimentTrialResponse(BaseModel):
+    trial_id: str
+    label: str
+    patch: dict[str, Any]
+    source: str
+    dimension: Optional[str] = None
+    status: Literal["pending", "running", "completed", "failed", "skipped"]
+    phase: Optional[str] = None
+    error: Optional[str] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    cold_start_seconds: Optional[float] = None
+    estimated_vram_gb: Optional[float] = None
+    memory: Optional[MeasuredMemoryResponse] = None
+    workload: Optional[WorkloadResultResponse] = None
+    score: Optional[float] = None
+    noise_pct: Optional[float] = None
+    delta_pct: Optional[float] = None
+    verdict: Optional[Literal["baseline", "faster", "slower", "same", "failed", "skipped"]] = None
+    reference: Optional[str] = None
+
+
+class SearchOptionResponse(BaseModel):
+    label: str
+    patch: dict[str, Any]
+    source: str
+
+
+class SearchDimensionResponse(BaseModel):
+    key: str
+    label: str
+    options: list[SearchOptionResponse]
+
+
+class ExperimentRecommendationResponse(BaseModel):
+    trial_id: str
+    label: str
+    patch: dict[str, Any]
+    gain_pct: Optional[float] = None
+
+
+class ExperimentResponse(BaseModel):
+    experiment_id: str
+    model_id: str
+    kind: Literal["baseline", "ab", "autotune"]
+    objective: ExperimentObjectiveResponse
+    workload_spec: WorkloadSpecResponse
+    max_trials: int
+    status: Literal["pending", "running", "completed", "failed"]
+    phase: str
+    started_at: str
+    finished_at: Optional[str] = None
+    error: Optional[str] = None
+    trials: list[ExperimentTrialResponse]
+    plan: list[SearchDimensionResponse] = Field(default_factory=list)
+    recommendation: Optional[ExperimentRecommendationResponse] = None
+    was_loaded: Optional[bool] = None
+    restored: Optional[bool] = None
+    notes: list[str] = Field(default_factory=list)
     llama_params: Optional[dict] = None
     speculative: Optional[dict] = None
 
@@ -763,7 +953,7 @@ class AdviceFinding(BaseModel):
                     "speculative (remplacé, null le désactive), vram_gb",
     )
     action: Optional[dict[str, Any]] = Field(
-        None, description="load_model | benchmark | search_hub_drafts | convert",
+        None, description="benchmark | baseline | ab_test | search_hub_drafts | convert",
     )
     evidence: dict[str, Any] = Field(default_factory=dict)
     docs: Optional[str] = None

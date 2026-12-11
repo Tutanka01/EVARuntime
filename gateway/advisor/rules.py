@@ -117,6 +117,8 @@ class Context:
     local_drafts: Sequence[DraftCandidate] = ()
     advanced: Sequence[AdvancedOption] = ()
     ram_total_gb: float | None = None
+    # llama-server tourne pour ce modèle : « charger » ne relirait aucun journal.
+    loaded: bool = False
 
     def p(self, key: str, default: Any = None) -> Any:
         return self.llama_params.get(key, default)
@@ -167,16 +169,41 @@ def _llama(**changes: Any) -> dict[str, Any]:
 
 # ── Mesures ───────────────────────────────────────────────────────────────────
 
+# Actions de mesure, exécutées par la console :
+# - `benchmark` : charge le modèle s'il ne l'est pas (relevé mémoire), puis
+#   chronomètre génération, prompt et concurrence (`benchmark.py`) ;
+# - `baseline` : mesure de référence exclusive (`perf_lab.py`) : le modèle est
+#   rechargé avec sa configuration, le journal relu, la vitesse mesurée ;
+# - `ab_test` : la configuration courante contre le patch du constat, mesurées
+#   l'une après l'autre dans les mêmes conditions.
+_MEASURE = {"kind": "benchmark"}
+_BASELINE = {"kind": "baseline"}
+_AB_TEST = {"kind": "ab_test"}
+
+
 def rule_measurement(ctx: Context) -> list[Finding]:
     if ctx.measured is None:
+        if ctx.loaded:
+            return [Finding(
+                "measurement.missing", "measurement", "warning",
+                "Modèle chargé, mais aucun relevé mémoire",
+                "llama-server sert ce modèle, mais son journal de chargement n'a livré aucune "
+                "allocation : la mémoire reste calculée depuis l'en-tête GGUF. Causes probables : "
+                "runtime différent du llama-server épinglé (format du journal), ou relevé perdu. "
+                "Une mesure de référence recharge le modèle, relit le journal et chronomètre "
+                "la configuration.",
+                "computed",
+                action=dict(_BASELINE),
+            )]
         return [Finding(
             "measurement.none", "measurement", "info",
             "Pas encore de mesure réelle",
-            "Le modèle n'a pas été chargé depuis le démarrage de la gateway : la mémoire est "
-            "calculée depuis l'en-tête GGUF. Un chargement suffit pour que llama-server "
-            "publie la taille exacte de chaque buffer (poids, cache KV, calcul), par appareil.",
+            "Aucun chargement relevé pour ce modèle : la mémoire est calculée depuis l'en-tête "
+            "GGUF et aucune vitesse n'est connue. La mesure charge le modèle (llama-server publie "
+            "alors chaque buffer, par appareil), puis chronomètre la génération, le traitement "
+            "du prompt et la concurrence sur des requêtes synthétiques.",
             "computed",
-            action={"kind": "load_model"},
+            action=dict(_MEASURE),
         )]
     measured_params = ctx.measured.get("llama_params") or {}
     changed = [
@@ -192,9 +219,9 @@ def rule_measurement(ctx: Context) -> list[Finding]:
         "Mesures prises avec une autre configuration",
         f"Le dernier chargement ({ctx.measured.get('measured_at', '?')}) utilisait d'autres "
         f"valeurs pour : {', '.join(changed)}. Les postes concernés sont recalculés ; "
-        "rechargez le modèle pour les mesurer à nouveau.",
+        "une nouvelle mesure les relève avec la configuration actuelle.",
         "measured",
-        action={"kind": "load_model"},
+        action=dict(_BASELINE if ctx.loaded else _MEASURE),
         evidence={"changed": changed},
     )]
 
@@ -332,6 +359,7 @@ def rule_kv_quant(ctx: Context) -> list[Finding]:
         "pour un cache V quantisé. La place libérée peut servir à un contexte plus long.",
         "computed",
         patch=patch,
+        action=dict(_AB_TEST),
         docs=DOCS_SERVER,
     )]
 
@@ -374,6 +402,7 @@ def rule_moe_bring_back(ctx: Context) -> list[Finding]:
         "GPU au lieu du CPU : la génération accélère d'autant.",
         "computed",
         patch=_llama(**change),
+        action=dict(_AB_TEST),
     )]
 
 
@@ -499,6 +528,7 @@ def rule_parallel(ctx: Context) -> list[Finding]:
         "la mémoire du cache ne change pas, seuls les buffers de calcul grossissent un peu.",
         confidence,
         patch=_llama(**change),
+        action=dict(_AB_TEST),
         evidence=evidence,
     )]
 
@@ -520,7 +550,7 @@ def rule_prompt_heavy(ctx: Context) -> list[Finding]:
         "gros. À confirmer par un benchmark.",
         "heuristic",
         patch=_llama(ubatch_size=2048, batch_size=batch),
-        action={"kind": "benchmark"},
+        action=dict(_AB_TEST),
     )]
 
 
@@ -617,6 +647,7 @@ def rule_speculative_live(ctx: Context) -> list[Finding]:
             "measured",
             patch=patch,
             evidence=evidence,
+            action=dict(_AB_TEST),
             docs=DOCS_SPECULATIVE,
         )]
     if ratio > _ACCEPT_HIGH and ctx.spec_type in ("draft", "mtp") and draft_max < 16:
@@ -628,7 +659,7 @@ def rule_speculative_live(ctx: Context) -> list[Finding]:
             "measured",
             patch={"speculative": {**spec, "draft_max": min(16, draft_max * 2)}},
             evidence=evidence,
-            action={"kind": "benchmark"},
+            action=dict(_AB_TEST),
         )]
     return []
 
@@ -651,7 +682,7 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
             "computed",
             patch={"speculative": {"type": "mtp", "draft_max": _MTP_DRAFT_MAX}},
             docs=DOCS_SPECULATIVE,
-            action={"kind": "benchmark"},
+            action=dict(_AB_TEST),
         ))
     useful = [d for d in ctx.local_drafts if d.useful]
     if useful:
@@ -669,6 +700,7 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
                 "draft_cache_type_k": dk, "draft_cache_type_v": dv,
             }},
             evidence={"candidates": [d.to_dict() for d in useful[:3]]},
+            action=dict(_AB_TEST),
             docs=DOCS_SPECULATIVE,
         ))
     elif families_for(header):
@@ -704,7 +736,7 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
             "heuristic",
             patch={"speculative": dict(_NGRAM_MOD)},
             docs=DOCS_SPECULATIVE,
-            action={"kind": "benchmark"},
+            action=dict(_AB_TEST),
         ))
     return out
 

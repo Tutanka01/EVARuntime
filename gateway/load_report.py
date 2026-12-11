@@ -26,9 +26,13 @@ périphériques (`CUDA0`, `CPU_Mapped`…), jamais un chemin ni un texte libre.
 """
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 
@@ -261,8 +265,11 @@ def _add(bucket: dict[str, float], name: str, value: str) -> None:
 # lui, reste utile au conseiller quand le modèle n'est plus en mémoire. Il est
 # conservé avec la configuration qui l'a produit : un relevé pris avec un
 # autre contexte ou d'autres types de cache se lit comme tel, jamais comme
-# l'état courant. En mémoire seulement : un redémarrage de la gateway l'efface,
-# le prochain chargement le reconstitue.
+# l'état courant.
+#
+# Persistance (ADV-002) : la gateway branche un `sink` (main.py) qui écrit
+# chaque relevé en SQLite, et réhydrate le store au démarrage (`restore`). Sans
+# sink (node agent, tests), le store reste en mémoire seulement.
 
 _STORE_MAX = 256
 
@@ -282,8 +289,42 @@ class StoredReport:
             "measured_at": self.measured_at,
         }
 
+    def to_payload(self) -> dict[str, Any]:
+        """Forme persistée : le relevé et sa configuration, séparés."""
+        return {
+            "report": self.report,
+            "llama_params": self.llama_params,
+            "speculative": self.speculative,
+            "measured_at": self.measured_at,
+        }
+
+
+Sink = Callable[[str, "StoredReport | None"], None]
 
 _store: dict[str, StoredReport] = {}
+_sink: Sink | None = None
+
+
+def set_sink(sink: Sink | None) -> None:
+    """Branche (ou débranche) la persistance des relevés."""
+    global _sink
+    _sink = sink
+
+
+def _emit(model_id: str, stored: StoredReport | None) -> None:
+    if _sink is None:
+        return
+    try:
+        _sink(model_id, stored)
+    except Exception:  # noqa: BLE001 — la persistance ne casse jamais un chargement
+        log.exception("Relevé mémoire de '%s' : persistance impossible", model_id)
+
+
+def _put(model_id: str, stored: StoredReport) -> None:
+    _store.pop(model_id, None)
+    _store[model_id] = stored
+    while len(_store) > _STORE_MAX:
+        _store.pop(next(iter(_store)))
 
 
 def remember(
@@ -294,10 +335,26 @@ def remember(
     speculative: dict[str, Any] | None,
     measured_at: str,
 ) -> None:
-    _store.pop(model_id, None)
-    _store[model_id] = StoredReport(report, llama_params, speculative, measured_at)
-    while len(_store) > _STORE_MAX:
-        _store.pop(next(iter(_store)))
+    stored = StoredReport(report, llama_params, speculative, measured_at)
+    _put(model_id, stored)
+    _emit(model_id, stored)
+
+
+def restore(model_id: str, payload: dict[str, Any]) -> bool:
+    """Réhydrate un relevé persisté (démarrage), sans le réécrire. False si illisible."""
+    report = payload.get("report")
+    measured_at = payload.get("measured_at")
+    if not isinstance(report, dict) or not isinstance(measured_at, str):
+        return False
+    llama_params = payload.get("llama_params")
+    speculative = payload.get("speculative")
+    _put(model_id, StoredReport(
+        report,
+        llama_params if isinstance(llama_params, dict) else None,
+        speculative if isinstance(speculative, dict) else None,
+        measured_at,
+    ))
+    return True
 
 
 def latest(model_id: str) -> StoredReport | None:
@@ -305,4 +362,5 @@ def latest(model_id: str) -> StoredReport | None:
 
 
 def forget(model_id: str) -> None:
-    _store.pop(model_id, None)
+    if _store.pop(model_id, None) is not None:
+        _emit(model_id, None)

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import struct
 from pathlib import Path
 
@@ -17,6 +16,7 @@ from config import settings
 from gpu_inventory import GpuVramMeasurement, GpuVramSample
 from model_registry import LlamaParams, ModelRegistry, SpeculativeParams
 from tuning import HardwareProfile, build_tuning_presets
+from tests.fake_llama import FakeLlama, FakeServerMgr, Rates
 
 
 def _pack_str(s: str) -> bytes:
@@ -243,39 +243,8 @@ def test_admin_inspect_and_files_respect_allowed_model_dirs(tmp_path: Path, monk
 # ── 4. Benchmark asynchrone 1-clic contre un faux llama-server (MockTransport) ─
 
 def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monkeypatch):
-    chat_payloads: list[dict] = []
-
-    def _mock_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/metrics":
-            return httpx.Response(
-                200,
-                text=(
-                    "llamacpp:n_tokens_drafted_total 200\n"
-                    "llamacpp:n_tokens_drafted_accepted_total 150\n"
-                ),
-            )
-        if request.url.path == "/v1/chat/completions":
-            chat_payloads.append(json.loads(request.content))
-            chunks = [
-                {"choices": [{"delta": {"content": "Hello "}}]},
-                {"choices": [{"delta": {"content": "world"}}]},
-                {
-                    "choices": [{"delta": {}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 120, "completion_tokens": 64},
-                    "timings": {"predicted_per_second": 84.5, "prompt_per_second": 1420.0},
-                },
-            ]
-            body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                content=body.encode("utf-8"),
-            )
-        return httpx.Response(404)
-
-    runner = benchmark.BenchmarkRunner(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler))
-    )
+    fake = FakeLlama(rates=Rates(decode_tps=84.5, prefill_tps=1420.0, draft_n=40, draft_accepted=30))
+    runner = benchmark.BenchmarkRunner(client_factory=fake.client)
 
     gguf = _write_synthetic_gguf(tmp_path / "m.gguf")
     cfg = tmp_path / "models.yaml"
@@ -285,25 +254,7 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
     )
     reg = ModelRegistry(config_path=cfg)
     model_def = reg.get("m1")
-
-    pin_events: list[str] = []
-
-    class _FakeServerMgr:
-        model = model_def
-        last_load_seconds = 1.25
-
-        def pin(self):
-            pin_events.append("pin")
-
-        def unpin(self):
-            pin_events.append("unpin")
-
-        def llama_url(self, path: str) -> str:
-            return f"http://127.0.0.1:8081{path}"
-
-        def auth_headers(self) -> dict[str, str]:
-            return {"Authorization": "Bearer internal"}
-
+    server = FakeServerMgr(model_def)
     loaded: set[str] = set()
 
     class _FakeMM:
@@ -315,7 +266,7 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
         async def ensure_model_loaded(self, model_id: str):
             assert model_id == "m1"
             loaded.add(model_id)
-            return _FakeServerMgr()
+            return server
 
     async def _fake_probe(*, cuda_visible_devices=None, **_kwargs):
         return GpuVramMeasurement(
@@ -337,14 +288,26 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
         )
 
     monkeypatch.setattr(benchmark, "probe_gpu_memory", _fake_probe)
+    persisted: list[dict] = []
+    runner.on_finished = persisted.append
 
     async def _run_twice():
-        j1 = runner.start(_FakeMM(), "m1")
+        j1 = runner.start(_FakeMM(), "m1", representative_prompt=3000)
         await runner._active_task
         assert j1.status == "completed", j1.error
         assert j1.decode_tokens_per_second == 84.5
+        assert j1.decode_spread_pct == 0.0
         assert j1.prefill_tokens_per_second == 1420.0
+        # Prefill mesuré à 512 tokens puis à la taille médiane du trafic.
+        assert [p["tokens"] for p in j1.workload["prefill"]] == [512, 3000]
+        assert all(p["exact"] for p in j1.workload["prefill"])
+        assert j1.prompt_tokens_measured == 3000
+        # Acceptation de CETTE mesure (timings par requête), pas du cumul.
         assert j1.speculative_acceptance_ratio == 0.75
+        # parallel=4 par défaut : 4 flux simultanés.
+        assert j1.concurrency_streams == 4
+        assert j1.aggregate_tokens_per_second and j1.aggregate_tokens_per_second > 0
+        assert j1.foreign_requests == 0 and j1.notes == []
         assert j1.vram_peak_gb == 12.0
         assert j1.recommended_vram_gb == 13.2  # 12.0 * 1.10
         assert j1.delta_decode_pct is None
@@ -360,11 +323,80 @@ def test_admin_benchmark_runs_against_local_server_and_pins(tmp_path: Path, monk
         assert len(runner.list_for_model("m1")) == 2
 
     asyncio.run(_run_twice())
-    assert pin_events == ["pin", "unpin", "pin", "unpin"]
+    assert server.pins == ["pin", "unpin", "pin", "unpin"]
     # Prompts identiques d'un run à l'autre : le cache de prompt doit être
     # désactivé, sinon le 2e run ne mesure plus le prefill (1 token recalculé).
-    assert len(chat_payloads) == 4
-    assert all(payload["cache_prompt"] is False for payload in chat_payloads)
+    assert fake.chat_payloads and all(p["cache_prompt"] is False for p in fake.chat_payloads)
+    assert all(p["cache_prompt"] is False for p in fake.completion_payloads)
+    # Longueur de génération imposée : un arrêt précoce ne fausse plus le débit.
+    decode = [p for p in fake.chat_payloads if p["max_tokens"] == 256]
+    assert len(decode) == 6 and all(p["ignore_eos"] is True for p in decode)
+    # Prefill à taille exacte : la liste de tokens, pas un texte approché. Le
+    # 2e run, sans trafic connu, mesure à 4 096 tokens par défaut.
+    assert sorted({len(p["prompt"]) for p in fake.completion_payloads}) == [512, 3000, 4096]
+    assert [p["status"] for p in persisted] == ["completed", "completed"]
+
+
+def test_benchmark_without_tokenize_falls_back_to_text_prompt(tmp_path: Path):
+    """Runtime sans /tokenize : prefill en texte, signalé comme approché."""
+    fake = FakeLlama(tokenize=False)
+    runner = benchmark.BenchmarkRunner(client_factory=fake.client)
+    gguf = _write_synthetic_gguf(tmp_path / "m.gguf")
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(
+        f"models:\n  - id: m1\n    path: {gguf}\n    vram_gb: 10.0\n    enabled: true\n"
+        "    llama_params:\n      parallel: 1\n      ctx_size: 4096\n",
+        encoding="utf-8",
+    )
+    reg = ModelRegistry(config_path=cfg)
+    server = FakeServerMgr(reg.get("m1"), active_requests=3)
+
+    class _FakeMM:
+        registry = reg
+
+        def is_model_loaded(self, model_id: str) -> bool:
+            return True
+
+        async def ensure_model_loaded(self, model_id: str):
+            return server
+
+    async def _run():
+        job = runner.start(_FakeMM(), "m1")
+        await runner._active_task
+        return job
+
+    job = asyncio.run(_run())
+    assert job.status == "completed", job.error
+    assert fake.completion_payloads == []
+    assert job.workload["prefill"] and not any(p["exact"] for p in job.workload["prefill"])
+    # Un seul slot : pas de passe concurrente.
+    assert job.concurrency_streams is None
+    # Deux requêtes de clients pendant la mesure : le résultat le dit.
+    assert job.foreign_requests == 2
+    assert any("requête(s) de clients" in note for note in job.notes)
+    assert any("Prompt de prefill en texte" in note for note in job.notes)
+
+
+def test_benchmark_refused_while_lab_measures(tmp_path: Path):
+    gguf = _write_synthetic_gguf(tmp_path / "m.gguf")
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(
+        f"models:\n  - id: m1\n    path: {gguf}\n    vram_gb: 10.0\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    class _FakeMM:
+        registry = ModelRegistry(config_path=cfg)
+
+    runner = benchmark.BenchmarkRunner()
+    runner.exclusive_check = lambda: "Une expérience du labo est en cours."
+    try:
+        runner.start(_FakeMM(), "m1")
+    except RuntimeError as exc:
+        assert "labo" in str(exc)
+    else:
+        raise AssertionError("le benchmark aurait dû être refusé")
+    assert runner.is_running is False
 
 
 def test_benchmark_failure_shows_llama_server_diagnostic_to_admin(tmp_path: Path):

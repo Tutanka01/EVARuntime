@@ -3,10 +3,10 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FlaskConical,
   Gauge,
   Info,
   OctagonX,
-  Play,
   RefreshCw,
   Search,
   Sparkles,
@@ -71,10 +71,12 @@ export function DiffTable({ rows }: { rows: DiffRow[] }) {
 
 function actionLabel(finding: AdviceFinding): { label: string; icon: typeof Info } | null {
   switch (finding.action?.kind) {
-    case "load_model":
-      return { label: "Charger pour mesurer", icon: Play };
     case "benchmark":
-      return { label: "Benchmark", icon: Gauge };
+      return { label: "Mesurer maintenant", icon: Gauge };
+    case "baseline":
+      return { label: "Mesure de référence", icon: Gauge };
+    case "ab_test":
+      return { label: "Mesurer le gain (A/B)", icon: FlaskConical };
     case "search_hub_drafts":
       return { label: "Chercher sur Hugging Face", icon: Search };
     case "convert":
