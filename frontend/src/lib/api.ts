@@ -2,6 +2,9 @@ import type {
   BenchmarkJob,
   ClusterResponse,
   GatewayStatus,
+  HubPullJob,
+  HubPullPayload,
+  HubResolveResponse,
   KeyCreatePayload,
   KeyCreateResponse,
   KeyRecord,
@@ -61,12 +64,15 @@ export function clearStoredToken(): void {
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  /** Corps d'erreur décodé, pour les champs en plus de `detail` (ex. `candidates`). */
+  readonly body: unknown;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, body: unknown = null) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.body = body;
   }
 
   get isBusyConflict(): boolean {
@@ -155,7 +161,8 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   if (!resp.ok && !allowedNonOk.includes(resp.status)) {
     throw new ApiError(
       resp.status,
-      extractErrorDetail(parsed, `Erreur HTTP ${resp.status}`)
+      extractErrorDetail(parsed, `Erreur HTTP ${resp.status}`),
+      parsed
     );
   }
 
@@ -278,6 +285,29 @@ export const api = {
 
   getBenchmarkJob: (jobId: string) =>
     request<BenchmarkJob>(`/admin/benchmarks/${encodeURIComponent(jobId)}`),
+
+  // Hugging Face
+  resolveHubModel: (reference: string, ctxSize?: number) =>
+    request<HubResolveResponse>("/admin/hub/resolve", {
+      method: "POST",
+      body: ctxSize ? { reference, ctx_size: ctxSize } : { reference },
+    }),
+
+  startHubPull: (payload: HubPullPayload) =>
+    request<HubPullJob>("/admin/hub/pulls", {
+      method: "POST",
+      body: payload,
+    }),
+
+  listHubPulls: () => request<HubPullJob[]>("/admin/hub/pulls"),
+
+  getHubPull: (jobId: string) =>
+    request<HubPullJob>(`/admin/hub/pulls/${encodeURIComponent(jobId)}`),
+
+  cancelHubPull: (jobId: string) =>
+    request<HubPullJob>(`/admin/hub/pulls/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    }),
 
   // Users & API Keys
   listUsers: () => request<UserRecord[]>("/admin/users"),

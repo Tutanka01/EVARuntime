@@ -332,6 +332,19 @@ et [`docs/admin.md`](docs/admin.md#la-commande-evaruntime)) :
     `bootstrap-sync` de `bootstrap-apply`.
   - Premier utilisateur et sa clé, affichée une seule fois.
   - `models list` et `models pull` donnent les mêmes garanties pour la suite.
+  - Choix de la quantisation : l'en-tête GGUF est lu à distance (premiers Mo,
+    jamais les poids) pour le coût du cache KV par token ; chaque quantisation
+    reçoit sa mémoire estimée au contexte servi et son contexte max dans le
+    budget, et la plus fidèle qui tient est conseillée (`hub.Sizing`).
+- **Hugging Face depuis la console.** Modèles & Tuning → Hugging Face, ou
+  `/admin/hub/*` (`gateway/hub_pull.py`) : même résolution, même épinglage et
+  même téléchargeur que `models pull`, contexte choisi par l'opérateur, refus
+  avant tout octet téléchargé (révision changée, budget, licence non acceptée),
+  téléchargement de fond avec avancement, annulation et reprise, enregistrement
+  `enabled: false`. La gateway n'écrit que dans `<modèles>/hub`, créé au nom du
+  service par `install.sh` et `update.sh` ; `/models` reste en lecture seule
+  pour lui. Décrit dans
+  [`docs/admin.md`](docs/admin.md#télécharger-un-modèle-depuis-hugging-face).
 - **Installeurs de plateforme.**
   - Le service est démarré en fin d'installation, sur un registre vide.
   - `TOTAL_VRAM_GB` est mesuré.
@@ -390,11 +403,12 @@ par `TST-004`, plus haut) :
 | `OPS-022` | P3 | Installation Linux en root seulement (pas de mode utilisateur) ; macOS en LaunchDaemon système, sous le compte de l'opérateur | `sudo` indispensable, y compris pour un essai | Mode sans privilèges (unité systemd utilisateur, LaunchAgent) |
 | `OPS-023` | P3 | Pas d'installation hors ligne : il faut GitHub, PyPI, Hugging Face et un Python système | Hôtes isolés non couverts | Paquet autonome (Python embarqué, runtime et modèle) |
 | `OPS-024` | P3 | Les noms système restent hérités : `llm-gateway.service`, `llmservice`, `/etc/llm-gateway`, `/opt/llm-gateway` | Deux vocabulaires (EVARuntime, llm-gateway) pour un même produit | Migration de noms avec reprise de l'existant, décidée par ADR |
-| `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de GGUF en sous-dossier, pas de projecteur multimodal ni d'embeddings ; contexte fixé à 8 192 tokens et un slot | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
+| `OPS-025` | P2 | Modèle hors catalogue (`org/nom`) : pas de dépôt privé ni gated (aucun jeton envoyé), pas de GGUF en sous-dossier, pas de projecteur multimodal ni d'embeddings ; un slot, et contexte fixé à 8 192 tokens par la CLI (la console le laisse choisir dans le budget) | Ces modèles se déclarent encore à la main ; un gros modèle est servi avec un contexte court | Jeton limité à l'hôte du Hub pour les dépôts privés, `mmproj` apparié, contexte choisi selon le budget |
 | `OPS-026` | P2 | Modèle hors catalogue : révision et SHA-256 épinglés au premier usage, sans revue ; une republication en amont sous le même nom de fichier est refusée comme « fichier divergent », sans commande de mise à jour | L'intégrité protège le transport, pas la provenance ; mettre à jour un modèle demande de déplacer le fichier à la main | Révision conservée dans le manifeste et réutilisée, `eva models update` explicite |
 | `OPS-027` ✅ | P2 | GPU à mémoire unifiée (GB10, Jetson) : `install.sh` dérive désormais `TOTAL_VRAM_GB` de la RAM hôte (80 % via `deploy_gpu_unified_vram_budget`) au lieu de plafonner à `48.0`, et le build CUDA active `-DGGML_CUDA_FA_ALL_QUANTS=ON` | Résolu | Vérifié par tests unitaires (`test_model_registry_tuning.py`, `test_deploy_trees_parity.py`) |
 | `OPS-028` | P2 | Proxy sortant : HTTP sans identifiants seulement ; `bootstrap-apply` l'ignore ; `install.sh` lancé par `sudo` perd `https_proxy` (clone Git, puis `setup`) si `sudoers` ne le conserve pas | Proxy authentifié non couvert ; premier lancement par un compte non root à préparer à la main | Identifiants lus hors URL et jamais journalisés, même réglage pour `bootstrap-apply`, proxy transmis par `install.sh` |
 | `OPS-029` | P2 | Presets de tuning : `mtp` est proposé dès que l'en-tête GGUF déclare une tête MTP (`nextn_predict_layers` ou tenseurs `mtp`), sans vérifier que le llama-server épinglé sait l'exécuter pour cette architecture ; `jinja: false` ne désactive pas Jinja (actif par défaut côté llama-server). Les flags émis, eux, sont vérifiés contre le binaire épinglé (`test_llama_server_flags_pinned.py`) | Un preset MTP sur une architecture non prise en charge fait échouer le chargement (« failed to create MTP context ») | Preset MTP validé sur un vrai GGUF MTP par architecture, ou repli sur `ngram-mod` ; `jinja` à trois états si la désactivation devient nécessaire |
+| `OPS-030` | P3 | Console Hugging Face : pas de recette du premier token (le modèle est enregistré désactivé, activé à la main) ; estimation KV conservatrice pour la fenêtre glissante (Gemma 3) et l'attention hybride, comptées comme un cache plein ; historique des jobs en mémoire, perdu au redémarrage (le partiel, lui, reste) | Un modèle peut être activé sans preuve ; une quantisation qui tiendrait peut être annoncée « ne tient pas » | Recette du premier token lancée par la gateway avant activation ; KV par couche selon le motif SWA de l'architecture |
 
 ## 5. Vision produit
 

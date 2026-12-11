@@ -723,6 +723,526 @@
         "title": "HardwareProfileResponse",
         "type": "object"
       },
+      "HubLicenseRefResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "permissive": {
+            "title": "Permissive",
+            "type": "boolean"
+          },
+          "repo_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Id"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "id",
+          "permissive"
+        ],
+        "title": "HubLicenseRefResponse",
+        "type": "object"
+      },
+      "HubLicenseResponse": {
+        "properties": {
+          "acceptance_required": {
+            "title": "Acceptance Required",
+            "type": "boolean"
+          },
+          "base_model": {
+            "$ref": "#/components/schemas/HubLicenseRefResponse"
+          },
+          "fine_tune": {
+            "$ref": "#/components/schemas/HubLicenseRefResponse"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "permissive": {
+            "title": "Permissive",
+            "type": "boolean"
+          },
+          "usage_terms": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usage Terms"
+          }
+        },
+        "required": [
+          "base_model",
+          "fine_tune",
+          "permissive",
+          "acceptance_required"
+        ],
+        "title": "HubLicenseResponse",
+        "type": "object"
+      },
+      "HubPullJobResponse": {
+        "properties": {
+          "cancel_requested": {
+            "title": "Cancel Requested",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "download_dir": {
+            "title": "Download Dir",
+            "type": "string"
+          },
+          "downloaded_bytes": {
+            "title": "Downloaded Bytes",
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "estimated_gb": {
+            "title": "Estimated Gb",
+            "type": "number"
+          },
+          "estimation_basis": {
+            "title": "Estimation Basis",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "phase": {
+            "enum": [
+              "queued",
+              "license",
+              "downloading",
+              "registering",
+              "done"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "repo_id": {
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "total_bytes": {
+            "title": "Total Bytes",
+            "type": "integer"
+          },
+          "variant": {
+            "title": "Variant",
+            "type": "string"
+          },
+          "vram_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vram Gb"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "phase",
+          "reference",
+          "repo_id",
+          "revision",
+          "variant",
+          "model_id",
+          "ctx_size",
+          "total_bytes",
+          "downloaded_bytes",
+          "estimated_gb",
+          "estimation_basis",
+          "download_dir",
+          "cancel_requested",
+          "started_at"
+        ],
+        "title": "HubPullJobResponse",
+        "type": "object"
+      },
+      "HubPullRequest": {
+        "additionalProperties": false,
+        "description": "Corps de requête pour POST /admin/hub/pulls.",
+        "properties": {
+          "accept_license": {
+            "default": false,
+            "description": "Acceptation explicite de la licence affichée",
+            "title": "Accept License",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "maximum": 1048576.0,
+            "minimum": 512.0,
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "reference": {
+            "description": "org/nom:quantisation, tel que rendu par l'estimation",
+            "maxLength": 300,
+            "minLength": 3,
+            "title": "Reference",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Révision lue par l'estimation : un dépôt modifié depuis est refusé",
+            "pattern": "^[0-9a-f]{40}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference",
+          "revision",
+          "ctx_size"
+        ],
+        "title": "HubPullRequest",
+        "type": "object"
+      },
+      "HubResolveRequest": {
+        "additionalProperties": false,
+        "description": "Corps de requête pour POST /admin/hub/resolve.",
+        "properties": {
+          "ctx_size": {
+            "anyOf": [
+              {
+                "maximum": 1048576.0,
+                "minimum": 512.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Contexte servi pour l'estimation (défaut : 8 192, borné par celui du modèle)",
+            "title": "Ctx Size"
+          },
+          "reference": {
+            "description": "Dépôt Hugging Face : org/nom, org/nom:quantisation ou l'URL de sa page",
+            "maxLength": 300,
+            "minLength": 3,
+            "title": "Reference",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "title": "HubResolveRequest",
+        "type": "object"
+      },
+      "HubResolveResponse": {
+        "properties": {
+          "architecture": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Architecture"
+          },
+          "budget_gb": {
+            "title": "Budget Gb",
+            "type": "number"
+          },
+          "context_length": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Length"
+          },
+          "converted": {
+            "title": "Converted",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "default_variant": {
+            "title": "Default Variant",
+            "type": "string"
+          },
+          "download_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Dir"
+          },
+          "download_problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Problem"
+          },
+          "estimation_basis": {
+            "enum": [
+              "gguf_header",
+              "file_size"
+            ],
+            "title": "Estimation Basis",
+            "type": "string"
+          },
+          "is_moe": {
+            "title": "Is Moe",
+            "type": "boolean"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "license": {
+            "$ref": "#/components/schemas/HubLicenseResponse"
+          },
+          "recommended": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "La quantisation la plus fidèle qui tient ; null : aucune",
+            "title": "Recommended"
+          },
+          "repo_id": {
+            "description": "Dépôt GGUF retenu (une conversion si le dépôt demandé n'en a pas)",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "repo_url": {
+            "description": "Page du dépôt retenu sur Hugging Face",
+            "title": "Repo Url",
+            "type": "string"
+          },
+          "requested_repo_id": {
+            "title": "Requested Repo Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "runtime_overhead_bytes": {
+            "title": "Runtime Overhead Bytes",
+            "type": "integer"
+          },
+          "safety_margin": {
+            "title": "Safety Margin",
+            "type": "number"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/HubVariantResponse"
+            },
+            "title": "Variants",
+            "type": "array"
+          }
+        },
+        "required": [
+          "requested_repo_id",
+          "repo_id",
+          "repo_url",
+          "revision",
+          "converted",
+          "is_moe",
+          "estimation_basis",
+          "runtime_overhead_bytes",
+          "safety_margin",
+          "budget_gb",
+          "ctx_size",
+          "default_variant",
+          "variants",
+          "license"
+        ],
+        "title": "HubResolveResponse",
+        "type": "object"
+      },
+      "HubVariantResponse": {
+        "properties": {
+          "catalogued": {
+            "description": "Entrée revue du catalogue EVARuntime",
+            "title": "Catalogued",
+            "type": "boolean"
+          },
+          "degraded": {
+            "description": "Moins de ~3 bits par poids : qualité nettement dégradée",
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "estimated_gb": {
+            "description": "Mémoire estimée au contexte demandé (poids + KV + surcoût, ×1,2)",
+            "title": "Estimated Gb",
+            "type": "number"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "fits": {
+            "description": "L'estimation tient dans le budget d'un hôte d'inférence",
+            "title": "Fits",
+            "type": "boolean"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "max_ctx_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plus grand contexte qui tient (0 : aucun) ; null si le coût KV est inconnu",
+            "title": "Max Ctx Size"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "registered": {
+            "title": "Registered",
+            "type": "boolean"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "unquantized": {
+            "title": "Unquantized",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label",
+          "file_count",
+          "size_bytes",
+          "estimated_gb",
+          "fits",
+          "degraded",
+          "unquantized",
+          "catalogued",
+          "model_id",
+          "registered"
+        ],
+        "title": "HubVariantResponse",
+        "type": "object"
+      },
       "KeyCreate": {
         "properties": {
           "expires_at": {
@@ -2434,6 +2954,216 @@
           }
         ],
         "summary": "Cluster Status",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/hub/pulls": {
+      "get": {
+        "description": "Téléchargements récents, du plus récent au plus ancien (historique borné, en mémoire).",
+        "operationId": "list_hub_pulls_admin_hub_pulls_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HubPullJobResponse"
+                  },
+                  "title": "Response List Hub Pulls Admin Hub Pulls Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Hub Pulls",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "Télécharge une quantisation estimée par /admin/hub/resolve, puis l'enregistre désactivée.\n\nTout est vérifié AVANT le départ du job : même révision qu'à l'estimation,\ncontexte admis par le modèle, estimation dans le budget, identifiant libre,\nlicence acceptée. Le job (un seul à la fois) impose ensuite révision et\nSHA-256, reprend un partiel, et enregistre le modèle `enabled: false` par la\nvalidation de POST /admin/models. Aucune recette du premier token : activez\nle modèle depuis la console, puis mesurez-le par le benchmark.",
+        "operationId": "start_hub_pull_admin_hub_pulls_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPullRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Start Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/hub/pulls/{job_id}": {
+      "delete": {
+        "description": "Annule un téléchargement en cours : il s'arrête au bloc suivant. Le partiel\nest conservé ; relancé, le téléchargement le reprend.",
+        "operationId": "cancel_hub_pull_admin_hub_pulls__job_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "description": "État et avancement (octets sur disque) d'un téléchargement.",
+        "operationId": "get_hub_pull_admin_hub_pulls__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/hub/resolve": {
+      "post": {
+        "description": "Estime un dépôt Hugging Face AVANT tout téléchargement.\n\nLe dépôt GGUF est choisi comme par `evaruntime models pull` (éditeur, puis\nggml-org ; jamais un tiers d'office) et sa révision épinglée. L'en-tête GGUF\nest lu à distance sur ses premiers mégaoctets : il donne le coût du cache KV\npar token, donc la mémoire de chaque quantisation au contexte demandé, le\nplus grand contexte qui tient, et la quantisation conseillée — la plus\nfidèle qui tient dans le budget. Rien n'est écrit sur disque.",
+        "operationId": "resolve_hub_model_admin_hub_resolve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubResolveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Référence refusée ; sans GGUF de confiance, `candidates` liste les conversions de tiers"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Resolve Hub Model",
         "tags": [
           "admin"
         ]

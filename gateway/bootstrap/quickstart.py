@@ -951,6 +951,13 @@ def resolve_hub_model(
     return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, **options))
 
 
+def hub_sizing(resolution: hub.Resolution, *, transport: Any | None = None) -> hub.Sizing:
+    """Coût KV du dépôt, lu sur l'en-tête GGUF distant ; grossier si l'en-tête est illisible."""
+    options: dict[str, Any] = {} if transport is None else {"transport": transport}
+    header = asyncio.run(hub.probe_header(resolution.source, resolution.variant, **options))
+    return hub.sizing_of(header, resolution.source)
+
+
 def _weights_name(files: Sequence[Any]) -> str | None:
     """Le fichier que charge llama-server : le GGUF, ou le premier shard de la série."""
     names = sorted(str(getattr(f, "name", "")) for f in files if getattr(f, "role", "") != "mmproj")

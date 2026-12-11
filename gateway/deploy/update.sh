@@ -221,6 +221,8 @@ CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-$(dirname "$CONFIG_FILE")}"
 DB_PATH="$DATA_DIR/gateway.db"
 BACKUP_DIR="$DATA_DIR/backups"
 SERVICE_USER="llmservice"
+# Même défaut qu'install.sh : y créer hub/ pour les téléchargements de la console.
+MODELS_DIR="${LLM_GATEWAY_MODELS_DIR:-/models}"
 # Copie de ce que NOUS avons écrit dans NGINX_SITE (cf. nginx_install_site).
 NGINX_REFERENCE="$CONFIG_DIR/nginx-site.installed"
 # Emplacement de la commande `evaruntime` (même défaut qu'install.sh).
@@ -292,6 +294,8 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "  Migration      : $CURRENT_MODE → $EFFECTIVE_MODE; l'exécution exigera --allow-mode-change"
     fi
     [[ "$EFFECTIVE_MODE" == "cluster" ]] && echo "  Agents         : à mettre à jour séparément sur chaque nœud"
+    [[ "$EFFECTIVE_MODE" == "local" && -d "$MODELS_DIR" ]] && \
+        echo "  Modèles        : $MODELS_DIR/hub serait remis au service (téléchargements de la console)"
     exit 0
 fi
 
@@ -709,6 +713,18 @@ chown root:"$SERVICE_USER" "$CONFIG_FILE"
 
 info "Mode $EFFECTIVE_MODE activé."
 }
+
+# ── 4a. Téléchargements de la console (mode local) ───────────────────────────
+# Les installations antérieures n'ont pas de hub/ : sans lui, la console ne peut
+# rien télécharger (/models reste en lecture seule pour le service).
+
+if [[ "$EFFECTIVE_MODE" == "local" ]]; then
+    if deploy_ensure_hub_models_dir "$MODELS_DIR" "$SERVICE_USER"; then
+        [[ -d "$MODELS_DIR/hub" ]] && info "Téléchargements de la console : $MODELS_DIR/hub (au compte $SERVICE_USER)."
+    else
+        warn "$MODELS_DIR/hub non préparé : la console ne pourra pas télécharger de modèle."
+    fi
+fi
 
 # ── 4b. Mise à jour nginx (optionnel) ────────────────────────────────────────
 

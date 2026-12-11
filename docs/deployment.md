@@ -237,10 +237,13 @@ eva models pull unsloth/Qwen3.5-0.8B-GGUF    # un dépôt GGUF désigné explici
 | un modèle de base (safetensors) | la conversion de son éditeur (`org/nom-GGUF`), sinon celle de `ggml-org` (mainteneurs de llama.cpp) |
 | un modèle de base sans conversion de ces deux sources | rien d'office : les conversions de tiers sont listées, et vous en désignez une |
 
-Sans quantisation nommée, c'est `Q4_K_M`, sinon la première présente parmi
-`Q4_K_S`, `Q4_0`, `Q5_K_M`, `Q5_K_S`, `Q6_K`, `Q8_0`, `MXFP4`, sinon la plus
-petite. Dans un terminal, les quantisations du dépôt sont affichées et vous
-choisissez.
+Sans quantisation nommée et sans terminal (`--yes`, script), c'est `Q4_K_M`,
+sinon la première présente parmi `Q4_K_S`, `Q4_0`, `Q5_K_M`, `Q5_K_S`, `Q6_K`,
+`Q8_0`, `MXFP4`, sinon la plus petite. Dans un terminal, les quantisations du
+dépôt sont affichées avec leur mémoire estimée au contexte servi, le plus grand
+contexte qui tient dans le budget, et une **★ conseillée** proposée par défaut :
+la plus fidèle qui tient (F16/BF16 jamais d'office, quantisations sous ~3 bits
+signalées « dégradée »).
 
 Ce qui reste garanti, et ce qui ne l'est plus :
 
@@ -253,15 +256,43 @@ Ce qui reste garanti, et ce qui ne l'est plus :
   inconnue d'EVARuntime est traitée comme non permissive : `--yes` la refuse.
 - **Preuve** : même enregistrement désactivé, même recette du premier token
   avant activation.
-- **Mémoire** : estimée d'après la taille du fichier au moment du choix, puis
-  d'après l'en-tête du GGUF une fois téléchargé. Le modèle est enregistré avec
-  un contexte de 8 192 tokens (moins si le modèle en accepte moins) et un slot ;
-  ajustez `llama_params` dans le [registre](#6-registre-des-modèles-modelsyaml)
-  au besoin.
+- **Mémoire** : avant téléchargement, l'en-tête GGUF est lu à distance sur ses
+  premiers mégaoctets (jamais les poids) : il donne le coût du cache KV par
+  token, donc `(poids + KV f16 × contexte + 1 Gio) × 1,2` pour chaque
+  quantisation. En-tête illisible : estimation d'après la taille des fichiers.
+  Après téléchargement, l'estimation est refaite sur le fichier vérifié. Le
+  modèle est enregistré avec un contexte de 8 192 tokens (moins si le modèle en
+  accepte moins) et un slot ; ajustez `llama_params` dans le
+  [registre](#6-registre-des-modèles-modelsyaml) au besoin. L'estimation du KV
+  est conservatrice pour les architectures à fenêtre glissante (Gemma 3) ou à
+  attention hybride : elle compte le cache plein sur toutes les couches.
 
 Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de GGUF
 rangé en sous-dossier, pas de projecteur multimodal (texte seul), pas de modèle
 d'embeddings. Dans ces cas, déclarez le modèle à la main.
+
+#### Depuis la console d'administration
+
+**Modèles & Tuning → Hugging Face** fait le même parcours depuis le navigateur
+(API : [`/admin/hub/*`](admin.md#télécharger-un-modèle-depuis-hugging-face)) :
+estimation de chaque quantisation au contexte choisi, quantisation conseillée,
+licence à accepter par une case, puis téléchargement de fond avec avancement,
+annulation et reprise d'un partiel. Mêmes choix de dépôt, même épinglage
+révision + SHA-256, même téléchargeur que la CLI. Différences voulues :
+
+- **Emplacement** : la gateway n'écrit que dans `<répertoire des modèles>/hub`
+  (`/models/hub` par défaut). Sous Linux, `/models` reste `root:llmservice`
+  750, en lecture seule pour le service ; `install.sh` et `update.sh` créent
+  `hub/` au nom de `llmservice` (`LLM_GATEWAY_MODELS_DIR` si vos modèles vivent
+  ailleurs). Sans ce dossier, la console l'indique et renvoie vers
+  `sudo evaruntime update` ou `evaruntime models pull`.
+- **Preuve** : pas de recette du premier token. Le modèle est enregistré
+  désactivé ; activez-le depuis la console, puis lancez un benchmark pour
+  mesurer sa VRAM réelle.
+- **Contexte** : choisi dans la console (borné par celui du modèle) ; refusé
+  avant tout téléchargement si l'estimation dépasse le budget d'un hôte.
+- Un téléchargement à la fois ; mode local seulement (en cluster, les modèles
+  vivent sur les nœuds).
 
 ### Vérifier avant d'exécuter, figer une version
 

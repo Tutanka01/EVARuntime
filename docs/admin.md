@@ -424,12 +424,52 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 - **Models & Tuning Studio** :
   - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation KV cache, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
   - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
+  - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
   - **Benchmark & Calibration 1-clic** (`POST /admin/models/{id}/benchmark`) : mesure TTFT, prefill/decode `tok/s`, taux d'acceptation speculative et pic VRAM réel, avec application en 1 clic de la VRAM calibrée et comparaison avant/après. Chaque run recalcule tout le prompt (cache de prompt de llama-server désactivé pour ces requêtes), donc deux runs restent comparables ; le cold start n'est mesuré que si le run charge lui-même le modèle (« déjà chargé » sinon). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
 - **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
 - **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
 - **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster`), file d'attente de capacité et déchargement global.
 
 La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
+
+### Télécharger un modèle depuis Hugging Face
+
+Depuis la console (**Modèles & Tuning → Hugging Face**) ou par l'API. Les
+garanties et les limites sont celles de `eva models pull`
+([détails](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; les
+différences propres à la console sont décrites
+[ici](deployment.md#depuis-la-console-dadministration). Mode local seulement
+(501 en cluster).
+
+```bash
+# 1. Estimer : rien n'est téléchargé ni écrit (l'en-tête GGUF est lu à distance)
+curl -s -X POST "$GW/admin/hub/resolve" -H "Authorization: Bearer $ADMIN_SECRET" \
+  -H "Content-Type: application/json" -d '{"reference": "Qwen/Qwen3-8B", "ctx_size": 16384}'
+# → repo_id, repo_url, revision, kv_bytes_per_token, budget_gb, recommended,
+#   variants[] (label, size_bytes, estimated_gb, fits, max_ctx_size, degraded…),
+#   license, download_dir, download_problem
+
+# 2. Télécharger la quantisation retenue (202 : job de fond)
+curl -s -X POST "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"reference": "Qwen/Qwen3-8B-GGUF:Q4_K_M", "revision": "<revision de l'estimation>",
+       "ctx_size": 16384, "accept_license": true}'
+
+# 3. Suivre, lister, annuler
+curl -s "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s -X DELETE "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+Refus avant tout octet téléchargé : révision changée depuis l'estimation (409),
+contexte supérieur à celui du modèle ou estimation au-delà du budget (422),
+licence non acceptée (422), modèle déjà enregistré (409), dossier `hub/` non
+inscriptible par le service (409), autre téléchargement en cours (409). Un dépôt
+sans GGUF de confiance répond 422 avec `candidates`, les conversions de tiers à
+désigner explicitement. La quantisation conseillée est la plus fidèle qui tient
+dans le budget au contexte demandé (F16/BF16 seulement si le dépôt n'a rien
+d'autre). Une annulation conserve le partiel : relancé, le téléchargement le
+reprend. L'historique des jobs (20 derniers) vit en mémoire de la gateway.
 
 ### Registre des modèles (CLI)
 

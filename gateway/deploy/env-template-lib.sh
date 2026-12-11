@@ -68,6 +68,31 @@ deploy_allowed_model_dirs() {
     printf '%s\n' "$result"
 }
 
+# deploy_ensure_hub_models_dir <repertoire_modeles> <utilisateur_service>
+#
+# Sous-dossier `hub/` où la console d'administration télécharge les modèles
+# Hugging Face (gateway/hub_pull.py). Le répertoire des modèles reste
+# root:<service> 750, en lecture seule pour le service ; seul `hub/` lui
+# appartient, pour qu'il y écrive ce qu'il télécharge, et rien d'autre.
+# Sans répertoire des modèles (mode cluster, chemin absent) : rien à faire.
+# Un `hub` qui serait un lien symbolique est refusé : chown suivrait le lien.
+deploy_ensure_hub_models_dir() {
+    local models_dir="$1" service_user="$2" hub
+    hub="$models_dir/hub"
+    [[ -d "$models_dir" && ! -L "$models_dir" ]] || return 0
+    if [[ -L "$hub" ]]; then
+        echo "$hub est un lien symbolique : refusé (créez un vrai répertoire)." >&2
+        return 1
+    fi
+    if [[ -e "$hub" && ! -d "$hub" ]]; then
+        echo "$hub existe et n'est pas un répertoire : refusé." >&2
+        return 1
+    fi
+    mkdir -p "$hub"
+    chown -hR "$service_user:$service_user" "$hub"
+    chmod 750 "$hub"
+}
+
 # ── Rendu du fichier ──────────────────────────────────────────────────────────
 
 # deploy_render_env_file <cible> <data_dir> <log_dir> <config_dir> <models_dir>

@@ -362,6 +362,9 @@ chmod 750 "$DATA_DIR" "$LOG_DIR"
 if [[ "$EFFECTIVE_MODE" == "local" ]]; then
     chown -R root:"$SERVICE_USER" "$MODELS_DIR"
     chmod -R 750 "$MODELS_DIR"
+    # Seule exception : hub/, où la console télécharge depuis Hugging Face.
+    deploy_ensure_hub_models_dir "$MODELS_DIR" "$SERVICE_USER" \
+        || error "Impossible de préparer $MODELS_DIR/hub pour le service."
 fi
 
 info "Répertoires créés."
