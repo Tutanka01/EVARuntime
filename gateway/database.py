@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import threading
@@ -1328,6 +1329,20 @@ async def run_retention_pass(usage_days: int, bak_keep: int) -> dict[str, int]:
     return {"usage_deleted": deleted_usage, "backups_purged": purged_backups}
 
 
+_BARE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _to_date_condition(to_date: str) -> str:
+    """
+    Borne de fin d'un rapport d'usage. Une date seule (« 2025-01-31 ») inclut
+    toute la journée : comparée telle quelle à « 2025-01-31 10:00:00 », elle
+    en excluait chaque requête (comparaison de chaînes).
+    """
+    if _BARE_DATE.fullmatch(to_date):
+        return "l.timestamp < date(?, '+1 day')"
+    return "l.timestamp <= ?"
+
+
 async def get_usage_report(
     user_id: int | None = None,
     from_date: str | None = None,
@@ -1344,7 +1359,7 @@ async def get_usage_report(
         conditions.append("l.timestamp >= ?")
         params.append(from_date)
     if to_date:
-        conditions.append("l.timestamp <= ?")
+        conditions.append(_to_date_condition(to_date))
         params.append(to_date)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -1381,7 +1396,7 @@ async def get_usage_summary(
         conditions.append("l.timestamp >= ?")
         params.append(from_date)
     if to_date:
-        conditions.append("l.timestamp <= ?")
+        conditions.append(_to_date_condition(to_date))
         params.append(to_date)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""

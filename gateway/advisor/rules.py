@@ -716,6 +716,19 @@ def rule_parallel(ctx: Context) -> list[Finding]:
                 p50_wait_ms=usage.p50_wait_ms,
                 p95_wait_ms=p95_wait,
             )
+    timed = usage.timed_requests if usage is not None else 0
+    p50_wait = usage.p50_wait_ms if usage is not None else None
+    effect = ctx.config_effect
+    if p95_wait is not None and effect is not None and _LAUNCH_KEYS & set(effect.changed_keys):
+        # Attente mesurée depuis le dernier changement de lancement seulement :
+        # sur toute la fenêtre, l'attente vécue avec l'ancien `parallel` ferait
+        # proposer `parallel + 1` après chaque application (4 → 5 → 6…).
+        after = effect.after
+        enough = after.timed_requests >= MIN_REQUESTS
+        p95_wait = after.p95_wait_ms if enough else None
+        timed, p50_wait = after.timed_requests, None
+        evidence.update(timed_requests=timed, p95_wait_ms=p95_wait, since_change=effect.changed_at)
+        evidence.pop("p50_wait_ms", None)
     waiting = p95_wait is not None and p95_wait >= _WAIT_SIGNIFICANT_MS
     if isinstance(deferred, (int, float)) and deferred > 0:
         evidence["requests_deferred"] = deferred
@@ -733,7 +746,9 @@ def rule_parallel(ctx: Context) -> list[Finding]:
     if peak <= parallel:
         return []
     target = min(peak, 16)
-    change: dict[str, Any] = {"parallel": target}
+    change: dict[str, Any] = {}
+    if target > parallel:
+        change["parallel"] = target
     if not ctx.p("kv_unified"):
         change["kv_unified"] = True
     severity: Severity = (
@@ -744,19 +759,31 @@ def rule_parallel(ctx: Context) -> list[Finding]:
     if waiting:
         title = f"Des requêtes attendent un slot : {_seconds(p95_wait)} au p95"
         head = (
-            f"Sur {usage.timed_requests} requêtes chronométrées par llama-server, la moitié "
-            f"attend {_seconds(usage.p50_wait_ms)} ou plus avant de démarrer, et 1 sur 20 "
-            f"{_seconds(p95_wait)} ou plus ({parallel} slots)."
+            f"Sur {timed} requêtes chronométrées par llama-server"
+            + (" depuis le dernier changement de configuration" if p50_wait is None else "")
+            + ", "
+            + (f"la moitié attend {_seconds(p50_wait)} ou plus avant de démarrer, et " if p50_wait is not None else "")
+            + f"1 sur 20 {_seconds(p95_wait)} ou plus ({parallel} slots)."
         )
     else:
         title = f"{peak} requêtes simultanées pour {parallel} slots"
         head = f"Au-delà de {parallel} requêtes en cours, les suivantes attendent un slot libre."
+    if not change:
+        # Déjà 16 slots partagés : plafond atteint, aucun patch sans effet à proposer.
+        return [Finding(
+            "throughput.slots", "throughput", "info",
+            title,
+            f"{head} Le plafond de 16 slots partagés est atteint : au-delà, répartir la charge "
+            "sur un second modèle ou un autre nœud.",
+            confidence,
+            evidence=evidence,
+        )]
     return [Finding(
         "throughput.slots", "throughput", severity,
         title,
-        f"{head} Avec {target} slots et un cache KV partagé (kv_unified), elles avancent "
-        "ensemble ; la mémoire du cache ne change pas, seuls les buffers de calcul grossissent "
-        "un peu.",
+        f"{head} Avec {max(target, parallel)} slots et un cache KV partagé (kv_unified), elles "
+        "avancent ensemble ; la mémoire du cache ne change pas, seuls les buffers de calcul "
+        "grossissent un peu.",
         confidence,
         patch=_llama(**change),
         action=dict(_AB_TEST),
@@ -1298,29 +1325,33 @@ def _quantile(values: Sequence[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))]
 
 
-def _idle_returns(ctx: Context) -> list[tuple[float, float | None]]:
+def _idle_returns(ctx: Context) -> list[tuple[float, float | None, float | None]]:
     """
-    Retours après un déchargement d'inactivité : `(délai, durée du chargement)`.
+    Retours après un déchargement d'inactivité : `(délai, durée du chargement,
+    inactivité au déchargement)`.
 
     Le délai court du déchargement à la requête qui a relancé le modèle : le
     chargement est journalisé à SA FIN, on retire donc sa durée (`load_seconds`).
     Un déchargement sans chargement derrière (ou au-delà d'une heure) n'est pas
-    un retour.
+    un retour. `idle_seconds` est le délai d'inactivité alors en vigueur (à
+    l'intervalle de vérification près) : il dit quel délai aurait évité ce retour.
     """
-    returns: list[tuple[float, float | None]] = []
+    returns: list[tuple[float, float | None, float | None]] = []
     unloaded_at: datetime | None = None
+    idle_at_unload: float | None = None
     for item in (ctx.events or {}).get("timeline") or []:
         kind, at = item.get("kind"), _at(item.get("created_at"))
         if at is None:
             continue
         if kind == "idle_unloaded":
             unloaded_at = at
+            idle_at_unload = _number(item.get("idle_seconds"))
         elif kind == "load_ok" and unloaded_at is not None:
             load = _number(item.get("load_seconds"))
             gap = max(0.0, (at - unloaded_at).total_seconds() - (load or 0.0))
             unloaded_at = None
             if gap <= _IDLE_RETURN_MAX_SECONDS:
-                returns.append((gap, load))
+                returns.append((gap, load, idle_at_unload))
         elif kind == "evicted":
             unloaded_at = None
     return returns
@@ -1330,12 +1361,21 @@ def rule_idle_thrash(ctx: Context) -> list[Finding]:
     effective = ctx.idle_timeout_seconds
     if effective == 0:  # jamais déchargé pour inactivité : rien à corriger
         return []
-    returns = _idle_returns(ctx)
+    # Délai qui aurait évité chaque retour : inactivité au déchargement + délai
+    # de retour. Un retour que le délai ACTUEL couvre déjà ne compte plus : sans
+    # ce filtre, appliquer la proposition (300 → 600 s) la faisait renaître
+    # aussitôt, plus haute (600 → 900 s…), à partir des mêmes événements.
+    returns = []
+    for gap, load, idle in _idle_returns(ctx):
+        needed = (idle if idle is not None else (effective or 0)) + gap
+        if effective is not None and needed <= effective:
+            continue
+        returns.append((gap, load, needed))
     if len(returns) < _IDLE_RETURNS_MIN:
         return []
     window = int((ctx.events or {}).get("window_hours", 24))
-    gaps = [gap for gap, _ in returns]
-    loads = [load for _, load in returns if load is not None]
+    gaps = [gap for gap, _, _ in returns]
+    loads = [load for _, load, _ in returns if load is not None]
     typical = _quantile(gaps, 0.5)
     evictions = int(_event_counts(ctx).get("evicted", 0))
 
@@ -1362,7 +1402,7 @@ def rule_idle_thrash(ctx: Context) -> list[Finding]:
 
     patch: dict[str, Any] | None = None
     if effective is not None:
-        wanted = effective + _quantile(gaps, _IDLE_GAP_QUANTILE)
+        wanted = _quantile([needed for _, _, needed in returns], _IDLE_GAP_QUANTILE)
         proposed = min(_IDLE_RETURN_MAX_SECONDS, math.ceil(wanted / 60) * 60)
         evidence["proposed_idle_timeout_seconds"] = proposed
         if evictions >= _EVICTIONS_THRASH:
@@ -1544,6 +1584,56 @@ def _demote_if_too_big(finding: Finding) -> Finding:
     )
 
 
+# Défauts de SpeculativeParams (model_registry) : un patch les omet, le registre
+# les renvoie remplis.
+_SPEC_DEFAULTS: dict[str, Any] = {"draft_max": 16, "draft_min": 0, "draft_p_min": 0.0}
+
+
+def _spec_normalized(spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not spec:
+        return None
+    out = dict(_SPEC_DEFAULTS)
+    out.update({k: v for k, v in spec.items() if v is not None})
+    if out.get("draft_path") is not None:
+        out["draft_path"] = str(out["draft_path"])
+    return out
+
+
+def _patch_is_noop(ctx: Context, patch: Mapping[str, Any]) -> bool:
+    """Le patch ne changerait rien à la configuration courante (clé inconnue : non)."""
+    for key, value in patch.items():
+        if key == "llama_params":
+            if any(ctx.llama_params.get(k) != v for k, v in value.items()):
+                return False
+        elif key == "speculative":
+            if _spec_normalized(value) != _spec_normalized(ctx.speculative):
+                return False
+        elif key == "vram_gb":
+            if value != ctx.vram_gb:
+                return False
+        elif key == "idle_timeout_seconds":
+            if value != ctx.idle_timeout_seconds:
+                return False
+        else:
+            return False
+    return True
+
+
+def _without_noop_patch(ctx: Context, finding: Finding) -> Finding:
+    """
+    Un patch déjà en vigueur n'est pas un correctif : « Appliquer » rechargerait
+    le modèle pour rien et le constat reviendrait à l'identique. Le constat reste
+    (le symptôme est réel), sans patch ; un simple « gain possible » devient « à savoir ».
+    """
+    if not finding.patch or not _patch_is_noop(ctx, finding.patch):
+        return finding
+    return replace(
+        finding,
+        patch=None,
+        severity="info" if finding.severity == "opportunity" else finding.severity,
+    )
+
+
 def evaluate(ctx: Context, rules: Sequence[Callable[[Context], list[Finding]]] = RULES) -> list[Finding]:
     """Tous les constats, les plus graves d'abord ; une règle en erreur est ignorée."""
     findings: list[Finding] = []
@@ -1553,6 +1643,8 @@ def evaluate(ctx: Context, rules: Sequence[Callable[[Context], list[Finding]]] =
         except Exception:  # noqa: BLE001 — une règle cassée ne doit pas priver des autres
             log.exception("Conseiller : la règle %s a échoué pour '%s'", rule.__name__, ctx.model_id)
             continue
-        findings.extend(_demote_if_too_big(_with_impact(ctx, f)) for f in produced)
+        findings.extend(
+            _demote_if_too_big(_with_impact(ctx, _without_noop_patch(ctx, f))) for f in produced
+        )
     findings.sort(key=lambda f: SEVERITY_ORDER[f.severity])
     return findings

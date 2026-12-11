@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type {
   InputHTMLAttributes,
   ReactNode,
@@ -53,6 +54,47 @@ export function Input({
     <input
       className={`${INPUT_BASE} ${mono ? "font-mono" : ""} ${className}`}
       {...rest}
+    />
+  );
+}
+
+/**
+ * Champ entier : garde le texte saisi tel quel pendant la frappe (un champ vidé
+ * ne retombe pas sur une valeur par défaut qui se concatène à la suite) et ne
+ * transmet que des entiers valides ; à la sortie du champ, le texte invalide
+ * revient à la dernière valeur retenue.
+ */
+export function IntInput({
+  value,
+  onValue,
+  className = "",
+  mono = false,
+  ...rest
+}: Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "type"> & {
+  value: number;
+  onValue: (n: number) => void;
+  mono?: boolean;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => {
+    setText((prev) => (Number.parseInt(prev, 10) === value ? prev : String(value)));
+  }, [value]);
+  return (
+    <input
+      {...rest}
+      type="number"
+      inputMode="numeric"
+      value={text}
+      className={`${INPUT_BASE} ${mono ? "font-mono" : ""} ${className}`}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = Number.parseInt(e.target.value, 10);
+        if (Number.isFinite(n)) onValue(n);
+      }}
+      onBlur={(e) => {
+        if (!Number.isFinite(Number.parseInt(text, 10))) setText(String(value));
+        rest.onBlur?.(e);
+      }}
     />
   );
 }

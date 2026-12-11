@@ -121,9 +121,10 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
     };
   }, [open]);
 
-  // Suivi du job : octets sur disque, débit lissé, fin.
+  // Suivi du job : octets sur disque, débit lissé, fin. Continue fenêtre fermée
+  // (la fenêtre l'annonce) : la fin est notifiée et le modèle apparaît aussitôt.
   useEffect(() => {
-    if (!open || !job || !isActive(job)) return;
+    if (!job || !isActive(job)) return;
     const timer = window.setInterval(async () => {
       try {
         const next = await api.getHubPull(job.job_id);
@@ -140,7 +141,7 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
       }
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [open, job]);
+  }, [job]);
 
   // Notifier une seule fois la fin d'un job.
   useEffect(() => {

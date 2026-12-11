@@ -17,10 +17,13 @@ const VISIBLE = 8;
  */
 export function ModelEventsCard({
   model,
+  refreshKey = 0,
   onAcknowledged,
   onNotify,
 }: {
   model: ModelStatus;
+  /** Change quand la fiche est rechargée (correctif appliqué, mesure terminée…). */
+  refreshKey?: number;
   onAcknowledged: () => void;
   onNotify: Notify;
 }) {
@@ -33,7 +36,8 @@ export function ModelEventsCard({
   const unacked = model.unacked_incidents ?? 0;
   const lastIncidentAt = model.last_incident?.created_at ?? null;
 
-  // Rechargé quand l'état du modèle change ou qu'un nouvel incident arrive.
+  // Rechargé quand l'état du modèle change, qu'un nouvel incident arrive ou que
+  // la fiche est rechargée (une modification de configuration est journalisée).
   useEffect(() => {
     let cancelled = false;
     api
@@ -50,7 +54,7 @@ export function ModelEventsCard({
     return () => {
       cancelled = true;
     };
-  }, [model.id, model.state, unacked, lastIncidentAt, nonce]);
+  }, [model.id, model.state, unacked, lastIncidentAt, nonce, refreshKey]);
 
   const acknowledge = useCallback(async () => {
     setAcking(true);
@@ -139,7 +143,10 @@ export function ModelEventsCard({
                       · {EVENT_SOURCE_LABEL[event.source] ?? event.source}
                     </span>
                     {facts.length > 0 && (
-                      <span className="font-mono text-[10.5px] text-[var(--text-muted)] truncate">
+                      <span
+                        className="font-mono text-[10.5px] text-[var(--text-muted)] truncate"
+                        title={facts.join(" · ")}
+                      >
                         {facts.join(" · ")}
                       </span>
                     )}

@@ -122,13 +122,23 @@ function speculativeSummary(s: Partial<SpeculativeParams> | null | undefined): s
   return s.type;
 }
 
+// Défauts de SpeculativeParams (gateway/model_registry.py) : le registre les
+// renvoie remplis, un patch les omet. Sans eux, « draft_min 0 → défaut »
+// apparaîtrait après chaque application.
+const SPEC_DEFAULTS: Record<string, unknown> = { draft_max: 16, draft_min: 0, draft_p_min: 0 };
+
+/** Égalité de valeurs de configuration : absent et null signifient tous deux « défaut ». */
+function sameValue(a: unknown, b: unknown): boolean {
+  return (a ?? null) === (b ?? null);
+}
+
 /** Ce que le patch change, champ par champ, par rapport à la configuration courante. */
 export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): DiffRow[] {
   const rows: DiffRow[] = [];
   if (patch.llama_params) {
     for (const [key, after] of Object.entries(patch.llama_params)) {
       const before = (config.llama_params as unknown as Record<string, unknown>)[key];
-      if (before === after) continue;
+      if (sameValue(before, after)) continue;
       rows.push({ field: key, before: formatParamValue(before), after: formatParamValue(after) });
     }
   }
@@ -150,9 +160,10 @@ export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): Di
         keys.delete("draft_path");
       }
       for (const key of keys) {
-        const before = current ? (current as Record<string, unknown>)[key] : undefined;
-        const after = (next as Record<string, unknown>)[key];
-        if (before === after) continue;
+        const fallback = SPEC_DEFAULTS[key];
+        const before = current ? ((current as Record<string, unknown>)[key] ?? fallback) : undefined;
+        const after = (next as Record<string, unknown>)[key] ?? fallback;
+        if (sameValue(before, after)) continue;
         rows.push({
           field: `speculative.${key}`,
           before: formatParamValue(before),
@@ -179,6 +190,17 @@ export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): Di
     });
   }
   return rows;
+}
+
+/**
+ * La configuration courante contient-elle déjà la recommandation du labo ? Un
+ * vram_gb déclaré au moins égal suffit : le labo ne le fixe que comme plancher
+ * (ne pas réutiliser pour un constat du diagnostic, qui peut baisser vram_gb).
+ */
+export function labRecommendationApplied(patch: AdvicePatch, config: ModelAdvice["config"]): boolean {
+  return patchDiff(patch, config).every(
+    (row) => row.field === "vram_gb" && patch.vram_gb !== undefined && config.vram_gb >= patch.vram_gb
+  );
 }
 
 /** Le patch relance-t-il llama-server (déchargement puis rechargement à la demande) ? */

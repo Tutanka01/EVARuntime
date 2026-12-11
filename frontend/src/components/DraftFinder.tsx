@@ -12,6 +12,7 @@ import type {
   ModelAdvice,
 } from "../types/api";
 import { Badge, TechTag } from "./Badge";
+import { isDraftFileType } from "../lib/llamaCmd";
 import { Button } from "./Button";
 import { Modal } from "./Modal";
 import { ProgressBar } from "./ProgressBar";
@@ -115,13 +116,26 @@ function CandidateRow({
 }
 
 /** Accélérations sans draft à télécharger, quand la recherche ne trouve rien d'utilisable. */
+/**
+ * Même fichier draft ? Le scan renvoie le chemin résolu, le registre celui
+ * déclaré : un lien symbolique les fait différer pour un même GGUF.
+ */
+function sameDraft(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const base = (p: string) => p.split("/").pop() ?? p;
+  return base(a) === base(b);
+}
+
 function Alternatives({
   items,
   busy,
+  activeType,
   onApply,
 }: {
   items: AdviceFinding[];
   busy: boolean;
+  activeType: string | null;
   onApply: (patch: AdvicePatch, label: string) => void;
 }) {
   return (
@@ -138,7 +152,9 @@ function Alternatives({
                 <div className="text-[11.5px] font-medium text-[var(--text-primary)]">{a.title}</div>
                 <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">{a.detail}</p>
               </div>
-              {a.patch && (
+              {a.patch && a.patch.speculative?.type && a.patch.speculative.type === activeType ? (
+                <Badge tone="accent">en service</Badge>
+              ) : a.patch && (
                 <Button
                   variant="secondary"
                   size="xs"
@@ -198,7 +214,7 @@ export function DraftFinder({
   const lastRequest = useRef(0);
 
   const spec = advice.config.speculative;
-  const currentDraft = spec?.type === "draft" ? spec.draft_path : null;
+  const currentDraft = spec?.type && isDraftFileType(spec.type) ? spec.draft_path : null;
   const families = advice.drafts.hub_families;
 
   async function search() {
@@ -295,7 +311,7 @@ export function DraftFinder({
                 key={c.label}
                 c={c}
                 action={
-                  c.path === currentDraft ? (
+                  sameDraft(c.path, currentDraft) ? (
                     <Badge tone="accent">en service</Badge>
                   ) : (
                     <Button
@@ -358,7 +374,10 @@ export function DraftFinder({
               </span>
             </div>
             {running && <ProgressBar value={pct} size="xs" label="Téléchargement du draft" />}
-            {job.status === "completed" && job.artifact_path && (
+            {job.status === "completed" && sameDraft(job.artifact_path, currentDraft) && (
+              <Badge tone="accent">en service</Badge>
+            )}
+            {job.status === "completed" && job.artifact_path && !sameDraft(job.artifact_path, currentDraft) && (
               <Button
                 variant="primary"
                 size="xs"
@@ -425,7 +444,12 @@ export function DraftFinder({
           </p>
         )}
         {results && results.alternatives.length > 0 && (
-          <Alternatives items={results.alternatives} busy={busy} onApply={onUseDraft} />
+          <Alternatives
+            items={results.alternatives}
+            busy={busy}
+            activeType={spec?.type ?? null}
+            onApply={onUseDraft}
+          />
         )}
         {results && results.problems.length > 0 && (
           <ul className="mt-2 space-y-0.5 text-[10.5px] font-mono text-[var(--text-muted)]">

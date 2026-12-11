@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   X,
   Search,
@@ -35,9 +35,9 @@ import {
 } from "../types/api";
 import { Badge, TechTag } from "./Badge";
 import { Button } from "./Button";
-import { Field, Input, Select } from "./Field";
+import { Field, Input, IntInput, Select } from "./Field";
 import { Switch } from "./Switch";
-import { BusyConflictDialog } from "./Modal";
+import { BusyConflictDialog, useEscapeLayer } from "./Modal";
 
 interface ModelTuningDrawerProps {
   open: boolean;
@@ -72,6 +72,35 @@ function toFloatOrNull(val: string): number | null {
   if (!trimmed) return null;
   const n = Number.parseFloat(trimmed);
   return Number.isFinite(n) ? n : null;
+}
+
+/** Paramètres llama normalisés tels qu'envoyés à la gateway. */
+function sanitizeLlamaParams(p: LlamaParams): LlamaParams {
+  return {
+    ...p,
+    n_gpu_layers: Math.max(0, Math.trunc(p.n_gpu_layers)),
+    ctx_size: Math.max(512, Math.trunc(p.ctx_size)),
+    parallel: Math.max(1, Math.trunc(p.parallel)),
+    batch_size: Math.max(1, Math.trunc(p.batch_size)),
+    ubatch_size: Math.max(1, Math.trunc(p.ubatch_size)),
+    threads: Math.max(1, Math.trunc(p.threads)),
+    threads_http: Math.max(1, Math.trunc(p.threads_http)),
+    n_cpu_moe: p.cpu_moe
+      ? null
+      : p.n_cpu_moe !== null
+        ? Math.max(1, Math.trunc(p.n_cpu_moe))
+        : null,
+    top_k: p.top_k !== null ? Math.max(0, Math.trunc(p.top_k)) : null,
+  };
+}
+
+/** Sérialisation stable (clés triées) pour comparer deux configurations. */
+function stableKey(value: unknown): string {
+  return JSON.stringify(value ?? null, (_k, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, (v as Record<string, unknown>)[k] ?? null]))
+      : v
+  );
 }
 
 function cleanSpeculative(
@@ -176,6 +205,12 @@ export function ModelTuningDrawer({
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [busyConflict, setBusyConflict] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  // Configuration de lancement à l'ouverture : envoyer llama_params ou
+  // speculative inchangés déchargerait le modèle pour rien (la gateway relance
+  // llama-server dès que l'une de ces clés figure dans le PATCH).
+  const [snapshotPending, setSnapshotPending] = useState(false);
+  const pristine = useRef<{ llama: string; spec: string } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -185,6 +220,8 @@ export function ModelTuningDrawer({
     setInspectData(null);
     setSelectedPresetId(null);
     setActiveWarnings([]);
+    pristine.current = null;
+    setSnapshotPending(true);
 
     if (editingModel) {
       setId(editingModel.id);
@@ -275,24 +312,26 @@ export function ModelTuningDrawer({
     }
 
     setLoadingFiles(true);
+    setScanError(null);
     api
       .listModelFiles()
       .then((res) => {
         setFiles(res.files);
         setAllowedDirs(res.allowed_dirs);
       })
-      .catch(() => setFiles([]))
+      .catch((err) => {
+        setFiles([]);
+        setScanError(err instanceof ApiError ? err.detail : "Scan des répertoires de modèles impossible.");
+      })
       .finally(() => setLoadingFiles(false));
   }, [open, editingModel]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busyConflict) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, busyConflict, onClose]);
+  // Pas de fermeture pendant l'enregistrement : la réponse (409 compris)
+  // arriverait sur un tiroir fermé, sans dialogue ni message.
+  const requestClose = useCallback(() => {
+    if (!saving) onClose();
+  }, [saving, onClose]);
+  useEscapeLayer(open && !busyConflict, requestClose);
 
   const builtSpeculative = useMemo(
     () =>
@@ -322,6 +361,16 @@ export function ModelTuningDrawer({
       specNgramM,
     ]
   );
+
+  // Rendu suivant l'initialisation : l'état reflète le modèle ouvert.
+  useEffect(() => {
+    if (!snapshotPending) return;
+    pristine.current = {
+      llama: stableKey(sanitizeLlamaParams(llamaParams)),
+      spec: stableKey(builtSpeculative),
+    };
+    setSnapshotPending(false);
+  }, [snapshotPending, llamaParams, builtSpeculative]);
 
   const liveCommand = useMemo(
     () =>
@@ -417,6 +466,15 @@ export function ModelTuningDrawer({
     });
   }
 
+  // Une inspection ne vaut que pour le fichier inspecté : ses presets
+  // appliqueraient sinon la VRAM et les paramètres d'un autre GGUF.
+  function changePath(next: string) {
+    setPath(next);
+    setInspectData(null);
+    setSelectedPresetId(null);
+    setActiveWarnings([]);
+  }
+
   function updateLlama<K extends keyof LlamaParams>(key: K, value: LlamaParams[K]) {
     setLlamaParams((prev) => ({ ...prev, [key]: value }));
   }
@@ -443,23 +501,7 @@ export function ModelTuningDrawer({
       return;
     }
 
-    const sanitizedLlama: LlamaParams = {
-      ...llamaParams,
-      n_gpu_layers: Math.max(0, Math.trunc(llamaParams.n_gpu_layers)),
-      ctx_size: Math.max(512, Math.trunc(llamaParams.ctx_size)),
-      parallel: Math.max(1, Math.trunc(llamaParams.parallel)),
-      batch_size: Math.max(1, Math.trunc(llamaParams.batch_size)),
-      ubatch_size: Math.max(1, Math.trunc(llamaParams.ubatch_size)),
-      threads: Math.max(1, Math.trunc(llamaParams.threads)),
-      threads_http: Math.max(1, Math.trunc(llamaParams.threads_http)),
-      n_cpu_moe: llamaParams.cpu_moe
-        ? null
-        : llamaParams.n_cpu_moe !== null
-          ? Math.max(1, Math.trunc(llamaParams.n_cpu_moe))
-          : null,
-      top_k:
-        llamaParams.top_k !== null ? Math.max(0, Math.trunc(llamaParams.top_k)) : null,
-    };
+    const sanitizedLlama = sanitizeLlamaParams(llamaParams);
 
     const parsedTimeout = toIntOrNull(loadTimeout);
     const parsedIdleTimeout = toIntOrNull(idleTimeout);
@@ -483,11 +525,12 @@ export function ModelTuningDrawer({
           vram_gb: parsedVram,
           description: description.trim(),
           capabilities,
-          llama_params: sanitizedLlama,
-          speculative: builtSpeculative,
           load_timeout_seconds: parsedTimeout,
           idle_timeout_seconds: parsedIdleTimeout,
         };
+        const base = pristine.current;
+        if (!base || stableKey(sanitizedLlama) !== base.llama) patch.llama_params = sanitizedLlama;
+        if (!base || stableKey(builtSpeculative) !== base.spec) patch.speculative = builtSpeculative;
         if (trimmedMmproj !== (editingModel.mmproj_path ?? null)) {
           patch.mmproj_path = trimmedMmproj;
         }
@@ -557,7 +600,7 @@ export function ModelTuningDrawer({
         role="dialog"
         aria-modal="true"
         onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
+          if (e.target === e.currentTarget) requestClose();
         }}
       >
         <div className="w-full max-w-3xl h-full flex flex-col bg-[var(--bg-surface)] border-l border-[var(--border-strong)] eva-shadow-drawer">
@@ -577,7 +620,8 @@ export function ModelTuningDrawer({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
+              disabled={saving}
               aria-label="Fermer le tiroir"
               className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer shrink-0"
             >
@@ -601,6 +645,17 @@ export function ModelTuningDrawer({
               </div>
 
               <div className="p-4 space-y-3.5">
+                {!isEdit && (scanError || (loadingFiles && modelFiles.length === 0)) && (
+                  <p
+                    className={`text-[11px] ${
+                      scanError ? "text-[var(--signal-warn-text)]" : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {scanError
+                      ? `${scanError} Saisissez le chemin absolu du fichier .gguf.`
+                      : "Scan des répertoires de modèles…"}
+                  </p>
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
                   {!isEdit && modelFiles.length > 0 && (
                     <div className="md:col-span-5">
@@ -610,7 +665,7 @@ export function ModelTuningDrawer({
                         onChange={(e) => {
                           const val = e.target.value;
                           if (val) {
-                            setPath(val);
+                            changePath(val);
                             if (!id.trim()) setId(suggestModelId(val));
                           }
                         }}
@@ -639,7 +694,7 @@ export function ModelTuningDrawer({
                       type="text"
                       value={path}
                       disabled={isEdit}
-                      onChange={(e) => setPath(e.target.value)}
+                      onChange={(e) => changePath(e.target.value)}
                       placeholder="/models/mon-modele-Q4_K_M.gguf"
                     />
                   </div>
@@ -1012,47 +1067,43 @@ export function ModelTuningDrawer({
               <div className="space-y-5">
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <Field label="ctx_size (-c)">
-                    <Input
+                    <IntInput
                       mono
-                      type="number"
                       min={512}
                       step={512}
                       value={llamaParams.ctx_size}
-                      onChange={(e) =>
-                        updateLlama("ctx_size", Number.parseInt(e.target.value, 10) || 512)
+                      onValue={(n) =>
+                        updateLlama("ctx_size", n)
                       }
                     />
                   </Field>
                   <Field label="parallel (slots)">
-                    <Input
+                    <IntInput
                       mono
-                      type="number"
                       min={1}
                       value={llamaParams.parallel}
-                      onChange={(e) =>
-                        updateLlama("parallel", Number.parseInt(e.target.value, 10) || 1)
+                      onValue={(n) =>
+                        updateLlama("parallel", n)
                       }
                     />
                   </Field>
                   <Field label="batch_size (-b)">
-                    <Input
+                    <IntInput
                       mono
-                      type="number"
                       min={1}
                       value={llamaParams.batch_size}
-                      onChange={(e) =>
-                        updateLlama("batch_size", Number.parseInt(e.target.value, 10) || 1)
+                      onValue={(n) =>
+                        updateLlama("batch_size", n)
                       }
                     />
                   </Field>
                   <Field label="ubatch_size (-ub)">
-                    <Input
+                    <IntInput
                       mono
-                      type="number"
                       min={1}
                       value={llamaParams.ubatch_size}
-                      onChange={(e) =>
-                        updateLlama("ubatch_size", Number.parseInt(e.target.value, 10) || 1)
+                      onValue={(n) =>
+                        updateLlama("ubatch_size", n)
                       }
                     />
                   </Field>
@@ -1090,15 +1141,14 @@ export function ModelTuningDrawer({
                     </Select>
                   </Field>
                   <Field label="n_gpu_layers (-ngl)">
-                    <Input
+                    <IntInput
                       mono
-                      type="number"
                       min={0}
                       value={llamaParams.n_gpu_layers}
-                      onChange={(e) =>
+                      onValue={(n) =>
                         updateLlama(
                           "n_gpu_layers",
-                          Math.max(0, Number.parseInt(e.target.value, 10) || 0)
+                          Math.max(0, n)
                         )
                       }
                     />
@@ -1232,26 +1282,24 @@ export function ModelTuningDrawer({
 
                   <div className="grid grid-cols-2 gap-2">
                     <Field label="threads">
-                      <Input
+                      <IntInput
                         mono
-                        type="number"
                         min={1}
                         value={llamaParams.threads}
-                        onChange={(e) =>
-                          updateLlama("threads", Number.parseInt(e.target.value, 10) || 1)
+                        onValue={(n) =>
+                          updateLlama("threads", n)
                         }
                       />
                     </Field>
                     <Field label="http">
-                      <Input
+                      <IntInput
                         mono
-                        type="number"
                         min={1}
                         value={llamaParams.threads_http}
-                        onChange={(e) =>
+                        onValue={(n) =>
                           updateLlama(
                             "threads_http",
-                            Number.parseInt(e.target.value, 10) || 1
+                            n
                           )
                         }
                       />
@@ -1384,25 +1432,23 @@ export function ModelTuningDrawer({
                     {SPEC_TUNABLES[specMode].draft_max && (
                       <div className="grid grid-cols-3 gap-3">
                         <Field label="draft_max (≥ 1)" hint={SPEC_TUNABLES[specMode].draft_max}>
-                          <Input
+                          <IntInput
                             mono
-                            type="number"
                             min={1}
                             value={specDraftMax}
-                            onChange={(e) =>
-                              setSpecDraftMax(Number.parseInt(e.target.value, 10) || 1)
+                            onValue={(n) =>
+                              setSpecDraftMax(n)
                             }
                           />
                         </Field>
                         {SPEC_TUNABLES[specMode].draft_min && (
                           <Field label="draft_min (≥ 0)" hint={SPEC_TUNABLES[specMode].draft_min}>
-                            <Input
+                            <IntInput
                               mono
-                              type="number"
                               min={0}
                               value={specDraftMin}
-                              onChange={(e) =>
-                                setSpecDraftMin(Number.parseInt(e.target.value, 10) || 0)
+                              onValue={(n) =>
+                                setSpecDraftMin(n)
                               }
                             />
                           </Field>

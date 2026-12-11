@@ -16,6 +16,7 @@ import type { GatewayStatus } from "../types/api";
 import type { RouteId } from "./Layout";
 import { ModelStateBadge } from "./Badge";
 import { formatGb } from "../lib/format";
+import { useEscapeLayer } from "./Modal";
 
 interface CommandItem {
   id: string;
@@ -51,6 +52,8 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  useEscapeLayer(open, onClose);
 
   const items = useMemo<CommandItem[]>(() => {
     const nav: CommandItem[] = [
@@ -103,7 +106,10 @@ export function CommandPalette({
       hint: `${formatGb(m.vram_gb)}${m.description ? ` — ${m.description}` : ""}`,
       badge: m.state,
       icon: Layers,
-      onSelect: () => onNavigate("models"),
+      // Ouvre l'espace de travail du modèle, pas seulement la liste.
+      onSelect: () => {
+        window.location.hash = `#/models/${encodeURIComponent(m.id)}`;
+      },
     }));
 
     const actions: CommandItem[] = [
@@ -158,13 +164,17 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [query]);
 
+  // Garde l'élément actif visible quand on navigue au clavier.
+  useEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         setActiveIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
       } else if (e.key === "ArrowUp") {
@@ -208,7 +218,7 @@ export function CommandPalette({
           <kbd className="eva-kbd">Esc</kbd>
         </div>
 
-        <div className="max-h-80 overflow-y-auto p-1.5">
+        <div ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <div className="py-8 text-center text-xs text-[var(--text-muted)]">
               Aucun résultat pour « {query} ».
@@ -220,6 +230,7 @@ export function CommandPalette({
               return (
                 <button
                   key={item.id}
+                  data-index={idx}
                   type="button"
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => {

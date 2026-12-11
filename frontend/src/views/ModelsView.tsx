@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Download,
   Plus,
@@ -66,7 +66,16 @@ export function ModelsView({
   const [stateFilter, setStateFilter] = useState<"all" | "ready" | "enabled" | "disabled">(
     "all"
   );
-  const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  // Un ensemble, pas un seul id : charger A puis B ne doit pas libérer A.
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const setBusy = useCallback((modelId: string, on: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(modelId);
+      else next.delete(modelId);
+      return next;
+    });
+  }, []);
 
   // Drawer & Modals
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -118,7 +127,7 @@ export function ModelsView({
   }, [models, query, stateFilter]);
 
   async function handleLoad(modelId: string) {
-    setBusyModelId(modelId);
+    setBusy(modelId, true);
     try {
       const res = await api.loadModel(modelId);
       onNotify("success", res.message);
@@ -129,12 +138,12 @@ export function ModelsView({
         err instanceof ApiError ? err.detail : `Échec du chargement de ${modelId}.`
       );
     } finally {
-      setBusyModelId(null);
+      setBusy(modelId, false);
     }
   }
 
   async function handleUnload(modelId: string, force = false) {
-    setBusyModelId(modelId);
+    setBusy(modelId, true);
     try {
       const res = await api.unloadModel(modelId, force);
       setConflict(null);
@@ -150,12 +159,12 @@ export function ModelsView({
         );
       }
     } finally {
-      setBusyModelId(null);
+      setBusy(modelId, false);
     }
   }
 
   async function handleToggleEnabled(model: ModelStatus, force = false) {
-    setBusyModelId(model.id);
+    setBusy(model.id, true);
     try {
       const updated = await api.updateModel(
         model.id,
@@ -178,12 +187,12 @@ export function ModelsView({
         );
       }
     } finally {
-      setBusyModelId(null);
+      setBusy(model.id, false);
     }
   }
 
   async function handleDelete(modelId: string, force = false) {
-    setBusyModelId(modelId);
+    setBusy(modelId, true);
     try {
       const res = await api.deleteModel(modelId, force);
       setDeleteTarget(null);
@@ -201,7 +210,7 @@ export function ModelsView({
         );
       }
     } finally {
-      setBusyModelId(null);
+      setBusy(modelId, false);
     }
   }
 
@@ -238,7 +247,8 @@ export function ModelsView({
       {focusModel ? (
         <ModelWorkspace
           model={focusModel}
-          busy={busyModelId === focusModel.id}
+          key={focusModel.id}
+          busy={busyIds.has(focusModel.id)}
           onBack={() => openModel(null)}
           onLoad={() => handleLoad(focusModel.id)}
           onUnload={() => handleUnload(focusModel.id, false)}
@@ -399,7 +409,7 @@ export function ModelsView({
                   const busySlots = lm?.busy_slots_per_decode ?? null;
                   const slotPct = busySlots !== null && slots > 0 ? (busySlots / slots) * 100 : null;
                   const deferred = lm?.requests_deferred ?? 0;
-                  const isBusy = busyModelId === m.id;
+                  const isBusy = busyIds.has(m.id);
                   const isLoaded = m.state === "ready" || m.state === "loading";
 
                   return (
@@ -424,7 +434,10 @@ export function ModelsView({
                           {m.node && <TechTag>{m.node}</TechTag>}
                         </div>
                         {m.description && (
-                          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 truncate">
+                          <p
+                            className="text-[11px] text-[var(--text-muted)] mt-0.5 truncate"
+                            title={m.description}
+                          >
                             {m.description}
                           </p>
                         )}
@@ -435,7 +448,8 @@ export function ModelsView({
                           {m.llama_params?.ctx_size && (
                             <span className="text-[10px] font-mono text-[var(--text-muted)] ml-1 tabular-nums">
                               ctx {m.llama_params.ctx_size.toLocaleString("fr-FR")} ·{" "}
-                              {m.llama_params.parallel ?? 1} slot(s)
+                              {m.llama_params.parallel ?? 1} slot
+                              {(m.llama_params.parallel ?? 1) > 1 ? "s" : ""}
                             </span>
                           )}
                         </div>
@@ -544,7 +558,7 @@ export function ModelsView({
                               ) : (
                                 <Square className="w-3 h-3" />
                               )}
-                              <span>Unload</span>
+                              <span>Décharger</span>
                             </Button>
                           ) : (
                             <Button
@@ -552,14 +566,14 @@ export function ModelsView({
                               size="xs"
                               disabled={isBusy || !m.enabled}
                               onClick={() => handleLoad(m.id)}
-                              title="Pré-charger le modèle en VRAM"
+                              title={m.enabled ? "Pré-charger le modèle en VRAM" : "Activez le modèle pour le charger"}
                             >
                               {isBusy ? (
                                 <Loader2 className="w-3 h-3 animate-spin" />
                               ) : (
                                 <Play className="w-3 h-3" />
                               )}
-                              <span>Load</span>
+                              <span>Charger</span>
                             </Button>
                           )}
 
@@ -591,7 +605,7 @@ export function ModelsView({
                             size="xs"
                             disabled={!m.enabled}
                             onClick={() => setBenchmarkModel(m)}
-                            title="Benchmark 1-clic & calibration VRAM"
+                            title={m.enabled ? "Benchmark 1-clic & calibration VRAM" : "Activez le modèle pour le mesurer"}
                           >
                             <Gauge className="w-3 h-3" />
                             <span>Bench</span>
@@ -663,7 +677,7 @@ export function ModelsView({
             </Button>
             <Button
               variant="danger"
-              disabled={busyModelId !== null}
+              disabled={deleteTarget !== null && busyIds.has(deleteTarget.id)}
               onClick={() => deleteTarget && handleDelete(deleteTarget.id, false)}
             >
               Supprimer du registre
@@ -683,7 +697,7 @@ export function ModelsView({
         open={conflict !== null}
         title={`Modèle « ${conflict?.modelId ?? ""} » occupé`}
         detail={conflict?.detail ?? ""}
-        busy={busyModelId !== null}
+        busy={conflict !== null && busyIds.has(conflict.modelId)}
         onCancel={() => setConflict(null)}
         onRetry={() => handleRetryConflict(false)}
         onForce={() => handleRetryConflict(true)}

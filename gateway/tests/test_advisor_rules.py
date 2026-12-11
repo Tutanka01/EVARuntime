@@ -746,13 +746,13 @@ _T0 = datetime(2026, 12, 11, 8, 0, 0, tzinfo=timezone.utc)
 
 
 def _idle_timeline(gaps: list[float], *, load_seconds: float | None = 20.0,
-                   cycle: float = 3000.0) -> list[dict]:
+                   cycle: float = 3000.0, idle_seconds: float = 300.0) -> list[dict]:
     """Un cycle par délai : déchargement, puis chargement `gap` s plus tard (+ durée de chargement)."""
     out: list[dict] = []
     for i, gap in enumerate(gaps):
         unloaded = _T0 + timedelta(seconds=i * cycle)
         loaded = unloaded + timedelta(seconds=gap + (load_seconds or 0.0))
-        out.append({"kind": "idle_unloaded", "created_at": unloaded.isoformat(), "idle_seconds": 300.0})
+        out.append({"kind": "idle_unloaded", "created_at": unloaded.isoformat(), "idle_seconds": idle_seconds})
         item: dict[str, Any] = {"kind": "load_ok", "created_at": loaded.isoformat()}
         if load_seconds is not None:
             item["load_seconds"] = load_seconds
@@ -787,6 +787,17 @@ def test_idle_thrash_propose_un_delai_qui_couvre_les_retours(tmp_path: Path) -> 
     _apply(rep, finding["patch"])
 
 
+def test_idle_thrash_ne_remonte_pas_apres_application(tmp_path: Path) -> None:
+    """Le patch appliqué, les mêmes retours (sous l'ancien délai) sont couverts : plus de constat."""
+    events = _idle_events([60, 100, 120, 200])
+    before = _ids(_idle(tmp_path / "avant", events))["stability.idle_thrash"]
+    applied = before["patch"]["idle_timeout_seconds"]
+    after = _ids(_idle(tmp_path / "apres", events, effective=applied))
+    assert "stability.idle_thrash" not in after
+    # Contrôle positif : un délai trop court laisse le constat et sa proposition.
+    assert _ids(_idle(tmp_path / "court", events, effective=360))["stability.idle_thrash"]["patch"]
+
+
 def test_idle_thrash_delai_net_de_la_duree_de_chargement(tmp_path: Path) -> None:
     # La requête est arrivée `gap` s après le déchargement ; le chargement est
     # journalisé 20 s plus tard. Sans cette soustraction : 300 + 80 = 380 → 420.
@@ -798,7 +809,9 @@ def test_idle_thrash_delai_net_de_la_duree_de_chargement(tmp_path: Path) -> None
 def test_idle_thrash_plafonne_a_une_heure(tmp_path: Path) -> None:
     finding = _ids(_idle(tmp_path, _idle_events([3500, 3500, 3500]), effective=3000))["stability.idle_thrash"]
     assert finding["patch"] == {"idle_timeout_seconds": 3600}
-    capped = _ids(_idle(tmp_path / "cap", _idle_events([600, 600, 600]), effective=3600))["stability.idle_thrash"]
+    capped = _ids(_idle(
+        tmp_path / "cap", _idle_events([600, 600, 600], idle_seconds=3600.0), effective=3600,
+    ))["stability.idle_thrash"]
     assert capped["patch"] is None and capped["severity"] == "info"
 
 
@@ -841,3 +854,65 @@ def test_aucune_regle_n_est_enregistree_deux_fois():
     # Une règle listée deux fois produirait son constat en double.
     assert len(set(rules.RULES)) == len(rules.RULES)
     assert set(rules.EVENT_RULES) <= set(rules.RULES)
+
+
+def test_slots_ne_remonte_pas_apres_application(tmp_path: Path) -> None:
+    """L'attente vécue avec l'ancien `parallel` ne fait pas proposer `parallel + 1` à nouveau."""
+    waiting = _timed_usage(peak_concurrency=2, p95_concurrency=2.0, p50_wait_ms=2500, p95_wait_ms=8000)
+    applied = _params(parallel=3, kv_unified=True)
+    # Depuis le changement, plus personne n'attend : silence.
+    calm = _effect(_window(wait=8000), _window(timed=80, wait=200))
+    rep = report.build(_inputs(tmp_path / "calme", llama_params=applied, usage=waiting, config_effect=calm))
+    assert "throughput.slots" not in _ids(rep)
+    # Trop peu de requêtes depuis le changement pour conclure : silence aussi.
+    early = _effect(_window(wait=8000), _window(timed=5, wait=9000))
+    rep = report.build(_inputs(tmp_path / "tot", llama_params=applied, usage=waiting, config_effect=early))
+    assert "throughput.slots" not in _ids(rep)
+    # Contrôle positif : l'attente persiste après le changement → constat, mesuré depuis lui.
+    still = _effect(_window(wait=8000), _window(timed=80, wait=6000))
+    rep = report.build(_inputs(tmp_path / "encore", llama_params=applied, usage=waiting, config_effect=still))
+    finding = _ids(rep)["throughput.slots"]
+    assert finding["patch"] == {"llama_params": {"parallel": 4}}
+    assert finding["evidence"]["p95_wait_ms"] == 6000 and "depuis le dernier changement" in finding["detail"]
+
+
+def test_slots_sans_patch_au_plafond(tmp_path: Path) -> None:
+    rep = report.build(_inputs(
+        tmp_path, llama_params=_params(parallel=16, kv_unified=True),
+        usage=_timed_usage(peak_concurrency=16, p95_concurrency=16.0, p50_wait_ms=2500, p95_wait_ms=8000),
+    ))
+    finding = _ids(rep)["throughput.slots"]
+    assert finding["patch"] is None and finding["severity"] == "info"
+
+
+def test_un_patch_deja_en_vigueur_n_est_pas_propose() -> None:
+    """Filet générique : un patch identique à la config courante est retiré du constat."""
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(
+        llama_params={"parallel": 4, "kv_unified": True, "top_k": None},
+        speculative={"type": "mtp", "draft_max": 2, "draft_min": 0, "draft_p_min": 0.0},
+        vram_gb=8.0, idle_timeout_seconds=600,
+    )
+    finding = rules.Finding(
+        "x", "acceleration", "opportunity", "t", "d", "computed",
+        patch={"speculative": {"type": "mtp", "draft_max": 2}},
+    )
+    stripped = rules._without_noop_patch(ctx, finding)
+    assert stripped.patch is None and stripped.severity == "info"
+    for noop in ({"llama_params": {"parallel": 4, "top_k": None}}, {"idle_timeout_seconds": 600}):
+        assert rules._patch_is_noop(ctx, noop), noop
+    # Contrôle positif : le moindre écart garde le patch.
+    for real in (
+        {"llama_params": {"parallel": 5}},
+        {"speculative": {"type": "mtp", "draft_max": 3}},
+        {"speculative": None},
+        {"vram_gb": 9.0},
+    ):
+        assert rules._without_noop_patch(ctx, replace_patch(finding, real)).patch == real
+
+
+def replace_patch(finding, patch):
+    from dataclasses import replace
+
+    return replace(finding, patch=patch)

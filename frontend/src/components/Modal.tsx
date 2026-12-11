@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { Button } from "./Button";
 
@@ -10,6 +10,41 @@ interface ModalProps {
   size?: "md" | "lg" | "xl";
   children: ReactNode;
   footer?: ReactNode;
+  /**
+   * false : ni Échap, ni clic à côté, ni croix ne ferment (action en cours,
+   * secret affiché une seule fois). Seuls les boutons du pied de fenêtre restent.
+   */
+  dismissible?: boolean;
+}
+
+// Pile des calques ouverts (modales, tiroir, palette) : Échap ne ferme que
+// celui du dessus, au lieu de toutes les fenêtres empilées d'un coup.
+const layers: symbol[] = [];
+
+/** Inscrit un calque tant que `open` ; `onEscape` n'est appelé que s'il est au sommet. */
+export function useEscapeLayer(open: boolean, onEscape: () => void): void {
+  const handler = useRef(onEscape);
+  handler.current = onEscape;
+  useEffect(() => {
+    if (!open) return;
+    const id = Symbol("layer");
+    layers.push(id);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || layers[layers.length - 1] !== id) return;
+      e.preventDefault();
+      handler.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      layers.splice(layers.indexOf(id), 1);
+    };
+  }, [open]);
+}
+
+/** Un calque (modale, tiroir) est-il ouvert ? La palette ne s'ouvre pas par-dessus. */
+export function hasOpenLayer(): boolean {
+  return layers.length > 0;
 }
 
 const SIZE_CLASSES: Record<"md" | "lg" | "xl", string> = {
@@ -26,15 +61,24 @@ export function Modal({
   size = "md",
   children,
   footer,
+  dismissible = true,
 }: ModalProps) {
+  const titleId = useId();
+  const panel = useRef<HTMLDivElement | null>(null);
+  useEscapeLayer(open, () => {
+    if (dismissible) onClose();
+  });
+
+  // Focus dans la fenêtre à l'ouverture, rendu à l'élément d'origine à la fermeture.
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    const previous = document.activeElement as HTMLElement | null;
+    const target =
+      panel.current?.querySelector<HTMLElement>("[data-autofocus], input, select, textarea") ??
+      panel.current;
+    target?.focus({ preventScroll: true });
+    return () => previous?.focus?.({ preventScroll: true });
+  }, [open]);
 
   if (!open) return null;
 
@@ -43,16 +87,23 @@ export function Modal({
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (dismissible && e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className={`w-full ${SIZE_CLASSES[size]} max-h-[88vh] flex flex-col rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] eva-shadow-float overflow-hidden`}
+        ref={panel}
+        tabIndex={-1}
+        className={`outline-none w-full ${SIZE_CLASSES[size]} max-h-[88vh] flex flex-col rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] eva-shadow-float overflow-hidden`}
       >
         <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-[var(--border-subtle)]">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)] truncate">
+            <h2
+              id={titleId}
+              title={title}
+              className="text-sm font-semibold tracking-tight text-[var(--text-primary)] truncate"
+            >
               {title}
             </h2>
             {subtitle && (
@@ -61,14 +112,16 @@ export function Modal({
               </p>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fermer"
-            className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          {dismissible && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fermer"
+              className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <div className="p-5 overflow-y-auto flex-1">{children}</div>
@@ -106,8 +159,9 @@ export function BusyConflictDialog({
     <Modal
       open={open}
       onClose={onCancel}
+      dismissible={!busy}
       title={title}
-      subtitle="Conflit HTTP 409 — requêtes actives en cours"
+      subtitle="Requêtes en cours sur ce modèle"
       size="md"
       footer={
         <>
@@ -115,10 +169,10 @@ export function BusyConflictDialog({
             Annuler
           </Button>
           <Button variant="primary" disabled={busy} onClick={onRetry}>
-            Réessayer (drain normal)
+            Réessayer
           </Button>
           <Button variant="danger" disabled={busy} onClick={onForce}>
-            Forcer (?force=true)
+            Forcer
           </Button>
         </>
       }
