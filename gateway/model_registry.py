@@ -99,12 +99,30 @@ _CACHE_TYPES = {"f16", "bf16", "q8_0", "q5_0", "q4_0"}
 # Formats de raisonnement supportés par llama-server (--reasoning-format)
 _REASONING_FORMATS = {"auto", "deepseek", "none"}
 
+# Borne haute de cache_ram_mib : 1 Tio, très au-delà de toute RAM hôte réaliste.
+# Elle refuse une faute d'unité (octets pris pour des Mio) sans brider personne.
+CACHE_RAM_MIB_MAX = 1024 * 1024
+
 # Types de speculative decoding supportés :
 #   - mtp          : Multi-Token Prediction (tête intégrée au GGUF, 0 VRAM en plus)
 #   - draft        : modèle draft séparé (--spec-type draft-simple --spec-draft-model)
+#   - eagle3       : tête EAGLE-3 convertie (--spec-type draft-eagle3 --spec-draft-model)
+#   - dflash       : tête DFlash convertie (--spec-type draft-dflash --spec-draft-model)
 #   - ngram-simple / ngram-cache / ngram-mod : prédiction par n-grammes (0 VRAM)
-_SPEC_TYPES = {"mtp", "draft", "ngram-simple", "ngram-cache", "ngram-mod"}
+# eagle3 et dflash suivent docs/speculative.md du tag épinglé (b13079) ; aucune
+# tête convertie n'a été lancée avec cette gateway (cf. OPS-029 pour MTP).
+_SPEC_TYPES = {"mtp", "draft", "eagle3", "dflash", "ngram-simple", "ngram-cache", "ngram-mod"}
 _NGRAM_SPEC_TYPES = {"ngram-simple", "ngram-cache", "ngram-mod"}
+# Types qui chargent un fichier GGUF à part (--spec-draft-model) : chemin obligatoire,
+# confiné à ALLOWED_MODEL_DIRS, empreinte SHA-256 attestée.
+DRAFT_MODEL_SPEC_TYPES = frozenset({"draft", "eagle3", "dflash"})
+_DRAFT_TYPES_TEXT = ", ".join(repr(t) for t in sorted(DRAFT_MODEL_SPEC_TYPES))
+# Valeur de --spec-type de chaque type à fichier draft.
+_DRAFT_SPEC_TYPE_FLAGS: Mapping[str, str] = MappingProxyType({
+    "draft": "draft-simple",
+    "eagle3": "draft-eagle3",
+    "dflash": "draft-dflash",
+})
 
 # Réglages qui ont un effet réel sur llama-server, par type (llama.cpp épinglé,
 # cf. bootstrap/runtime_pins.py). Les flags --spec-draft-* ne règlent que les
@@ -115,6 +133,7 @@ _NGRAM_SPEC_TYPES = {"ngram-simple", "ngram-cache", "ngram-mod"}
 #
 #   type          draft_max            draft_min            ngram_n                    ngram_m
 #   mtp / draft   --spec-draft-n-max   --spec-draft-n-min   -                          -
+#   eagle3/dflash --spec-draft-n-max   -                     -                          -
 #   ngram-simple  -                    -                    --spec-ngram-simple-size-n --spec-ngram-simple-size-m
 #   ngram-mod     --spec-ngram-mod-n-max --spec-ngram-mod-n-min --spec-ngram-mod-n-match -
 #   ngram-cache   -                    -                    -                          -
@@ -123,6 +142,17 @@ SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
     "draft": frozenset({
         "draft_max", "draft_min", "draft_p_min",
         "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    # docs/speculative.md (b13079) ne documente pour EAGLE-3 / DFlash que le
+    # modèle (-md), n-max (borné à la taille de bloc pour DFlash) et les flags
+    # généraux du draft ; n-min et p-min n'y sont pas associés : refusés.
+    "eagle3": frozenset({
+        "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    "dflash": frozenset({
+        "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
         "draft_cache_type_k", "draft_cache_type_v",
     }),
     "ngram-simple": frozenset({"ngram_n", "ngram_m"}),
@@ -215,9 +245,29 @@ _MODEL_ENTRY_KEYS = frozenset({
     "mmproj_path",
     "mmproj_sha256",
     "load_timeout_seconds",
+    "idle_timeout_seconds",
     "speculative",
     "sha256",
 })
+
+# Bornes de `idle_timeout_seconds` (par modèle) : 0 = jamais déchargé pour
+# inactivité, sinon 1 s à 24 h. Le plancher suit celui du réglage global
+# (IDLE_TIMEOUT_SECONDS ≥ 1) ; la granularité réelle reste l'intervalle du
+# moniteur (IDLE_CHECK_INTERVAL_SECONDS).
+IDLE_TIMEOUT_MAX_SECONDS = 86_400
+
+
+def _strict_idle_timeout(model_id: str, value: object) -> int | None:
+    """Valide `idle_timeout_seconds` : None, 0 (jamais) ou 1..24 h, entier réel."""
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= IDLE_TIMEOUT_MAX_SECONDS:
+        raise ValueError(
+            f"[{model_id}] idle_timeout_seconds doit être un entier compris entre 0 "
+            f"(jamais déchargé pour inactivité) et {IDLE_TIMEOUT_MAX_SECONDS}, "
+            f"reçu : {value!r}"
+        )
+    return value
 
 
 def _strict_sha256(model_id: str, field_name: str, value: object) -> str | None:
@@ -271,6 +321,10 @@ class LlamaParams:
     # Seuil de similarité pour réutiliser un slot de prompt cache
     # (--slot-prompt-similarity, entre 0.0 et 1.0). Utile pour les agents.
     slot_prompt_similarity: float | None = None
+    # Plafond du prompt cache hôte, en Mio (--cache-ram). None laisse le défaut
+    # de llama-server (8192 Mio par instance, cf. advisor.memory) ; -1 = sans
+    # limite, 0 = désactivé. C'est de la RAM hôte, non comptée dans vram_gb.
+    cache_ram_mib: int | None = None
     # Charge le modèle sans mmap (--load-mode none ; l'ancien --no-mmap n'existe
     # plus) : parfois utile sur mémoire unifiée ou stockage lent pour éviter les
     # fautes de page pendant la génération.
@@ -348,6 +402,16 @@ class LlamaParams:
                     f"{self.slot_prompt_similarity}"
                 )
             self.slot_prompt_similarity = float(self.slot_prompt_similarity)
+        if self.cache_ram_mib is not None:
+            if type(self.cache_ram_mib) is not int:
+                raise ValueError(
+                    f"cache_ram_mib doit être un entier YAML réel, reçu : {self.cache_ram_mib!r}"
+                )
+            if not (-1 <= self.cache_ram_mib <= CACHE_RAM_MIB_MAX):
+                raise ValueError(
+                    f"cache_ram_mib doit être dans [-1, {CACHE_RAM_MIB_MAX}] "
+                    f"(-1 = sans limite, 0 = désactivé), reçu : {self.cache_ram_mib}"
+                )
         if self.temp is not None:
             if (
                 isinstance(self.temp, bool)
@@ -486,9 +550,11 @@ class SpeculativeParams:
         if not (0.0 <= self.draft_p_min <= 1.0):
             raise ValueError(f"draft_p_min doit être dans [0, 1], reçu : {self.draft_p_min}")
 
-        if self.type == "draft":
+        if self.type in DRAFT_MODEL_SPEC_TYPES:
             if self.draft_path is None:
-                raise ValueError("draft_path est obligatoire quand speculative.type='draft'")
+                raise ValueError(
+                    f"draft_path est obligatoire quand speculative.type={self.type!r}"
+                )
             if isinstance(self.draft_path, str):
                 self.draft_path = Path(self.draft_path)
             elif not isinstance(self.draft_path, Path):
@@ -509,15 +575,18 @@ class SpeculativeParams:
         else:
             if self.draft_path is not None:
                 raise ValueError(
-                    f"draft_path n'est admis que pour speculative.type='draft' (reçu type={self.type!r})"
+                    f"draft_path n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
                 )
             if self.draft_sha256 is not None:
                 raise ValueError(
-                    f"draft_sha256 n'est admis que pour speculative.type='draft' (reçu type={self.type!r})"
+                    f"draft_sha256 n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
                 )
             if self.draft_gpu_layers is not None:
                 raise ValueError(
-                    f"draft_gpu_layers n'est admis que pour speculative.type='draft' (reçu type={self.type!r})"
+                    f"draft_gpu_layers n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
                 )
         for name in ("draft_cache_type_k", "draft_cache_type_v"):
             value = getattr(self, name)
@@ -564,12 +633,12 @@ def _speculative_args(s: SpeculativeParams) -> list[str]:
         if s.draft_p_min:
             args += ["--spec-draft-p-min", str(s.draft_p_min)]
         return args
-    if s.type == "draft":
-        # --spec-type draft-simple est indispensable : sans lui, llama-server
-        # charge le modèle draft mais ne drafte jamais (aucun gain, VRAM perdue).
+    if s.type in DRAFT_MODEL_SPEC_TYPES:
+        # --spec-type est indispensable : sans lui, llama-server charge le
+        # modèle draft mais ne drafte jamais (aucun gain, VRAM perdue).
         ngl = 999 if s.draft_gpu_layers is None else s.draft_gpu_layers
         args = [
-            "--spec-type", "draft-simple",
+            "--spec-type", _DRAFT_SPEC_TYPE_FLAGS[s.type],
             "--spec-draft-model", str(s.draft_path),
             "--spec-draft-n-max", str(s.draft_max),
             "--spec-draft-ngl", str(ngl),
@@ -658,6 +727,11 @@ class ModelDefinition:
     # Surcharge settings.model_load_timeout_seconds si défini.
     # Utile pour les modèles massifs (ex: MiniMax M2.7 — 248 GB, ~10 min).
     load_timeout_seconds: int | None = None
+    # Inactivité avant déchargement (secondes), propre au modèle. None = réglage
+    # global IDLE_TIMEOUT_SECONDS ; 0 = jamais déchargé pour inactivité (l'éviction
+    # LRU, elle, s'applique toujours). Lu au chargement : un changement vaut dès
+    # le prochain chargement. Ignoré sur un nœud (pas de déchargement idle en cluster).
+    idle_timeout_seconds: int | None = None
     # Speculative decoding MTP (tête intégrée au GGUF). None = désactivé.
     # N'ajoute pas de VRAM (pas de modèle draft séparé) — vram_gb inchangé.
     speculative: SpeculativeParams | None = None
@@ -700,7 +774,7 @@ class ModelDefinition:
             )
         if (
             self.speculative is not None
-            and self.speculative.type == "draft"
+            and self.speculative.type in DRAFT_MODEL_SPEC_TYPES
             and self.speculative.draft_path is not None
             and self.speculative.draft_sha256 is not None
         ):
@@ -761,6 +835,8 @@ class ModelDefinition:
             cmd += ["--reasoning-format", p.reasoning_format]
         if p.slot_prompt_similarity is not None:
             cmd += ["--slot-prompt-similarity", str(p.slot_prompt_similarity)]
+        if p.cache_ram_mib is not None:
+            cmd += ["--cache-ram", str(p.cache_ram_mib)]
         if p.cpu_moe:
             cmd += ["--cpu-moe"]
         elif p.n_cpu_moe is not None:
@@ -812,6 +888,8 @@ class ModelDefinition:
             llama_dict["reasoning_format"] = p.reasoning_format
         if p.slot_prompt_similarity is not None:
             llama_dict["slot_prompt_similarity"] = p.slot_prompt_similarity
+        if p.cache_ram_mib is not None:
+            llama_dict["cache_ram_mib"] = p.cache_ram_mib
         if p.no_mmap:
             llama_dict["no_mmap"] = True
         if p.temp is not None:
@@ -838,6 +916,8 @@ class ModelDefinition:
             d["mmproj_path"] = str(self.mmproj_path)
         if self.load_timeout_seconds is not None:
             d["load_timeout_seconds"] = self.load_timeout_seconds
+        if self.idle_timeout_seconds is not None:
+            d["idle_timeout_seconds"] = self.idle_timeout_seconds
         if self.sha256 is not None:
             d["sha256"] = self.sha256
         if self.mmproj_sha256 is not None:
@@ -1108,6 +1188,10 @@ class ModelRegistry:
                     f"[{model_id}] load_timeout_seconds doit être ≥ 30, reçu : {load_timeout_seconds}"
                 )
 
+        idle_timeout_seconds = _strict_idle_timeout(
+            model_id, entry.get("idle_timeout_seconds")
+        )
+
         # sha256 — empreinte GGUF optionnelle (opt-in supply-chain). Si présente,
         # doit être 64 caractères hexadécimaux. Normalisée en minuscules.
         sha256 = _strict_sha256(model_id, "sha256", entry.get("sha256"))
@@ -1144,6 +1228,7 @@ class ModelRegistry:
             llama_params=llama_params,
             mmproj_path=mmproj_path,
             load_timeout_seconds=load_timeout_seconds,
+            idle_timeout_seconds=idle_timeout_seconds,
             speculative=speculative,
             sha256=sha256,
             mmproj_sha256=mmproj_sha256,
@@ -1282,6 +1367,7 @@ class ModelRegistry:
             llama_params=model.llama_params,
             mmproj_path=model.mmproj_path,
             load_timeout_seconds=model.load_timeout_seconds,
+            idle_timeout_seconds=model.idle_timeout_seconds,
             speculative=model.speculative,
             sha256=model.sha256,
             mmproj_sha256=model.mmproj_sha256,
@@ -1296,7 +1382,7 @@ class ModelRegistry:
         """
         Met à jour les champs d'un modèle (vram_gb, description, enabled,
         llama_params, speculative, capabilities, mmproj_path, mmproj_sha256,
-        load_timeout_seconds, sha256).
+        load_timeout_seconds, idle_timeout_seconds, sha256).
         Ne modifie pas l'ID ni le path (pour ça, supprimer et re-créer).
 
         llama_params — remplacement complet si fourni (dict ou objet avec .model_dump()).
@@ -1386,6 +1472,12 @@ class ModelRegistry:
                     )
                 new_timeout = raw_timeout
 
+        new_idle_timeout = model.idle_timeout_seconds
+        if "idle_timeout_seconds" in kwargs:
+            new_idle_timeout = _strict_idle_timeout(
+                model_id, kwargs["idle_timeout_seconds"]
+            )
+
         new_sha256 = model.sha256
         if "sha256" in kwargs:
             new_sha256 = _strict_sha256(model_id, "sha256", kwargs["sha256"])
@@ -1404,6 +1496,7 @@ class ModelRegistry:
             llama_params=new_llama_params,
             mmproj_path=new_mmproj_path,
             load_timeout_seconds=new_timeout,
+            idle_timeout_seconds=new_idle_timeout,
             speculative=new_speculative,
             sha256=new_sha256,
             mmproj_sha256=new_mmproj_sha256,
@@ -1763,6 +1856,7 @@ class ModelRegistry:
         # Champs scalaires optionnels pouvant être remis à null via PATCH admin.
         _clearable_scalars = {
             "load_timeout_seconds",
+            "idle_timeout_seconds",
             "sha256",
             "mmproj_path",
             "mmproj_sha256",

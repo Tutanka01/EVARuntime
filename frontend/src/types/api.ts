@@ -41,6 +41,8 @@ export interface LlamaParams {
   jinja: boolean;
   reasoning_format: ReasoningFormat | null;
   slot_prompt_similarity: number | null;
+  /** Plafond du prompt cache en RAM hôte (Mio) : null = défaut llama-server, 0 = désactivé, -1 = sans limite. */
+  cache_ram_mib: number | null;
   no_mmap: boolean;
   temp: number | null;
   top_p: number | null;
@@ -52,6 +54,8 @@ export interface LlamaParams {
 export type SpeculativeType =
   | "mtp"
   | "draft"
+  | "eagle3"
+  | "dflash"
   | "ngram-simple"
   | "ngram-cache"
   | "ngram-mod";
@@ -87,6 +91,7 @@ export interface ModelStatus {
   speculative?: Partial<SpeculativeParams> | null;
   mmproj_path?: string | null;
   load_timeout_seconds?: number | null;
+  idle_timeout_seconds?: number | null;
   sha256_configured?: boolean | null;
   node?: string | null;
   active_requests?: number | null;
@@ -219,6 +224,7 @@ export interface ModelEntryCreatePayload {
   mmproj_path?: string | null;
   mmproj_sha256?: string | null;
   load_timeout_seconds?: number | null;
+  idle_timeout_seconds?: number | null;
   speculative?: SpeculativeParams | null;
   sha256?: string | null;
 }
@@ -233,6 +239,7 @@ export interface ModelEntryUpdatePayload {
   mmproj_path?: string | null;
   mmproj_sha256?: string | null;
   load_timeout_seconds?: number | null;
+  idle_timeout_seconds?: number | null;
   sha256?: string | null;
 }
 
@@ -341,6 +348,9 @@ export interface WorkloadSpec {
   concurrency: number;
   concurrency_tokens: number;
   warmup: boolean;
+  concurrency_source?: "traffic" | "slots" | null;
+  conversation_turns?: number | null;
+  conversation_words?: number | null;
 }
 
 export interface WorkloadPrefillPoint {
@@ -369,6 +379,13 @@ export interface WorkloadResult {
     acceptance: number;
     source: "timings" | "metrics";
   } | null;
+  conversation?: {
+    turns: number;
+    warm_cached_share: number | null;
+    warm_cached_tokens: number | null;
+    warm_processed_tokens: number | null;
+    warm_ttft_ms: WorkloadStat | null;
+  } | null;
   prompt_tokens: number;
   completion_tokens: number;
   foreign_requests: number;
@@ -387,7 +404,7 @@ export interface MeasuredMemory {
 
 export type ExperimentKind = "baseline" | "ab" | "autotune";
 export type ExperimentObjectiveKey = "latency" | "decode" | "prefill" | "throughput";
-export type TrialVerdict = "baseline" | "faster" | "slower" | "same" | "failed" | "skipped";
+export type TrialVerdict = "baseline" | "control" | "faster" | "slower" | "same" | "failed" | "skipped";
 
 export interface ExperimentTrial {
   trial_id: string;
@@ -409,6 +426,10 @@ export interface ExperimentTrial {
   delta_pct: number | null;
   verdict: TrialVerdict | null;
   reference: string | null;
+  resampled?: boolean | null;
+  fidelity_pct?: number | null;
+  alters_output?: boolean | null;
+  warm_cached_share?: number | null;
 }
 
 export interface Experiment {
@@ -419,6 +440,7 @@ export interface Experiment {
     key: ExperimentObjectiveKey;
     prompt_tokens: number;
     completion_tokens: number;
+    cache_ratio?: number | null;
     description: string;
   };
   workload_spec: WorkloadSpec;
@@ -435,12 +457,17 @@ export interface Experiment {
     label: string;
     patch: AdvicePatch;
     gain_pct: number | null;
+    fidelity_pct?: number | null;
+    alters_output?: boolean | null;
+    note?: string | null;
   } | null;
   was_loaded: boolean | null;
   restored: boolean | null;
   notes: string[];
   llama_params: Partial<LlamaParams> | null;
   speculative: Partial<SpeculativeParams> | null;
+  drift_pct?: number | null;
+  fidelity_floor_pct?: number | null;
 }
 
 export interface ExperimentRequest {
@@ -450,6 +477,9 @@ export interface ExperimentRequest {
   max_trials?: number;
   force?: boolean;
 }
+
+/** Fiche de configuration mesurée : transmise telle quelle, jamais interprétée par la console. */
+export type ConfigCard = Record<string, unknown>;
 
 export interface SystemHardwareResponse {
   hardware: HardwareProfile;
@@ -824,6 +854,8 @@ export interface AdvicePatch {
   llama_params?: Partial<LlamaParams>;
   speculative?: Partial<SpeculativeParams> | null;
   vram_gb?: number;
+  /** Inactivité avant déchargement (s) ; 0 : jamais déchargé pour inactivité. */
+  idle_timeout_seconds?: number;
 }
 
 export type AdviceAction =
@@ -882,6 +914,9 @@ export interface MemoryPlan {
   draft_kv_bytes_per_token: number | null;
   measured_share: number;
   ctx_size: number;
+  /** Plafond du prompt cache hôte en Mio (-1 = sans limite) ; hors empreinte. */
+  prompt_cache_mib?: number | null;
+  prompt_cache_configured?: boolean | null;
   notes: string[];
 }
 
@@ -967,6 +1002,13 @@ export interface UsageProfile {
   p95_completion_tokens: number;
   max_total_tokens: number;
   generation_share: number;
+  /** Requêtes chronométrées par llama-server ; les champs suivants sont null sous 30 lignes. */
+  timed_requests: number;
+  cache_hit_ratio: number | null;
+  p50_wait_ms: number | null;
+  p95_wait_ms: number | null;
+  prefill_time_share: number | null;
+  concurrency_from_timings: boolean;
 }
 
 export interface MeasuredKvCache {
@@ -1017,6 +1059,8 @@ export interface ModelAdvice {
     llama_params: LlamaParams;
     speculative: Partial<SpeculativeParams> | null;
     per_request_ctx: number;
+    /** Inactivité avant déchargement effective (réglage du modèle, sinon global) ; 0 : jamais. */
+    idle_timeout_seconds?: number | null;
   };
   memory: MemoryPlan | null;
   measured: MeasuredLoad | null;

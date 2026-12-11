@@ -119,6 +119,9 @@ def test_generated_environment_loads_with_the_real_settings_class(tmp_path: Path
     """
     config = load_settings_from_env_file(render_env(tmp_path))
     assert isinstance(config, Settings)
+    # Auto-tune planifié livré désactivé, liste vide lue comme une vraie liste.
+    assert config.autotune_schedule_enabled is False
+    assert config.autotune_schedule_models == []
 
 
 def test_allowlist_is_parsed_as_a_real_list(tmp_path: Path) -> None:

@@ -5,9 +5,11 @@ du bruit et expériences complètes (A/B, auto-tune) contre un faux llama-server
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -98,6 +100,130 @@ def test_score_latence_combine_prefill_et_generation() -> None:
     # 1000/1000 + 100/50 = 3 s par requête type.
     assert objective.score(result) == pytest.approx(1 / 3)
     assert perf_workload.Objective("decode").score(result) == 50.0
+
+
+def _profile(**extra: Any) -> SimpleNamespace:
+    """Profil de trafic significatif, indépendant des champs de `UsageProfile`."""
+    base = {
+        "significant": True, "p50_prompt_tokens": 1000, "p95_completion_tokens": 200,
+        "p95_concurrency": 1.0, "peak_concurrency": 1,
+    }
+    return SimpleNamespace(**{**base, **extra})
+
+
+def test_score_latence_pondere_par_la_part_servie_par_le_cache() -> None:
+    result = perf_workload.WorkloadResult(
+        spec=perf_workload.WorkloadSpec(),
+        decode_tps=perf_workload.Stat(50.0, 50.0, 50.0, 3),
+        prefill=[{"tokens": 1000, "tps": {"median": 1000.0}}],
+    )
+    plain = perf_workload.Objective("latency", 1000, 100)
+    assert plain.to_dict()["cache_ratio"] is None and "cache" not in plain.describe()
+    # 75 % servis par le cache : 250 tokens traités, 0,25 + 2 = 2,25 s.
+    cached = perf_workload.Objective("latency", 1000, 100, cache_ratio=0.75)
+    assert cached.score(result) == pytest.approx(1 / 2.25)
+    assert cached.to_dict()["cache_ratio"] == 0.75
+    assert "75 %" in cached.describe() and "250 traités" in cached.describe()
+    # Tout en cache : la part est plafonnée, le prompt garde un poids (5 %).
+    full = perf_workload.Objective("latency", 1000, 100, cache_ratio=1.0)
+    assert full.score(result) == pytest.approx(1 / 2.05)
+    assert "plafonnée" in full.describe()
+    # Les autres objectifs ignorent la part.
+    assert perf_workload.Objective("decode", cache_ratio=0.75).score(result) == 50.0
+
+
+def test_objectif_latence_prend_la_part_du_trafic_significatif() -> None:
+    latency = perf_workload.choose_objective("auto", parallel=4, usage=_profile(cache_hit_ratio=0.8))
+    assert (latency.key, latency.cache_ratio) == ("latency", 0.8)
+    assert perf_workload.choose_objective(
+        "latency", parallel=1, usage=_profile(cache_hit_ratio=0.8),
+    ).cache_ratio == 0.8
+    # Autres objectifs, trafic maigre, profil sans l'attribut, valeur invalide : rien.
+    assert perf_workload.choose_objective(
+        "auto", parallel=4, usage=_profile(cache_hit_ratio=0.8, p95_concurrency=3.0),
+    ).cache_ratio is None
+    assert perf_workload.choose_objective(
+        "decode", parallel=1, usage=_profile(cache_hit_ratio=0.8),
+    ).cache_ratio is None
+    assert perf_workload.choose_objective(
+        "latency", parallel=1, usage=_profile(cache_hit_ratio=0.8, significant=False),
+    ).cache_ratio is None
+    lacking = perf_workload.choose_objective("latency", parallel=1, usage=_profile())
+    assert lacking == perf_workload.Objective("latency", 1000, 100)
+    for bad in (None, 1.5, -0.1, math.nan, True, "0.8"):
+        assert perf_workload.choose_objective(
+            "latency", parallel=1, usage=_profile(cache_hit_ratio=bad),
+        ).cache_ratio is None
+    assert perf_workload.choose_objective("latency", parallel=1).cache_ratio is None
+
+
+def test_concurrence_tiree_du_trafic_et_bornee() -> None:
+    configs = [{"ctx_size": 32768, "parallel": 4}, {"ctx_size": 32768, "parallel": 8}]
+    spec = perf_workload.spec_for(configs, traffic_concurrency=2.3)
+    assert (spec.concurrency, spec.concurrency_source) == (3, "traffic")
+    # Borné par le plus petit `parallel` comparé, au moins 1, jamais au-delà du maximum.
+    assert perf_workload.spec_for(configs, traffic_concurrency=7.2).concurrency == 4
+    assert perf_workload.spec_for(configs, traffic_concurrency=0.4).concurrency == 1
+    assert perf_workload.spec_for(
+        [{"ctx_size": 65536, "parallel": 32}], traffic_concurrency=40.0,
+    ).concurrency == perf_workload.MAX_CONCURRENCY
+    # Sans trafic (ou valeur inexploitable) : tous les slots, comme avant.
+    for value in (None, math.nan, -1.0):
+        spec = perf_workload.spec_for(configs, traffic_concurrency=value)
+        assert (spec.concurrency, spec.concurrency_source) == (8, "slots")
+
+
+def test_conversation_dimensionnee_dans_le_plus_petit_contexte() -> None:
+    configs = [{"ctx_size": 8192, "parallel": 1}, {"ctx_size": 8192, "parallel": 2}]
+    spec = perf_workload.spec_for(configs, representative_prompt=3000, conversation=True)
+    assert spec.conversation_turns == perf_workload.CONVERSATION_TURNS
+    # Premier message sur le prompt représentatif, 3 tokens par mot au plus.
+    assert spec.conversation_words == 1000
+    room = 4096 - 96
+    assert spec.conversation_words * 3 + (spec.conversation_turns - 1) * 160 <= room
+    # Contexte trop petit pour une conversation : pas de scénario.
+    assert perf_workload.spec_for([{"ctx_size": 512}], conversation=True).conversation_turns == 0
+    # Le benchmark ne la demande pas.
+    assert perf_workload.spec_for(configs).conversation_turns == 0
+
+
+@pytest.mark.anyio
+async def test_conversation_mesure_la_part_servie_par_le_cache() -> None:
+    server = FakeServerMgr(SimpleNamespace(id="m"))
+    spec = perf_workload.spec_for(
+        [{"ctx_size": 8192, "parallel": 2}], representative_prompt=2000, conversation=True,
+    )
+    fake = FakeLlama()
+    async with fake.client() as client:
+        result = await perf_workload.run(client, server, spec)
+    conv = result.to_dict()["conversation"]
+    assert conv["turns"] == 4 and conv["warm_ttft_ms"]["n"] == 3
+    # L'historique entier est resservi : seuls les ajouts de chaque tour sont traités.
+    assert conv["warm_cached_share"] > 0.9
+    assert conv["warm_cached_tokens"] + conv["warm_processed_tokens"] > 0
+    # Exécutée en dernier, seule à activer le cache, historique croissant.
+    flags = [p["cache_prompt"] for p in fake.chat_payloads]
+    assert flags[-4:] == [True] * 4 and not any(flags[:-4])
+    assert [len(p["messages"]) for p in fake.chat_payloads[-4:]] == [1, 3, 5, 7]
+
+    broken = FakeLlama(rates=Rates(prompt_cache=False))
+    async with broken.client() as client:
+        result = await perf_workload.run(client, server, spec)
+    assert result.conversation["warm_cached_share"] == 0.0
+    # Mesures existantes inchangées par le scénario.
+    assert result.decode_tps.median == 80.0 and result.concurrency["streams"] == 2
+
+
+@pytest.mark.anyio
+async def test_benchmark_sans_conversation_ni_cache() -> None:
+    server = FakeServerMgr(SimpleNamespace(id="m"))
+    fake = FakeLlama()
+    async with fake.client() as client:
+        result = await perf_workload.run(client, server, perf_workload.spec_for([{"ctx_size": 8192}]))
+    assert result.conversation is None and result.conversation_error is None
+    # Positif : la charge a bien envoyé des requêtes de chat.
+    assert fake.chat_payloads
+    assert all(p["cache_prompt"] is False for p in fake.chat_payloads)
 
 
 # ── Jugement ─────────────────────────────────────────────────────────────────
@@ -309,20 +435,32 @@ async def test_ab_recommande_la_variante_plus_rapide_sans_toucher_au_registre(
     await _finish(lab)
 
     assert exp.status == "completed", exp.error
-    base, variant = exp.trials
+    base, variant, control = exp.trials
     assert (base.verdict, base.delta_pct) == ("baseline", 0.0)
     assert (variant.verdict, variant.delta_pct, variant.reference) == ("faster", 25.0, "t0")
+    # Contrôle : la configuration du registre remesurée, jamais candidate.
+    assert (control.source, control.patch, control.verdict) == ("control", {}, "control")
+    assert exp.drift_pct == 0.0
     assert exp.recommendation is not None
+    assert exp.recommendation["trial_id"] == variant.trial_id
     assert exp.recommendation["patch"]["llama_params"] == f16["llama_params"]
     assert exp.recommendation["gain_pct"] == 25.0
-    # Protocole : réservation, deux essais isolés, libération, rechargement.
+    # Protocole : réservation, trois essais isolés (A, B, contrôle), libération, rechargement.
     assert manager.events == [
-        "reserve", "load_trial", "end_trial", "load_trial", "end_trial", "release", "ensure_loaded",
+        "reserve", "load_trial", "end_trial", "load_trial", "end_trial",
+        "load_trial", "end_trial", "release", "ensure_loaded",
     ]
     assert exp.was_loaded is True and exp.restored is True
     assert all(s.pins == ["pin", "unpin"] for s in manager.servers)
-    # La même charge pour A et B, sans cache de prompt.
-    assert all(p.get("cache_prompt") is False for p in fake.chat_payloads)
+    # La même charge pour A et B, sans cache de prompt, sauf la conversation qui
+    # clôt chaque essai : la séquence de chaque essai finit par ses 4 tours.
+    turns = perf_workload.CONVERSATION_TURNS
+    flags = [p.get("cache_prompt") for p in fake.chat_payloads]
+    per_trial = len(flags) // 3
+    assert len(flags) == 3 * per_trial
+    for k in range(3):
+        trial_flags = flags[k * per_trial:(k + 1) * per_trial]
+        assert trial_flags == [False] * (per_trial - turns) + [True] * turns
     # Rien d'écrit : registre et fichier intacts, relevé mémoire de la config du registre.
     assert (tmp_path / "models.yaml").read_bytes() == yaml_before
     assert registry.get(MODEL).llama_params.cache_type_k == "q8_0"
@@ -415,8 +553,9 @@ async def test_autotune_retient_le_meilleur_de_chaque_dimension(registry) -> Non
     assert exp.recommendation is not None
     assert exp.recommendation["patch"]["llama_params"]["ubatch_size"] == 2048
     assert exp.recommendation["gain_pct"] == 60.0
-    # Chaque configuration n'est mesurée qu'une fois.
-    configs = [search.effective(_PARAMS, None, t.patch) for t in exp.trials]
+    # Chaque configuration n'est mesurée qu'une fois (hors contrôle final).
+    assert exp.trials[-1].source == "control"
+    configs = [search.effective(_PARAMS, None, t.patch) for t in exp.trials[:-1]]
     assert len(configs) == len({repr(c) for c in configs})
 
 
@@ -451,7 +590,9 @@ async def test_autotune_respecte_son_budget_d_essais(registry) -> None:
         manager, MODEL, _inputs(registry), kind="autotune", objective="prefill", max_trials=2,
     )
     await _finish(lab)
-    assert sum(t.status == "completed" for t in exp.trials) == 2
+    # Le contrôle final ne compte pas dans le budget.
+    assert sum(t.status == "completed" and t.source != "control" for t in exp.trials) == 2
+    assert exp.trials[-1].source == "control" and exp.trials[-1].status == "completed"
     assert any("Budget de 2 essais" in n for n in exp.notes)
 
 
@@ -509,3 +650,343 @@ async def test_reservation_refusee_ne_libere_rien(registry) -> None:
     assert exp.status == "failed" and "requête" in (exp.error or "")
     assert manager.events == ["reserve"]
     assert exp.trials[0].status == "skipped"
+
+
+# ── Contrôle de dérive, verdicts serrés, fidélité ────────────────────────────
+
+def test_la_derive_mesuree_releve_le_seuil() -> None:
+    ref = _trial(100.0)
+    assert perf_lab.judge(ref, _trial(110.0)) == (10.0, "faster")
+    assert perf_lab.judge(ref, _trial(110.0), drift_pct=12.5) == (10.0, "same")
+
+
+def test_deux_passes_reunies_recalculent_mediane_et_dispersion() -> None:
+    spec = perf_workload.WorkloadSpec()
+
+    def result(values: list[float], aggregate: float) -> perf_workload.WorkloadResult:
+        r = perf_workload.WorkloadResult(spec=spec, decode_tps=perf_workload.stat(values))
+        r.stats["decode"] = r.decode_tps
+        r.stats["prefill:512"] = perf_workload.stat([1000.0, 1100.0])
+        r.prefill = [{"tokens": 512, "requested_tokens": 512, "exact": True, "tps": {}, "ttft_ms": None}]
+        r.concurrency = {"aggregate_tps": aggregate, "per_stream_tps": None}
+        return r
+
+    both = perf_workload.pooled(result([80.0, 82.0, 84.0], 100.0), result([90.0, 70.0, 81.0], 110.0))
+    assert (both.decode_tps.n, both.decode_tps.min, both.decode_tps.max) == (6, 70.0, 90.0)
+    assert both.decode_tps.median == pytest.approx(81.5)
+    assert both.prefill[0]["tps"]["n"] == 4
+    assert both.concurrency["aggregate_tps"] == 105.0
+    # Les échantillons bruts ne sortent jamais dans le contrat de la charge.
+    assert "values" not in both.to_dict()["decode_tps"] and "stats" not in both.to_dict()
+
+
+def _by_load(manager: LabManager, decode: dict[int, float], **fake: Any) -> tuple[perf_lab.PerfLab, FakeLlama]:
+    """Débit de génération selon le numéro du chargement (1 = t0, dernier = contrôle)."""
+    llama = FakeLlama(rates_for=lambda _r: Rates(decode_tps=decode[len(manager.servers)]), **fake)
+    return perf_lab.PerfLab(client_factory=llama.client), llama
+
+
+_F16 = [perf_lab.Variant("f16", {"llama_params": {"cache_type_k": "f16", "cache_type_v": "f16"}})]
+
+
+@pytest.mark.anyio
+async def test_recommandation_retiree_quand_la_derive_couvre_le_gain(registry) -> None:
+    manager = LabManager(registry)
+    # B gagne 10 %, mais la référence remesurée à la fin a gagné 12,5 % seule.
+    lab, _ = _by_load(manager, {1: 80.0, 2: 88.0, 3: 90.0})
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    variant, control = exp.trials[1], exp.trials[2]
+    assert (control.source, control.verdict, control.delta_pct) == ("control", "control", 12.5)
+    assert exp.drift_pct == 12.5
+    assert (variant.delta_pct, variant.verdict) == (10.0, "same")
+    assert exp.recommendation is None
+    assert any("Recommandation retirée" in n and "12.5 %" in n for n in exp.notes)
+
+
+@pytest.mark.anyio
+async def test_controle_en_echec_garde_la_recommandation(registry) -> None:
+    manager = LabManager(registry)
+
+    async def crash_control(n: int) -> None:
+        if n == 3:
+            raise RuntimeError("llama-server s'est arrêté au chargement")
+
+    manager.load_hook = crash_control
+    lab, _ = _by_load(manager, {1: 80.0, 2: 100.0, 3: 80.0})
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert exp.trials[2].status == "failed" and exp.drift_pct is None
+    assert exp.recommendation is not None and exp.recommendation["trial_id"] == "t1"
+    assert any("dérive" in n and "pas pu être mesurée" in n for n in exp.notes)
+    assert manager.events[-2:] == ["release", "ensure_loaded"]
+    # Relevé mémoire restauré : celui de la configuration du registre.
+    assert load_report.latest(MODEL).llama_params["cache_type_k"] == "q8_0"
+
+
+@pytest.mark.anyio
+async def test_annulation_pendant_le_controle_rend_le_modele(registry) -> None:
+    manager = LabManager(registry)
+    blocked = asyncio.Event()
+
+    async def hang_on_control(n: int) -> None:
+        if n == 3:
+            blocked.set()
+            await asyncio.Event().wait()
+
+    manager.load_hook = hang_on_control
+    lab, _ = _by_load(manager, {1: 80.0, 2: 100.0, 3: 80.0})
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await asyncio.wait_for(blocked.wait(), timeout=10)
+    assert lab.cancel(exp.experiment_id)
+    await _finish(lab)
+
+    assert (exp.status, exp.phase) == ("failed", "cancelled")
+    assert exp.trials[2].source == "control" and exp.trials[2].status == "failed"
+    assert manager.events[-1] == "release" and "ensure_loaded" not in manager.events
+    assert manager.token is None
+
+
+@pytest.mark.anyio
+async def test_verdict_serre_prend_une_seconde_passe(registry) -> None:
+    manager = LabManager(registry)
+    # +4 % pour un seuil de 3 % : zone indécise. Contrôle stable.
+    lab, fake = _by_load(manager, {1: 100.0, 2: 104.0, 3: 100.0})
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    base, variant, control = exp.trials
+    assert variant.resampled is True
+    assert variant.workload["decode_tps"]["n"] == 6
+    assert variant.workload["prefill"][0]["tps"]["n"] == 4
+    assert (variant.delta_pct, variant.verdict) == (4.0, "faster")
+    # Référence et contrôle ne sont jamais rééchantillonnés ; une seule seconde passe.
+    assert base.resampled is None and control.resampled is None
+    assert base.workload["decode_tps"]["n"] == 3
+    # Positif : 3 essais × (1 échauffement + 3 passes) + une seconde passe sans échauffement.
+    decode_payloads = [p for p in fake.chat_payloads if p.get("max_tokens") == exp.spec.decode_tokens]
+    assert len(decode_payloads) == 3 * 3 + 3
+    # La seconde passe ne rejoue pas la conversation : une par essai.
+    cached = [p for p in fake.chat_payloads if p.get("cache_prompt")]
+    assert len(cached) == 3 * perf_workload.CONVERSATION_TURNS
+    assert variant.warm_cached_share is not None
+
+
+@pytest.mark.anyio
+async def test_ecart_net_ne_prend_pas_de_seconde_passe(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _by_load(manager, {1: 80.0, 2: 100.0, 3: 80.0})
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+    assert exp.trials[1].verdict == "faster"
+    assert exp.trials[1].resampled is None
+    assert exp.trials[1].workload["decode_tps"]["n"] == 3
+
+
+def _outputs(manager: LabManager, altered: Callable[[Any], bool]) -> Callable[[str, int], list[int]]:
+    """Tokens dérivés du prompt ; une configuration `altered` diverge après 4 tokens."""
+    def output(prompt: str, n: int) -> list[int]:
+        tokens = [(len(prompt) + i) % 997 for i in range(n)]
+        if altered(manager.current.llama_params):
+            tokens[4:] = [0] * (n - 4)
+        return tokens
+    return output
+
+
+@pytest.mark.anyio
+async def test_fidelite_plancher_et_reponses_modifiees_en_ab(registry) -> None:
+    manager = LabManager(registry)
+    llama = FakeLlama(rates_for=lambda _r: Rates(
+        decode_tps=100.0 if manager.current.llama_params.cache_type_k == "f16" else 80.0,
+    ))
+    llama.output_for = _outputs(manager, lambda p: p.cache_type_k == "f16")
+    lab = perf_lab.PerfLab(client_factory=llama.client)
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    base, variant, control = exp.trials
+    assert exp.fidelity_floor_pct == 100.0
+    assert (base.fidelity_pct, base.alters_output) == (100.0, False)
+    # Positif : le contrôle (même configuration) reproduit les réponses de t0.
+    assert (control.fidelity_pct, control.alters_output) == (100.0, False)
+    assert variant.fidelity_pct == 25.0 and variant.alters_output is True
+    # Requêtes de fidélité : gloutonnes, déterministes, sans cache, tokens demandés.
+    fidelity = [p for p in llama.completion_payloads if p.get("return_tokens")]
+    assert len(fidelity) == perf_lab.FIDELITY_PROMPTS * 4  # t0 deux fois, B, contrôle
+    assert all(
+        p["temperature"] == 0.0 and p["top_k"] == 1 and p["cache_prompt"] is False
+        and p["n_predict"] == perf_lab.FIDELITY_TOKENS for p in fidelity
+    )
+    # L'opérateur a demandé cette variante : recommandée, avec la réserve.
+    rec = exp.recommendation
+    assert rec is not None and rec["trial_id"] == "t1"
+    assert rec["fidelity_pct"] == 25.0 and rec["alters_output"] is True
+    assert "changement mesuré des réponses" in rec["note"]
+
+
+def test_plancher_de_fidelite_et_prompts_bornes() -> None:
+    prompts = perf_lab.fidelity_prompts(300)
+    assert len(prompts) == perf_lab.FIDELITY_PROMPTS
+    assert prompts == perf_lab.fidelity_prompts(300)
+    assert max(len(p.split()) for p in prompts) <= (300 - perf_lab.FIDELITY_TOKENS) // 3
+    ref = [([1, 2, 3, 4], "a"), ([5, 6], "b")]
+    assert perf_lab.agreement_pct(ref, ref) == 100.0
+    # Préfixe commun sur la longueur de référence ; texte quand les ids manquent.
+    assert perf_lab.agreement_pct(ref, [([1, 2, 9, 9], "a"), (None, "c")]) == 25.0
+
+
+@pytest.mark.anyio
+async def test_autotune_ecarte_une_option_qui_modifie_les_reponses(registry) -> None:
+    manager = LabManager(registry)
+
+    def rates(p: Any) -> Rates:
+        prefill = 3000.0 if p.cache_type_k == "f16" else 1500.0
+        return Rates(decode_tps=80.0, prefill_tps=prefill * (1.6 if p.ubatch_size == 2048 else 1.0))
+
+    llama = FakeLlama(rates_for=lambda _r: rates(manager.current.llama_params))
+    llama.output_for = _outputs(manager, lambda p: p.cache_type_k == "f16")
+    lab = perf_lab.PerfLab(client_factory=llama.client)
+    exp = await lab.start(
+        manager, MODEL, _inputs(registry), kind="autotune", objective="prefill", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    kv = [t for t in exp.trials if t.dimension == "kv_cache"]
+    # Positif : l'option est mesurée, plus rapide, et listée avec sa vitesse.
+    assert kv and kv[0].verdict == "faster" and kv[0].alters_output is True and kv[0].score
+    assert any(kv[0].label in n and "option écartée" in n for n in exp.notes)
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["llama_params"]["ubatch_size"] == 2048
+    assert "cache_type_k" not in rec["patch"]["llama_params"]
+    assert rec["alters_output"] is False
+
+
+@pytest.mark.anyio
+async def test_echec_de_la_fidelite_n_echoue_pas_l_essai(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _by_load(manager, {1: 80.0, 2: 100.0, 3: 80.0}, refuse_fidelity=True)
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert all(t.status == "completed" for t in exp.trials)
+    assert all(t.fidelity_pct is None and t.alters_output is None for t in exp.trials)
+    assert exp.fidelity_floor_pct is None
+    assert sum("Fidélité des réponses non mesurée" in n for n in exp.notes) == 1
+    assert exp.recommendation is not None and exp.recommendation["fidelity_pct"] is None
+
+
+@pytest.mark.anyio
+async def test_mesure_de_reference_seule_sans_controle_ni_fidelite(registry) -> None:
+    manager = LabManager(registry)
+    lab, fake = _lab(manager, lambda p: Rates())
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="baseline")
+    await _finish(lab)
+    assert exp.status == "completed", exp.error
+    assert [t.source for t in exp.trials] == ["baseline"]
+    assert exp.drift_pct is None and exp.fidelity_floor_pct is None
+    assert not [p for p in fake.completion_payloads if p.get("return_tokens")]
+    # Positif : la charge a bien interrogé /completion (prefill).
+    assert fake.completion_payloads
+
+
+# ── Cache de prompt (conversation) et concurrence du trafic ─────────────────
+
+@pytest.mark.anyio
+async def test_variante_qui_casse_le_cache_de_prompt_est_signalee(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _lab(manager, lambda p: Rates(
+        decode_tps=100.0 if p.cache_type_k == "f16" else 80.0,
+        prompt_cache=p.cache_type_k != "f16",
+    ))
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    base, variant, control = exp.trials
+    # Positif : la référence et le contrôle resservent le cache.
+    assert base.warm_cached_share > 0.9 and control.warm_cached_share == base.warm_cached_share
+    assert variant.warm_cached_share == 0.0
+    assert variant.to_dict()["warm_cached_share"] == 0.0
+    notes = [n for n in exp.notes if "cache de prompt" in n]
+    assert len(notes) == 1 and "« f16 »" in notes[0]
+    # En A/B, la variante demandée reste recommandée : la note suffit.
+    assert exp.recommendation is not None and exp.recommendation["trial_id"] == "t1"
+
+
+@pytest.mark.anyio
+async def test_autotune_ecarte_une_option_qui_casse_le_cache_de_prompt(registry) -> None:
+    manager = LabManager(registry)
+
+    def rates(p: Any) -> Rates:
+        prefill = 3000.0 if p.cache_type_k == "f16" else 1500.0
+        return Rates(
+            decode_tps=80.0, prefill_tps=prefill * (1.6 if p.ubatch_size == 2048 else 1.0),
+            prompt_cache=p.cache_type_k != "f16",
+        )
+
+    lab, _ = _lab(manager, rates)
+    exp = await lab.start(
+        manager, MODEL, _inputs(registry), kind="autotune", objective="prefill", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    kv = [t for t in exp.trials if t.dimension == "kv_cache"]
+    # Positif : l'option est mesurée et plus rapide, mais casse le cache.
+    assert kv and kv[0].verdict == "faster" and kv[0].warm_cached_share == 0.0
+    assert any(kv[0].label in n and "option écartée" in n for n in exp.notes)
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["llama_params"]["ubatch_size"] == 2048
+    assert "cache_type_k" not in rec["patch"]["llama_params"]
+
+
+@pytest.mark.anyio
+async def test_echec_de_la_conversation_n_echoue_pas_l_essai(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _by_load(manager, {1: 80.0, 2: 100.0, 3: 80.0}, refuse_conversation=True)
+    exp = await lab.start(manager, MODEL, _inputs(registry), kind="ab", variants=_F16, objective="decode")
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert all(t.status == "completed" and t.score for t in exp.trials)
+    assert all(t.warm_cached_share is None for t in exp.trials)
+    assert all(t.workload["conversation"] is None for t in exp.trials)
+    notes = [n for n in exp.notes if "conversation non mesuré" in n]
+    # Une note par essai, qui le nomme.
+    assert len(notes) == 3 and "« f16 »" in notes[1]
+    assert exp.recommendation is not None and exp.recommendation["trial_id"] == "t1"
+
+
+@pytest.mark.anyio
+async def test_concurrence_du_labo_tiree_du_trafic_significatif(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _lab(manager, lambda p: Rates())
+    inputs = _inputs(registry)
+    inputs.usage = _usage(500, 1.2)
+    exp = await lab.start(manager, MODEL, inputs, kind="baseline", objective="latency")
+    await _finish(lab)
+    spec = exp.to_dict()["workload_spec"]
+    # p95 de 1,2 arrondi au-dessus : 2 flux (le registre a 2 slots).
+    assert (spec["concurrency"], spec["concurrency_source"]) == (2, "traffic")
+    assert spec["conversation_turns"] == perf_workload.CONVERSATION_TURNS
+
+
+@pytest.mark.anyio
+async def test_concurrence_du_labo_sans_trafic_significatif_inchangee(registry) -> None:
+    manager = LabManager(registry)
+    lab, _ = _lab(manager, lambda p: Rates())
+    inputs = _inputs(registry)
+    inputs.usage = _usage(3, 1.0)
+    exp = await lab.start(manager, MODEL, inputs, kind="baseline", objective="latency")
+    await _finish(lab)
+    spec = exp.to_dict()["workload_spec"]
+    assert (spec["concurrency"], spec["concurrency_source"]) == (2, "slots")

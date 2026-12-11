@@ -98,6 +98,7 @@ proposés ; ils peuvent être regroupés dans les epics GitHub.
 | `SEC-018` | P1 | `llama-server` tourne sous le même UID que la gateway ou l’agent | Un backend compromis lit `/proc/<parent>/environ` et l’EnvironmentFile, donc `ADMIN_SECRET` et `AGENT_SECRET` | UID dédié au backend, ou EnvironmentFile en 600 et parent non dumpable, vérifié sur une pile réelle |
 | `SEC-019` | P2 | Une `INTERNAL_API_KEY` courte mais non placeholder reste acceptée en mode local | Clé devinable sur le loopback, alors que le node-agent exige 32 caractères | Générer ou refuser une clé de moins de 32 caractères |
 | `SEC-020` | P3 | Le 422 du node-agent pour un chemin hors allowlist cite le chemin et les répertoires autorisés | Détail de l’arborescence d’un nœud visible des routes admin | Message sans chemin, détail dans le journal de l’agent |
+| `SEC-021` | P2 | Le proxy relaie tel quel le corps JSON du client à `llama-server` : seuls `max_tokens` et ses variantes sont bornés. Des champs propres à llama.cpp passent donc (`id_slot`, `n_cache_reuse`, `cache_prompt`, `n_probs`…) | Un client peut viser le slot d'un autre client et évincer son préfixe en cache, ou activer le décalage du KV que le registre n'expose pas ; constat par lecture de code, sans test | Liste d'autorisation ou de refus des champs non OpenAI, décidée par ADR (compatibilité des clients existants), avec tests |
 | `CLU-001` ✅ | P0 | `ClusterManager.unload_model()` ignore l’échec booléen de `_do_unload()` | L’admin peut annoncer une VRAM libérée alors que l’ancien serveur tourne toujours | Erreur typée/503, placement conservé et état `unload_uncertain` |
 | `SEC-ART-001` ✅ | P0 | Le SHA-256 est vérifié au démarrage, mais pas à chaque transition vers `LOADING` | Un GGUF peut être remplacé après le démarrage puis chargé sans nouvelle attestation | Vérification fail-closed juste avant chaque chargement |
 | `CLU-002` ✅ | P0 | Le hash d'un gros GGUF est synchrone dans le seul event loop du node agent | `/health`, unload et heartbeat peuvent être bloqués pendant plusieurs minutes | Hash hors event loop, single-flight et cache attesté |
@@ -481,22 +482,83 @@ et [`docs/admin.md`](docs/admin.md#diagnostic-et-conseils-par-modèle)) :
   - règles `stability.*` du diagnostic : crashs répétés (cause d'après le
     signal), échecs de chargement répétés, évictions LRU répétées.
 
+- **Mesure plus difficile à tromper** (détails dans
+  [`docs/architecture.md`](docs/architecture.md#mesure-de-performance-et-labo-perf_workload-perf_lab)).
+  Le labo comparait chaque variante à une référence mesurée une seule fois, en
+  début de série : une dérive thermique passait pour un gain ou une perte.
+  Désormais :
+  - la configuration actuelle est remesurée en fin de série (essai *contrôle*) ;
+    la dérive constatée élargit le seuil de décision et retire une
+    recommandation qu'elle suffit à expliquer ;
+  - un verdict trop proche du seuil déclenche une seconde passe, mise en commun ;
+  - garde de fidélité : chaque variante régénère des prompts synthétiques en
+    décodage glouton ; au-delà du bruit de la référence, elle est marquée
+    « réponses modifiées » et l'auto-tune ne la retient pas ;
+  - scénario de conversation à cache de prompt actif : une variante qui casse
+    la réutilisation du préfixe est signalée, et écartée par l'auto-tune ;
+  - objectif « latence » pondéré par la part du prompt réellement servie par le
+    cache dans le trafic ; concurrence de mesure prise au p95 du trafic.
+- **Forme du trafic par requête** (migration SQLite 6, ADV-006). `usage_log`
+  garde quatre nombres de plus par requête, lus dans les `timings` de
+  llama-server : tokens servis par le cache de prompt, durée du prompt, durée de
+  génération, délai du premier token. Aucun contenu. Le conseiller en tire le
+  taux de cache, l'attente réelle d'un slot et une concurrence qui ne compte
+  plus l'attente. Nouveaux constats : `throughput.prompt_cache_low` (prompts
+  longs presque entièrement recalculés) et `measurement.config_change` (vitesse,
+  attente et erreurs comparées avant et après le dernier changement de
+  configuration). `throughput.slots` ne se déclenche plus sur un pic reconstruit
+  quand personne n'attend.
+- **Mémoire et speculative** :
+  - `llama_params.cache_ram_mib` (`--cache-ram`) : le cache de prompt de
+    llama-server (8192 Mio par défaut, en RAM de l'hôte) n'était ni réglable ni
+    affiché. Il apparaît dans l'empreinte, hors budget VRAM, et le constat
+    `memory.prompt_cache_ram` le borne sur une machine à mémoire unifiée ;
+  - `context.reduced_at_load` : contexte réellement alloué inférieur au
+    contexte demandé ;
+  - `speculative.type` accepte `eagle3` et `dflash` ; le conseil de draft
+    s'appuie sur le seuil de rentabilité (taux d'acceptation, coût relatif du
+    draft) au lieu d'un seuil fixe ; la promesse de gain non mesurée de
+    `tuning.py` est retirée.
+
+- **Optimisation qui tourne seule, sans jamais écrire** (détails dans
+  [`docs/admin.md`](docs/admin.md#mesure-de-performance-et-labo)) :
+  - auto-tune planifié (`AUTOTUNE_SCHEDULE_*`, désactivé par défaut,
+    `perf_scheduler.py`) : lancé quand la gateway est inactive, à une heure
+    creuse d'après le trafic des 7 derniers jours, sur le modèle mesuré le moins
+    récemment. Il cède dès qu'un client demande le modèle (ce client reçoit une
+    fois 503 + `Retry-After`). La recommandation reste à appliquer à la main ;
+  - `idle_timeout_seconds` par modèle (0 = jamais déchargé pour inactivité), et
+    deux constats tirés du journal : `stability.idle_thrash` (déchargements
+    d'inactivité suivis d'un retour à froid) et
+    `context.oversized_under_pressure` (contexte au moins deux fois plus grand
+    que la plus grosse requête, sur un modèle évincé à répétition) ;
+  - fiches de configuration mesurées (`config_cards.py`) : export JSON d'une
+    configuration et de ses mesures, sans chemin, identifiant de modèle ni
+    identité de l'hôte ; une fiche importée n'est qu'une variante A/B à mesurer
+    localement.
+
 Reste ouvert :
 
 | ID | Priorité | Constat | Conséquence | Acceptation minimale |
 |---|:---:|---|---|---|
 | `ADV-001` | P2 | Conseiller en mode local seulement (501 en cluster) : le relevé de chargement et l'inventaire des fichiers ne remontent pas des node agents | Pas de diagnostic pour les modèles placés sur des nœuds | Relevé et inventaire exposés par le node agent, même réponse qu'en local |
 | `ADV-011` | P3 | Journal des événements en cluster : seuls les chargements vus par la gateway sont journalisés ; crashs, évictions et inactivité sur un nœud restent dans les journaux du node-agent | Un modèle placé sur un nœud qui crashe n'a ni badge ni constat `stability.*` | Événements du node-agent remontés par le protocole de nœud et journalisés par la gateway |
-| `ADV-012` | P3 | Jauges instantanées : `requests_deferred` et le taux d'acceptation du draft sont lus à l'instant du diagnostic (le second repart de zéro à chaque redémarrage de llama-server) | Un pic de file ou une baisse d'acceptation passés n'apparaissent pas dans le diagnostic | Échantillonnage périodique des métriques live, gardé sur une fenêtre glissante |
+| `ADV-012` | P3 | Le taux d'acceptation du draft est lu à l'instant du diagnostic et repart de zéro à chaque redémarrage de llama-server. L'attente de slot, elle, est désormais enregistrée par requête (migration 6) | Une baisse d'acceptation passée n'apparaît pas dans le diagnostic | Taux d'acceptation échantillonné et gardé sur une fenêtre glissante |
 | `ADV-002` ✅ | P2 | Relevé de chargement gardé en mémoire, perdu à chaque redémarrage | Résolu : table `load_reports`, réhydratée au démarrage | `test_perf_api.py` |
 | `ADV-003` ✅ | P2 | Gains de vitesse non chiffrés : un conseil d'accélération renvoyait vers un benchmark manuel | Résolu : action `ab_test` sur chaque conseil de vitesse, labo A/B et auto-tune | `test_perf_lab.py`, `test_model_reservation.py` |
 | `ADV-004` | P3 | Dépôts EAGLE-3/DFlash écrits en dur (`advisor/drafts.py`, vérifiés le 11 décembre 2026). Drafts classiques : la table des familles est complétée par une recherche Hub filtrée par éditeur et famille (`advisor/discovery.py`, `test_advisor_discovery.py`) | Une nouvelle tête EAGLE-3/DFlash n'est pas proposée tant que la table n'est pas mise à jour ; la découverte de drafts dépend des métadonnées de l'en-tête (`general.base_model.*`, `general.organization`, `general.basename`, `general.size_label`) et ne trouve rien pour un GGUF qui les omet | Revue de la table EAGLE-3/DFlash à chaque montée du pin llama.cpp |
 | `ADV-005` | P3 | Trois modèles mémoire coexistent : `tuning.py` (profils), `hub_pull.py` (estimation avant téléchargement) et `advisor/memory.py` (le seul qui sait remplacer le calcul par la mesure) | Deux écrans peuvent annoncer des empreintes différentes pour une même configuration | Profils et estimation Hub calculés par `advisor/memory.py` |
-| `ADV-006` | P3 | La concurrence est reconstruite à partir de la durée de bout en bout des requêtes, attente comprise | Le conseil `throughput.slots` peut surestimer le besoin de slots | Temps d'attente de slot enregistré par requête, ou concurrence lue dans les métriques live |
+| `ADV-006` ✅ | P3 | La concurrence était reconstruite à partir de la durée de bout en bout des requêtes, attente comprise | Résolu : durées de prompt et de génération enregistrées par requête (migration 6), attente de slot déduite, concurrence reconstruite sur l'intervalle actif | `test_advisor_usage.py`, `test_stream_proxy.py`, `test_non_stream_proxy.py` |
 | `ADV-007` | P3 | Pas encore de conseil pour `--moe-cache-mib`, ni pour les checkpoints de contexte et le cache SWA complet | Ces réglages restent à connaître et à poser à la main | Règles dédiées, vérifiées contre le llama-server épinglé |
 | `ADV-008` | P2 | Labo de performance et benchmark en mode local seulement (501 en cluster) : la réservation exclusive et les essais n'existent pas côté node agent | Pas de mesure ni d'auto-tune pour les modèles placés sur des nœuds | Réservation, chargement d'essai et charge de mesure exposés par le node agent, même contrat qu'en local |
-| `ADV-009` | P3 | Charge synthétique : le gain des speculative n-gramme (et de toute réutilisation de préfixes) n'est pas reproduit ; la qualité des réponses n'est pas mesurée | `ngram-*` est exclu de l'auto-tune et mesuré en A/B avec réserve ; l'auto-tune se limite aux réglages sans effet sur la sortie (cache KV `f16`/`q8_0`) | Profil de répétition du trafic (sans contenu) rejoué par la charge ; évaluation de qualité optionnelle sur un jeu fourni par l'opérateur |
-| `ADV-010` | P3 | Une expérience coupe le service du modèle pendant toute sa durée (503 + `Retry-After`) | À lancer hors des heures de trafic, à la main | Expérience planifiée sur une fenêtre creuse, ou essais sur un second port quand le budget VRAM le permet |
+| `ADV-009` | P3 | Charge synthétique : le gain des speculative n-gramme n'est pas reproduit (le texte synthétique ne se répète pas comme du code ou du RAG). La réutilisation de préfixe est mesurée par le scénario de conversation, et la garde de fidélité détecte une sortie modifiée sans juger sa qualité | `ngram-*` reste exclu de l'auto-tune et mesuré en A/B avec réserve ; une variante « réponses modifiées » n'est pas notée meilleure ou pire | Profil de répétition du trafic (sans contenu) rejoué par la charge ; évaluation de qualité optionnelle sur un jeu fourni par l'opérateur |
+| `ADV-010` | P3 | Une expérience réserve le modèle pendant toute sa durée (503 + `Retry-After`). L'auto-tune planifié la place en heure creuse et cède au premier client ; une expérience manuelle garde le modèle jusqu'au bout | Le premier client d'une mesure planifiée attend un rechargement ; pas de mesure possible sur un modèle sollicité en continu | Essais sur un second port quand le budget VRAM le permet, le modèle en service restant chargé |
+| `ADV-013` | P2 | Non exercé sur un vrai runtime : l'effet de `--cache-ram`, le lancement de `--spec-type draft-eagle3`/`draft-dflash`, le déterminisme de la passe de fidélité sur GPU et `cache_n` dans les `timings`. Tout est testé contre le faux serveur et contre la liste de drapeaux épinglée | Un écart du runtime réel n'apparaîtrait qu'en production (fidélité : plancher de bruit plus haut, donc garde moins sensible ; cache : champs vides, donc constats muets) | Campagne sur un hôte GPU et un hôte à mémoire unifiée, résultats consignés dans `docs/deployment.md` |
+| `ADV-014` | P3 | Seuils du conseiller posés sans trafic réel : attente significative à 1 s (p95), baisse de 10 % après un changement de configuration, cache de prompt « bas » sous 20 %, tolérance de fidélité de 5 points | Faux positifs ou silences possibles sur un trafic atypique | Seuils revus sur les données du pilote terrain (jalon R1) |
+| `ADV-015` | P3 | `--cache-reuse` (réutilisation par décalage du KV) n'est pas exposé au registre : il touche au durcissement du context shift | Les clients dont le préfixe change en tête de prompt recalculent tout | Revue de sécurité du décalage KV, puis réglage par modèle et règle dédiée |
+| `ADV-016` | P3 | Le routage ignore le cache de prompt : pas d'affinité de slot par préfixe, pas de préchauffage du prompt système après un chargement, pas de sauvegarde de slot entre deux chargements | Après une éviction ou un redémarrage, chaque conversation recalcule tout son préfixe | RFC puis ADR : une sauvegarde de slot contient du contexte utilisateur (durée de conservation, cloisonnement par clé, effacement DEC-001) ; dépend de `SEC-021` |
+| `ADV-017` | P3 | L'application d'une recommandation reste manuelle, y compris après un auto-tune planifié ; l'éviction LRU ne tient compte ni du coût de rechargement ni des heures d'usage de chaque modèle | Un gain mesuré la nuit attend un opérateur ; un modèle long à charger peut être évincé avant un modèle rapide | Décision produit (ADR) sur une application automatique bornée et réversible ; éviction pondérée par le coût de retour mesuré |
+| `ADV-018` | P3 | Labo : un second `cancel()` reçu pendant la libération de la réservation peut interrompre la fin de `_execute` (persistance du run). Relevé par lecture de code, non reproduit ; les mesures planifiées n'annulent qu'une fois | Une expérience annulée deux fois de suite peut manquer à l'historique | Fin d'expérience protégée de l'annulation, avec test |
 
 La suggestion MTP reprend la limite d'`OPS-029` : la présence d'une tête MTP dans
 le GGUF ne prouve pas que le runtime épinglé sait l'exécuter pour cette

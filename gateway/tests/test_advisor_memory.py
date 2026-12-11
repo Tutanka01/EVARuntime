@@ -148,3 +148,43 @@ def test_max_ctx_tient_compte_de_la_part_fixe() -> None:
 def test_vram_recommandee_couvre_l_empreinte(tmp_path: Path) -> None:
     plan = _plan(Spec(pad_to=4 * 1024 * 1024).header(tmp_path))
     assert plan.recommended_vram_gb() >= plan.footprint_gb + memory.RUNTIME_OVERHEAD_GB
+
+
+def test_tetes_eagle3_et_dflash_comptent_comme_un_draft(tmp_path: Path) -> None:
+    target = Spec().header(tmp_path, "t.gguf")
+    head = Spec(name="Head", blocks=1, embd=1024, heads=16, heads_kv=8,
+                pad_to=64 * 1024 * 1024).header(tmp_path, "h.gguf")
+    base = _plan(target)
+    for spec_type in ("eagle3", "dflash"):
+        plan = _plan(target, speculative={"type": spec_type, "draft_path": "/m/h.gguf"},
+                     draft_header=head)
+        keys = {c.key for c in plan.components}
+        assert {"draft_weights", "draft_kv"} <= keys, spec_type
+        assert plan.footprint_gb > base.footprint_gb
+    # Positif : un type sans fichier draft n'ajoute rien (le test ne passe pas à vide).
+    ngram = _plan(target, speculative={"type": "ngram-mod"}, draft_header=head)
+    assert not {"draft_weights", "draft_kv"} & {c.key for c in ngram.components}
+
+
+def test_plafond_du_prompt_cache_par_defaut_puis_configure(tmp_path: Path) -> None:
+    header = Spec().header(tmp_path)
+    default = _plan(header, unified=True)
+    assert default.prompt_cache_mib == memory.PROMPT_CACHE_DEFAULT_MIB == 8192
+    assert default.prompt_cache_configured is False
+    assert default.prompt_cache_cap_gb == pytest.approx(8.0)
+
+    for value, cap_gb in ((2048, 2.0), (0, 0.0), (-1, None)):
+        plan = _plan(header, {**_PARAMS, "cache_ram_mib": value}, unified=True)
+        assert plan.prompt_cache_mib == value
+        assert plan.prompt_cache_configured is True
+        assert plan.prompt_cache_cap_gb == cap_gb
+        # Un plafond n'est pas une allocation : ni l'empreinte ni `fits` ne bougent.
+        assert plan.footprint_gb == default.footprint_gb
+        assert plan.fits == default.fits
+        assert all(c.key != "prompt_cache" for c in plan.components)
+
+    # None explicite (clé présente, valeur absente) = défaut de llama-server.
+    unset = _plan(header, {**_PARAMS, "cache_ram_mib": None}, unified=True)
+    assert unset.prompt_cache_configured is False
+    exported = default.to_dict()
+    assert exported["prompt_cache_mib"] == 8192 and exported["prompt_cache_configured"] is False

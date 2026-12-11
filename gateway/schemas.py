@@ -12,6 +12,8 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from model_registry import (
+    CACHE_RAM_MIB_MAX,
+    DRAFT_MODEL_SPEC_TYPES,
     MODEL_CAPABILITIES,
     speculative_inert_fields_error,
     speculative_limits_error,
@@ -177,6 +179,8 @@ class LlamaParamsSchema(BaseModel):
     jinja: bool = False  # Force --jinja (déjà actif par défaut : False ne le désactive pas)
     reasoning_format: Optional[Literal["auto", "deepseek", "none"]] = None
     slot_prompt_similarity: Optional[float] = Field(None, ge=0.0, le=1.0)
+    # Plafond du prompt cache hôte en Mio (--cache-ram) : -1 sans limite, 0 désactivé.
+    cache_ram_mib: Optional[int] = Field(None, ge=-1, le=CACHE_RAM_MIB_MAX)
     no_mmap: bool = False  # Chargement sans mmap (--load-mode none)
     temp: Optional[float] = Field(None, ge=0.0)
     top_p: Optional[float] = Field(None, gt=0.0, le=1.0)
@@ -203,10 +207,12 @@ class LlamaParamsSchema(BaseModel):
 
 
 class SpeculativeParamsSchema(BaseModel):
-    """Bloc speculative decoding optionnel (MTP, modèle draft, ou n-gram)."""
+    """Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash, ou n-gram)."""
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    type: Literal["mtp", "draft", "ngram-simple", "ngram-cache", "ngram-mod"] = "mtp"
+    type: Literal[
+        "mtp", "draft", "eagle3", "dflash", "ngram-simple", "ngram-cache", "ngram-mod",
+    ] = "mtp"
     draft_max: int = Field(16, ge=1)
     draft_min: int = Field(0, ge=0)
     draft_p_min: float = Field(0.0, ge=0.0, le=1.0)
@@ -230,9 +236,11 @@ class SpeculativeParamsSchema(BaseModel):
             raise ValueError(
                 f"draft_min ({self.draft_min}) doit être ≤ draft_max ({self.draft_max})"
             )
-        if self.type == "draft":
+        if self.type in DRAFT_MODEL_SPEC_TYPES:
             if not self.draft_path:
-                raise ValueError("draft_path est obligatoire quand speculative.type='draft'")
+                raise ValueError(
+                    f"draft_path est obligatoire quand speculative.type={self.type!r}"
+                )
         else:
             if (
                 self.draft_path is not None
@@ -241,7 +249,7 @@ class SpeculativeParamsSchema(BaseModel):
             ):
                 raise ValueError(
                     "draft_path, draft_sha256 et draft_gpu_layers ne sont admis que "
-                    "pour speculative.type='draft'"
+                    f"pour speculative.type in {sorted(DRAFT_MODEL_SPEC_TYPES)}"
                 )
         if not self.type.startswith("ngram-"):
             if self.ngram_n is not None or self.ngram_m is not None:
@@ -292,6 +300,7 @@ class ModelEntryCreate(BaseModel):
     mmproj_path: Optional[str] = None
     mmproj_sha256: Optional[str] = None
     load_timeout_seconds: Optional[int] = Field(None, ge=30)
+    idle_timeout_seconds: Optional[int] = Field(None, ge=0, le=86_400)
     speculative: Optional[SpeculativeParamsSchema] = None
     sha256: Optional[str] = None
 
@@ -349,6 +358,7 @@ class ModelEntryUpdate(BaseModel):
     mmproj_path: Optional[str] = None
     mmproj_sha256: Optional[str] = None
     load_timeout_seconds: Optional[int] = Field(None, ge=30)
+    idle_timeout_seconds: Optional[int] = Field(None, ge=0, le=86_400)
     sha256: Optional[str] = None
 
     @field_validator("capabilities")
@@ -425,6 +435,9 @@ class ModelStatusResponse(BaseModel):
     speculative: Optional[dict] = None
     mmproj_path: Optional[str] = None
     load_timeout_seconds: Optional[int] = None
+    # Inactivité avant déchargement propre au modèle (None = réglage global,
+    # 0 = jamais déchargé pour inactivité).
+    idle_timeout_seconds: Optional[int] = None
     sha256_configured: Optional[bool] = None
     # Cluster uniquement : nœud d'hébergement et charge live. `llama_url` reste
     # volontairement hors de ce schéma (détail d'infra interne) — il n'est
@@ -645,6 +658,14 @@ class WorkloadSpecResponse(BaseModel):
     concurrency: int
     concurrency_tokens: int
     warmup: bool
+    concurrency_source: Optional[Literal["traffic", "slots"]] = Field(
+        None,
+        description="Niveau de concurrence tiré du trafic observé (p95) ou de tous les slots",
+    )
+    conversation_turns: Optional[int] = Field(
+        None, description="Tours du scénario de conversation (0 : non exécuté)",
+    )
+    conversation_words: Optional[int] = None
 
 
 class WorkloadPrefillPointResponse(BaseModel):
@@ -671,6 +692,17 @@ class WorkloadSpeculativeResponse(BaseModel):
     source: Literal["timings", "metrics"]
 
 
+class WorkloadConversationResponse(BaseModel):
+    """Conversation synthétique à cache de prompt actif (labo seulement)."""
+    turns: int
+    warm_cached_share: Optional[float] = Field(
+        None, description="Part des tokens de prompt resservis par le cache, tours chauds (0..1)",
+    )
+    warm_cached_tokens: Optional[int] = None
+    warm_processed_tokens: Optional[int] = None
+    warm_ttft_ms: Optional[WorkloadStatResponse] = None
+
+
 class WorkloadResultResponse(BaseModel):
     """Charge déterministe exécutée contre llama-server (`perf_workload.py`)."""
     spec: WorkloadSpecResponse
@@ -679,6 +711,7 @@ class WorkloadResultResponse(BaseModel):
     prefill: list[WorkloadPrefillPointResponse] = Field(default_factory=list)
     concurrency: Optional[WorkloadConcurrencyResponse] = None
     speculative: Optional[WorkloadSpeculativeResponse] = None
+    conversation: Optional[WorkloadConversationResponse] = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
     foreign_requests: int = 0
@@ -773,6 +806,10 @@ class ExperimentObjectiveResponse(BaseModel):
     key: Literal["latency", "decode", "prefill", "throughput"]
     prompt_tokens: int
     completion_tokens: int
+    cache_ratio: Optional[float] = Field(
+        None,
+        description="« latency » : part du prompt servie par le cache dans le trafic observé (0..1)",
+    )
     description: str
 
 
@@ -794,8 +831,22 @@ class ExperimentTrialResponse(BaseModel):
     score: Optional[float] = None
     noise_pct: Optional[float] = None
     delta_pct: Optional[float] = None
-    verdict: Optional[Literal["baseline", "faster", "slower", "same", "failed", "skipped"]] = None
+    verdict: Optional[
+        Literal["baseline", "control", "faster", "slower", "same", "failed", "skipped"]
+    ] = None
     reference: Optional[str] = None
+    resampled: Optional[bool] = Field(
+        None, description="Seconde passe prise parce que le verdict était serré",
+    )
+    fidelity_pct: Optional[float] = Field(
+        None, description="Accord des réponses gloutonnes avec celles de t0 (%)",
+    )
+    alters_output: Optional[bool] = Field(
+        None, description="Fidélité sous le plancher de plus de 5 points",
+    )
+    warm_cached_share: Optional[float] = Field(
+        None, description="Part des tokens resservis par le cache sur les tours chauds (0..1)",
+    )
 
 
 class SearchOptionResponse(BaseModel):
@@ -815,6 +866,9 @@ class ExperimentRecommendationResponse(BaseModel):
     label: str
     patch: dict[str, Any]
     gain_pct: Optional[float] = None
+    fidelity_pct: Optional[float] = None
+    alters_output: Optional[bool] = None
+    note: Optional[str] = None
 
 
 class ExperimentResponse(BaseModel):
@@ -837,6 +891,43 @@ class ExperimentResponse(BaseModel):
     notes: list[str] = Field(default_factory=list)
     llama_params: Optional[dict] = None
     speculative: Optional[dict] = None
+    drift_pct: Optional[float] = Field(
+        None, description="Écart (%) entre la première mesure de la référence et le contrôle final",
+    )
+    fidelity_floor_pct: Optional[float] = Field(
+        None, description="Accord (%) de deux passes de fidélité de la référence",
+    )
+    origin: Optional[Literal["manual", "scheduled"]] = Field(
+        None,
+        description="Lancée depuis la console (manual) ou par l'ordonnanceur (scheduled) ; "
+        "absente des runs persistés avant son introduction",
+    )
+
+
+class AutotuneScheduleModelResponse(BaseModel):
+    """Dernier auto-tune connu d'un modèle candidat de l'ordonnanceur."""
+    model_id: str
+    last_autotune_at: Optional[str] = None
+    last_experiment_id: Optional[str] = None
+    last_origin: Optional[Literal["manual", "scheduled"]] = None
+    config_changed: Optional[bool] = None
+    due: Optional[bool] = None
+    last_scheduled_status: Optional[str] = None
+    last_scheduled_experiment_id: Optional[str] = None
+
+
+class AutotuneScheduleResponse(BaseModel):
+    """État de l'auto-tune planifié (GET /admin/autotune/schedule), lecture seule."""
+    enabled: bool
+    running: bool
+    reason: Optional[str] = None
+    last_decision_at: Optional[str] = None
+    last_decision: Optional[str] = None
+    next_model: Optional[str] = None
+    quiet_hours_utc: Optional[list[int]] = None
+    backoff_until: Optional[str] = None
+    current_experiment_id: Optional[str] = None
+    models: list[AutotuneScheduleModelResponse] = Field(default_factory=list)
 
 
 class SystemHardwareResponse(BaseModel):
@@ -1067,6 +1158,10 @@ class MemoryPlanResponse(BaseModel):
     kv_source: Optional[Literal["measured", "computed", "estimated"]] = None
     draft_kv_bytes_per_token: Optional[float] = None
     measured_share: float
+    # Plafond du cache de prompt de llama-server (RAM de l'hôte, hors empreinte) :
+    # -1 = sans limite, 0 = désactivé.
+    prompt_cache_mib: Optional[int] = None
+    prompt_cache_configured: Optional[bool] = None
     ctx_size: int
     notes: list[str] = Field(default_factory=list)
 
@@ -1130,6 +1225,21 @@ class UsageProfileResponse(BaseModel):
     p95_completion_tokens: int
     max_total_tokens: int
     generation_share: float
+    # Lignes chronométrées par llama-server ; vides (None) sous 30 lignes.
+    timed_requests: int = 0
+    cache_hit_ratio: Optional[float] = Field(
+        None, description="Part des tokens de prompt servie par le cache de prompt (0 à 1)",
+    )
+    p50_wait_ms: Optional[int] = Field(
+        None, description="Attente médiane : durée - traitement du prompt - génération",
+    )
+    p95_wait_ms: Optional[int] = None
+    prefill_time_share: Optional[float] = Field(
+        None, description="Part du temps de calcul passée à traiter le prompt (0 à 1)",
+    )
+    concurrency_from_timings: bool = Field(
+        False, description="La concurrence reconstruite vient surtout de lignes chronométrées",
+    )
 
 
 class AdviceSummaryResponse(BaseModel):
@@ -1187,3 +1297,152 @@ class DraftSearchResponse(BaseModel):
         description="Accélérations sans draft à télécharger (MTP, EAGLE-3/DFlash, ngram-mod), "
                     "rendues quand aucun candidat n'est utilisable",
     )
+
+
+# ── Fiches de configuration mesurées (/admin/models/{id}/config-card) ─────────
+
+_CARD_SHA256 = r"^[0-9a-f]{64}$"
+CARD_LLAMA_PARAMS_MAX = 40
+
+
+class _CardBase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ConfigCardRuntime(_CardBase):
+    llama_cpp_release: Optional[str] = Field(None, max_length=32)
+
+
+class ConfigCardHardware(_CardBase):
+    gpu_names: list[str] = Field(default_factory=list, max_length=8)
+    total_vram_gb: float = Field(..., ge=0, le=100_000)
+    unified_memory: bool
+    cpu_cores: int = Field(..., ge=1, le=100_000)
+    os_family: str = Field("", max_length=32)
+
+    @field_validator("gpu_names")
+    @classmethod
+    def _short_names(cls, names: list[str]) -> list[str]:
+        if any(len(name) > 120 for name in names):
+            raise ValueError("un nom de GPU dépasse 120 caractères")
+        return names
+
+
+class ConfigCardModel(_CardBase):
+    architecture: str = Field(..., min_length=1, max_length=64)
+    general_name: Optional[str] = Field(None, max_length=200)
+    basename: Optional[str] = Field(None, max_length=200)
+    size_label: Optional[str] = Field(None, max_length=32)
+    quantization: list[str] = Field(default_factory=list, max_length=16)
+    file_size_bytes: int = Field(..., ge=1, le=MAX_SQLITE_INTEGER)
+    sha256: Optional[str] = Field(
+        None, pattern=_CARD_SHA256, description="Empreinte attestée au registre, jamais calculée",
+    )
+
+    @field_validator("quantization")
+    @classmethod
+    def _short_quants(cls, values: list[str]) -> list[str]:
+        if any(len(v) > 32 for v in values):
+            raise ValueError("un type de quantisation dépasse 32 caractères")
+        return values
+
+
+class ConfigCardDraft(_CardBase):
+    """Identité d'un draft d'après son en-tête : jamais son chemin ni son empreinte."""
+    architecture: Optional[str] = Field(None, max_length=64)
+    general_name: Optional[str] = Field(None, max_length=200)
+    size_label: Optional[str] = Field(None, max_length=32)
+    quantization: list[str] = Field(default_factory=list, max_length=16)
+    file_size_bytes: Optional[int] = Field(None, ge=1, le=MAX_SQLITE_INTEGER)
+
+
+class ConfigCardSpeculative(_CardBase):
+    """Type et réglages du speculative decoding, sans fichier draft."""
+    type: str = Field(..., min_length=1, max_length=32)
+    draft_max: Optional[int] = Field(None, ge=0, le=1024)
+    draft_min: Optional[int] = Field(None, ge=0, le=1024)
+    draft_p_min: Optional[float] = Field(None, ge=0, le=1)
+    draft_gpu_layers: Optional[int] = Field(None, ge=-1, le=10_000)
+    draft_cache_type_k: Optional[str] = Field(None, max_length=16)
+    draft_cache_type_v: Optional[str] = Field(None, max_length=16)
+    ngram_n: Optional[int] = Field(None, ge=0, le=1024)
+    ngram_m: Optional[int] = Field(None, ge=0, le=1024)
+
+
+class ConfigCardConfig(_CardBase):
+    llama_params: dict[str, Any] = Field(default_factory=dict)
+    speculative: Optional[ConfigCardSpeculative] = None
+    requires_draft: bool = Field(
+        False, description="Le speculative de la fiche s'appuie sur un fichier draft non transféré",
+    )
+    draft: Optional[ConfigCardDraft] = None
+    vram_gb: float = Field(..., gt=0, le=100_000)
+
+    @field_validator("llama_params")
+    @classmethod
+    def _bounded_params(cls, params: dict[str, Any]) -> dict[str, Any]:
+        if len(params) > CARD_LLAMA_PARAMS_MAX:
+            raise ValueError(f"au plus {CARD_LLAMA_PARAMS_MAX} paramètres llama.cpp")
+        for key, value in params.items():
+            if len(key) > 48:
+                raise ValueError("nom de paramètre trop long")
+            if value is not None and not isinstance(value, (bool, int, float, str)):
+                raise ValueError(f"{key} : seuls les scalaires sont admis")
+            if isinstance(value, str) and len(value) > 64:
+                raise ValueError(f"{key} : valeur trop longue")
+        return params
+
+
+class ConfigCardStat(_CardBase):
+    median: float
+    min: Optional[float] = None
+    max: Optional[float] = None
+    n: Optional[int] = Field(None, ge=0, le=10_000)
+    spread_pct: Optional[float] = None
+
+
+class ConfigCardPrefill(_CardBase):
+    tokens: int = Field(..., ge=0, le=10_000_000)
+    tps: Optional[ConfigCardStat] = None
+
+
+class ConfigCardObjective(_CardBase):
+    key: Literal["latency", "decode", "prefill", "throughput"]
+    prompt_tokens: Optional[int] = Field(None, ge=0, le=10_000_000)
+    completion_tokens: Optional[int] = Field(None, ge=0, le=10_000_000)
+    cache_ratio: Optional[float] = Field(None, ge=0, le=1)
+
+
+class ConfigCardMemory(_CardBase):
+    device_total_mib: Optional[float] = None
+    host_total_mib: Optional[float] = None
+    kv_bytes_per_token: Optional[float] = None
+    layers_offloaded: Optional[int] = None
+    layers_total: Optional[int] = None
+
+
+class ConfigCardMeasurement(_CardBase):
+    """Fait mesuré sur la machine d'origine : indicatif, jamais repris comme vérité locale."""
+    source: Literal["benchmark", "experiment"]
+    measured_at: Optional[str] = Field(None, max_length=40)
+    objective: Optional[ConfigCardObjective] = None
+    decode_tps: Optional[ConfigCardStat] = None
+    prefill: list[ConfigCardPrefill] = Field(default_factory=list, max_length=16)
+    aggregate_tps: Optional[float] = None
+    concurrency_streams: Optional[int] = Field(None, ge=0, le=10_000)
+    memory: Optional[ConfigCardMemory] = None
+    drift_pct: Optional[float] = None
+    fidelity_floor_pct: Optional[float] = None
+    disturbed: bool = False
+
+
+class ConfigCard(_CardBase):
+    """Fiche de configuration : une configuration, ce qu'elle a mesuré, sans rien d'identifiant."""
+    schema_version: Literal[1]
+    created_at: str = Field(..., max_length=40)
+    runtime: ConfigCardRuntime
+    hardware: ConfigCardHardware
+    model: ConfigCardModel
+    config: ConfigCardConfig
+    measurements: list[ConfigCardMeasurement] = Field(..., min_length=1, max_length=4)
+

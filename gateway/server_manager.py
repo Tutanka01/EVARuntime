@@ -969,7 +969,13 @@ class ServerManager:
         pas déduire l'inactivité depuis ses propres compteurs pin/unpin.
         """
         interval = settings.idle_check_interval_seconds
-        timeout  = settings.idle_timeout_seconds
+        # Réglage du modèle s'il existe (0 = jamais déchargé pour inactivité),
+        # sinon le réglage global. `is not None` : 0 est une valeur valide.
+        model_timeout = getattr(self._model, "idle_timeout_seconds", None)
+        never_idle_unload = model_timeout == 0
+        timeout = (
+            settings.idle_timeout_seconds if model_timeout is None else model_timeout
+        )
 
         log.debug(
             "Moniteur d'inactivité '%s' démarré (timeout=%ds, check=%ds)",
@@ -999,6 +1005,11 @@ class ServerManager:
             # éviction idle décidée ici serait aveugle au trafic direct et
             # pourrait tuer un stream en cours.
             if not self._idle_unload_enabled:
+                continue
+
+            # Réglage du modèle à 0 : jamais déchargé pour inactivité (l'éviction
+            # LRU s'applique toujours). Le crash reste surveillé, d'où le `continue`.
+            if never_idle_unload:
                 continue
 
             # INVARIANT : un modèle avec des requêtes actives ne doit jamais être

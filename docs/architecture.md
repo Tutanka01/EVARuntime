@@ -42,7 +42,7 @@ aux administrateurs souhaitant comprendre ou modifier le système.
 │  │                                      └────────────┬─────────────┘ │ │
 │  │                                                   │               │ │
 │  │  ┌──────────────────────────────┐  ┌─────────────▼─────────────┐ │ │
-│  │  │  metrics.py + dashboard.html │  │   ModelManager            │ │ │
+│  │  │  metrics.py + console (SPA) │  │   ModelManager            │ │ │
 │  │  │  /admin/metrics/*  (JSON)    │  │   model_manager.py        │ │ │
 │  │  │  /admin/dashboard  (HTML)    │  │  ┌─────────────────────┐  │ │ │
 │  │  └──────────────┬───────────────┘  │  │ Budget VRAM + LRU   │  │ │ │
@@ -147,6 +147,19 @@ models:
 Les champs `mmproj_path` et `mmproj_sha256` sont obligatoires quand `vision` est
 présent dans `capabilities`. Le registre refuse sinon de démarrer. Le projecteur
 est attesté avant chaque chargement, puis transmis à llama-server via `--mmproj`.
+
+### Inactivité par modèle (`idle_timeout_seconds`)
+
+Champ optionnel de premier niveau (pas un paramètre `llama_params` : il n'entre
+pas dans l'empreinte de calibration). Absent, le modèle suit `IDLE_TIMEOUT_SECONDS`
+(300 s par défaut) ; `0` le dispense du déchargement d'inactivité (l'éviction LRU
+s'applique toujours) ; sinon un entier de 1 à 86 400 s. Le moniteur le lit au
+chargement : un `PATCH` qui ne change que ce champ ne décharge pas le modèle et
+vaut dès son prochain chargement. La granularité reste `IDLE_CHECK_INTERVAL_SECONDS`.
+Local uniquement : en cluster, l'orchestrateur et les nœuds ne déchargent pas
+pour inactivité (`idle_unload_enabled=False`), le champ est accepté, transmis dans
+la définition du modèle mais sans effet, et le conseiller (`_require_local`) ne le
+propose pas.
 
 ### Speculative decoding
 
@@ -629,7 +642,7 @@ des fichiers sont ceux de l'hôte de la gateway.
 |---|---|---|
 | Relevé du dernier chargement | `load_report.py` | Taille réelle de chaque buffer (poids, cache KV, calcul, états récurrents, draft), par périphérique ; coût exact d'un token de contexte |
 | Métriques live | `llama_metrics.py` | Débit, slots occupés par passe, requêtes en attente, cache de prompt, acceptation du draft |
-| Trafic | `advisor/usage.py` | Concurrence reconstruite, tailles de prompt et de génération (p50/p95), part de génération, sur 7 jours |
+| Trafic | `advisor/usage.py` | Concurrence reconstruite, tailles de prompt et de génération (p50/p95), part de génération, sur 7 jours ; pour les requêtes chronométrées par llama-server (migration 6) : part du prompt servie par le cache, attente réelle (p50/p95), part du temps passée sur le prompt, et comparaison avant/après un changement de configuration |
 | En-tête GGUF | `bootstrap/gguf_meta.py` | Architecture, couches, têtes KV, contexte entraîné, tokenizer et son empreinte, tête MTP, experts, sampling recommandé par l'éditeur |
 | Configuration | `models.yaml` | `llama_params`, `speculative`, `vram_gb` |
 
@@ -653,7 +666,12 @@ dépendent se taisent.
    sa provenance : `measured` (relevé, à paramètres identiques pour ce poste),
    `computed` (fait exact de l'en-tête), `estimated` (ordre de grandeur). La
    mesure remplace le calcul poste par poste : changer `ctx_size` invalide la
-   taille mesurée du cache KV, pas son coût par token.
+   taille mesurée du cache KV, pas son coût par token. Le plafond du prompt
+   cache hôte (`cache_ram_mib`, sinon les 8192 Mio par défaut de `--cache-ram` au
+   tag b13079 ; -1 = sans limite) figure sur le plan (`prompt_cache_mib`) comme
+   **borne haute d'information** : il se remplit au fil des requêtes, il n'est
+   ni dans `footprint_gb` ni dans `fits`. La règle `memory.prompt_cache_ram` ne
+   s'en sert qu'en mémoire unifiée, où cette RAM est celle du modèle.
 2. `advisor/drafts.py` inventorie les drafts : fichiers de `ALLOWED_MODEL_DIRS`
    (en-têtes en cache par chemin, taille et mtime), familles connues des éditeurs
    pour Hugging Face, options avancées (EAGLE-3, DFlash) pour les cibles qui en
@@ -666,7 +684,13 @@ dépendent se taisent.
    lecture d'en-tête et recherche lui sont injectées par `advisor_api.py`.
 3. `advisor/rules.py` évalue des règles pures. Chaque règle peut produire des
    `Finding` (sévérité, confiance, détail, patch, action). Une règle qui lève une
-   exception est journalisée (avec l'id du modèle) et ignorée.
+   exception est journalisée (avec l'id du modèle) et ignorée. Deux règles
+   comparent la mesure à la configuration : `context.reduced_at_load` (le
+   `n_ctx` du dernier chargement, à `ctx_size`, `parallel` et `kv_unified`
+   identiques, est inférieur à `ctx_size`) et `acceleration.low_acceptance`,
+   qui, pour un draft séparé de taille connue, tranche sur le gain estimé
+   (`advisor/speedup.py`, formule de Leviathan et al. 2023, coût du draft =
+   rapport des tailles de fichier) plutôt que sur le seul seuil de 35 %.
 4. Chaque patch est rejoué dans le plan mémoire (`_with_impact`) :
    `memory_delta_gb` et `fits_after` sont donc calculés, pas annoncés. Un gain
    qui ferait sortir du budget est rétrogradé en `info`.
@@ -694,7 +718,17 @@ dépendent se taisent.
 
 - Il ne chiffre pas d'avance les gains de vitesse (draft, EAGLE-3, `ngram-mod`,
   `ubatch_size`) : chaque conseil de vitesse porte l'action `ab_test`, qui les
-  mesure dans le labo de performance (ci-dessous).
+  mesure dans le labo de performance (ci-dessous). Seule exception, une
+  estimation : le gain d'un draft séparé déjà en service, calculé d'après son
+  taux d'acceptation observé et le rapport des tailles de fichier (deux proxys),
+  pour décider d'un avertissement, jamais pour promettre une accélération.
+- Les types `eagle3` et `dflash` du registre se lancent d'après
+  `docs/speculative.md` du tag épinglé (`--spec-type draft-eagle3` /
+  `draft-dflash`, tête passée par `--spec-draft-model`). Les flags sont vérifiés
+  contre le `--help` épinglé, mais aucune tête convertie n'a été chargée avec la
+  gateway : même réserve que MTP (OPS-029). Le conseiller n'applique pas à ces
+  types la règle de vocabulaire des drafts séparés (la conversion `--target-model-dir`
+  hérite du tokenizer de la cible) et ne propose pas de patch pour eux.
 - Avant le premier chargement, il ne compte pas les états récurrents des
   architectures hybrides : ils n'apparaissent qu'avec le relevé. La fenêtre
   glissante (SWA) est calculée d'après l'en-tête ou le motif connu de
@@ -721,8 +755,12 @@ perf_api.py (routes, historique fusionné mémoire + SQLite)
         reserve(token)                       ← drain, déchargement, admission fermée
         pour chaque essai :
           ModelRegistry.trial_definition()   ← validée comme un PATCH, jamais écrite
-          load_trial(token, définition) → pin → perf_workload.run → unpin → end_trial
+          load_trial(token, définition) → pin → perf_workload.run
+              [verdict serré → seconde passe, échantillons réunis]
+              → épreuve de fidélité (hors baseline) → unpin → end_trial
           judge(référence, essai)            ← au-delà du bruit, 3 % au moins
+        contrôle : configuration du registre remesurée → dérive (A/B, auto-tune)
+        verdicts finaux : seuil = max(3 %, bruits, dérive)
         finally : release(token), relevé mémoire du registre restauré,
                   rechargement si le modèle servait avant (sauf annulation)
 ```
@@ -732,17 +770,51 @@ fixe, `cache_prompt: false`, `temperature: 0`, `ignore_eos`. Elle enchaîne
 échauffement, génération répétée (médiane, min, max, dispersion), prompts de
 taille exacte (`/tokenize` puis `/completion` sur la liste de tokens ; repli
 texte signalé si le runtime ne l'accepte pas) et concurrence sur tous les
-slots. Les tailles de prompt sont communes à toutes les configurations
+slots — ou, dans le labo avec un trafic significatif, au p95 de la concurrence
+observée arrondi au-dessus, borné entre 1 et le plus petit `parallel` comparé
+(`workload_spec.concurrency_source` : `traffic` ou `slots`). Les tailles de prompt sont communes à toutes les configurations
 comparées : elles tiennent dans le plus petit contexte par slot. Les chiffres
 sont lus dans les `timings` de llama-server ; l'acceptation du speculative vient
 des `timings`, sinon de l'écart des compteurs `/metrics`. Les requêtes clientes
 servies pendant la mesure (pins au-delà du sien) sont comptées.
 
+**Scénario de conversation** (labo seulement, `conversation_pass`) : exécuté en
+dernier, c'est la seule passe à `cache_prompt: true`. 4 tours synthétiques
+(graines propres, aucun préfixe commun avec les autres passes) : chaque tour
+renvoie l'historique, une réponse synthétique et un nouveau message ; le
+premier message suit la taille de prompt représentative, la conversation
+entière tient dans le plus petit contexte par slot (3 tokens par mot au plus).
+Sur les tours chauds (tous sauf le premier), `cache_n` et `prompt_n` des
+`timings` donnent `conversation.warm_cached_share` (tokens resservis par le
+cache / total), plus le TTFT des tours chauds. Les passes suivantes (seconde
+passe, fidélité) désactivent le cache : rien de ce scénario ne les avantage.
+Le benchmark ne l'exécute pas : il tourne sur un modèle partagé, et remplir un
+slot d'une conversation synthétique évincerait le préfixe en cache d'un client.
+La seconde passe d'un verdict serré ne la rejoue pas. Un échec laisse les
+champs vides et ajoute une note nommant l'essai, sans le faire échouer.
+
 **L'objectif** (`perf_workload.Objective`) transforme un résultat en score :
 temps de réponse d'une requête type du trafic (prompt médian, génération
 p95/2), génération, prompt ou débit agrégé. `auto` choisit le débit si le
 trafic est significatif et concurrent (p95 ≥ 2 avec `parallel` ≥ 2), la
-latence sinon.
+latence sinon. Si le trafic significatif rapporte la part de prompt servie par
+le cache (`cache_hit_ratio`), la latence ne compte que la part traitée :
+`prompt × (1 − r) / prefill + génération / decode`, au débit de prefill mesuré à
+la taille du prompt entier, `r` plafonné à 95 % pour que le prompt garde un
+poids. `objective.cache_ratio` et la description l'exposent ; les autres
+objectifs n'en tiennent pas compte.
+
+**Fiches de configuration** (`config_cards.py`, module pur ; routes dans
+`config_cards_api.py`) : le fait mesuré par le labo (matériel, runtime, fichier,
+configuration, vitesse, mémoire, fidélité) s'exporte en JSON pour une autre
+installation. Elle contient l'identité du GGUF d'après son en-tête (SHA-256
+seulement s'il est déjà attesté au registre), la configuration sans fichier
+draft et les mesures de la configuration courante ; jamais de chemin,
+d'identifiant de modèle ou de machine, ni de donnée d'usage. Importée, elle
+n'est qu'une variante à mesurer : une expérience A/B à une variante, par le même
+code que les autres (validation, plan mémoire, réservation), précédée d'un
+contrôle d'identité (SHA-256, sinon architecture et taille). Ses chiffres ne
+sont jamais repris.
 
 **L'espace de recherche** (`advisor/search.py`, module pur) : dimensions
 ordonnées par gain attendu (speculative, experts MoE, cache KV, Flash
@@ -750,6 +822,41 @@ Attention, batch, threads, slots), options venues des constats du conseiller
 qui tiennent en mémoire et des alternatives connues de llama.cpp. L'auto-tune
 procède par coordonnées dans un budget d'essais : coût linéaire en options,
 chaque essai étant un rechargement.
+
+**Verdicts serrés.** Le bruit est la demi-étendue de 3 passes de génération
+(2 de prompt). Quand l'écart d'un essai à sa référence tombe entre la moitié et
+le double du seuil, une seconde passe de la charge (sans échauffement) est
+prise sur l'instance encore chargée, une fois au plus par essai ; médianes et
+dispersions sont recalculées sur les échantillons réunis
+(`perf_workload.pooled`, échantillons bruts gardés hors sérialisation), et
+l'essai porte `resampled: true`.
+
+**Contrôle de dérive.** En A/B et en auto-tune, dès qu'une variante a été
+mesurée, la configuration du registre est remesurée en dernier (source
+`control`, hors budget `max_trials`, jamais gagnante ni référence).
+`drift_pct` = |contrôle − t0| / t0. Les verdicts finaux contre t0 et la
+recommandation utilisent `max(3 %, bruits, dérive)` : une recommandation que la
+dérive couvre est retirée, avec une note. Un contrôle en échec garde la
+recommandation, avec une note « dérive non mesurée ».
+
+**Fidélité des réponses.** Le labo seul (pas le benchmark) complète 24 prompts
+fixes (6 consignes, 18 textes synthétiques à graine, tous sous le plus petit
+contexte par slot) en glouton (`temperature: 0`, `top_k: 1`, graine fixe,
+`cache_prompt: false`), 16 tokens chacun, et compare les ids de tokens
+(`return_tokens`) ou, à défaut, le texte. Score par prompt : préfixe commun /
+longueur de la réponse de t0 ; `fidelity_pct` en est la moyenne. t0 passe
+l'épreuve deux fois : leur accord est `fidelity_floor_pct`. Un essai
+`alters_output` quand sa fidélité est à plus de 5 points sous ce plancher.
+L'auto-tune ne retient jamais une telle option (gardée dans la liste avec sa
+vitesse, et nommée dans une note) ; en A/B la variante demandée reste
+recommandable, la recommandation portant `fidelity_pct` et une note. Une
+épreuve en échec (HTTP, option refusée) laisse les champs vides et ajoute une
+note, sans faire échouer l'essai.
+
+**Cache de prompt.** Chaque essai porte `warm_cached_share` (scénario de
+conversation). Une variante à plus de 10 points sous t0 est nommée dans une
+note ; l'auto-tune ne la retient pas comme gagnante de sa dimension (même
+règle que `alters_output`), l'A/B la laisse recommandable.
 
 ### Invariants
 
@@ -771,6 +878,49 @@ chaque essai étant un rechargement.
 - **Admin pendant une expérience** : `PATCH`, `DELETE`, `load`, `unload` du
   modèle réservé répondent 409 ; l'annulation libère le modèle sans le
   recharger.
+
+### Auto-tune planifié (`perf_scheduler.py`)
+
+Opt-in (`AUTOTUNE_SCHEDULE_ENABLED`, désactivé par défaut), mode local
+seulement : en cluster, la tâche ne démarre pas et le journal le dit une fois.
+Une tâche périodique du lifespan (tick de 5 min, arrêtée avant le labo)
+lance au plus une expérience `autotune` par tick, marquée `origin: "scheduled"`
+(`"manual"` depuis la console ; absente des runs persistés plus anciens), si
+tout tient :
+
+- aucune expérience ni benchmark en cours, pas d'attente (backoff) en cours ;
+- aucune demande de modèle depuis `AUTOTUNE_SCHEDULE_QUIET_MINUTES`. Source :
+  `LocalModelManager.last_request_at`, horloge monotone posée par chaque
+  `ensure_model_loaded` (toute requête `/v1` y passe, refusée ou non ; aussi
+  les chargements admin, benchmark et la restauration du labo, ce qui ne fait
+  que retarder la mesure suivante). Initialisée au démarrage : un redémarrage
+  n'ouvre pas de fenêtre ;
+- aucun modèle pinné par une requête ;
+- l'heure UTC courante est parmi les 6 plus calmes (ex aequo inclus) de
+  l'histogramme horaire des 7 derniers jours de `usage_log`
+  (`database.get_hourly_request_counts`). Sous 168 requêtes sur la fenêtre, ou
+  journal illisible, l'inactivité seule décide ;
+- un modèle est dû : activé, fichier lisible, dans `AUTOTUNE_SCHEDULE_MODELS`
+  (vide = tous), et son dernier auto-tune **réussi**, manuel ou planifié, date
+  d'au moins `AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS` jours, sauf si ses
+  `llama_params`/`speculative` diffèrent de ceux enregistrés sur cette
+  expérience. Le plus anciennement mesuré passe d'abord (jamais mesuré en tête).
+
+**Cession au trafic.** Une expérience planifiée passe un rappel
+`on_contention` à `reserve()` ; `ensure_model_loaded` l'appelle quand un client
+se heurte à la réservation (`ModelReservedError`). Le labo annule alors
+l'expérience (une seule fois) : le modèle est rendu sans rechargement, la
+requête suivante relance la configuration du registre. Ce premier client reçoit
+le 503 + `Retry-After` habituel : une mesure planifiée fait attendre au plus
+un client, une fois. Une expérience manuelle ne pose pas de rappel et garde le
+modèle jusqu'au bout. Une mesure annulée ou en échec ne compte pas comme
+mesurée ; l'ordonnanceur attend une période calme avant toute relance, et un
+échec propre au modèle (chargement, préparation) l'écarte pour l'intervalle
+minimal (mémoire du processus).
+
+Rien n'est appliqué : la recommandation rejoint l'historique des expériences.
+L'état (dernière décision et sa raison, prochain modèle, heures calmes, dernier
+auto-tune par modèle) est lu par `GET /admin/autotune/schedule`.
 - **Arrêt de la gateway** : la mesure en cours est annulée avant le
   déchargement des modèles, sa persistance vidée par `drain_pending`.
 
@@ -808,9 +958,25 @@ les fige au moment où ils arrivent : `load_ok`, `load_failed`, `crashed`,
 - **Rétention** : appliquée à chaque insertion, 90 jours et 200 événements par
   modèle. Compteurs Prometheus en mémoire, bornés à 512 modèles (série de
   débordement au-delà), exposés pour les seuls modèles du registre.
-- **Conseiller** : `events_api.advisor_summary` résume les 24 dernières heures ;
-  les règles `stability.*` (`EVENT_RULES`) s'appliquent même quand l'en-tête
-  GGUF est illisible.
+- **Conseiller** : `events_api.advisor_summary` résume les 24 dernières heures
+  et ajoute les deux derniers `config_changed` des 7 derniers jours
+  (`config_changes` : horodatage et clés modifiées, jamais les valeurs, donc
+  aucun patch de retour arrière possible) ; les règles du journal
+  (`EVENT_RULES` : `stability.*` et `measurement.config_change`) s'appliquent
+  même quand l'en-tête GGUF est illisible. Le résumé porte aussi une
+  chronologie (`timeline`) des chargements, déchargements d'inactivité et
+  évictions : horodatage et durées `load_seconds` / `idle_seconds` seulement.
+  `stability.idle_thrash` s'en sert : au moins trois déchargements d'inactivité
+  suivis d'un retour (la requête qui relance le modèle arrive moins d'une heure
+  après), il propose `idle_timeout_seconds` = délai effectif + 90e centile des
+  délais observés, arrondi à la minute et plafonné à 1 h, en disant que le
+  modèle garde alors sa mémoire plus longtemps. Si le modèle est aussi évincé
+  (LRU) au moins 3 fois, il décrit sans proposer de valeur. Avec la même
+  condition d'éviction, `context.oversized_under_pressure` propose de ramener
+  `ctx_size` à la plus grande requête vue + 25 %, arrondie à 4 096 par requête
+  (× slots sans `kv_unified`), avec le `vram_gb` recalculé, si le plan libère
+  au moins 1 Gio ; `stability.lru_thrash` y renvoie et `context.room_to_grow`
+  se tait alors.
 
 ## Budget VRAM et éviction LRU
 
@@ -899,7 +1065,8 @@ réveillées et peuvent retenter l'éviction LRU.
 
 Le moniteur d'inactivité respecte le même invariant : un modèle pinné n'est
 jamais déchargé pour idle timeout, même si la génération en cours dure plus
-longtemps qu'`IDLE_TIMEOUT_SECONDS` (cas des streams longs). `unpin()` repart
+longtemps que le délai d'inactivité (`IDLE_TIMEOUT_SECONDS`, ou `idle_timeout_seconds`
+du modèle ; cas des streams longs). `unpin()` repart
 d'une fenêtre idle fraîche à la fin de chaque requête. Pour le streaming, un
 pin de garde couvre aussi la fenêtre entre la création de la réponse SSE et le
 démarrage effectif du générateur (relâché au premier chunk, ou après 30 s si
@@ -1332,6 +1499,7 @@ usage_log
   id, user_id (FK), api_key_id (FK), timestamp
   model, prompt_tokens, completion_tokens, total_tokens
   duration_ms, status_code, request_id
+  cached_tokens, prompt_ms, predicted_ms, ttft_ms   (migration 6, NULL si non rapportés)
 
 Index : usage_log(user_id, timestamp, total_tokens), usage_log(timestamp),
         api_keys(key_hash), api_keys(user_id)
@@ -1340,6 +1508,25 @@ Index : usage_log(user_id, timestamp, total_tokens), usage_log(timestamp),
 Le champ `model` dans `usage_log` stocke l'ID du modèle tel que résolu
 par le routing (ex : `"llama-3.3-70b-instruct"`), permettant les rapports
 d'usage par modèle.
+
+**Forme de la requête (migration 6).** Quatre entiers nullables, ajoutés par
+`ALTER TABLE` (idempotent, sauvegarde `*.pre-migration.v5.*.bak` comme toute
+migration qui s'applique) : `cached_tokens`, `prompt_ms`, `predicted_ms` et
+`ttft_ms`. Ils viennent de la réponse que le proxy décode déjà — l'objet
+`timings` de llama-server (`cache_n`, `prompt_ms`, `predicted_ms`) : le chunk
+final en streaming, le corps JSON sinon — sans second décodage, sans requête
+ni option ajoutée. `ttft_ms` est le délai du premier delta significatif,
+compté depuis `start_time` comme `duration_ms` (chargement du modèle exclu).
+Chaque valeur est bornée (entier ≥ 0, ≤ 2³¹−1) ; une valeur absente ou mal
+formée devient `NULL` sans erreur, et les lignes d'erreur, de déconnexion
+(499), d'embeddings ou d'un runtime plus ancien restent `NULL`. Dans le
+runtime épinglé, `usage.prompt_tokens` **compte** les tokens servis par le cache
+(`timings.cache_n`, avec `timings.prompt_n` les tokens réellement évalués) :
+la part cachée d'un prompt est `cached_tokens / prompt_tokens`. **Rien d'autre
+n'est stocké** : jamais de prompt, de réponse, de nom d'utilisateur, de clé ni
+de texte libre — des nombres seulement, que l'anonymisation n'a donc rien à
+effacer. Un retour à une version antérieure du code exige, comme pour toute
+migration, de restaurer la base (voir la procédure ci-dessous).
 
 L'index `idx_usage_user_time_tokens` (migration 3) **couvre** le contrôle de
 quota mensuel, exécuté à chaque requête d'un compte limité : la somme des
@@ -1587,7 +1774,7 @@ jointes par `\n`, terminateur `\n\n`. Le relais ligne à ligne émettait deux
 envois par token (la ligne, puis un `\n` isolé), soit trois sauts de ligne
 côté client, et aurait coupé un événement multi-lignes (`event:` + `data:`).
 Seules les lignes `data:` JSON sont réécrites (`model` public, capture de
-`usage`, TTFT) ; un dernier événement sans ligne vide finale est relayé tel
+`usage` et de `timings`, TTFT) ; un dernier événement sans ligne vide finale est relayé tel
 quel.
 
 **Échecs du data-plane.** Un timeout renvoie `504`, une autre erreur de
@@ -1808,6 +1995,7 @@ Navigateur admin
      POST /admin/models/inspect       ← header GGUF (gguf_meta) + 3 presets (tuning)
      POST /admin/models/{id}/benchmark ← charge déterministe & calibration VRAM 1-clic
      POST /admin/models/{id}/experiments ← labo : A/B et auto-tune en exclusivité
+     GET /admin/autotune/schedule     ← état de l'auto-tune planifié (lecture seule)
             │
             ├─ usage_log / users (SQLite)
             │

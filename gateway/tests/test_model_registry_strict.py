@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from model_registry import ModelRegistry
-from schemas import ModelEntryCreate
+from schemas import ModelEntryCreate, ModelEntryUpdate
 
 
 def _registry() -> ModelRegistry:
@@ -173,3 +173,36 @@ def test_vision_projector_fields_are_strict(field, value):
 def test_projector_digest_without_projector_path_is_rejected():
     with pytest.raises(ValueError, match="mmproj_sha256"):
         _registry()._parse_entry(_entry(mmproj_sha256="a" * 64))
+
+
+# ── idle_timeout_seconds : réglage par modèle (None = global, 0 = jamais) ─────
+
+@pytest.mark.parametrize("value", [0, 1, 300, 86_400])
+def test_idle_timeout_accepted_round_trips_and_agrees_with_admin_schema(value):
+    model = _registry()._parse_entry(_entry(idle_timeout_seconds=value))
+    assert model.idle_timeout_seconds == value
+    # 0 est écrit tel quel : ce n'est pas « absent ».
+    assert model.to_dict()["idle_timeout_seconds"] == value
+    assert _registry()._parse_entry(model.to_dict()).idle_timeout_seconds == value
+    assert ModelEntryUpdate.model_validate({"idle_timeout_seconds": value}).idle_timeout_seconds == value
+    assert ModelEntryCreate.model_validate(
+        {"id": "model-test", "path": "/models/m.gguf", "vram_gb": 5.0, "idle_timeout_seconds": value}
+    ).idle_timeout_seconds == value
+
+
+def test_idle_timeout_absent_means_global_and_is_not_emitted():
+    model = _registry()._parse_entry(_entry())
+    assert model.idle_timeout_seconds is None
+    assert "idle_timeout_seconds" not in model.to_dict()
+
+
+@pytest.mark.parametrize("value", [-1, 86_401, 1.5, "300", True])
+def test_idle_timeout_refused_by_registry_and_admin_schema(value):
+    with pytest.raises(ValueError, match="idle_timeout_seconds"):
+        _registry()._parse_entry(_entry(idle_timeout_seconds=value))
+    with pytest.raises(ValidationError):
+        ModelEntryUpdate.model_validate({"idle_timeout_seconds": value})
+    with pytest.raises(ValidationError):
+        ModelEntryCreate.model_validate(
+            {"id": "model-test", "path": "/models/m.gguf", "vram_gb": 5.0, "idle_timeout_seconds": value}
+        )

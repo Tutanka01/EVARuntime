@@ -26,6 +26,7 @@ from bootstrap.gguf_meta import GgufHeader
 from bootstrap.llama_flags import FlagTable, check_argv, parse_help
 from bootstrap.runtime_pins import RELEASE_COMMIT, RELEASE_TAG
 from model_registry import (
+    DRAFT_MODEL_SPEC_TYPES,
     SPEC_TUNABLE_FIELDS,
     LlamaParams,
     ModelDefinition,
@@ -97,7 +98,7 @@ def _speculative_variants() -> list[tuple[str, dict]]:
     variants: list[tuple[str, dict]] = []
     for spec_type, tunable in sorted(SPEC_TUNABLE_FIELDS.items()):
         defaults = {"type": spec_type}
-        if spec_type == "draft":
+        if spec_type in DRAFT_MODEL_SPEC_TYPES:
             defaults["draft_path"] = _SPEC_SAMPLE_VALUES["draft_path"]
         variants.append((f"{spec_type}-defaults", defaults))
         full = {"type": spec_type, **{k: _SPEC_SAMPLE_VALUES[k] for k in tunable}}
@@ -116,6 +117,7 @@ def _llama_variants() -> list[tuple[str, dict]]:
                 "jinja": True,
                 "reasoning_format": "deepseek",
                 "slot_prompt_similarity": 0.5,
+                "cache_ram_mib": 2048,
                 "n_cpu_moe": 12,
                 "no_mmap": True,
                 "temp": 0.6,
@@ -126,6 +128,7 @@ def _llama_variants() -> list[tuple[str, dict]]:
             },
         ),
         ("cpu-moe", {"cpu_moe": True}),
+        *[(f"cache-ram-{value}", {"cache_ram_mib": value}) for value in (-1, 0, 8192)],
         *[(f"reasoning-{fmt}", {"reasoning_format": fmt}) for fmt in ("auto", "deepseek", "none")],
     ]
 
@@ -187,7 +190,7 @@ def test_snapshot_sees_both_accepted_and_removed_flags(table: FlagTable):
     # Contrôle positif : sans lui, un snapshot vide ou mal lu rendrait le
     # garde-fou inerte (tout flag « inconnu » ou rien de « retiré »).
     assert len(table.flags) > 200
-    for flag in ("--model", "--port", "-ngl", "--spec-type", "--spec-draft-n-max", "--load-mode"):
+    for flag in ("--model", "--port", "-ngl", "--spec-type", "--spec-draft-n-max", "--load-mode", "--cache-ram"):
         assert flag in table.flags
     for flag in ("--draft-max", "--draft-min", "--spec-ngram-size-n", "--spec-ngram-size-m"):
         assert flag in table.removed
@@ -195,6 +198,8 @@ def test_snapshot_sees_both_accepted_and_removed_flags(table: FlagTable):
     assert table.choices("-fa") == (frozenset({"on", "off", "auto"}), False)
     spec_types, multi = table.choices("--spec-type")
     assert multi and {"draft-mtp", "draft-simple", "ngram-mod", "ngram-cache"} <= spec_types
+    # Les types eagle3 / dflash du registre se lancent avec ces valeurs.
+    assert {"draft-eagle3", "draft-dflash"} <= spec_types
 
 
 def test_check_argv_reports_every_kind_of_problem(table: FlagTable):
@@ -276,3 +281,26 @@ def test_parse_help_handles_aliases_values_overflow_and_removed():
     assert table.choices("--spec-type") == (frozenset({"none", "draft-simple", "ngram-mod"}), True)
     assert table.removed == {"--draft", "--draft-n", "--draft-max"}
     assert "--draft-max" not in table.flags
+
+
+# ── --cache-ram et têtes EAGLE-3 / DFlash ─────────────────────────────────────
+
+def test_cache_ram_is_emitted_only_when_configured():
+    assert "--cache-ram" not in _argv(_model())
+    for value in (-1, 0, 4096):
+        argv = _argv(_model({"cache_ram_mib": value}))
+        assert argv[argv.index("--cache-ram") + 1] == str(value)
+
+
+@pytest.mark.parametrize(
+    ("spec_type", "flag"), [("eagle3", "draft-eagle3"), ("dflash", "draft-dflash")],
+)
+def test_head_types_launch_their_native_spec_type(table: FlagTable, spec_type: str, flag: str):
+    argv = _argv(_model(speculative={
+        "type": spec_type, "draft_path": "/models/head.gguf", "draft_max": 15,
+    }))
+    assert argv[argv.index("--spec-type") + 1] == flag
+    assert argv[argv.index("--spec-draft-model") + 1] == "/models/head.gguf"
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "15"
+    assert "draft-simple" not in argv
+    assert check_argv(argv, table) == []

@@ -82,6 +82,10 @@ def test_rapport_complet(setup) -> None:
     assert body["config"]["per_request_ctx"] == 8192
     assert [d["label"] for d in body["drafts"]["local"]] == ["qwen3-0.6b.gguf"]
     assert body["memory"]["fits"] is True
+    # Le plafond du cache de prompt (défaut de llama-server) traverse le schéma
+    # de réponse : la console l'affiche hors empreinte.
+    assert body["memory"]["prompt_cache_mib"] == 8192
+    assert body["memory"]["prompt_cache_configured"] is False
     assert body["summary"]["warning"] >= 1
 
 
@@ -208,3 +212,34 @@ def test_recherche_sans_resultat_explique_et_propose(setup, monkeypatch) -> None
     assert "acceleration.ngram_mod" in ids
     ngram = next(a for a in body["alternatives"] if a["id"] == "acceleration.ngram_mod")
     assert ngram["patch"]["speculative"]["type"] == "ngram-mod"
+
+
+def test_rapport_expose_la_forme_des_requetes_et_verifie_un_changement(setup, monkeypatch) -> None:
+    """Bout en bout : lignes chronométrées → profil, et avant/après le dernier changement."""
+    def row(day: str, i: int, predicted_ms: int) -> dict:
+        return {"timestamp": f"{day} 10:{i // 60:02d}:{i % 60:02d}", "duration_ms": 3000,
+                "prompt_tokens": 1000, "completion_tokens": 100, "status_code": 200,
+                "cached_tokens": 900, "prompt_ms": 100, "predicted_ms": predicted_ms, "ttft_ms": 120}
+
+    async def traffic(model: str, period_hours: int = 168, limit: int = 20_000) -> list[dict]:
+        return ([row("2026-12-08", i, 1000) for i in range(40)]
+                + [row("2026-12-10", i, 2000) for i in range(40)])
+
+    async def events(model_id: str) -> dict:
+        return {"window_hours": 24, "counts": {}, "last_crash": None, "last_load_failure": None,
+                "unacked_incidents": 0,
+                "config_changes": [{"created_at": "2026-12-09T08:00:00+00:00",
+                                    "changed_keys": ["llama_params"]}]}
+
+    monkeypatch.setattr(advisor_api.db, "get_model_traffic_samples", traffic)
+    monkeypatch.setattr(advisor_api.events_api, "advisor_summary", events)
+    body = setup["client"].get("/admin/models/qwen3-8b/advice", headers=_HEADERS).json()
+
+    usage = body["usage"]
+    assert usage["timed_requests"] == 80
+    assert usage["cache_hit_ratio"] == 0.9
+    assert usage["p95_wait_ms"] == 1900   # 3000 - 100 - 1000 pour la moitié la plus lente
+    assert usage["concurrency_from_timings"] is True
+    finding = {f["id"]: f for f in body["findings"]}["measurement.config_change"]
+    assert finding["severity"] == "warning" and finding["patch"] is None
+    assert finding["evidence"]["before"]["decode_tps"] > finding["evidence"]["after"]["decode_tps"]

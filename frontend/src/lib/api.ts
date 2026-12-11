@@ -1,5 +1,6 @@
 import type {
   BenchmarkJob,
+  ConfigCard,
   Experiment,
   ExperimentRequest,
   ClusterResponse,
@@ -318,6 +319,15 @@ export const api = {
     request<Experiment>(`/admin/models/${encodeURIComponent(modelId)}/experiments`, {
       method: "POST",
       body,
+    }),
+
+  getConfigCard: (modelId: string) =>
+    request<ConfigCard>(`/admin/models/${encodeURIComponent(modelId)}/config-card`),
+
+  trialConfigCard: (modelId: string, card: ConfigCard) =>
+    request<Experiment>(`/admin/models/${encodeURIComponent(modelId)}/config-card/trial`, {
+      method: "POST",
+      body: card,
     }),
 
   listExperiments: (modelId: string) =>

@@ -222,6 +222,76 @@ async def test_unexpected_receive_message_never_cancels(restore_http_client, usa
     assert response.status_code == 200
 
 
+# ── Forme de la requête (`timings` de llama-server) dans usage_log ────────────
+
+async def _shape_row(payload: dict, usage_rows: list[dict]) -> tuple[dict, dict]:
+    _inject(SlowBackend(delay=0.0, payload=payload))
+    response = await proxy.proxy_request(
+        _Request(None), "/v1/chat/completions", USER, _EnsureModelManager(FakeManager())
+    )
+    await _settle()
+    assert response.status_code == 200 and len(usage_rows) == 1
+    return usage_rows[0], json.loads(response.body)
+
+
+_BASE_PAYLOAD = {
+    "model": "upstream", "choices": [{"message": {"content": "ok"}}],
+    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+}
+
+
+@pytest.mark.anyio
+async def test_non_stream_records_request_shape(restore_http_client, usage_rows):
+    timings = {"cache_n": 64, "prompt_n": 36, "prompt_ms": 80.2, "predicted_n": 20, "predicted_ms": 410.7}
+    row, body = await _shape_row({**_BASE_PAYLOAD, "timings": timings}, usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (64, 80, 411)
+    assert row["prompt_tokens"] == 100
+    # Positive control : le corps du client est inchangé (modèle réécrit, timings conservés).
+    assert body == {**_BASE_PAYLOAD, "model": "public-model", "timings": timings}
+
+
+@pytest.mark.anyio
+async def test_non_stream_without_timings_records_none(restore_http_client, usage_rows):
+    """Embeddings, runtime ancien : pas de `timings`, donc NULL (jamais zéro)."""
+    row, body = await _shape_row(dict(_BASE_PAYLOAD), usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (None, None, None)
+    assert "timings" not in body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "timings",
+    [
+        {"cache_n": -1, "prompt_ms": "abc", "predicted_ms": None},
+        {"cache_n": True, "prompt_ms": [1], "predicted_ms": 1e99},
+        [1, 2, 3],
+        "texte",
+        7,
+    ],
+)
+async def test_non_stream_malformed_timings_become_none(restore_http_client, usage_rows, timings):
+    row, body = await _shape_row({**_BASE_PAYLOAD, "timings": timings}, usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (None, None, None)
+    assert row["prompt_tokens"] == 100 and body["timings"] == timings
+
+
+@pytest.mark.anyio
+async def test_client_disconnect_row_carries_no_shape(restore_http_client, usage_rows):
+    backend = SlowBackend()
+    _inject(backend)
+
+    async def receive():
+        await backend.started.wait()
+        return {"type": "http.disconnect"}
+
+    await proxy.proxy_request(
+        _Request(receive), "/v1/chat/completions", USER, _EnsureModelManager(FakeManager())
+    )
+    await _settle()
+    assert [row["status_code"] for row in usage_rows] == [499]
+    assert "cached_tokens" not in usage_rows[0] or usage_rows[0]["cached_tokens"] is None
+
+
 # ── Déconnexion client sous un vrai uvicorn ───────────────────────────────────
 
 def _real_app(manager: FakeManager) -> FastAPI:

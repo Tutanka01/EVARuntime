@@ -366,3 +366,95 @@ def test_regle_evictions_frequentes():
 
 def test_regles_muettes_sans_journal():
     assert rules.evaluate(_ctx(None), rules.EVENT_RULES) == []
+
+
+# ── Changements de configuration lus par le conseiller (vérification avant/après) ─
+
+@pytest.mark.anyio
+async def test_resume_du_conseiller_donne_les_deux_derniers_changements_sur_7_jours(temp_db, monkeypatch):
+    await db.init_db()
+    now = datetime.now(timezone.utc)
+
+    def at(**delta) -> str:
+        return (now - timedelta(**delta)).isoformat(timespec="seconds")
+
+    for age, keys in (({"days": 6}, ["vram_gb"]), ({"days": 3}, ["llama_params"]),
+                      ({"days": 2}, ["speculative"]), ({"days": 20}, ["mmproj_path"])):
+        await db.save_model_event(_event(
+            "m1", kind="config_changed", created_at=at(**age), source="admin",
+            data={"changed_keys": keys},
+        ))
+    await db.save_model_event(_event("m1", kind="crashed", created_at=at(hours=1)))
+    await db.save_model_event(_event("m2", kind="config_changed", created_at=at(hours=1),
+                                     data={"changed_keys": ["llama_params"]}))
+
+    summary = await events_api.advisor_summary("m1")
+
+    assert [c["changed_keys"] for c in summary["config_changes"]] == [["speculative"], ["llama_params"]]
+    assert summary["config_changes"][0]["created_at"] > summary["config_changes"][1]["created_at"]
+    # Les comptes d'incidents gardent leur fenêtre de 24 h (le changement d'il y a 2 jours n'y est pas).
+    assert summary["counts"]["crashed"] == 1 and summary["counts"]["config_changed"] == 0
+    # Positive control : le filtre `kind` ne perd ni les autres types ni les autres modèles.
+    assert len(await db.list_model_events("m1", limit=50)) == 5
+    assert len(await db.list_model_events("m1", kind="config_changed")) == 4
+    assert len(await db.list_model_events("m1", kind="crashed")) == 1
+
+
+# ── Chronologie lue par la règle `stability.idle_thrash` ──────────────────────
+
+def test_resume_chronologie_du_plus_ancien_au_plus_recent_sans_donnees_hors_liste():
+    rows = [  # le plus récent d'abord, comme `db.list_model_events`
+        {"kind": "load_ok", "created_at": "t3", "source": "v1", "detail": "x",
+         "data": {"load_seconds": 12.5, "request_id": "r-1", "node": "n1"}},
+        {"kind": "crashed", "created_at": "t2", "data": {"returncode": 1}},
+        {"kind": "idle_unloaded", "created_at": "t1", "data": {"idle_seconds": 301.0}},
+        {"kind": "evicted", "created_at": "t0", "data": {"evicted_for": "autre", "idle_seconds": True}},
+    ]
+    timeline = _summary(rows)["timeline"]
+    assert timeline == [
+        {"kind": "evicted", "created_at": "t0"},          # booléen et texte écartés
+        {"kind": "idle_unloaded", "created_at": "t1", "idle_seconds": 301.0},
+        {"kind": "load_ok", "created_at": "t3", "load_seconds": 12.5},
+    ]
+    # Contrôle positif : la chronologie est bien alimentée, et les compteurs restent complets.
+    assert _summary(rows)["counts"]["crashed"] == 1
+    assert _summary([])["timeline"] == []
+
+
+@pytest.mark.anyio
+async def test_resume_du_conseiller_porte_la_chronologie_des_retours(temp_db):
+    await db.init_db()
+    now = datetime.now(timezone.utc)
+
+    def at(minutes: int) -> str:
+        return (now - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+    await db.save_model_event(_event("m1", "idle_unloaded", created_at=at(50), data={"idle_seconds": 300.4}))
+    await db.save_model_event(_event("m1", "load_ok", created_at=at(40), source="v1",
+                                     data={"load_seconds": 18.2}))
+    await db.save_model_event(_event("m1", "idle_unloaded", created_at=at(30), data={"idle_seconds": 300.9}))
+    await db.save_model_event(_event("m2", "idle_unloaded", created_at=at(20)))
+
+    summary = await events_api.advisor_summary("m1")
+
+    assert [(e["kind"], e.get("load_seconds"), e.get("idle_seconds")) for e in summary["timeline"]] == [
+        ("idle_unloaded", None, 300.4), ("load_ok", 18.2, None), ("idle_unloaded", None, 300.9),
+    ]
+    assert all(set(e) <= {"kind", "created_at", "load_seconds", "idle_seconds"} for e in summary["timeline"])
+
+
+def test_regle_retours_apres_inactivite_sur_un_resume_reel():
+    base = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+    rows: list[dict] = []
+    for i in range(3):  # trois cycles, le plus récent d'abord
+        unloaded = base + timedelta(minutes=20 * i)
+        rows.insert(0, {"kind": "idle_unloaded", "created_at": unloaded.isoformat(),
+                        "data": {"idle_seconds": 300.0}})
+        rows.insert(0, {"kind": "load_ok", "created_at": (unloaded + timedelta(seconds=140)).isoformat(),
+                        "data": {"load_seconds": 20.0}})
+    ctx = _ctx(_summary(rows))
+    ctx.idle_timeout_seconds = 300
+    finding = next(f for f in rules.evaluate(ctx, rules.EVENT_RULES) if f.id == "stability.idle_thrash")
+    assert finding.evidence["idle_returns"] == 3
+    # 140 s moins 20 s de chargement = 120 s ; 300 + 120 = 420 s.
+    assert finding.patch == {"idle_timeout_seconds": 420}

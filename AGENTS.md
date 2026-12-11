@@ -96,7 +96,20 @@ count.
   installs the single-source scripts from `deploy/`. `deploy/` is the reference
   tree: parity is enforced by `gateway/tests/test_deploy_trees_parity.py`
   (issue #29).
-- `gateway/static/dashboard.html`: admin dashboard served by the main gateway.
+- `frontend/`: admin console (React/TypeScript, Vite). `pnpm build` writes the
+  bundle to `gateway/static/admin/`, which is tracked by Git and served at
+  `/admin/dashboard`: rebuild it in the same change as any `frontend/src` edit,
+  and check `node_modules/.bin/tsc --noEmit`.
+- `gateway/advisor/`: per-model configuration advisor (rules, memory plan,
+  traffic profile). It never writes the registry: a finding carries a patch the
+  operator applies.
+- `gateway/perf_workload.py`, `gateway/perf_lab.py`, `gateway/perf_scheduler.py`:
+  deterministic measurement workload, A/B and autotune lab (exclusive model
+  reservation), and the opt-in scheduler that runs autotune in a quiet window.
+  None of them applies a recommendation.
+- `gateway/config_cards.py`: exportable measured configuration cards. A card
+  never carries a path, a model id or host identity; an imported card is only a
+  lab variant to measure.
 - `gateway/tests/`: main gateway unit tests.
 - `node_agent/`: lightweight FastAPI agent that loads/unloads `llama-server` on a
   remote GPU node.

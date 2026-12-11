@@ -514,6 +514,21 @@ def test_les_cles_de_durcissement_sec002_sont_posees_par_les_deux_env_template()
             )
 
 
+def test_l_auto_tune_planifie_est_pose_desactive_et_identique_des_deux_cotes() -> None:
+    """Les clés AUTOTUNE_SCHEDULE_* : mêmes lignes, désactivé par défaut, des deux côtés."""
+    lignes = {}
+    for arbre in (ARBRE_LINUX, ARBRE_MACOS):
+        texte = (arbre / "env-template-lib.sh").read_text(encoding="utf-8")
+        lignes[arbre.name] = re.findall(r"^AUTOTUNE_SCHEDULE_[A-Z_]+=.*$", texte, re.M)
+    assert lignes[ARBRE_LINUX.name] == [
+        "AUTOTUNE_SCHEDULE_ENABLED=false",
+        "AUTOTUNE_SCHEDULE_MODELS=",
+        "AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS=7",
+        "AUTOTUNE_SCHEDULE_QUIET_MINUTES=30",
+    ]
+    assert lignes[ARBRE_MACOS.name] == lignes[ARBRE_LINUX.name]
+
+
 def test_la_cle_waiver_gpu_est_identique_des_deux_cotes() -> None:
     """Le contrat doctor/preflight sur le waiver GPU ne doit pas diverger."""
     ligne_attendue = 'GPU_WAIVER_ENV_KEY="ALLOW_NO_GPU"'

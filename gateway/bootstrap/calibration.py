@@ -234,6 +234,7 @@ class CalibrationParams:
     jinja: bool = False
     reasoning_format: str | None = None
     slot_prompt_similarity: float | None = None
+    cache_ram_mib: int | None = None
     no_mmap: bool = False
     temp: float | None = None
     top_p: float | None = None
@@ -293,7 +294,7 @@ class CalibrationParams:
 
     def target(self) -> dict[str, Any]:
         """Paramètres effectifs, nommés exactement comme dans le registre servi."""
-        return {
+        params: dict[str, Any] = {
             "n_gpu_layers": self.n_gpu_layers,
             "ctx_size": self.ctx_size,
             "parallel": self.parallel,
@@ -317,6 +318,12 @@ class CalibrationParams:
             "min_p": self.min_p,
             "presence_penalty": self.presence_penalty,
         }
+        # Absent tant qu'il n'est pas réglé : même règle que
+        # `registry_writer.FINGERPRINT_OMIT_WHEN_NONE`, l'empreinte des
+        # calibrations antérieures à ce champ reste valable.
+        if self.cache_ram_mib is not None:
+            params["cache_ram_mib"] = self.cache_ram_mib
+        return params
 
     def fingerprint(self) -> str:
         return _fingerprint(self.target())

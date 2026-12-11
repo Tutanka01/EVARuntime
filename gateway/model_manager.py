@@ -24,6 +24,7 @@ import logging
 import socket
 import time
 from collections import deque
+from collections.abc import Callable
 
 import model_events
 from config import settings
@@ -245,6 +246,14 @@ class LocalModelManager:
         # VRAM à la place de celle du registre. Toujours vidé par `release`.
         self._reservations: dict[str, object] = {}
         self._trial_definitions: dict[str, ModelDefinition] = {}
+        # Rappel posé par une mesure PLANIFIÉE (`reserve(on_contention=…)`) :
+        # appelé quand un client se heurte à la réservation, pour qu'elle cède.
+        # Une mesure manuelle n'en pose pas : elle garde le modèle jusqu'au bout.
+        self._contention_callbacks: dict[str, Callable[[], None]] = {}
+        # Dernière demande de modèle (horloge monotone), lue par l'ordonnanceur
+        # du labo pour juger la gateway inactive. Initialisée au démarrage : un
+        # redémarrage n'est jamais pris pour une longue période calme.
+        self.last_request_at: float = time.monotonic()
 
         # Réconciliation VRAM (nvidia-smi) — additif dans status(). Le résultat
         # conserve l'identité UUID de chaque device et l'état explicite d'une
@@ -261,12 +270,28 @@ class LocalModelManager:
 
     async def ensure_model_loaded(self, model_id: str) -> ServerManager:
         """Sérialise admission/chargement avec le rollback du même modèle."""
-        # Rejet immédiat pendant un drain, sans attendre le lock détenu par
-        # l'unload. Le même contrôle est refait sous lock ci-dessous.
-        self._admitted_model(model_id)
-        model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
-        async with model_lock:
-            return await self._ensure_model_loaded_locked(model_id)
+        self.last_request_at = time.monotonic()
+        try:
+            # Rejet immédiat pendant un drain, sans attendre le lock détenu par
+            # l'unload. Le même contrôle est refait sous lock ci-dessous.
+            self._admitted_model(model_id)
+            model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
+            async with model_lock:
+                return await self._ensure_model_loaded_locked(model_id)
+        except ModelReservedError:
+            # Ce client reçoit son 503 ; une mesure planifiée cède le modèle
+            # pour que le suivant soit servi.
+            callback = self._contention_callbacks.get(model_id)
+            if callback is not None:
+                try:
+                    callback()
+                except Exception:  # noqa: BLE001 — le client garde son 503
+                    log.exception("Réservation de '%s' : rappel de contention en échec", model_id)
+            raise
+
+    def has_active_requests(self) -> bool:
+        """Au moins un modèle chargé traite une requête (pinné)."""
+        return any(manager.is_pinned for manager in self._managers.values())
 
     def block_bootstrap_admission(self, model_id: str) -> None:
         """Ferme l'admission synchroniquement, avant tout await de rollback."""
@@ -934,9 +959,20 @@ class LocalModelManager:
         if self._reservations.get(model_id) is not token:
             raise RuntimeError(f"Réservation de '{model_id}' absente ou détenue par un autre.")
 
-    async def reserve(self, model_id: str, token: object, *, force: bool = False) -> bool:
+    async def reserve(
+        self,
+        model_id: str,
+        token: object,
+        *,
+        force: bool = False,
+        on_contention: Callable[[], None] | None = None,
+    ) -> bool:
         """
         Prend le modèle en exclusivité pour une mesure ; True s'il était chargé.
+
+        `on_contention` (mesure planifiée seulement) est appelé chaque fois
+        qu'un client se heurte à la réservation ; il doit rester synchrone et
+        idempotent (le labo y annule son expérience).
 
         L'admission est fermée aux clients dès l'appel, avant tout `await`. Les
         requêtes en cours sont drainées (même délai qu'un déchargement admin),
@@ -951,6 +987,8 @@ class LocalModelManager:
             )
         self._admitted_model(model_id)
         self._reservations[model_id] = token
+        if on_contention is not None:
+            self._contention_callbacks[model_id] = on_contention
         was_loaded = self.is_model_loaded(model_id)
         try:
             model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
@@ -978,6 +1016,7 @@ class LocalModelManager:
                         await manager.unload(reason="mesure de performance")
         except BaseException:
             self._reservations.pop(model_id, None)
+            self._contention_callbacks.pop(model_id, None)
             self._notify_capacity_changed()
             raise
         return was_loaded
@@ -1030,6 +1069,7 @@ class LocalModelManager:
         finally:
             self._trial_definitions.pop(model_id, None)
             self._reservations.pop(model_id, None)
+            self._contention_callbacks.pop(model_id, None)
             self._notify_capacity_changed()
 
     async def unload_all_models(self, *, force: bool = False) -> None:

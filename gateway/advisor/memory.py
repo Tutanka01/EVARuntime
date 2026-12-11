@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping
 
 from bootstrap.gguf_meta import GgufHeader
+from model_registry import DRAFT_MODEL_SPEC_TYPES
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
@@ -65,6 +66,12 @@ _HYBRID_KV_SHARE: dict[str, float] = {
     "qwen35moe": 0.25,
     "qwen3next": 0.25,
 }
+# Plafond du prompt cache hôte quand `cache_ram_mib` n'est pas réglé : le défaut
+# de `--cache-ram` est 8192 Mio, -1 = sans limite, 0 = désactivé (README de
+# llama-server, tag b13079). Chaque instance chargée peut donc occuper jusqu'à
+# 8 Gio de RAM hôte, sans que le registre ni `vram_gb` n'en disent rien.
+PROMPT_CACHE_DEFAULT_MIB = 8192
+
 # Marge du contexte CUDA/Metal et des allocations du driver, absente du journal.
 RUNTIME_OVERHEAD_GB = 0.5
 
@@ -111,6 +118,19 @@ class MemoryPlan:
     draft_kv: KvCost | None
     ctx_size: int
     notes: list[str] = field(default_factory=list)
+    # Plafond effectif du prompt cache hôte, en Mio (-1 = sans limite). Un
+    # PLAFOND rempli au fil des requêtes, pas une allocation faite au chargement :
+    # il n'entre ni dans `footprint_gb` ni dans `fits`.
+    prompt_cache_mib: int = PROMPT_CACHE_DEFAULT_MIB
+    # Vrai si `cache_ram_mib` est réglé dans le registre, faux si c'est le défaut.
+    prompt_cache_configured: bool = False
+
+    @property
+    def prompt_cache_cap_gb(self) -> float | None:
+        """Plafond du prompt cache en Gio ; None quand il est sans limite."""
+        if self.prompt_cache_mib < 0:
+            return None
+        return self.prompt_cache_mib * MIB / GIB
 
     @property
     def device_gb(self) -> float:
@@ -162,6 +182,8 @@ class MemoryPlan:
                 round(self.draft_kv.per_token_bytes, 1) if self.draft_kv else None
             ),
             "measured_share": round(self.measured_share, 2),
+            "prompt_cache_mib": self.prompt_cache_mib,
+            "prompt_cache_configured": self.prompt_cache_configured,
             "ctx_size": self.ctx_size,
             "notes": list(self.notes),
         }
@@ -287,6 +309,14 @@ def _compute_estimate(header: GgufHeader, params: Mapping[str, Any]) -> float:
     return ubatch * (vocab * 4 + embd * 4 * 12)
 
 
+def prompt_cache_cap_mib(params: Mapping[str, Any]) -> tuple[int, bool]:
+    """Plafond effectif du prompt cache hôte (Mio, -1 = sans limite) et s'il est configuré."""
+    configured = params.get("cache_ram_mib")
+    if configured is None:
+        return PROMPT_CACHE_DEFAULT_MIB, False
+    return int(configured), True
+
+
 def plan(
     header: GgufHeader,
     params: Mapping[str, Any],
@@ -389,9 +419,11 @@ def plan(
             "measured",
         ))
 
-    # Modèle draft : poids + cache KV dimensionné sur le contexte de la cible.
+    # Modèle draft (draft, eagle3, dflash : un GGUF chargé à part) : poids + cache
+    # KV dimensionné sur le contexte de la cible. Pour une tête EAGLE-3/DFlash le
+    # KV est une estimation d'après son propre en-tête, non mesurée.
     draft_kv: KvCost | None = None
-    if spec_type == "draft":
+    if spec_type in DRAFT_MODEL_SPEC_TYPES:
         draft_ctk = str((speculative or {}).get("draft_cache_type_k") or DRAFT_CACHE_DEFAULT)
         draft_ctv = str((speculative or {}).get("draft_cache_type_v") or DRAFT_CACHE_DEFAULT)
         same_draft = m_draft and m_spec.get("draft_path") == (speculative or {}).get("draft_path")
@@ -427,6 +459,7 @@ def plan(
     if mmproj_bytes:
         components.append(Component("mmproj", "Projecteur vision", mmproj_bytes / GIB, 0.0, "computed"))
 
+    cache_mib, cache_configured = prompt_cache_cap_mib(params)
     return MemoryPlan(
         components=components,
         unified=unified,
@@ -436,4 +469,6 @@ def plan(
         draft_kv=draft_kv,
         ctx_size=ctx,
         notes=notes,
+        prompt_cache_mib=cache_mib,
+        prompt_cache_configured=cache_configured,
     )

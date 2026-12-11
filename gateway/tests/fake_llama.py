@@ -3,7 +3,10 @@ Faux llama-server pour les tests de mesure (benchmark, labo de performance).
 
 Parle les routes que `perf_workload` utilise, avec les formes de réponse du
 llama-server épinglé : `/v1/chat/completions` en SSE (timings dans le dernier
-chunk), `/tokenize`, `/completion` sur une liste de tokens et `/metrics`.
+chunk), `/tokenize`, `/completion` sur une liste de tokens (prefill) ou sur un texte
+avec `return_tokens` (épreuve de fidélité du labo) et `/metrics`. Avec
+`cache_prompt`, le chat imite le cache de prompt d'un slot : `cache_n` compte le
+préfixe commun avec la requête précédente, `prompt_n` le reste.
 Les débits renvoyés sont réglables, éventuellement par configuration chargée
 (`rates_for`), pour vérifier qu'une variante plus rapide gagne bien.
 """
@@ -23,6 +26,8 @@ class Rates:
     prefill_tps: float = 1500.0
     draft_n: int | None = None
     draft_accepted: int | None = None
+    # False : la configuration ne resert jamais le cache de prompt.
+    prompt_cache: bool = True
 
 
 @dataclass
@@ -32,11 +37,19 @@ class FakeLlama:
     token_prompts: bool = True
     # Débits selon la requête (ex. lus dans un état partagé par le test).
     rates_for: Callable[[httpx.Request], Rates] | None = None
+    # Tokens générés pour un prompt texte (épreuve de fidélité) ; défaut : dérivés du prompt.
+    output_for: Callable[[str, int], list[int]] | None = None
+    # Refuse les options de l'épreuve de fidélité (`return_tokens`).
+    refuse_fidelity: bool = False
+    # Refuse les requêtes à cache de prompt actif (scénario de conversation).
+    refuse_conversation: bool = False
     chat_payloads: list[dict[str, Any]] = field(default_factory=list)
     completion_payloads: list[dict[str, Any]] = field(default_factory=list)
     metrics_calls: int = 0
     drafted_total: int = 0
     accepted_total: int = 0
+    # Tokens du dernier prompt de chat : le contenu du slot.
+    slot_tokens: list[str] = field(default_factory=list)
 
     def _rates(self, request: httpx.Request) -> Rates:
         return self.rates_for(request) if self.rates_for is not None else self.rates
@@ -58,6 +71,17 @@ class FakeLlama:
         if path == "/completion":
             payload = json.loads(request.content)
             self.completion_payloads.append(payload)
+            if isinstance(payload["prompt"], str) and payload.get("return_tokens"):
+                if self.refuse_fidelity:
+                    return httpx.Response(400, json={"error": "unknown option return_tokens"})
+                n_predict = int(payload.get("n_predict") or 16)
+                if self.output_for is not None:
+                    tokens = self.output_for(payload["prompt"], n_predict)
+                else:
+                    tokens = [(len(payload["prompt"]) + i) % 997 for i in range(n_predict)]
+                return httpx.Response(200, json={
+                    "content": " ".join(f"w{t}" for t in tokens), "tokens": tokens,
+                })
             if not self.token_prompts:
                 return httpx.Response(400, json={"error": "prompt must be a string"})
             rates = self._rates(request)
@@ -77,8 +101,28 @@ class FakeLlama:
             self.chat_payloads.append(payload)
             rates = self._rates(request)
             completion = int(payload.get("max_tokens") or 16)
+            # Deux tokens par mot, un par rôle : de quoi comparer des préfixes.
+            prompt = [
+                tok for m in payload["messages"]
+                for tok in [f"<{m['role']}>"] + [w for w in str(m["content"]).split() for _ in (0, 1)]
+            ]
+            prompt_n, cache_n = 40, 0
+            if payload.get("cache_prompt"):
+                if self.refuse_conversation:
+                    return httpx.Response(500, json={"error": "slot unavailable"})
+                common = 0
+                if rates.prompt_cache:
+                    for a, b in zip(prompt, self.slot_tokens):
+                        if a != b:
+                            break
+                        common += 1
+                # Comme llama-server : le dernier token est toujours retraité.
+                cache_n = min(common, len(prompt) - 1)
+                prompt_n = len(prompt) - cache_n
+            self.slot_tokens = prompt
             timings: dict[str, Any] = {
-                "prompt_n": 40,
+                "cache_n": cache_n,
+                "prompt_n": prompt_n,
                 "prompt_per_second": rates.prefill_tps,
                 "predicted_n": completion,
                 "predicted_per_second": rates.decode_tps,

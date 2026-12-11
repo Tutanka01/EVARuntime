@@ -1930,6 +1930,8 @@ CUDA_VISIBLE_DEVICES=0          # index du GPU (0 = premier)
 
 # ── Comportement idle (commun à tous les modèles) ────────────────────────────
 IDLE_TIMEOUT_SECONDS=300        # décharger après 5 min sans requête
+# Un modèle peut avoir son propre délai : `idle_timeout_seconds` dans models.yaml
+# (0 = jamais déchargé pour inactivité ; local uniquement, sans effet en cluster).
 # ↑ Augmenter si les utilisateurs reviennent souvent (ex: 600 pour 10 min)
 # ↓ Diminuer pour économiser l'électricité (ex: 120 pour 2 min)
 
@@ -2933,12 +2935,13 @@ sudo nginx -t && sudo systemctl reload nginx
 ### Comportements à vérifier avant une mise à jour
 
 Ces changements peuvent concerner vos clients, vos scripts ou votre
-configuration. Un seul modifie le schéma de la base : la migration 3, en tête
-du tableau.
+configuration. Les migrations du schéma de la base sont en tête du tableau :
+chacune rend la base illisible par l'ancienne version.
 
 | Changement | À vérifier sur votre installation |
 |---|---|
 | Migration 3 du schéma SQLite : l'index du quota devient couvrant | Appliquée au premier démarrage, avec une sauvegarde `*.pre-migration.v2.*.bak`. La construction de l'index allonge ce démarrage sur une grosse table `usage_log`. Un retour à l'ancienne version exige de restaurer la base (voir [Rollback automatique](#rollback-automatique)). |
+| Migrations 4 à 6 du schéma SQLite : tables `perf_runs`, `load_reports` et `model_events`, puis quatre colonnes numériques dans `usage_log` (tokens servis par le cache de prompt, durées du prompt et de la génération, délai du premier token) | Appliquées au premier démarrage, avec une sauvegarde `*.pre-migration.*.bak`. L'ajout de colonnes ne réécrit pas la table. Un retour à l'ancienne version exige de restaurer la base (voir [Rollback automatique](#rollback-automatique)). |
 | Le registre est validé strictement : capability inconnue refusée, `vision` exige `mmproj_path` et `mmproj_sha256` | Une seule entrée invalide de `models.yaml`, même désactivée, bloque `doctor` avant la bascule (le service en place n'est pas arrêté). Corriger une capability mal orthographiée (`embedding` au lieu de `embeddings`), retirer `vision` d'un modèle sans projecteur, ou déclarer le projecteur et le résultat de `sha256sum` sur son fichier. Le nouveau `doctor` se relance sans refaire la mise à jour : `<venv-release-…>/bin/python <checkout>/gateway/cli.py doctor --env-file /etc/llm-gateway/env`. |
 | L'admission est plafonnée par la VRAM libre mesurée par `nvidia-smi` | Un processus tiers sur le GPU, ou un `vram_gb` sous-estimé, provoque désormais des évictions ou une attente en queue. Le journal l'indique (« Capacité insuffisante … VRAM insuffisante »). `VRAM_RECONCILE_INTERVAL_SECONDS=0` revient au seul budget configuré. |
 | Les connexions SQLite du trafic passent en `synchronous=NORMAL` | Une coupure de courant peut perdre les dernières lignes d'usage validées, sans corruption de la base. |
@@ -4104,7 +4107,7 @@ le runtime de la gateway locale.
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `LLAMA_SERVER_HOST` | `127.0.0.1` | Adresse d'écoute des `llama-server` en mode local. |
-| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés. |
+| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés ; c'est aussi la précision des délais d'inactivité, y compris `idle_timeout_seconds` par modèle (surcharge de `IDLE_TIMEOUT_SECONDS`, `0` = jamais ; voir `docs/architecture.md`). |
 | `DEFAULT_RPM_LIMIT` | `20` | Requêtes par minute d'un nouvel utilisateur (de `1` à `1000`). |
 | `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota mensuel d'un nouvel utilisateur (`0` = illimité). |
 
@@ -4113,6 +4116,24 @@ le runtime de la gateway locale.
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `MAX_NEW_TOKENS_PER_REQUEST` | `0` | Nombre maximal de tokens demandables via `max_tokens`, `max_completion_tokens` ou `n_predict`. `0` = aucune borne (comportement historique). Un dépassement, une valeur négative, un booléen ou un type non entier est refusé en `400`. Une requête de génération sans borne reçoit cette limite (`finish_reason: length`). |
+
+### Auto-tune planifié (labo de performance, mode local)
+
+Désactivé par défaut. Activé, la gateway lance elle-même l'auto-tune du labo
+quand elle est inactive et que l'heure (UTC) est parmi les 6 plus calmes des 7
+derniers jours de `usage_log` (avec trop peu d'historique, l'inactivité seule
+décide). Rien n'est appliqué : la recommandation attend l'opérateur dans la
+console. **Un client qui arrive pendant une mesure planifiée l'annule : ce
+client reçoit une fois 503 + `Retry-After`, la requête suivante recharge la
+configuration du registre.** Sans effet en mode cluster (la tâche ne démarre
+pas, le journal l'indique). État : `GET /admin/autotune/schedule`.
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `AUTOTUNE_SCHEDULE_ENABLED` | `false` | Active l'ordonnanceur. |
+| `AUTOTUNE_SCHEDULE_MODELS` | vide | Modèles visés (CSV ou tableau JSON) ; vide = tous les modèles activés. |
+| `AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS` | `7` | Jours minimum entre deux auto-tunes réussis d'un même modèle (de `1` à `365`), sauf `llama_params`/`speculative` modifiés depuis. |
+| `AUTOTUNE_SCHEDULE_QUIET_MINUTES` | `30` | Minutes sans requête avant une mesure (de `5` à `1440`) ; aussi l'attente après une mesure annulée ou en échec. |
 
 ### Robustesse du cycle de vie (shutdown, VRAM, orphelins)
 

@@ -42,7 +42,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from model_registry import IntegrityError
+from model_registry import DRAFT_MODEL_SPEC_TYPES, IntegrityError
 
 # Taille de bloc pour le hachage incrémental (alignée sur model_registry).
 _HASH_CHUNK_SIZE = 1024 * 1024
@@ -298,7 +298,7 @@ async def attest_model_artifacts(model) -> None:
     speculative = getattr(model, "speculative", None)
     if (
         speculative is not None
-        and getattr(speculative, "type", None) == "draft"
+        and getattr(speculative, "type", None) in DRAFT_MODEL_SPEC_TYPES
         and getattr(speculative, "draft_sha256", None) is not None
     ):
         draft_path = getattr(speculative, "draft_path", None)

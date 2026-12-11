@@ -276,7 +276,8 @@ def build_tuning_presets(
     if hw.unified_memory and not header.has_mtp and weights_gb >= 12.0:
         bal_warnings.append(
             "Mémoire unifiée détectée (ex. DGX Spark / Apple Silicon) : associer un modèle "
-            "draft dans le panneau Speculative peut accélérer fortement le décodage (+40 à +100 %)."
+            "draft dans le panneau Speculative peut accélérer le décodage ; le gain réel dépend du "
+            "taux d'acceptation, à mesurer par un test A/B du laboratoire de performance."
         )
 
     balanced = {

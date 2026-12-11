@@ -14,6 +14,7 @@ import {
   mergeLlamaParams,
   SPEC_DRAFT_DEFAULTS,
   SPEC_TUNABLES,
+  isDraftFileType,
 } from "../lib/llamaCmd";
 import { formatGb } from "../lib/format";
 import {
@@ -104,7 +105,7 @@ function cleanSpeculative(
       ? Math.min(1, Math.max(0, Number(raw.draft_p_min) || 0))
       : SPEC_DRAFT_DEFAULTS.draft_p_min,
   };
-  if (mode === "draft") {
+  if (isDraftFileType(mode)) {
     base.draft_path = raw.draft_path.trim() || null;
     base.draft_sha256 = raw.draft_sha256.trim() || null;
     base.draft_gpu_layers = toIntOrNull(raw.draft_gpu_layers);
@@ -151,6 +152,8 @@ export function ModelTuningDrawer({
   const [mmprojSha256, setMmprojSha256] = useState("");
   const [sha256, setSha256] = useState("");
   const [loadTimeout, setLoadTimeout] = useState("");
+  // Vide : IDLE_TIMEOUT_SECONDS global ; 0 : jamais déchargé pour inactivité.
+  const [idleTimeout, setIdleTimeout] = useState("");
 
   // Llama params
   const [llamaParams, setLlamaParams] = useState<LlamaParams>(() => mergeLlamaParams());
@@ -203,6 +206,12 @@ export function ModelTuningDrawer({
           ? String(editingModel.load_timeout_seconds)
           : ""
       );
+      setIdleTimeout(
+        editingModel.idle_timeout_seconds !== null &&
+          editingModel.idle_timeout_seconds !== undefined
+          ? String(editingModel.idle_timeout_seconds)
+          : ""
+      );
       setLlamaParams(mergeLlamaParams(editingModel.llama_params));
 
       const sp = editingModel.speculative;
@@ -250,6 +259,7 @@ export function ModelTuningDrawer({
       setMmprojSha256("");
       setSha256("");
       setLoadTimeout("");
+      setIdleTimeout("");
       setLlamaParams(mergeLlamaParams());
       setSpecMode("disabled");
       setSpecDraftMax(16);
@@ -428,7 +438,7 @@ export function ModelTuningDrawer({
       setFormError("draft_min doit être ≤ draft_max.");
       return;
     }
-    if (builtSpeculative?.type === "draft" && !builtSpeculative.draft_path) {
+    if (builtSpeculative && isDraftFileType(builtSpeculative.type) && !builtSpeculative.draft_path) {
       setFormError("draft_path est obligatoire pour le mode Modèle Draft.");
       return;
     }
@@ -452,6 +462,14 @@ export function ModelTuningDrawer({
     };
 
     const parsedTimeout = toIntOrNull(loadTimeout);
+    const parsedIdleTimeout = toIntOrNull(idleTimeout);
+    if (
+      idleTimeout.trim() &&
+      (parsedIdleTimeout === null || parsedIdleTimeout < 0 || parsedIdleTimeout > 86400)
+    ) {
+      setFormError("Le délai d'inactivité doit être un entier entre 0 et 86400 s.");
+      return;
+    }
     const trimmedMmproj = mmprojPath.trim() || null;
     const trimmedMmprojSha = mmprojSha256.trim() || null;
     const trimmedSha = sha256.trim() || null;
@@ -468,6 +486,7 @@ export function ModelTuningDrawer({
           llama_params: sanitizedLlama,
           speculative: builtSpeculative,
           load_timeout_seconds: parsedTimeout,
+          idle_timeout_seconds: parsedIdleTimeout,
         };
         if (trimmedMmproj !== (editingModel.mmproj_path ?? null)) {
           patch.mmproj_path = trimmedMmproj;
@@ -499,6 +518,7 @@ export function ModelTuningDrawer({
           mmproj_path: trimmedMmproj,
           mmproj_sha256: trimmedMmprojSha,
           load_timeout_seconds: parsedTimeout,
+          idle_timeout_seconds: parsedIdleTimeout,
           sha256: trimmedSha,
         };
         saved = await api.createModel(createPayload);
@@ -958,6 +978,22 @@ export function ModelTuningDrawer({
                       placeholder="Défaut global"
                     />
                   </Field>
+
+                  <Field
+                    label="Inactivité avant déchargement (s)"
+                    hint="Vide : réglage global. 0 : jamais déchargé pour inactivité (l'éviction LRU s'applique toujours). Pris en compte au prochain chargement."
+                    className="md:col-span-3"
+                  >
+                    <Input
+                      mono
+                      type="number"
+                      min={0}
+                      max={86400}
+                      value={idleTimeout}
+                      onChange={(e) => setIdleTimeout(e.target.value)}
+                      placeholder="Défaut global"
+                    />
+                  </Field>
                 </div>
 
                 <div className="pt-2 border-t border-[var(--border-subtle)]">
@@ -1178,6 +1214,22 @@ export function ModelTuningDrawer({
                     />
                   </Field>
 
+                  <Field
+                    label="cache_ram_mib"
+                    hint="RAM de l'hôte (pas de VRAM) · 0 = désactivé, -1 = sans limite"
+                  >
+                    <Input
+                      mono
+                      type="number"
+                      step="1"
+                      min={-1}
+                      max={1048576}
+                      value={llamaParams.cache_ram_mib ?? ""}
+                      onChange={(e) => updateLlama("cache_ram_mib", toIntOrNull(e.target.value))}
+                      placeholder="défaut de llama-server (8192 Mio)"
+                    />
+                  </Field>
+
                   <div className="grid grid-cols-2 gap-2">
                     <Field label="threads">
                       <Input
@@ -1290,6 +1342,8 @@ export function ModelTuningDrawer({
                         { id: "disabled", label: "Désactivé", hint: "Décodage standard" },
                         { id: "mtp", label: "MTP (intégré)", hint: "0 VRAM en plus, tête GGUF" },
                         { id: "draft", label: "Modèle Draft", hint: "Petit GGUF de la même famille" },
+                        { id: "eagle3", label: "EAGLE-3", hint: "Tête convertie, GGUF séparé" },
+                        { id: "dflash", label: "DFlash", hint: "Tête convertie, GGUF séparé" },
                         { id: "ngram-mod", label: "N-gram Mod", hint: "Code & agents (réf. llama.cpp)" },
                         { id: "ngram-simple", label: "N-gram Simple", hint: "Prédiction contexte" },
                         { id: "ngram-cache", label: "N-gram Cache", hint: "Sans réglage, 8 tokens" },
@@ -1369,7 +1423,7 @@ export function ModelTuningDrawer({
                       </div>
                     )}
 
-                    {specMode === "draft" && (
+                    {isDraftFileType(specMode) && (
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
                         <Field label="draft_path" required className="md:col-span-2">
                           {modelFiles.length > 0 && (

@@ -13,7 +13,9 @@ conditions. Ce module les fixe :
 - prompt de taille exacte au token près pour le prefill (`/tokenize`, puis
   `/completion` sur la liste de tokens), avec repli sur un prompt texte si le
   runtime ne l'accepte pas ;
-- cache de prompt désactivé, échantillonnage glouton à graine fixe ;
+- cache de prompt désactivé, échantillonnage glouton à graine fixe ; seul le
+  scénario de conversation du labo (`conversation_pass`), exécuté en dernier,
+  l'active, pour vérifier qu'une configuration le garde utilisable ;
 - une requête d'échauffement, puis plusieurs répétitions : médiane et
   dispersion, pour qu'un écart de 2 % ne soit jamais présenté comme un gain ;
 - les `timings` de llama-server priment sur l'horloge du client ;
@@ -47,6 +49,18 @@ _PREFILL_FLOOR = 128
 _DEFAULT_REPRESENTATIVE_PROMPT = 4096
 _MAX_REPRESENTATIVE_PROMPT = 16384
 MAX_CONCURRENCY = 16
+# Scénario de conversation : tours, mots ajoutés par tour (réponse synthétique,
+# puis nouveau message), tokens générés par tour. 3 tokens par mot au plus : un
+# tour ajoute donc au plus 120 tokens, 160 avec le gabarit de chat.
+CONVERSATION_TURNS = 4
+_REPLY_WORDS = 24
+_FOLLOWUP_WORDS = 16
+_CONVERSATION_STEP_TOKENS = 160
+_CONVERSATION_TOKENS = 16
+_TOKENS_PER_WORD_MAX = 3
+# Part du prompt servie par le cache retenue au plus par l'objectif « latence » :
+# au-delà, le traitement du prompt ne pèserait plus rien dans le score.
+MAX_CACHE_RATIO = 0.95
 
 _WORDS = (
     "latency", "throughput", "kernel", "tensor", "matrix", "scheduler", "register",
@@ -113,6 +127,11 @@ class WorkloadSpec:
     concurrency: int = 1
     concurrency_tokens: int = 128
     warmup: bool = True
+    # « traffic » : niveau tiré de la concurrence observée ; « slots » : tous les slots.
+    concurrency_source: str = "slots"
+    # Scénario de conversation (cache de prompt actif) : 0 = non exécuté.
+    conversation_turns: int = 0
+    conversation_words: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +142,9 @@ class WorkloadSpec:
             "concurrency": self.concurrency,
             "concurrency_tokens": self.concurrency_tokens,
             "warmup": self.warmup,
+            "concurrency_source": self.concurrency_source,
+            "conversation_turns": self.conversation_turns,
+            "conversation_words": self.conversation_words,
         }
 
 
@@ -131,6 +153,8 @@ def spec_for(
     *,
     representative_prompt: int | None = None,
     quick: bool = False,
+    traffic_concurrency: float | None = None,
+    conversation: bool = False,
 ) -> WorkloadSpec:
     """
     Charge commune à toutes les configurations comparées.
@@ -139,11 +163,18 @@ def spec_for(
     la concurrence suit le plus grand nombre de slots (une configuration à
     moins de slots fait alors attendre des requêtes : c'est ce qu'on mesure).
     `representative_prompt` vient du trafic réel (médiane des prompts).
+
+    `traffic_concurrency` (p95 de la concurrence d'un trafic significatif)
+    remplace « tous les slots » : arrondi au-dessus, borné entre 1 et le plus
+    petit `parallel` comparé. `conversation` ajoute le scénario multi-tours,
+    son premier message dimensionné sur le prompt représentatif et la
+    conversation entière tenant dans le plus petit contexte par requête.
     """
     if not configs:
         raise ValueError("Au moins une configuration est nécessaire.")
     room = min(per_slot_context(c) for c in configs) - _CTX_MARGIN
-    parallel = max(max(1, int(c.get("parallel") or 1)) for c in configs)
+    slots = [max(1, int(c.get("parallel") or 1)) for c in configs]
+    parallel = max(slots)
 
     target = representative_prompt or _DEFAULT_REPRESENTATIVE_PROMPT
     target = max(1024, min(int(target), _MAX_REPRESENTATIVE_PROMPT))
@@ -156,12 +187,29 @@ def spec_for(
         sizes = [max(16, room // 2)]
 
     concurrency = min(parallel, MAX_CONCURRENCY) if parallel >= 2 else 1
+    source = "slots"
+    if (
+        isinstance(traffic_concurrency, (int, float)) and not isinstance(traffic_concurrency, bool)
+        and math.isfinite(traffic_concurrency) and traffic_concurrency >= 0
+    ):
+        concurrency = max(1, min(math.ceil(traffic_concurrency), min(slots), MAX_CONCURRENCY))
+        source = "traffic"
+
+    turns = words = 0
+    if conversation:
+        first = min(target, room - (CONVERSATION_TURNS - 1) * _CONVERSATION_STEP_TOKENS)
+        if first >= _PREFILL_FLOOR:
+            turns, words = CONVERSATION_TURNS, first // _TOKENS_PER_WORD_MAX
+    common = {
+        "concurrency": concurrency, "concurrency_source": source,
+        "conversation_turns": turns, "conversation_words": words,
+    }
     if quick:
         return WorkloadSpec(
             decode_tokens=128, decode_repeats=2, prefill_sizes=tuple(sizes[-1:]),
-            prefill_repeats=1, concurrency=concurrency, concurrency_tokens=64,
+            prefill_repeats=1, concurrency_tokens=64, **common,
         )
-    return WorkloadSpec(prefill_sizes=tuple(sizes), concurrency=concurrency)
+    return WorkloadSpec(prefill_sizes=tuple(sizes), **common)
 
 
 # ── Statistiques ──────────────────────────────────────────────────────────────
@@ -172,6 +220,8 @@ class Stat:
     min: float
     max: float
     n: int
+    # Échantillons bruts, jamais sérialisés : de quoi réunir deux passes (`pooled`).
+    values: tuple[float, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def spread_pct(self) -> float:
@@ -192,7 +242,7 @@ def stat(values: Sequence[float | None]) -> Stat | None:
     clean = [float(v) for v in values if v is not None and v > 0 and math.isfinite(v)]
     if not clean:
         return None
-    return Stat(statistics.median(clean), min(clean), max(clean), len(clean))
+    return Stat(statistics.median(clean), min(clean), max(clean), len(clean), tuple(clean))
 
 
 # ── Une requête ───────────────────────────────────────────────────────────────
@@ -207,6 +257,9 @@ class PassResult:
     completion_tokens: int
     draft_n: int | None = None
     draft_accepted: int | None = None
+    # Timings bruts de llama-server : tokens resservis par le cache, tokens traités.
+    cache_n: int | None = None
+    prompt_n: int | None = None
 
 
 def _positive(value: Any) -> float | None:
@@ -236,11 +289,18 @@ async def chat_pass(
     max_tokens: int,
     *,
     ignore_eos: bool = True,
+    messages: list[dict[str, str]] | None = None,
+    cache_prompt: bool = False,
 ) -> PassResult:
-    """Une requête chat en streaming : TTFT côté client, débits côté llama-server."""
+    """
+    Une requête chat en streaming : TTFT côté client, débits côté llama-server.
+
+    `messages` remplace le message unique `prompt` (scénario de conversation) ;
+    `cache_prompt` n'est activé que par ce scénario.
+    """
     payload = {
         "model": server_mgr.model.id,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages if messages is not None else [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "seed": SEED,
@@ -248,7 +308,7 @@ async def chat_pass(
         "stream_options": {"include_usage": True},
         # Prompts identiques d'un run à l'autre : sans ceci, le cache de prompt
         # resservirait tout le préfixe et le prefill/TTFT n'auraient plus de sens.
-        "cache_prompt": False,
+        "cache_prompt": cache_prompt,
         # Longueur imposée : un arrêt précoce (EOS) ne fausse plus le débit.
         "ignore_eos": ignore_eos,
     }
@@ -310,6 +370,8 @@ async def chat_pass(
         completion_tokens=generated,
         draft_n=_count(timings.get("draft_n")),
         draft_accepted=_count(timings.get("draft_n_accepted")),
+        cache_n=_count(timings.get("cache_n")),
+        prompt_n=_count(timings.get("prompt_n")),
     )
 
 
@@ -397,10 +459,15 @@ class WorkloadResult:
     prefill: list[dict[str, Any]] = field(default_factory=list)
     concurrency: dict[str, Any] | None = None
     speculative: dict[str, Any] | None = None
+    conversation: dict[str, Any] | None = None
+    # Échec du scénario de conversation : il n'invalide pas la mesure, l'appelant le signale.
+    conversation_error: str | None = field(default=None, repr=False)
     prompt_tokens: int = 0
     completion_tokens: int = 0
     foreign_requests: int = 0
     notes: list[str] = field(default_factory=list)
+    # Statistiques par mesure (`decode`, `prefill:<taille>`…), non sérialisées.
+    stats: dict[str, Stat] = field(default_factory=dict, repr=False)
 
     @property
     def disturbed(self) -> bool:
@@ -426,6 +493,7 @@ class WorkloadResult:
             "prefill": self.prefill,
             "concurrency": self.concurrency,
             "speculative": self.speculative,
+            "conversation": self.conversation,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "foreign_requests": self.foreign_requests,
@@ -495,6 +563,7 @@ async def run(
         sample()
     result.decode_tps = stat([r.decode_tps for r in decode_runs])
     result.ttft_ms = stat([r.ttft_ms for r in decode_runs])
+    _keep(result, decode=result.decode_tps, ttft=result.ttft_ms)
     result.completion_tokens += sum(r.completion_tokens for r in decode_runs)
     result.prompt_tokens += sum(r.prompt_tokens or 0 for r in decode_runs)
     drafted = [r.draft_n for r in decode_runs if r.draft_n is not None]
@@ -533,6 +602,7 @@ async def run(
         sample()
         tps = stat([r.prefill_tps for r in runs])
         ttft = stat([r.ttft_ms for r in runs])
+        _keep(result, **{f"prefill:{size}": tps, f"prefill_ttft:{size}": ttft})
         measured_tokens = [r.prompt_tokens for r in runs if r.prompt_tokens]
         result.prompt_tokens += sum(measured_tokens)
         result.prefill.append({
@@ -563,6 +633,7 @@ async def run(
         generated = sum(s.completion_tokens for s in streams)
         per_stream = stat([s.decode_tps for s in streams])
         stream_ttft = stat([s.ttft_ms for s in streams])
+        _keep(result, per_stream=per_stream, stream_ttft=stream_ttft)
         result.completion_tokens += generated
         result.prompt_tokens += sum(s.prompt_tokens or 0 for s in streams)
         result.concurrency = {
@@ -573,6 +644,21 @@ async def run(
             "wall_s": round(wall, 2),
         }
 
+    # Conversation en dernier : seul scénario à cache de prompt actif, il ne
+    # précède aucune autre mesure de cette passe ; les passes suivantes (seconde
+    # passe, fidélité) désactivent le cache et ne profitent donc pas de ce qu'il
+    # laisse dans un slot.
+    if spec.conversation_turns >= 2:
+        phase("conversation")
+        try:
+            result.conversation = await conversation_pass(client, server_mgr, spec)
+        except LlamaHTTPError as exc:
+            # Seul un refus HTTP du runtime est toléré. Une erreur de transport
+            # (llama-server tombé, délai dépassé) remonte : une variante qui fait
+            # tomber le serveur sur une conversation en cache doit échouer.
+            result.conversation_error = str(exc) or type(exc).__name__
+        sample()
+
     phase("done")
     if result.disturbed:
         result.notes.append(
@@ -580,6 +666,111 @@ async def run(
             "les débits sont sous-estimés. Le labo de performance mesure en exclusivité."
         )
     return result
+
+
+async def conversation_pass(
+    client: httpx.AsyncClient, server_mgr: Any, spec: WorkloadSpec,
+) -> dict[str, Any]:
+    """
+    Conversation synthétique à cache de prompt actif : chaque tour renvoie tout
+    l'historique, plus une réponse synthétique et un nouveau message. Sur les
+    tours « chauds » (tous sauf le premier), llama-server rapporte les tokens
+    resservis par le cache (`cache_n`) et ceux traités (`prompt_n`) : leur part
+    dit si la configuration garde le cache de prompt utilisable.
+    """
+    base = SEED + 500  # graines propres : aucun préfixe commun avec les autres passes
+    messages: list[dict[str, str]] = [
+        {"role": "user", "content": synthetic_text(spec.conversation_words, seed=base)},
+    ]
+    cached = processed = 0
+    reported = True
+    ttfts: list[float] = []
+    for turn in range(spec.conversation_turns):
+        if turn:
+            messages.append({
+                "role": "assistant",
+                "content": synthetic_text(_REPLY_WORDS, seed=base + 2 * turn - 1),
+            })
+            messages.append({
+                "role": "user", "content": synthetic_text(_FOLLOWUP_WORDS, seed=base + 2 * turn),
+            })
+        answer = await chat_pass(
+            client, server_mgr, "", _CONVERSATION_TOKENS, messages=list(messages), cache_prompt=True,
+        )
+        if not turn:
+            continue
+        ttfts.append(answer.ttft_ms)
+        if answer.cache_n is None or answer.prompt_n is None:
+            reported = False
+        else:
+            cached += answer.cache_n
+            processed += answer.prompt_n
+    warm_ttft = stat(ttfts)
+    total = cached + processed
+    return {
+        "turns": spec.conversation_turns,
+        # None : le runtime ne rapporte pas `cache_n`.
+        "warm_cached_share": round(cached / total, 3) if reported and total else None,
+        "warm_cached_tokens": cached if reported else None,
+        "warm_processed_tokens": processed if reported else None,
+        "warm_ttft_ms": warm_ttft.to_dict() if warm_ttft else None,
+    }
+
+
+def _keep(result: WorkloadResult, **stats: Stat | None) -> None:
+    result.stats.update({key: s for key, s in stats.items() if s is not None})
+
+
+def pooled(first: WorkloadResult, extra: WorkloadResult) -> WorkloadResult:
+    """
+    Réunit deux passes de la même charge sur la même instance : médianes et
+    dispersions recalculées sur tous les échantillons, débit agrégé moyenné.
+    Le speculative, la conversation et les tailles de prompt restent ceux de la
+    première passe.
+    """
+    merged = {
+        key: s for key in {*first.stats, *extra.stats}
+        if (s := stat([
+            *(first.stats[key].values if key in first.stats else ()),
+            *(extra.stats[key].values if key in extra.stats else ()),
+        ])) is not None
+    }
+
+    def as_dict(key: str) -> dict[str, Any] | None:
+        return merged[key].to_dict() if key in merged else None
+
+    out = WorkloadResult(
+        spec=first.spec,
+        decode_tps=merged.get("decode"),
+        ttft_ms=merged.get("ttft"),
+        speculative=first.speculative,
+        conversation=first.conversation,
+        conversation_error=first.conversation_error,
+        prompt_tokens=first.prompt_tokens + extra.prompt_tokens,
+        completion_tokens=first.completion_tokens + extra.completion_tokens,
+        foreign_requests=max(first.foreign_requests, extra.foreign_requests),
+        notes=list(dict.fromkeys(first.notes + extra.notes)),
+        stats=merged,
+    )
+    for point in first.prefill:
+        size = point["requested_tokens"]
+        out.prefill.append({
+            **point, "tps": as_dict(f"prefill:{size}"), "ttft_ms": as_dict(f"prefill_ttft:{size}"),
+        })
+    if first.concurrency and extra.concurrency:
+        out.concurrency = {
+            **first.concurrency,
+            "aggregate_tps": round(
+                (first.concurrency["aggregate_tps"] + extra.concurrency["aggregate_tps"]) / 2, 1,
+            ),
+            "per_stream_tps": as_dict("per_stream"),
+            "ttft_ms": as_dict("stream_ttft"),
+        }
+    else:
+        # Une seule passe a mesuré la concurrence : la garder telle quelle, pour
+        # que l'objectif « débit » ne change pas de mesure en cours de route.
+        out.concurrency = first.concurrency or extra.concurrency
+    return out
 
 
 # ── Objectifs ─────────────────────────────────────────────────────────────────
@@ -593,11 +784,32 @@ class Objective:
     key: str
     prompt_tokens: int = 1024
     completion_tokens: int = 256
+    # « latency » seulement : part des tokens de prompt servie par le cache de
+    # prompt dans le trafic observé (0..1). None : prompt entièrement traité.
+    cache_ratio: float | None = None
+
+    @property
+    def processed_prompt_tokens(self) -> float:
+        """Tokens de prompt réellement traités par la requête type."""
+        if self.cache_ratio is None:
+            return float(self.prompt_tokens)
+        return max(1.0, self.prompt_tokens * (1.0 - min(self.cache_ratio, MAX_CACHE_RATIO)))
 
     def describe(self) -> str:
         if self.key == "latency":
+            if self.cache_ratio is None:
+                return (
+                    f"temps de réponse d'une requête type ({self.prompt_tokens} tokens de prompt, "
+                    f"{self.completion_tokens} générés)"
+                )
+            capped = (
+                f", part plafonnée à {round(MAX_CACHE_RATIO * 100)} % pour que le prompt garde un poids"
+                if self.cache_ratio > MAX_CACHE_RATIO else ""
+            )
             return (
-                f"temps de réponse d'une requête type ({self.prompt_tokens} tokens de prompt, "
+                f"temps de réponse d'une requête type ({self.prompt_tokens} tokens de prompt dont "
+                f"{round(self.cache_ratio * 100)} % servis par le cache de prompt dans le trafic observé, "
+                f"soit {round(self.processed_prompt_tokens)} traités{capped} ; "
                 f"{self.completion_tokens} générés)"
             )
         return {
@@ -621,7 +833,10 @@ class Objective:
         prefill = result.prefill_tps_at(self.prompt_tokens)
         if not decode or not prefill:
             return None
-        seconds = self.prompt_tokens / prefill + self.completion_tokens / decode
+        # Seule la part du prompt hors cache est traitée ; au débit de prefill
+        # mesuré à la taille du prompt entier (le contexte déjà en cache pèse
+        # sur l'attention des tokens traités).
+        seconds = self.processed_prompt_tokens / prefill + self.completion_tokens / decode
         return 1.0 / seconds if seconds > 0 else None
 
     def to_dict(self) -> dict[str, Any]:
@@ -629,6 +844,7 @@ class Objective:
             "key": self.key,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "cache_ratio": self.cache_ratio,
             "description": self.describe(),
         }
 
@@ -642,14 +858,27 @@ def choose_objective(
     """
     Objectif explicite, ou `auto` : débit agrégé si le trafic est réellement
     concurrent, sinon temps de réponse d'une requête type tirée du trafic.
+    Un trafic significatif qui rapporte la part de prompt servie par le cache
+    (`cache_hit_ratio`) pondère l'objectif « latence » ; les autres n'en
+    tiennent pas compte.
     """
     significant = bool(usage is not None and getattr(usage, "significant", False))
     prompt = int(getattr(usage, "p50_prompt_tokens", 0) or 0) if significant else 0
     completion = int(getattr(usage, "p95_completion_tokens", 0) or 0) if significant else 0
     prompt = max(256, min(prompt or 1024, _MAX_REPRESENTATIVE_PROMPT))
     completion = max(64, min(completion // 2 if completion else 256, 1024))
+    ratio = getattr(usage, "cache_hit_ratio", None) if significant else None
+    if (
+        isinstance(ratio, (int, float)) and not isinstance(ratio, bool)
+        and math.isfinite(ratio) and 0.0 <= ratio <= 1.0
+    ):
+        ratio = round(float(ratio), 3)
+    else:
+        ratio = None
     if requested in OBJECTIVES:
-        return Objective(requested, prompt, completion)
-    if significant and parallel >= 2 and float(getattr(usage, "p95_concurrency", 0)) >= 2:
-        return Objective("throughput", prompt, completion)
-    return Objective("latency", prompt, completion)
+        key = requested
+    elif significant and parallel >= 2 and float(getattr(usage, "p95_concurrency", 0)) >= 2:
+        key = "throughput"
+    else:
+        key = "latency"
+    return Objective(key, prompt, completion, ratio if key == "latency" else None)

@@ -34,6 +34,9 @@ router = APIRouter(prefix="/admin", tags=["events"])
 EVENTS_LIMIT_MAX = 200
 # Fenêtre lue par le conseiller (crashs répétés, évictions fréquentes).
 ADVISOR_WINDOW_HOURS = 24
+# Fenêtre des changements de configuration lus par le conseiller : celle du
+# profil de trafic (`advisor_api.USAGE_WINDOW_HOURS`), pour comparer avant/après.
+CONFIG_CHANGES_WINDOW_HOURS = 168
 
 # Écritures et acquittements sérialisés : un acquittement passe après les
 # événements déjà planifiés, qui ne réapparaissent donc pas non acquittés.
@@ -94,7 +97,53 @@ async def advisor_summary(model_id: str) -> dict | None:
     except Exception:  # noqa: BLE001 — sans journal, le rapport reste utile
         log.exception("Conseiller : journal des événements illisible pour '%s'", model_id)
         return None
-    return summarize(rows, window_hours=ADVISOR_WINDOW_HOURS)
+    summary = summarize(rows, window_hours=ADVISOR_WINDOW_HOURS)
+    # Les deux derniers changements de configuration sur la fenêtre de trafic
+    # du conseiller (7 jours, plus longue que les 24 h des incidents).
+    try:
+        changes = await db.list_model_events(
+            model_id, limit=2, kind=model_events.CONFIG_CHANGED,
+            since=(
+                datetime.now(timezone.utc) - timedelta(hours=CONFIG_CHANGES_WINDOW_HOURS)
+            ).isoformat(timespec="seconds"),
+        )
+    except Exception:  # noqa: BLE001 — sans ces dates, seule la vérification d'un changement manque
+        log.exception("Conseiller : changements de configuration illisibles pour '%s'", model_id)
+        changes = []
+    summary["config_changes"] = [
+        {
+            "created_at": row.get("created_at"),
+            "changed_keys": list((row.get("data") or {}).get("changed_keys") or []),
+        }
+        for row in changes
+    ]
+    return summary
+
+
+# Événements dont l'enchaînement dit si un modèle revient juste après un
+# déchargement d'inactivité, et clés numériques de `data` qu'ils portent.
+_TIMELINE_KINDS = (model_events.LOAD_OK, model_events.IDLE_UNLOADED, model_events.EVICTED)
+_TIMELINE_NUMBERS = ("load_seconds", "idle_seconds")
+
+
+def _timeline(rows: list[dict]) -> list[dict]:
+    """Chargements, déchargements d'inactivité et évictions, du plus ancien au plus récent.
+
+    Horodatage et durées seulement : ni source, ni détail, ni identifiant de requête.
+    """
+    out: list[dict] = []
+    for row in reversed(rows):  # `rows` : le plus récent d'abord
+        kind = row.get("kind")
+        if kind not in _TIMELINE_KINDS:
+            continue
+        item: dict = {"kind": kind, "created_at": row.get("created_at")}
+        data = row.get("data") or {}
+        for key in _TIMELINE_NUMBERS:
+            value = data.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                item[key] = value
+        out.append(item)
+    return out
 
 
 def summarize(rows: list[dict], *, window_hours: int) -> dict:
@@ -118,6 +167,7 @@ def summarize(rows: list[dict], *, window_hours: int) -> dict:
     return {
         "window_hours": window_hours,
         "counts": counts,
+        "timeline": _timeline(rows),
         "last_crash": latest(model_events.CRASHED),
         "last_load_failure": latest(model_events.LOAD_FAILED),
         "unacked_incidents": sum(

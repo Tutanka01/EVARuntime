@@ -1895,3 +1895,22 @@ def test_la_preuve_est_publiable_sous_ses_deux_formes():
     assert sc.find_secret_leaks(preuve.to_dict()) == ()
     # Contrôle positif : le détecteur voit toujours une vraie fuite dans ce document.
     assert sc.find_secret_leaks({**preuve.to_dict(), "hf_token": "x"}) != ()
+
+
+def test_empreinte_des_parametres_stable_a_l_ajout_d_un_champ_optionnel():
+    """
+    Un champ optionnel ajouté à `LlamaParams` (ici `cache_ram_mib`) ne doit pas
+    invalider les calibrations déjà faites tant qu'il n'est pas réglé.
+
+    La valeur épinglée est celle calculée AVANT l'ajout de `cache_ram_mib`. Elle
+    ne change légitimement que si un défaut du registre change : c'est alors
+    une invalidation voulue des calibrations, à assumer en mettant ce test à jour.
+    """
+    assert rw.params_fingerprint({}) == (
+        "sha256:fa0353e5c085ccb8836299e503fa34800608fd35237df253cf8dcf6f6c6e3175"
+    )
+    # Contrôle positif : une fois réglé, le champ entre bien dans l'empreinte.
+    assert rw.params_fingerprint({"cache_ram_mib": 0}) != rw.params_fingerprint({})
+    assert rw.params_fingerprint({"cache_ram_mib": 0}) != rw.params_fingerprint(
+        {"cache_ram_mib": 4096}
+    )

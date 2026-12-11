@@ -22,6 +22,7 @@ export const DEFAULT_LLAMA_PARAMS: LlamaParams = {
   jinja: false,
   reasoning_format: null,
   slot_prompt_similarity: null,
+  cache_ram_mib: null,
   no_mmap: false,
   temp: null,
   top_p: null,
@@ -37,6 +38,7 @@ export function mergeLlamaParams(partial?: Partial<LlamaParams> | null): LlamaPa
     n_cpu_moe: partial?.n_cpu_moe ?? null,
     reasoning_format: partial?.reasoning_format ?? null,
     slot_prompt_similarity: partial?.slot_prompt_similarity ?? null,
+    cache_ram_mib: partial?.cache_ram_mib ?? null,
     temp: partial?.temp ?? null,
     top_p: partial?.top_p ?? null,
     top_k: partial?.top_k ?? null,
@@ -96,6 +98,7 @@ export function buildLlamaCommandPreview(opts: {
   if (p.slot_prompt_similarity !== null) {
     args.push("--slot-prompt-similarity", String(p.slot_prompt_similarity));
   }
+  if (p.cache_ram_mib !== null) args.push("--cache-ram", String(p.cache_ram_mib));
   if (p.cpu_moe) {
     args.push("--cpu-moe");
   } else if (p.n_cpu_moe !== null) {
@@ -140,6 +143,8 @@ export const SPEC_TUNABLES: Record<
     draft_min: "--spec-draft-n-min",
     draft_p_min: "--spec-draft-p-min",
   },
+  eagle3: { draft_max: "--spec-draft-n-max" },
+  dflash: { draft_max: "--spec-draft-n-max" },
   "ngram-simple": {
     ngram_n: "--spec-ngram-simple-size-n",
     ngram_m: "--spec-ngram-simple-size-m",
@@ -151,6 +156,18 @@ export const SPEC_TUNABLES: Record<
   },
   "ngram-cache": {},
 };
+
+/** Valeur de --spec-type des types à fichier GGUF séparé (_DRAFT_SPEC_TYPE_FLAGS côté gateway). */
+const DRAFT_SPEC_TYPE_FLAGS = {
+  draft: "draft-simple",
+  eagle3: "draft-eagle3",
+  dflash: "draft-dflash",
+} as const;
+
+/** Types qui chargent un fichier draft à part (DRAFT_MODEL_SPEC_TYPES côté gateway). */
+export function isDraftFileType(t: SpeculativeType | "disabled"): boolean {
+  return t === "draft" || t === "eagle3" || t === "dflash";
+}
 
 /** Valeurs par défaut des réglages draft (SPEC_FIELD_DEFAULTS côté gateway). */
 export const SPEC_DRAFT_DEFAULTS = { draft_max: 16, draft_min: 0, draft_p_min: 0 } as const;
@@ -169,11 +186,13 @@ function speculativeArgs(s: SpeculativeParams): string[] {
       if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
       return args;
     }
-    case "draft": {
-      // --spec-type draft-simple est indispensable : sans lui, aucun draft.
+    case "draft":
+    case "eagle3":
+    case "dflash": {
+      // --spec-type est indispensable : sans lui, aucun draft.
       const args = [
         "--spec-type",
-        "draft-simple",
+        DRAFT_SPEC_TYPE_FLAGS[s.type],
         "--spec-draft-model",
         s.draft_path || "<draft.gguf>",
         "--spec-draft-n-max",

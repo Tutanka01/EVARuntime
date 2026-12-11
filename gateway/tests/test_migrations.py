@@ -515,7 +515,19 @@ async def test_migration_3_replaces_quota_index_on_existing_db(temp_db, monkeypa
     assert _user_version(temp_db) == 2
     assert "idx_usage_user_time" in _usage_indexes(temp_db)
     user = await db.create_user(username="quota")
-    await db.log_usage(user["id"], None, "m", 10, 5, 12, 200, "req-1")
+    # Insertion directe : `log_usage` écrit les colonnes de la migration 6, que
+    # cette base en version 2 n'a pas encore.
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.execute(
+            "INSERT INTO usage_log (user_id, model, prompt_tokens, completion_tokens, "
+            "total_tokens, duration_ms, status_code, request_id) "
+            "VALUES (?, 'm', 10, 5, 15, 12, 200, 'req-1')",
+            (user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     await db.close_shared_db()
 
     await db.init_db()
@@ -577,3 +589,99 @@ async def test_quota_query_is_answered_from_the_covering_index(temp_db) -> None:
     finally:
         conn.close()
     assert "COVERING INDEX idx_usage_user_time_tokens" in plan, plan
+
+
+# ── Migration 6 : forme de requête dans usage_log ─────────────────────────────
+
+_SHAPE_COLUMNS = ("cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms")
+
+
+def _usage_columns(path: Path) -> dict[str, str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {row[1]: row[2] for row in conn.execute("PRAGMA table_info(usage_log)")}
+    finally:
+        conn.close()
+
+
+def test_migration_6_is_last_and_adds_only_numeric_columns() -> None:
+    migration = db.MIGRATIONS[-1]
+    assert migration.version == 6 == db.SCHEMA_VERSION
+    assert migration.apply is not None and migration.statements == ()
+
+
+@pytest.mark.anyio
+async def test_migration_6_adds_nullable_integer_columns_to_existing_rows(
+    temp_db, monkeypatch,
+) -> None:
+    """Base en v5 avec des lignes : colonnes ajoutées, NULL, sauvegarde v5 prise."""
+    await _init_at_version(monkeypatch, 5)
+    assert not set(_SHAPE_COLUMNS) & set(_usage_columns(temp_db))
+    user = await db.create_user(username="shape")
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.execute(
+            "INSERT INTO usage_log (user_id, model, prompt_tokens, completion_tokens, "
+            "total_tokens, duration_ms, status_code, request_id) "
+            "VALUES (?, 'm', 10, 5, 15, 12, 200, 'old')",
+            (user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    await db.close_shared_db()
+
+    await db.init_db()
+
+    assert _user_version(temp_db) == 6
+    columns = _usage_columns(temp_db)
+    assert all(columns[name] == "INTEGER" for name in _SHAPE_COLUMNS)
+    backups = _backups(temp_db)
+    assert len(backups) == 1 and ".pre-migration.v5." in backups[0].name
+    rows = await db.get_model_traffic_samples("m")
+    assert len(rows) == 1
+    assert rows[0]["cached_tokens"] is None and rows[0]["ttft_ms"] is None
+    assert rows[0]["prompt_tokens"] == 10
+    await db.close_shared_db()
+
+
+@pytest.mark.anyio
+async def test_migration_6_tolerates_columns_already_present(temp_db, monkeypatch) -> None:
+    """Colonne déjà ajoutée à la main : la migration ne lève pas « duplicate column »."""
+    await _init_at_version(monkeypatch, 5)
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.execute("ALTER TABLE usage_log ADD COLUMN prompt_ms INTEGER")
+        conn.commit()
+    finally:
+        conn.close()
+    await db.close_shared_db()
+
+    await db.init_db()
+
+    assert _user_version(temp_db) == 6
+    assert set(_SHAPE_COLUMNS) <= set(_usage_columns(temp_db))
+    await db.close_shared_db()
+
+
+@pytest.mark.anyio
+async def test_new_db_stores_and_returns_request_shape_without_user_columns(temp_db) -> None:
+    await db.init_db()
+    user = await db.create_user(username="shape")
+    await db.log_usage(
+        user["id"], None, "m", 100, 20, 900, 200, "r-timed",
+        cached_tokens=80, prompt_ms=120, predicted_ms=700, ttft_ms=150,
+    )
+    await db.log_usage(user["id"], None, "m", 5, 0, 30, 502, "r-bare")
+
+    rows = {(r["prompt_tokens"]): r for r in await db.get_model_traffic_samples("m")}
+
+    timed, bare = rows[100], rows[5]
+    assert (timed["cached_tokens"], timed["prompt_ms"], timed["predicted_ms"], timed["ttft_ms"]) == (
+        80, 120, 700, 150,
+    )
+    assert all(bare[name] is None for name in _SHAPE_COLUMNS)
+    # Positive control : la requête voit bien des colonnes, et aucune n'identifie quelqu'un.
+    assert set(timed) >= set(_SHAPE_COLUMNS)
+    assert not {"user_id", "api_key_id", "request_id", "username"} & set(timed)
+    await db.close_shared_db()
