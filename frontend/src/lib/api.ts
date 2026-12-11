@@ -13,6 +13,8 @@ import type {
   DraftSearchResponse,
   LlamaMetricsMap,
   ModelAdvice,
+  ModelEvent,
+  ModelEventsAckResponse,
   MetricsOverview,
   ModelEntryCreatePayload,
   ModelEntryUpdatePayload,
@@ -222,6 +224,17 @@ export const api = {
 
   getModelAdvice: (modelId: string) =>
     request<ModelAdvice>(`/admin/models/${encodeURIComponent(modelId)}/advice`),
+
+  listModelEvents: (modelId: string, limit = 50) =>
+    request<ModelEvent[]>(
+      `/admin/models/${encodeURIComponent(modelId)}/events?limit=${limit}`
+    ),
+
+  acknowledgeModelEvents: (modelId: string) =>
+    request<ModelEventsAckResponse>(
+      `/admin/models/${encodeURIComponent(modelId)}/events/ack`,
+      { method: "POST" }
+    ),
 
   searchHubDrafts: (modelId: string, reference?: string) =>
     request<DraftSearchResponse>(

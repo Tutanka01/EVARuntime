@@ -4,18 +4,20 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Eye,
   Loader2,
   Search,
   XCircle,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatGb } from "../lib/format";
-import type { HubPullJob, HubResolveResponse, HubVariant } from "../types/api";
+import type { HubProjector, HubPullJob, HubResolveResponse, HubVariant, HubVision } from "../types/api";
 import { Badge, TechTag } from "./Badge";
 import { Button } from "./Button";
 import { Field, Input, Select } from "./Field";
 import { Modal } from "./Modal";
 import { ProgressBar } from "./ProgressBar";
+import { Switch } from "./Switch";
 
 interface HubPullDialogProps {
   open: boolean;
@@ -36,20 +38,27 @@ const PHASE_LABELS: Record<HubPullJob["phase"], string> = {
   done: "Terminé",
 };
 
-/** Même formule que `hub.Sizing.estimate_gb` côté gateway, qui revalide au lancement. */
-function estimateGb(info: HubResolveResponse, variant: HubVariant, ctx: number): number {
+/**
+ * Même formule que `hub.Sizing.estimate_gb` côté gateway, qui revalide au lancement.
+ * `extraBytes` : le projecteur multimodal, chargé en mémoire GPU avec les poids.
+ */
+function estimateGb(info: HubResolveResponse, variant: HubVariant, ctx: number, extraBytes = 0): number {
   const kv = info.kv_bytes_per_token;
-  if (!kv) return variant.estimated_gb;
+  if (!kv) {
+    if (!extraBytes) return variant.estimated_gb;
+    // `hub.rough_estimate_gb` : (poids × 1,1 + 1 Gio) × 1,2.
+    return Math.ceil((((variant.size_bytes + extraBytes) * 1.1 + GIB) * 1.2) / GIB * 10) / 10;
+  }
   const total =
-    (variant.size_bytes + kv * ctx + info.runtime_overhead_bytes) * (1 + info.safety_margin);
+    (variant.size_bytes + extraBytes + kv * ctx + info.runtime_overhead_bytes) * (1 + info.safety_margin);
   return Math.ceil((total / GIB) * 10) / 10;
 }
 
 /** Même choix que `hub.recommend_variant` : la plus fidèle qui tient, F16/BF16 en dernier recours. */
-function recommend(info: HubResolveResponse, ctx: number): HubVariant | null {
+function recommend(info: HubResolveResponse, ctx: number, extraBytes = 0): HubVariant | null {
   const quantized = info.variants.filter((v) => !v.unquantized);
   const candidates = quantized.length > 0 ? quantized : info.variants;
-  const fitting = candidates.filter((v) => estimateGb(info, v, ctx) <= info.budget_gb);
+  const fitting = candidates.filter((v) => estimateGb(info, v, ctx, extraBytes) <= info.budget_gb);
   if (fitting.length === 0) return null;
   return fitting.reduce((best, v) => (v.size_bytes > best.size_bytes ? v : best));
 }
@@ -90,6 +99,8 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
   const [job, setJob] = useState<HubPullJob | null>(null);
   const [rate, setRate] = useState<number | null>(null);
   const [enabling, setEnabling] = useState(false);
+  const [vision, setVision] = useState(false);
+  const [projector, setProjector] = useState<string | null>(null);
   const sample = useRef<{ t: number; bytes: number } | null>(null);
   const notified = useRef<string | null>(null);
 
@@ -143,7 +154,15 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
     }
   }, [job, onNotify, onRegistered]);
 
-  const recommended = useMemo(() => (info ? recommend(info, ctx) : null), [info, ctx]);
+  const current = info?.variants.find((v) => v.label === selected) ?? null;
+  const chosenProjector = info?.vision.projectors.find((p) => p.label === projector) ?? null;
+  // La vision ne s'applique pas à une entrée revue du catalogue : elle fixe son contenu.
+  const visionOn = vision && info !== null && info.vision.available && !current?.catalogued;
+  const projectorBytes = visionOn && chosenProjector ? chosenProjector.size_bytes : 0;
+  const recommended = useMemo(
+    () => (info ? recommend(info, ctx, projectorBytes) : null),
+    [info, ctx, projectorBytes],
+  );
   const ctxChoices = useMemo(() => {
     const limit = info?.context_length ?? 131072;
     const choices = CTX_CHOICES.filter((c) => c <= limit);
@@ -152,13 +171,14 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
     }
     return choices.length > 0 ? choices : [ctx];
   }, [info, ctx]);
-  const current = info?.variants.find((v) => v.label === selected) ?? null;
-  const currentEstimate = info && current ? estimateGb(info, current, ctx) : null;
+  const currentEstimate = info && current ? estimateGb(info, current, ctx, projectorBytes) : null;
 
   function reset() {
     setInfo(null);
     setSelected(null);
     setAccepted(false);
+    setVision(false);
+    setProjector(null);
     setError(null);
     setCandidates([]);
     setJob(null);
@@ -179,6 +199,8 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
       setCtx(result.ctx_size);
       setSelected(result.recommended ?? result.default_variant);
       setAccepted(false);
+      setVision(result.vision.default_enabled);
+      setProjector(result.vision.recommended ?? null);
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.detail);
@@ -197,7 +219,16 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
   function changeCtx(value: number) {
     setCtx(value);
     if (info) {
-      const best = recommend(info, value);
+      const best = recommend(info, value, projectorBytes);
+      if (best) setSelected(best.label);
+    }
+  }
+
+  function changeVision(on: boolean) {
+    setVision(on);
+    if (info) {
+      const extra = on && chosenProjector ? chosenProjector.size_bytes : 0;
+      const best = recommend(info, ctx, extra);
       if (best) setSelected(best.label);
     }
   }
@@ -212,6 +243,8 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
         revision: info.revision,
         ctx_size: ctx,
         accept_license: accepted,
+        vision: visionOn,
+        projector: visionOn ? projector : null,
       });
       sample.current = null;
       setRate(null);
@@ -297,7 +330,7 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
       </Button>
       <Button variant="primary" onClick={startPull} disabled={!canDownload}>
         {starting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-        <span>{current ? `Télécharger ${current.label}` : "Télécharger"}</span>
+        <span>{current ? `Télécharger ${current.label}${visionOn ? " + vision" : ""}` : "Télécharger"}</span>
       </Button>
     </>
   );
@@ -377,6 +410,12 @@ export function HubPullDialog({ open, onClose, onRegistered, onNotify }: HubPull
               recommended={recommended}
               accepted={accepted}
               onAccept={setAccepted}
+              projectorBytes={projectorBytes}
+              vision={visionOn}
+              onVision={changeVision}
+              projector={projector}
+              onProjector={setProjector}
+              catalogued={current?.catalogued ?? false}
             />
           )}
         </div>
@@ -395,6 +434,12 @@ interface ResolvedViewProps {
   recommended: HubVariant | null;
   accepted: boolean;
   onAccept: (value: boolean) => void;
+  projectorBytes: number;
+  vision: boolean;
+  onVision: (value: boolean) => void;
+  projector: string | null;
+  onProjector: (label: string) => void;
+  catalogued: boolean;
 }
 
 function ResolvedView({
@@ -407,6 +452,12 @@ function ResolvedView({
   recommended,
   accepted,
   onAccept,
+  projectorBytes,
+  vision,
+  onVision,
+  projector,
+  onProjector,
+  catalogued,
 }: ResolvedViewProps) {
   const lic = info.license;
   // Du plus léger au plus fidèle : la lecture suit le compromis taille/qualité.
@@ -473,7 +524,7 @@ function ResolvedView({
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)]">
             {variants.map((v) => {
-              const est = estimateGb(info, v, ctx);
+              const est = estimateGb(info, v, ctx, projectorBytes);
               const fits = est <= info.budget_gb;
               const pct = info.budget_gb > 0 ? Math.min(100, (est / info.budget_gb) * 100) : 100;
               const isSel = v.label === selected;
@@ -534,8 +585,19 @@ function ResolvedView({
       <p className="text-[11px] text-[var(--text-muted)] leading-snug">
         {recommended
           ? `★ ${recommended.label} : la plus fidèle qui tient dans ${formatGb(info.budget_gb)} à ${formatTokens(ctx)} tokens. Une quantisation plus petite répond plus vite et laisse de la place aux autres modèles.`
-          : `Aucune quantisation ne tient dans ${formatGb(info.budget_gb)} à ${formatTokens(ctx)} tokens : réduisez le contexte.`}
+          : `Aucune quantisation ne tient dans ${formatGb(info.budget_gb)} à ${formatTokens(ctx)} tokens : réduisez le contexte${vision ? " ou retirez la vision" : ""}.`}
+        {vision && projectorBytes > 0 && ` Projecteur vision compris (${formatBytes(projectorBytes)}).`}
       </p>
+
+      <VisionPanel
+        vision={info.vision}
+        enabled={vision}
+        onEnabled={onVision}
+        projector={projector}
+        onProjector={onProjector}
+        catalogued={catalogued}
+        ctx={ctx}
+      />
 
       {/* Licence */}
       <div className="rounded-lg border border-[var(--border-subtle)] p-3 space-y-2 text-xs">
@@ -616,6 +678,7 @@ function JobView({ job, rate }: { job: HubPullJob; rate: number | null }) {
         <span className="font-mono font-semibold text-[var(--text-primary)]">{job.model_id}</span>
         <TechTag>{job.repo_id}</TechTag>
         <TechTag>{job.variant}</TechTag>
+        {job.vision && <TechTag highlight>vision {job.projector}</TechTag>}
         <TechTag>ctx {formatTokens(job.ctx_size)}</TechTag>
         {job.status === "completed" && <Badge tone="ok" dot>terminé</Badge>}
         {job.status === "failed" && <Badge tone="danger" dot>échec</Badge>}
@@ -678,6 +741,115 @@ function JobView({ job, rate }: { job: HubPullJob; rate: number | null }) {
           Vous pouvez fermer cette fenêtre : le téléchargement continue dans la gateway et reste visible
           en la rouvrant.
         </p>
+      )}
+    </div>
+  );
+}
+
+const COMPAT_META: Record<HubProjector["compat"], { tone: "ok" | "danger" | "neutral"; label: string }> = {
+  compatible: { tone: "ok", label: "compatible" },
+  incompatible: { tone: "danger", label: "incompatible" },
+  unknown: { tone: "neutral", label: "non vérifié" },
+};
+
+interface VisionPanelProps {
+  vision: HubVision;
+  enabled: boolean;
+  onEnabled: (value: boolean) => void;
+  projector: string | null;
+  onProjector: (label: string) => void;
+  catalogued: boolean;
+  ctx: number;
+}
+
+/** La question de la vision : le projecteur multimodal (mmproj) du dépôt, son coût, sa compatibilité. */
+function VisionPanel({ vision, enabled, onEnabled, projector, onProjector, catalogued, ctx }: VisionPanelProps) {
+  const items = vision.projectors;
+  if (items.length === 0) {
+    return (
+      <p className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+        <Eye className="w-3.5 h-3.5" />
+        Vision : aucun projecteur (mmproj) publié dans ce dépôt — le modèle est servi en texte seul.
+      </p>
+    );
+  }
+  const chosen = items.find((p) => p.label === projector) ?? null;
+  const usable = vision.available && !catalogued;
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)] p-3 space-y-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Eye className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+          <span className="font-medium text-[var(--text-primary)]">Vision (images en entrée)</span>
+          {vision.task && <TechTag>{vision.task}</TechTag>}
+        </div>
+        <Switch
+          checked={enabled && usable}
+          onChange={onEnabled}
+          disabled={!usable}
+          ariaLabel="Télécharger le projecteur et activer la vision"
+          size="sm"
+        />
+      </div>
+      {catalogued ? (
+        <p className="text-[var(--text-muted)]">
+          Entrée revue du catalogue : elle fixe elle-même son projecteur.
+        </p>
+      ) : !vision.available ? (
+        <div className="space-y-1 text-[var(--signal-warn-text)]">
+          <p>Aucun projecteur utilisable avec ce modèle :</p>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {items.map((p) => (
+              <li key={p.label}>
+                <span className="font-mono">{p.file_name}</span> — {p.detail}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <>
+          <p className="text-[var(--text-secondary)] leading-relaxed">
+            Ce dépôt publie un projecteur multimodal. Activée, la vision le télécharge avec les poids (même
+            révision, SHA-256 vérifié) ; il est chargé en mémoire GPU avec le modèle et compté dans
+            l&apos;estimation ci-dessus.
+          </p>
+          {enabled && (
+            <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Projecteur">
+              {items.map((p) => {
+                const disabled = p.compat === "incompatible";
+                const selected = p.label === projector;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={disabled}
+                    onClick={() => onProjector(p.label)}
+                    title={p.detail}
+                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] transition-colors ${
+                      selected
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)]"
+                    } ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
+                  >
+                    <span className="font-mono font-semibold">{p.label}</span>
+                    <span className="font-mono text-[var(--text-muted)]">{formatBytes(p.size_bytes)}</span>
+                    {vision.recommended === p.label && <Badge tone="accent">★</Badge>}
+                    <Badge tone={COMPAT_META[p.compat].tone}>{COMPAT_META[p.compat].label}</Badge>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {enabled && chosen && (
+            <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+              {chosen.detail}. Chaque image consomme des centaines de tokens de contexte : à{" "}
+              {formatTokens(ctx)} tokens, prévoyez-en la place.
+              {chosen.has_audio && " Ce projecteur encode aussi l'audio, que la gateway n'expose pas."}
+            </p>
+          )}
+        </>
       )}
     </div>
   );

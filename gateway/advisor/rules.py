@@ -35,7 +35,9 @@ log = logging.getLogger(__name__)
 
 Severity = Literal["blocker", "warning", "opportunity", "info"]
 Confidence = Literal["measured", "computed", "heuristic"]
-Category = Literal["memory", "context", "throughput", "acceleration", "quality", "measurement"]
+Category = Literal[
+    "memory", "context", "throughput", "acceleration", "quality", "measurement", "stability",
+]
 
 SEVERITY_ORDER: dict[str, int] = {"blocker": 0, "warning": 1, "opportunity": 2, "info": 3}
 
@@ -119,6 +121,9 @@ class Context:
     ram_total_gb: float | None = None
     # llama-server tourne pour ce modèle : « charger » ne relirait aucun journal.
     loaded: bool = False
+    # Résumé du journal des événements sur une fenêtre récente
+    # (`events_api.summarize`) : comptes par type, dernier crash, dernier échec.
+    events: dict[str, Any] | None = None
 
     def p(self, key: str, default: Any = None) -> Any:
         return self.llama_params.get(key, default)
@@ -664,6 +669,66 @@ def rule_speculative_live(ctx: Context) -> list[Finding]:
     return []
 
 
+def _mtp_finding(header: GgufHeader) -> Finding:
+    return Finding(
+        "acceleration.mtp_available", "acceleration", "opportunity",
+        "Le GGUF embarque une tête MTP",
+        f"Ce modèle a été entraîné avec {header.nextn_predict_layers or 1} couche(s) de "
+        "prédiction multi-tokens, incluse(s) dans le fichier. Activée, elle propose les "
+        "tokens suivants sans second modèle ni téléchargement ; seul un petit cache KV "
+        "s'ajoute.",
+        "computed",
+        patch={"speculative": {"type": "mtp", "draft_max": _MTP_DRAFT_MAX}},
+        docs=DOCS_SPECULATIVE,
+        action=dict(_AB_TEST),
+    )
+
+
+def _advanced_finding(option: AdvancedOption) -> Finding:
+    return Finding(
+        f"acceleration.{option.method}", "acceleration", "info",
+        f"{'EAGLE-3' if option.method == 'eagle3' else 'DFlash'} publié pour {option.target_hint}",
+        "Une tête entraînée pour ce modèle précis atteint en général une meilleure "
+        "acceptation qu'un petit modèle généraliste. Elle n'est pas publiée en GGUF : "
+        "convertissez-la contre la cible avec llama.cpp, puis déclarez-la comme draft.",
+        "heuristic",
+        action={"kind": "convert", **option.to_dict()},
+        docs=DOCS_SPECULATIVE,
+    )
+
+
+def _ngram_finding() -> Finding:
+    return Finding(
+        "acceleration.ngram_mod", "acceleration", "info",
+        "ngram-mod : accélération sans mémoire pour code et RAG",
+        "Propose la suite d'un passage déjà présent dans le contexte (code modifié, "
+        "citations de documents, reformulations). Aucun modèle supplémentaire ; sans "
+        "effet sur une conversation libre.",
+        "heuristic",
+        patch={"speculative": dict(_NGRAM_MOD)},
+        docs=DOCS_SPECULATIVE,
+        action=dict(_AB_TEST),
+    )
+
+
+def speculative_alternatives(
+    header: GgufHeader, advanced: Sequence[AdvancedOption], current_type: str | None = None,
+) -> list[Finding]:
+    """
+    Les accélérations qui ne demandent aucun draft à télécharger : tête MTP du
+    fichier, têtes EAGLE-3/DFlash publiées pour cette cible (à convertir),
+    ngram-mod. Mêmes constats que `rule_speculative_options` ; la recherche de
+    drafts sur Hugging Face les rend quand elle ne trouve rien d'utilisable.
+    """
+    out: list[Finding] = []
+    if header.has_mtp and current_type != "mtp":
+        out.append(_mtp_finding(header))
+    out += [_advanced_finding(option) for option in advanced]
+    if not header.has_mtp and current_type != "ngram-mod":
+        out.append(_ngram_finding())
+    return out
+
+
 def rule_speculative_options(ctx: Context) -> list[Finding]:
     """Aucun speculative decoding configuré : ce qui est disponible pour ce modèle."""
     if ctx.speculative is not None or ctx.header is None:
@@ -672,18 +737,7 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     dk, dv = _draft_cache(ctx)
     if header.has_mtp:
-        out.append(Finding(
-            "acceleration.mtp_available", "acceleration", "opportunity",
-            "Le GGUF embarque une tête MTP",
-            f"Ce modèle a été entraîné avec {header.nextn_predict_layers or 1} couche(s) de "
-            "prédiction multi-tokens, incluse(s) dans le fichier. Activée, elle propose les "
-            "tokens suivants sans second modèle ni téléchargement ; seul un petit cache KV "
-            "s'ajoute.",
-            "computed",
-            patch={"speculative": {"type": "mtp", "draft_max": _MTP_DRAFT_MAX}},
-            docs=DOCS_SPECULATIVE,
-            action=dict(_AB_TEST),
-        ))
+        out.append(_mtp_finding(header))
     useful = [d for d in ctx.local_drafts if d.useful]
     if useful:
         best = useful[0]
@@ -703,41 +757,28 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
             action=dict(_AB_TEST),
             docs=DOCS_SPECULATIVE,
         ))
-    elif families_for(header):
-        bases = ", ".join(b for f in families_for(header) for b in f.bases)
+    elif families_for(header) or header.tokenizer is not None:
+        families = families_for(header)
+        bases = ", ".join(b for f in families for b in f.bases)
+        where = (
+            f"Candidats de la même famille : {bases}, complétés par une recherche par éditeur "
+            "et famille sur le Hub."
+            if families else
+            "Aucune famille de la table pour ce modèle : la recherche interroge le Hub par "
+            "éditeur et famille (d'après l'en-tête GGUF) pour trouver de plus petits modèles."
+        )
         out.append(Finding(
             "acceleration.hub_draft", "acceleration", "opportunity",
             "Chercher un draft compatible sur Hugging Face",
-            f"Aucun draft utilisable sur disque. Candidats de la même famille : {bases}. "
-            "Chaque candidat est vérifié sur son en-tête distant (vocabulaire, taille) avant "
-            "d'être proposé au téléchargement.",
+            f"Aucun draft utilisable sur disque. {where} Chaque candidat est vérifié sur son "
+            "en-tête distant (vocabulaire, taille) avant d'être proposé au téléchargement.",
             "heuristic",
             action={"kind": "search_hub_drafts"},
             docs=DOCS_SPECULATIVE,
         ))
-    for option in ctx.advanced:
-        out.append(Finding(
-            f"acceleration.{option.method}", "acceleration", "info",
-            f"{'EAGLE-3' if option.method == 'eagle3' else 'DFlash'} publié pour {option.target_hint}",
-            "Une tête entraînée pour ce modèle précis atteint en général une meilleure "
-            "acceptation qu'un petit modèle généraliste. Elle n'est pas publiée en GGUF : "
-            "convertissez-la contre la cible avec llama.cpp, puis déclarez-la comme draft.",
-            "heuristic",
-            action={"kind": "convert", **option.to_dict()},
-            docs=DOCS_SPECULATIVE,
-        ))
+    out += [_advanced_finding(option) for option in ctx.advanced]
     if not header.has_mtp:
-        out.append(Finding(
-            "acceleration.ngram_mod", "acceleration", "info",
-            "ngram-mod : accélération sans mémoire pour code et RAG",
-            "Propose la suite d'un passage déjà présent dans le contexte (code modifié, "
-            "citations de documents, reformulations). Aucun modèle supplémentaire ; sans "
-            "effet sur une conversation libre.",
-            "heuristic",
-            patch={"speculative": dict(_NGRAM_MOD)},
-            docs=DOCS_SPECULATIVE,
-            action=dict(_AB_TEST),
-        ))
+        out.append(_ngram_finding())
     return out
 
 
@@ -787,7 +828,139 @@ def rule_reasoning(ctx: Context) -> list[Finding]:
     )]
 
 
+# ── Stabilité (journal des événements) ────────────────────────────────────────
+
+_CRASH_WARN = 2
+_LOAD_FAIL_WARN = 2
+_EVICTIONS_THRASH = 3
+
+# Signal → cause probable et correction, pour un code asyncio (-N) ou shell (128+N).
+# Numéros POSIX communs à Linux et macOS ; les autres signaux (SIGSYS…) passent
+# par `exit_hint`, calculé côté gateway avec les numéros de l'hôte.
+_SIGNAL_ADVICE: dict[int, tuple[str, str]] = {
+    9: (
+        "SIGKILL",
+        "Tué par SIGKILL : le plus souvent l'OOM killer du noyau ou la limite mémoire de "
+        "l'unité systemd (MemoryMax), donc la mémoire hôte. Réduisez l'empreinte : "
+        "ctx_size, parallel, n_gpu_layers (moins de couches en RAM unifiée), cache KV "
+        "quantisé, ou un vram_gb plus juste pour que la gateway évince avant.",
+    ),
+    6: (
+        "SIGABRT",
+        "Arrêt sur assertion (SIGABRT) : souvent une allocation CUDA refusée en cours de "
+        "génération (contexte ou batch trop grands pour la VRAM réelle). Réduisez ctx_size, "
+        "ubatch_size ou parallel, ou passez le cache KV en q8_0.",
+    ),
+    11: (
+        "SIGSEGV",
+        "Erreur de segmentation (SIGSEGV) : défaut du runtime ou combinaison d'options non "
+        "prise en charge pour ce modèle. Vérifiez la version de llama.cpp et retirez les "
+        "options récentes (speculative, MTP) une à une.",
+    ),
+}
+
+
+def _signal_of(returncode: Any) -> int | None:
+    if not isinstance(returncode, int) or isinstance(returncode, bool):
+        return None
+    if returncode < 0:
+        return -returncode
+    if returncode > 128:
+        return returncode - 128
+    return None
+
+
+def _event_counts(ctx: Context) -> dict[str, int]:
+    return (ctx.events or {}).get("counts") or {}
+
+
+def rule_repeated_crashes(ctx: Context) -> list[Finding]:
+    counts = _event_counts(ctx)
+    crashes = int(counts.get("crashed", 0))
+    if crashes <= 0:
+        return []
+    window = int((ctx.events or {}).get("window_hours", 24))
+    last = (ctx.events or {}).get("last_crash") or {}
+    data = last.get("data") or {}
+    returncode = data.get("returncode")
+    sig = _signal_of(returncode)
+    advice = _SIGNAL_ADVICE.get(sig) if sig is not None else None
+    parts = [
+        f"llama-server s'est arrêté {crashes} fois en {window} h alors qu'il servait "
+        f"(dernier arrêt : {data.get('exit') or f'code {returncode}'}, {last.get('created_at', '?')})."
+    ]
+    if advice:
+        parts.append(advice[1])
+    elif data.get("exit_hint"):
+        parts.append(f"Cause probable : {data['exit_hint']}.")
+    if last.get("detail"):
+        parts.append(f"Dernières erreurs : {last['detail']}")
+    severity: Severity = "warning" if crashes >= _CRASH_WARN else "info"
+    return [Finding(
+        "stability.crashes", "stability", severity,
+        f"{crashes} crash{'s' if crashes > 1 else ''} en {window} h",
+        " ".join(parts),
+        "measured",
+        evidence={
+            "crashes": crashes, "window_hours": window, "returncode": returncode,
+            "signal": advice[0] if advice else None,
+        },
+    )]
+
+
+def rule_repeated_load_failures(ctx: Context) -> list[Finding]:
+    counts = _event_counts(ctx)
+    failures = int(counts.get("load_failed", 0))
+    if failures <= 0:
+        return []
+    window = int((ctx.events or {}).get("window_hours", 24))
+    last = (ctx.events or {}).get("last_load_failure") or {}
+    detail = (
+        f"{failures} échec{'s' if failures > 1 else ''} de chargement en {window} h "
+        f"(dernier : {last.get('created_at', '?')}, origine {last.get('source') or 'inconnue'})."
+    )
+    if last.get("detail"):
+        detail += f" Diagnostic : {last['detail']}"
+    severity: Severity = "warning" if failures >= _LOAD_FAIL_WARN else "info"
+    return [Finding(
+        "stability.load_failures", "stability", severity,
+        "Chargements en échec" if failures > 1 else "Dernier chargement en échec",
+        detail,
+        "measured",
+        evidence={"load_failures": failures, "window_hours": window},
+    )]
+
+
+def rule_lru_thrash(ctx: Context) -> list[Finding]:
+    counts = _event_counts(ctx)
+    evictions = int(counts.get("evicted", 0))
+    if evictions < _EVICTIONS_THRASH:
+        return []
+    window = int((ctx.events or {}).get("window_hours", 24))
+    loads = int(counts.get("load_ok", 0))
+    return [Finding(
+        "stability.lru_thrash", "stability", "info",
+        f"Évincé {evictions} fois en {window} h",
+        f"Ce modèle a été déchargé {evictions} fois pour faire place à un autre, et rechargé "
+        f"{loads} fois : chaque retour coûte un démarrage à froid aux requêtes qui l'attendent. "
+        "Les modèles servis ensemble ne tiennent pas dans le budget VRAM : réduisez leur "
+        "empreinte (contexte, cache KV quantisé), ajustez leur vram_gb à la mesure, ou "
+        "regroupez les usages sur moins de modèles.",
+        "measured",
+        evidence={"evictions": evictions, "loads": loads, "window_hours": window},
+    )]
+
+
+# Règles qui ne lisent que le journal : appliquées même sans en-tête GGUF lisible.
+EVENT_RULES: tuple[Callable[[Context], list[Finding]], ...] = (
+    rule_repeated_crashes,
+    rule_repeated_load_failures,
+    rule_lru_thrash,
+)
+
+
 RULES: tuple[Callable[[Context], list[Finding]], ...] = (
+    *EVENT_RULES,
     rule_fit,
     rule_draft_configured,
     rule_moe_unified,

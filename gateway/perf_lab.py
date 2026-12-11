@@ -45,6 +45,7 @@ import httpx
 
 import benchmark
 import load_report
+import model_events
 import perf_workload
 from advisor import report, search
 from model_registry import ModelRegistry
@@ -414,6 +415,7 @@ class PerfLab:
         base_params: Mapping[str, Any],
         base_spec: Mapping[str, Any] | None,
     ) -> None:
+        model_events.set_load_source("lab")
         token = object()
         reserved = False
         cancelled = False

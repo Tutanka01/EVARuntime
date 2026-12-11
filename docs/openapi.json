@@ -93,7 +93,8 @@
               "throughput",
               "acceleration",
               "quality",
-              "measurement"
+              "measurement",
+              "stability"
             ],
             "title": "Category",
             "type": "string"
@@ -667,6 +668,23 @@
             ],
             "title": "Path"
           },
+          "provenance": {
+            "anyOf": [
+              {
+                "enum": [
+                  "curated",
+                  "operator",
+                  "discovered"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Candidat Hugging Face : table revue (curated), dépôt saisi (operator) ou recherche par éditeur et famille (discovered). Null sur disque.",
+            "title": "Provenance"
+          },
           "quant": {
             "anyOf": [
               {
@@ -820,6 +838,14 @@
       },
       "DraftSearchResponse": {
         "properties": {
+          "alternatives": {
+            "description": "Accélérations sans draft à télécharger (MTP, EAGLE-3/DFlash, ngram-mod), rendues quand aucun candidat n'est utilisable",
+            "items": {
+              "$ref": "#/components/schemas/AdviceFinding"
+            },
+            "title": "Alternatives",
+            "type": "array"
+          },
           "candidates": {
             "items": {
               "$ref": "#/components/schemas/DraftCandidateResponse"
@@ -827,11 +853,31 @@
             "title": "Candidates",
             "type": "array"
           },
+          "explanation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pourquoi aucun candidat n'est utilisable ; null s'il y en a un",
+            "title": "Explanation"
+          },
           "problems": {
             "items": {
               "type": "string"
             },
             "title": "Problems",
+            "type": "array"
+          },
+          "searched": {
+            "description": "Recherches Hub faites au-delà de la table (« éditeur · famille »)",
+            "items": {
+              "type": "string"
+            },
+            "title": "Searched",
             "type": "array"
           }
         },
@@ -1885,6 +1931,59 @@
         "title": "HubLicenseResponse",
         "type": "object"
       },
+      "HubProjectorResponse": {
+        "properties": {
+          "compat": {
+            "description": "Lu sur les en-têtes distants : la dimension produite par le projecteur doit être celle du modèle texte (règle de llama.cpp). unknown : vérifiée seulement au chargement",
+            "enum": [
+              "compatible",
+              "incompatible",
+              "unknown"
+            ],
+            "title": "Compat",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "file_name": {
+            "description": "Nom du fichier dans le dépôt",
+            "title": "File Name",
+            "type": "string"
+          },
+          "has_audio": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Le projecteur encode aussi l'audio (non exposé)",
+            "title": "Has Audio"
+          },
+          "label": {
+            "description": "Format du projecteur (F16, BF16, Q8_0…), ou son nom de fichier",
+            "title": "Label",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "file_name",
+          "size_bytes",
+          "compat",
+          "detail"
+        ],
+        "title": "HubProjectorResponse",
+        "type": "object"
+      },
       "HubPullJobResponse": {
         "properties": {
           "artifact_path": {
@@ -1964,6 +2063,17 @@
             "title": "Phase",
             "type": "string"
           },
+          "projector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Projector"
+          },
           "purpose": {
             "default": "model",
             "enum": [
@@ -2007,6 +2117,12 @@
           "variant": {
             "title": "Variant",
             "type": "string"
+          },
+          "vision": {
+            "default": false,
+            "description": "Le projecteur multimodal est téléchargé avec les poids",
+            "title": "Vision",
+            "type": "boolean"
           },
           "vram_gb": {
             "anyOf": [
@@ -2057,6 +2173,21 @@
             "title": "Ctx Size",
             "type": "integer"
           },
+          "projector": {
+            "anyOf": [
+              {
+                "maxLength": 205,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Projecteur choisi (libellé ou nom de fichier rendu par l'estimation) ; défaut : celui que l'estimation recommande",
+            "title": "Projector"
+          },
           "purpose": {
             "default": "model",
             "description": "draft : le fichier est téléchargé sans être inscrit au registre, pour servir de modèle draft à un autre",
@@ -2079,6 +2210,12 @@
             "pattern": "^[0-9a-f]{40}$",
             "title": "Revision",
             "type": "string"
+          },
+          "vision": {
+            "default": false,
+            "description": "Télécharge aussi le projecteur multimodal (mmproj) du dépôt et inscrit la capability vision ; refusé pour un draft",
+            "title": "Vision",
+            "type": "boolean"
           }
         },
         "required": [
@@ -2265,6 +2402,10 @@
             },
             "title": "Variants",
             "type": "array"
+          },
+          "vision": {
+            "$ref": "#/components/schemas/HubVisionResponse",
+            "description": "Projecteurs multimodaux (mmproj) du dépôt : la vision proposée à l'opérateur"
           }
         },
         "required": [
@@ -2281,7 +2422,8 @@
           "ctx_size",
           "default_variant",
           "variants",
-          "license"
+          "license",
+          "vision"
         ],
         "title": "HubResolveResponse",
         "type": "object"
@@ -2358,6 +2500,58 @@
           "registered"
         ],
         "title": "HubVariantResponse",
+        "type": "object"
+      },
+      "HubVisionResponse": {
+        "properties": {
+          "available": {
+            "description": "Un projecteur utilisable est publié, et l'entrée n'est pas fixée par le catalogue",
+            "title": "Available",
+            "type": "boolean"
+          },
+          "default_enabled": {
+            "description": "La console coche la vision d'office",
+            "title": "Default Enabled",
+            "type": "boolean"
+          },
+          "projectors": {
+            "items": {
+              "$ref": "#/components/schemas/HubProjectorResponse"
+            },
+            "title": "Projectors",
+            "type": "array"
+          },
+          "recommended": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Projecteur retenu sans choix explicite",
+            "title": "Recommended"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tâche déclarée par Hugging Face (ex. image-text-to-text)",
+            "title": "Task"
+          }
+        },
+        "required": [
+          "available",
+          "default_enabled",
+          "projectors"
+        ],
+        "title": "HubVisionResponse",
         "type": "object"
       },
       "KeyCreate": {
@@ -2972,6 +3166,19 @@
           "drafts": {
             "$ref": "#/components/schemas/AdviceDraftsResponse"
           },
+          "events": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Journal des 24 dernières heures : comptes par type, dernier crash, dernier échec de chargement",
+            "title": "Events"
+          },
           "findings": {
             "items": {
               "$ref": "#/components/schemas/AdviceFinding"
@@ -3300,6 +3507,96 @@
         "title": "ModelEntryUpdate",
         "type": "object"
       },
+      "ModelEventResponse": {
+        "description": "Un événement du cycle de vie d'un modèle (GET /admin/models/{id}/events).",
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "data": {
+            "additionalProperties": true,
+            "description": "returncode, exit, exit_hint, load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node",
+            "title": "Data",
+            "type": "object"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Diagnostic assaini (ni chemin, ni URL, ni contenu de requête)",
+            "title": "Detail"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "load_ok",
+              "load_failed",
+              "crashed",
+              "evicted",
+              "idle_unloaded",
+              "config_changed"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "source": {
+            "description": "admin | v1 | benchmark | lab | watchdog | unknown",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "model_id",
+          "kind",
+          "source"
+        ],
+        "title": "ModelEventResponse",
+        "type": "object"
+      },
+      "ModelEventsAckResponse": {
+        "properties": {
+          "acknowledged": {
+            "title": "Acknowledged",
+            "type": "integer"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id",
+          "acknowledged"
+        ],
+        "title": "ModelEventsAckResponse",
+        "type": "object"
+      },
       "ModelFileEntry": {
         "properties": {
           "is_mmproj": {
@@ -3346,6 +3643,29 @@
           }
         },
         "title": "ModelFilesResponse",
+        "type": "object"
+      },
+      "ModelIncidentSummary": {
+        "description": "Dernier incident non acquitté d'un modèle (échec de chargement, crash).",
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "load_failed",
+              "crashed"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "created_at"
+        ],
+        "title": "ModelIncidentSummary",
         "type": "object"
       },
       "ModelInspectRequest": {
@@ -3432,6 +3752,16 @@
               }
             ],
             "title": "Idle Seconds"
+          },
+          "last_incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelIncidentSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_load_seconds": {
             "anyOf": [
@@ -3552,6 +3882,17 @@
           "state": {
             "title": "State",
             "type": "string"
+          },
+          "unacked_incidents": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unacked Incidents"
           },
           "uptime_seconds": {
             "anyOf": [
@@ -5993,7 +6334,7 @@
     },
     "/admin/models/{model_id}/drafts/search": {
       "post": {
-        "description": "Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.\n\nChaque candidat est résolu comme `evaruntime models pull` (éditeur, puis\nggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF\nest lu à distance : le vocabulaire est comparé à celui de la cible selon la\nrègle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre\nla recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec\n`purpose: \"draft\"` s'en charge ensuite.",
+        "description": "Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.\n\nSources : le dépôt saisi, la table revue des familles, puis une recherche\nbornée par éditeur et famille d'après l'en-tête GGUF (`advisor/discovery.py`).\nChaque candidat est résolu comme `evaruntime models pull` (éditeur, puis\nggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF\nest lu à distance : le vocabulaire est comparé à celui de la cible selon la\nrègle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre\nla recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec\n`purpose: \"draft\"` s'en charge ensuite. Si aucun candidat n'est utilisable,\nla réponse dit pourquoi et liste les accélérations sans téléchargement.",
         "operationId": "search_hub_drafts_admin_models__model_id__drafts_search_post",
         "parameters": [
           {
@@ -6045,6 +6386,118 @@
         "summary": "Search Hub Drafts",
         "tags": [
           "advisor"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/events": {
+      "get": {
+        "description": "Journal du modèle, le plus récent d'abord : la cause d'un échec ou d'un\ncrash reste consultable après coup. Rétention : 90 jours, 200 événements\npar modèle au plus.",
+        "operationId": "list_model_events_admin_models__model_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ModelEventResponse"
+                  },
+                  "title": "Response List Model Events Admin Models  Model Id  Events Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Model Events",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/events/ack": {
+      "post": {
+        "description": "Acquitte tous les événements du modèle : plus d'incident en attente.",
+        "operationId": "acknowledge_model_events_admin_models__model_id__events_ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelEventsAckResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Acknowledge Model Events",
+        "tags": [
+          "events"
         ]
       }
     },

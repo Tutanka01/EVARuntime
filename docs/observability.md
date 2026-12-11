@@ -278,6 +278,9 @@ Métriques exposées (noms exacts) :
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
 | `eva_inference_ttft_seconds` | histogram | `model`, `node`, `outcome` | Temps entre la réception de la requête et le premier delta SSE significatif (`content`, `reasoning_content` ou `tool_calls`; queue et chargement inclus) |
 | `eva_model_load_seconds` | histogram | `model`, `node`, `outcome` | Durée d'un appel réel de chargement local ou distant |
+| `eva_model_load_failures_total` | counter | `model` | Chargements en échec depuis le démarrage de la gateway (une série à 0 par modèle du registre) |
+| `eva_model_crashes_total` | counter | `model` | Arrêts inattendus de llama-server en service (watchdog), depuis le démarrage |
+| `eva_model_evictions_total` | counter | `model` | Évictions LRU au profit d'un autre modèle, depuis le démarrage |
 | `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue locale de capacité VRAM/ports |
 | `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé (b13079), qui ne publie plus cette série |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |

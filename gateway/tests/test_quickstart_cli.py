@@ -29,7 +29,7 @@ from bootstrap import catalog as catalog_mod
 from bootstrap import hub
 from bootstrap import quickstart as qs
 from bootstrap import runtime_pins as rp
-from tests.test_bootstrap_hub import BASE, FakeHub, repo, sibling, tiny_hub
+from tests.test_bootstrap_hub import BASE, MMPROJ_F16, FakeHub, gguf_bytes, repo, seer, sibling, tiny_hub
 from tests.test_quickstart import GOOD_VERSION, NO_DEVICE, SECRET, FakeGateway, _script, place_release
 
 RAW_KEY = "sk-cle-brute-de-test"
@@ -364,8 +364,13 @@ def terminal(wired, monkeypatch):
     def sizing(resolution, *, transport=None):
         header = asyncio.run(hub.probe_header(resolution.source, resolution.variant, transport=wired.hub))
         return hub.sizing_of(header, resolution.source)
+    real_projector_check = qs.hub_projector_check
+
+    def projector_check(resolution, projector, *, transport=None):
+        return real_projector_check(resolution, projector, transport=wired.hub)
     monkeypatch.setattr(qs, "resolve_hub_model", resolve)
     monkeypatch.setattr(qs, "hub_sizing", sizing)
+    monkeypatch.setattr(qs, "hub_projector_check", projector_check)
     return wired
 
 
@@ -893,3 +898,58 @@ def test_os_error_is_a_failed_step_not_a_traceback(wired, monkeypatch):
     result = run("runtime", "install")
     assert result.exit_code == 1 and "✗ Runtime" in result.output and "Permission denied" in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+# ── Vision : le projecteur multimodal d'un dépôt Hugging Face ────────────────
+
+def _registered(terminal) -> dict:
+    return next(body for method, path, body in terminal.gateway.calls if (method, path) == ("POST", "/admin/models"))
+
+
+@pytest.fixture
+def vision_hub(terminal):
+    terminal.hub = FakeHub(
+        seer(MMPROJ_F16), repo("acme/Plain-GGUF", [sibling("Plain-Q4_K_M.gguf", gguf_bytes(4096))]),
+    )
+    return terminal
+
+
+def test_pull_asks_for_vision_when_the_repo_publishes_a_projector(vision_hub):
+    result = ask(["models", "pull", "acme/Seer-4B-GGUF:Q4_K_M"], "y\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Activer la vision" in result.output and "Vision : projecteur F16" in result.output
+    body = _registered(vision_hub)
+    assert "vision" in body["capabilities"] and body["mmproj_path"].endswith("acme-seer-4b-gguf-mmproj-F16.gguf")
+    assert body["mmproj_sha256"] == MMPROJ_F16["lfs"]["sha256"]
+
+
+def test_vision_declined_or_disabled_keeps_the_model_text_only(vision_hub):
+    declined = ask(["models", "pull", "acme/Seer-4B-GGUF:Q4_K_M"], "n\ny\n")
+    assert declined.exit_code == 0, declined.output
+    assert "vision" not in _registered(vision_hub)["capabilities"]
+
+    vision_hub.gateway.calls.clear()
+    disabled = ask(["models", "pull", "acme/Seer-4B-GGUF:Q8_0", "--no-vision"], "y\n")
+    assert disabled.exit_code == 0, disabled.output
+    assert "Activer la vision" not in disabled.output
+    assert "mmproj_path" not in _registered(vision_hub)
+
+
+def test_without_terminal_vision_follows_the_repo_and_is_refused_where_absent(vision_hub, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    scripted = run("models", "pull", "acme/Seer-4B-GGUF:Q4_K_M", "--yes")
+    assert scripted.exit_code == 0, scripted.output
+    assert "vision" in _registered(vision_hub)["capabilities"]
+
+    absent = run("models", "pull", "acme/Plain-GGUF", "--yes", "--vision")
+    assert absent.exit_code == 1 and "aucun projecteur" in absent.output
+    assert vision_hub.downloads == ["seer-4b-q4_k_m"]
+
+
+def test_a_projector_that_is_not_one_is_set_aside_without_a_question(terminal):
+    """Tiny publie un « mmproj » qui n'est pas un projecteur (architecture qwen2) : texte seul, sans question."""
+    result = ask(["models", "pull", "ggml-org/Tiny-1B-GGUF:Q4_0"], "y\n")
+    assert result.exit_code == 0, result.output
+    assert "écarté" in result.output and "Activer la vision" not in result.output
+    assert "vision" not in _registered(terminal)["capabilities"]

@@ -25,10 +25,17 @@ import socket
 import time
 from collections import deque
 
+import model_events
 from config import settings
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from model_registry import ModelDefinition, ModelRegistry
-from server_manager import LOAD_CAPACITY_MARKERS, ModelState, ServerManager, describe_exit
+from server_manager import (
+    LOAD_CAPACITY_MARKERS,
+    ModelState,
+    ServerManager,
+    admin_load_error_message,
+    describe_exit,
+)
 from telemetry import CAPACITY_QUEUE_SECONDS
 
 log = logging.getLogger(__name__)
@@ -120,6 +127,27 @@ def _port_is_occupied(port: int, host: str = "127.0.0.1", connect_timeout: float
             return True
     except Exception:
         return False
+
+
+def _record_manager_event(model_id: str, kind: str, data: dict) -> None:
+    """
+    Événements que seul le ServerManager voit (crash, inactivité).
+
+    Constatés par le watchdog, hors de toute requête : l'origine est
+    « watchdog » et aucun identifiant de requête n'est rattaché (la tâche du
+    watchdog hérite du contexte de la requête qui avait chargé le modèle).
+    """
+    if kind == model_events.CRASHED:
+        model_events.record(
+            model_id, kind, source="watchdog", with_request_id=False,
+            detail=data.get("diagnostic"),
+            data=model_events.exit_data(data.get("returncode")),
+        )
+    elif kind == model_events.IDLE_UNLOADED:
+        model_events.record(
+            model_id, kind, source="watchdog", with_request_id=False,
+            data={"idle_seconds": data.get("idle_seconds")},
+        )
 
 
 # ── Erreurs d'admission VRAM ──────────────────────────────────────────────────
@@ -300,6 +328,9 @@ class LocalModelManager:
         last_error: Exception | None = None
         for attempt in range(2):
             model = self._admitted_model(model_id, owner)
+            # Seul l'appelant qui crée le manager journalise le chargement :
+            # les requêtes qui attendent le même chargement ne le dupliquent pas.
+            created = False
 
             manager = self._managers.get(model_id)
             if manager and manager.state == ModelState.READY:
@@ -335,6 +366,7 @@ class LocalModelManager:
 
                     manager = self._new_server_manager(model, port)
                     self._managers[model_id] = manager
+                    created = True
                     log.info(
                         "Nouveau ServerManager créé pour '%s' sur port %d "
                         "(%.1f GB VRAM estimée, budget restant après : %.1f GB)",
@@ -345,9 +377,21 @@ class LocalModelManager:
             try:
                 await manager.ensure_loaded()
                 self._admitted_model(model_id, owner)
+                if created:
+                    model_events.record(
+                        model_id, model_events.LOAD_OK,
+                        data={"load_seconds": getattr(manager, "last_load_seconds", None)},
+                    )
                 return manager
             except Exception as exc:
                 last_error = exc
+                if created:
+                    # Le diagnostic (stderr assaini) disparaît avec le manager :
+                    # le journal le garde pour la console.
+                    model_events.record(
+                        model_id, model_events.LOAD_FAILED,
+                        detail=admin_load_error_message(exc),
+                    )
                 await self._forget_failed_manager(model_id, manager)
                 if attempt == 0 and self._is_load_capacity_error(exc):
                     force_extra_eviction = True
@@ -380,6 +424,7 @@ class LocalModelManager:
             on_unload=on_unload,
             on_capacity_change=self._notify_capacity_changed,
         )
+        manager.on_event = lambda kind, data: _record_manager_event(model.id, kind, data)
         manager_ref = manager
         return manager
 
@@ -738,6 +783,10 @@ class LocalModelManager:
             self._registry.get(lru_id).vram_gb if self._registry.get(lru_id) else 0.0,
         )
 
+        model_events.record(
+            lru_id, model_events.EVICTED,
+            data={"evicted_for": exclude, "idle_seconds": round(lru_mgr.idle_seconds, 1)},
+        )
         await lru_mgr.unload(reason=f"LRU eviction pour '{exclude}'")
         return True
 
@@ -1305,6 +1354,7 @@ class LocalModelManager:
                     "sha256_configured": bool(getattr(model, "sha256", None)),
                 }
             entry["reserved_by_lab"] = model.id in self._reservations
+            entry.update(model_events.incident_summary(model.id))
             models_status.append(entry)
 
         vram_budget = {

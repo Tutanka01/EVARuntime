@@ -397,6 +397,12 @@ class BootstrapModelSync(BaseModel):
 
 # ── Statut système multi-modèles ──────────────────────────────────────────────
 
+class ModelIncidentSummary(BaseModel):
+    """Dernier incident non acquitté d'un modèle (échec de chargement, crash)."""
+    kind: Literal["load_failed", "crashed"]
+    created_at: str
+
+
 class ModelStatusResponse(BaseModel):
     """État live d'un modèle (chargé ou non)."""
     id: str
@@ -428,6 +434,38 @@ class ModelStatusResponse(BaseModel):
     # Local : modèle réservé par le labo de performance (mesure exclusive en
     # cours, clients refusés en 503 + Retry-After).
     reserved_by_lab: Optional[bool] = None
+    # Journal des événements (`model_events.py`) : incidents (échec de
+    # chargement, crash) non encore acquittés par un opérateur, et le dernier.
+    unacked_incidents: Optional[int] = None
+    last_incident: Optional[ModelIncidentSummary] = None
+
+
+ModelEventKind = Literal[
+    "load_ok", "load_failed", "crashed", "evicted", "idle_unloaded", "config_changed",
+]
+
+
+class ModelEventResponse(BaseModel):
+    """Un événement du cycle de vie d'un modèle (GET /admin/models/{id}/events)."""
+    id: int
+    created_at: str
+    model_id: str
+    kind: ModelEventKind
+    source: str = Field(..., description="admin | v1 | benchmark | lab | watchdog | unknown")
+    detail: Optional[str] = Field(
+        None, description="Diagnostic assaini (ni chemin, ni URL, ni contenu de requête)",
+    )
+    data: dict[str, Any] = Field(
+        default_factory=dict,
+        description="returncode, exit, exit_hint, load_seconds, evicted_for, request_id, "
+                    "changed_keys, idle_seconds, node",
+    )
+    acknowledged_at: Optional[str] = None
+
+
+class ModelEventsAckResponse(BaseModel):
+    model_id: str
+    acknowledged: int
 
 
 class GpuVramSampleResponse(BaseModel):
@@ -857,6 +895,31 @@ class HubVariantResponse(BaseModel):
     registered: bool
 
 
+class HubProjectorResponse(BaseModel):
+    label: str = Field(..., description="Format du projecteur (F16, BF16, Q8_0…), ou son nom de fichier")
+    file_name: str = Field(..., description="Nom du fichier dans le dépôt")
+    size_bytes: int
+    compat: Literal["compatible", "incompatible", "unknown"] = Field(
+        ...,
+        description=(
+            "Lu sur les en-têtes distants : la dimension produite par le projecteur doit être celle "
+            "du modèle texte (règle de llama.cpp). unknown : vérifiée seulement au chargement"
+        ),
+    )
+    detail: str
+    has_audio: Optional[bool] = Field(None, description="Le projecteur encode aussi l'audio (non exposé)")
+
+
+class HubVisionResponse(BaseModel):
+    available: bool = Field(
+        ..., description="Un projecteur utilisable est publié, et l'entrée n'est pas fixée par le catalogue",
+    )
+    default_enabled: bool = Field(..., description="La console coche la vision d'office")
+    recommended: Optional[str] = Field(None, description="Projecteur retenu sans choix explicite")
+    task: Optional[str] = Field(None, description="Tâche déclarée par Hugging Face (ex. image-text-to-text)")
+    projectors: list[HubProjectorResponse]
+
+
 class HubResolveResponse(BaseModel):
     requested_repo_id: str
     repo_id: str = Field(..., description="Dépôt GGUF retenu (une conversion si le dépôt demandé n'en a pas)")
@@ -885,6 +948,9 @@ class HubResolveResponse(BaseModel):
             "du service) ; null : connexion directe"
         ),
     )
+    vision: HubVisionResponse = Field(
+        ..., description="Projecteurs multimodaux (mmproj) du dépôt : la vision proposée à l'opérateur",
+    )
 
 
 class HubPullRequest(BaseModel):
@@ -906,6 +972,16 @@ class HubPullRequest(BaseModel):
         description="draft : le fichier est téléchargé sans être inscrit au registre, "
                     "pour servir de modèle draft à un autre",
     )
+    vision: bool = Field(
+        False,
+        description="Télécharge aussi le projecteur multimodal (mmproj) du dépôt et inscrit la "
+                    "capability vision ; refusé pour un draft",
+    )
+    projector: Optional[str] = Field(
+        None, min_length=1, max_length=205, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        description="Projecteur choisi (libellé ou nom de fichier rendu par l'estimation) ; "
+                    "défaut : celui que l'estimation recommande",
+    )
 
 
 class HubPullJobResponse(BaseModel):
@@ -917,6 +993,8 @@ class HubPullJobResponse(BaseModel):
     repo_id: str
     revision: str
     variant: str
+    vision: bool = Field(False, description="Le projecteur multimodal est téléchargé avec les poids")
+    projector: Optional[str] = None
     model_id: str
     ctx_size: int
     total_bytes: int
@@ -939,7 +1017,9 @@ class HubPullJobResponse(BaseModel):
 class AdviceFinding(BaseModel):
     """Un constat chiffré, avec sa correction prête à appliquer."""
     id: str
-    category: Literal["memory", "context", "throughput", "acceleration", "quality", "measurement"]
+    category: Literal[
+        "memory", "context", "throughput", "acceleration", "quality", "measurement", "stability",
+    ]
     severity: Literal["blocker", "warning", "opportunity", "info"]
     title: str
     detail: str
@@ -1012,6 +1092,11 @@ class DraftCandidateResponse(BaseModel):
     quant: Optional[str] = None
     license: Optional[str] = None
     family: Optional[str] = None
+    provenance: Optional[Literal["curated", "operator", "discovered"]] = Field(
+        None,
+        description="Candidat Hugging Face : table revue (curated), dépôt saisi (operator) "
+                    "ou recherche par éditeur et famille (discovered). Null sur disque.",
+    )
 
 
 class AdvancedDraftOptionResponse(BaseModel):
@@ -1068,6 +1153,10 @@ class ModelAdviceResponse(BaseModel):
     )
     live: Optional[dict[str, Any]] = None
     usage: Optional[UsageProfileResponse] = None
+    events: Optional[dict[str, Any]] = Field(
+        None, description="Journal des 24 dernières heures : comptes par type, dernier crash, "
+                          "dernier échec de chargement",
+    )
     drafts: AdviceDraftsResponse
     findings: list[AdviceFinding]
     summary: AdviceSummaryResponse
@@ -1086,3 +1175,15 @@ class DraftSearchRequest(BaseModel):
 class DraftSearchResponse(BaseModel):
     candidates: list[DraftCandidateResponse]
     problems: list[str]
+    searched: list[str] = Field(
+        default_factory=list,
+        description="Recherches Hub faites au-delà de la table (« éditeur · famille »)",
+    )
+    explanation: Optional[str] = Field(
+        None, description="Pourquoi aucun candidat n'est utilisable ; null s'il y en a un",
+    )
+    alternatives: list[AdviceFinding] = Field(
+        default_factory=list,
+        description="Accélérations sans draft à télécharger (MTP, EAGLE-3/DFlash, ngram-mod), "
+                    "rendues quand aucun candidat n'est utilisable",
+    )

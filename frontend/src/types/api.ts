@@ -92,6 +92,58 @@ export interface ModelStatus {
   active_requests?: number | null;
   /** Réservé par une expérience du labo de performance (clients refusés en 503). */
   reserved_by_lab?: boolean | null;
+  /** Incidents (échec de chargement, crash) non encore acquittés. */
+  unacked_incidents?: number | null;
+  last_incident?: ModelIncidentSummary | null;
+}
+
+// ── Journal des événements (GET /admin/models/{id}/events) ────────────────────
+
+export type ModelEventKind =
+  | "load_ok"
+  | "load_failed"
+  | "crashed"
+  | "evicted"
+  | "idle_unloaded"
+  | "config_changed";
+
+export type ModelEventSource =
+  | "admin"
+  | "v1"
+  | "benchmark"
+  | "lab"
+  | "watchdog"
+  | "unknown";
+
+export interface ModelIncidentSummary {
+  kind: "load_failed" | "crashed";
+  created_at: string;
+}
+
+export interface ModelEvent {
+  id: number;
+  created_at: string;
+  model_id: string;
+  kind: ModelEventKind;
+  source: ModelEventSource | string;
+  detail: string | null;
+  data: {
+    returncode?: number | null;
+    exit?: string | null;
+    exit_hint?: string | null;
+    load_seconds?: number | null;
+    evicted_for?: string | null;
+    request_id?: string | null;
+    changed_keys?: string[] | null;
+    idle_seconds?: number | null;
+    node?: string | null;
+  };
+  acknowledged_at: string | null;
+}
+
+export interface ModelEventsAckResponse {
+  model_id: string;
+  acknowledged: number;
 }
 
 export interface GpuVramSample {
@@ -669,6 +721,26 @@ export interface HubVariant {
   registered: boolean;
 }
 
+/** Projecteur multimodal (mmproj) publié dans le dépôt, vérifié sur son en-tête distant. */
+export interface HubProjector {
+  label: string;
+  file_name: string;
+  size_bytes: number;
+  /** La dimension produite par le projecteur doit être celle du modèle texte (règle de llama.cpp). */
+  compat: "compatible" | "incompatible" | "unknown";
+  detail: string;
+  has_audio?: boolean | null;
+}
+
+export interface HubVision {
+  /** Un projecteur utilisable existe, et l'entrée n'est pas fixée par le catalogue. */
+  available: boolean;
+  default_enabled: boolean;
+  recommended?: string | null;
+  task?: string | null;
+  projectors: HubProjector[];
+}
+
 export interface HubResolveResponse {
   requested_repo_id: string;
   repo_id: string;
@@ -692,6 +764,8 @@ export interface HubResolveResponse {
   download_problem?: string | null;
   /** Proxy HTTP par lequel la gateway joint Hugging Face ; null : connexion directe. */
   outbound_proxy?: string | null;
+  /** La vision proposée : projecteurs du dépôt et leur compatibilité. */
+  vision: HubVision;
 }
 
 export interface HubPullPayload {
@@ -701,6 +775,10 @@ export interface HubPullPayload {
   accept_license: boolean;
   /** draft : téléchargé sans inscription au registre (modèle draft d'un autre). */
   purpose?: "model" | "draft";
+  /** Télécharge aussi le projecteur multimodal et inscrit la capability vision. */
+  vision?: boolean;
+  /** Libellé du projecteur ; défaut : celui que l'estimation recommande. */
+  projector?: string | null;
 }
 
 export interface HubPullJob {
@@ -713,6 +791,8 @@ export interface HubPullJob {
   repo_id: string;
   revision: string;
   variant: string;
+  vision?: boolean;
+  projector?: string | null;
   model_id: string;
   ctx_size: number;
   total_bytes: number;
@@ -737,7 +817,8 @@ export type AdviceCategory =
   | "throughput"
   | "acceleration"
   | "quality"
-  | "measurement";
+  | "measurement"
+  | "stability";
 
 export interface AdvicePatch {
   llama_params?: Partial<LlamaParams>;
@@ -825,6 +906,8 @@ export interface DraftCandidate {
   quant: string | null;
   license: string | null;
   family: string | null;
+  /** Hugging Face : table revue, dépôt saisi, ou recherche par éditeur et famille. */
+  provenance: "curated" | "operator" | "discovered" | null;
 }
 
 export interface AdvancedDraftOption {
@@ -939,6 +1022,8 @@ export interface ModelAdvice {
   measured: MeasuredLoad | null;
   live: LlamaModelMetrics | null;
   usage: UsageProfile | null;
+  /** Journal des 24 dernières heures (comptes par type, dernier crash, dernier échec). */
+  events?: Record<string, unknown> | null;
   drafts: {
     local: DraftCandidate[];
     advanced: AdvancedDraftOption[];
@@ -951,4 +1036,10 @@ export interface ModelAdvice {
 export interface DraftSearchResponse {
   candidates: DraftCandidate[];
   problems: string[];
+  /** Recherches Hub faites au-delà de la table (« éditeur · famille »). */
+  searched: string[];
+  /** Pourquoi aucun candidat n'est utilisable ; null s'il y en a un. */
+  explanation: string | null;
+  /** Accélérations sans draft à télécharger, rendues quand rien n'est utilisable. */
+  alternatives: AdviceFinding[];
 }

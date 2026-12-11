@@ -255,11 +255,11 @@ que propose Hugging Face pour llama.cpp), par le nom de son premier fichier,
 ou par l'URL du dossier (`…/tree/main/UD-Q4_K_XL`). Les fichiers sont
 téléchargés depuis leur chemin dans le dépôt, mais écrits à plat dans le
 répertoire des modèles, sous leur nom : les shards d'une série restent voisins,
-comme llama-server les attend. Sont écartés : les têtes MTP (`mtp-…`, dossier
-`MTP/`), les brouillons DFlash, les projecteurs (`mmproj`), les matrices
-d'importance, un même nom de fichier publié dans deux dossiers (ambigu une fois
-à plat), et tout chemin qui n'est pas une suite de noms simples (trois dossiers
-au plus).
+comme llama-server les attend. Sont écartés des quantisations : les têtes MTP
+(`mtp-…`, dossier `MTP/`), les brouillons DFlash, les projecteurs (`mmproj`,
+proposés à part, voir ci-dessous), les matrices d'importance, un même nom de
+fichier publié dans deux dossiers (ambigu une fois à plat), et tout chemin qui
+n'est pas une suite de noms simples (trois dossiers au plus).
 
 | Vous donnez | EVARuntime retient |
 |---|---|
@@ -297,8 +297,24 @@ Ce qui reste garanti, et ce qui ne l'est plus :
   est conservatrice pour les architectures à fenêtre glissante (Gemma 3) ou à
   attention hybride : elle compte le cache plein sur toutes les couches.
 
-Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de
-projecteur multimodal (texte seul), pas de modèle d'embeddings. Dans ces cas, déclarez le modèle à la main.
+**Vision.** Si le dépôt publie un projecteur multimodal (`mmproj-*.gguf`), la
+CLI propose de l'installer (« Activer la vision ? », oui par défaut) ; sans
+terminal ou avec `--yes`, il est installé d'office. `--vision` l'exige (erreur
+si le dépôt n'en a pas), `--no-vision` garde le texte seul. Le projecteur est
+choisi en F16, sinon BF16, Q8_0, F32, sinon le plus petit ; il est téléchargé
+avec les poids (même révision, SHA-256 imposé), écrit sous un nom préfixé du
+dépôt (`unsloth-gemma-3-4b-it-gguf-mmproj-F16.gguf`) pour que deux modèles
+vision cohabitent, puis inscrit en `mmproj_path`/`mmproj_sha256` avec la
+capability `vision`. Avant le téléchargement, son en-tête est lu à distance :
+s'il produit des embeddings d'une autre dimension que le modèle texte, ou s'il
+n'est pas un projecteur d'images, il est écarté (refusé avec `--vision`), car
+llama-server refuserait le couple. Sa taille entre dans l'estimation mémoire.
+Chaque image consomme des centaines de tokens : prévoyez le contexte en
+conséquence. Une entrée du catalogue garde le contenu revu du catalogue.
+
+Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de modèle
+d'embeddings, et un projecteur publié dans un autre dépôt que les poids n'est
+pas apparié. Dans ces cas, déclarez le modèle à la main.
 
 #### Depuis la console d'administration
 
@@ -320,6 +336,10 @@ révision + SHA-256, même téléchargeur que la CLI. Différences voulues :
   mesurer sa VRAM réelle.
 - **Contexte** : choisi dans la console (borné par celui du modèle) ; refusé
   avant tout téléchargement si l'estimation dépasse le budget d'un hôte.
+- **Vision** : un interrupteur, activé par défaut quand le dépôt publie un
+  projecteur compatible, et le choix du projecteur (★ conseillé, badge
+  compatible / incompatible / non vérifié). Un projecteur incompatible ne peut
+  pas être choisi ; l'estimation de chaque quantisation compte le projecteur.
 - **Proxy** : celui du service, `DOWNLOAD_PROXY` de `/etc/llm-gateway/env`
   ([détails](#derrière-un-proxy-sortant)) — jamais le `https_proxy` de la VM,
   que systemd ne transmet pas. La console affiche « via le proxy … » ou

@@ -424,6 +424,30 @@ class TemplateFacts:
 
 
 @dataclass(frozen=True)
+class ProjectorFacts:
+    """
+    Projecteur multimodal (`mmproj`, architecture `clip`) : ce qu'il encode, et pour qui.
+
+    `projection_dim` est la dimension des embeddings qu'il produit : le
+    convertisseur de llama.cpp y écrit celle du modèle texte apparié, et
+    llama-server refuse de charger un projecteur dont elle diffère (« mismatch
+    between text model and mmproj »). None : non déclarée, donc non vérifiable.
+    """
+    has_vision: bool | None = None
+    has_audio: bool | None = None
+    projection_dim: int | None = None
+    projector_type: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "has_vision": self.has_vision,
+            "has_audio": self.has_audio,
+            "projection_dim": self.projection_dim,
+            "projector_type": self.projector_type,
+        }
+
+
+@dataclass(frozen=True)
 class GgufHeader:
     """Les champs de §9, extraits et normalisés. Aucun champ libre du fichier."""
     path: str
@@ -450,6 +474,11 @@ class GgufHeader:
     tensors: TensorInventory | None = None
     basename: str | None = None
     size_label: str | None = None
+    # Éditeur déclaré (`general.organization`) et modèle de base
+    # (`general.base_model.0.repo_url`, réduit à un identifiant `org/nom` validé) :
+    # pistes de la recherche de drafts sur Hugging Face, jamais des URL.
+    organization: str | None = None
+    base_model_repo: str | None = None
     sliding_window: int | None = None
     # Motif SWA : entier (une couche globale toutes les N) ou, quand le GGUF
     # liste couche par couche, nombre de couches à fenêtre glissante.
@@ -460,6 +489,8 @@ class GgufHeader:
     # Échantillonnage recommandé par l'éditeur (`general.sampling.*`) :
     # llama-server l'applique par défaut quand la ligne de commande ne le fixe pas.
     sampling: dict[str, Any] = field(default_factory=dict)
+    # Projecteur multimodal : None pour un modèle de langage.
+    projector: ProjectorFacts | None = None
 
     @property
     def is_moe(self) -> bool:
@@ -555,6 +586,8 @@ _GENERAL_KEYS: frozenset[str] = frozenset({
     "general.name",
     "general.basename",
     "general.size_label",
+    "general.organization",
+    "general.base_model.0.repo_url",
     "general.file_type",
     "general.quantization_version",
 })
@@ -584,6 +617,15 @@ _SAMPLING_NUMERIC_KEYS: frozenset[str] = frozenset({
     "general.sampling.mirostat_eta",
 })
 _SAMPLING_SEQUENCE_KEY = "general.sampling.sequence"
+# Projecteur multimodal (`gguf-py`, `Keys.Clip*`) : architecture `clip`.
+_PROJECTOR_ARCHITECTURE = "clip"
+_PROJECTOR_KEYS: frozenset[str] = frozenset({
+    "clip.has_vision_encoder",
+    "clip.has_audio_encoder",
+    "clip.projector_type",
+    "clip.vision.projection_dim",
+    "clip.audio.projection_dim",
+})
 _SAMPLING_SEQUENCE_RE = re.compile(r"^[a-z_]{1,24}(;[a-z_]{1,24}){0,15}$")
 _CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
 _SHORT_TEXT_MAX = 64
@@ -708,12 +750,30 @@ def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bo
         tensors=tensors,
         basename=_short_text(scalars.get("general.basename")),
         size_label=_short_text(scalars.get("general.size_label")),
+        organization=_short_text(scalars.get("general.organization")),
+        base_model_repo=_hf_repo_id(scalars.get("general.base_model.0.repo_url")),
         sliding_window=_as_int(arch_field("attention.sliding_window")),
         sliding_window_pattern=_as_int(arch_field("attention.sliding_window_pattern")),
         swa_layer_count=meta.swa_layer_count,
         tokenizer=_tokenizer_facts(scalars, vocab, meta.token_digests),
         template=meta.template,
         sampling=_sampling_defaults(scalars),
+        projector=_projector_facts(scalars) if architecture == _PROJECTOR_ARCHITECTURE else None,
+    )
+
+
+def _projector_facts(scalars: dict[str, Any]) -> ProjectorFacts:
+    has_vision = _as_bool(scalars.get("clip.has_vision_encoder"))
+    has_audio = _as_bool(scalars.get("clip.has_audio_encoder"))
+    # Un projecteur audio seul déclare sa dimension sous `clip.audio.*`.
+    dim = _as_int(scalars.get("clip.vision.projection_dim"))
+    if dim is None and has_vision is not True:
+        dim = _as_int(scalars.get("clip.audio.projection_dim"))
+    return ProjectorFacts(
+        has_vision=has_vision,
+        has_audio=has_audio,
+        projection_dim=dim if dim and dim > 0 else None,
+        projector_type=_short_text(scalars.get("clip.projector_type")),
     )
 
 
@@ -757,6 +817,20 @@ def _short_text(value: Any) -> str | None:
     if text is None:
         return None
     return text[:_SHORT_TEXT_MAX]
+
+
+# `https://huggingface.co/org/nom` → `org/nom` ; toute autre forme est ignorée.
+_HF_REPO_URL_RE = re.compile(
+    r"^https://huggingface\.co/([A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95})/?$"
+)
+
+
+def _hf_repo_id(value: Any) -> str | None:
+    text = _as_str(value)
+    match = _HF_REPO_URL_RE.match(text) if text and len(text) <= 256 else None
+    if match is None or ".." in match.group(1):
+        return None
+    return match.group(1)
 
 
 def _as_bool(value: Any) -> bool | None:
@@ -809,6 +883,7 @@ def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
             or key in _TOKENIZER_KEYS
             or key in _SAMPLING_NUMERIC_KEYS
             or key == _SAMPLING_SEQUENCE_KEY
+            or key in _PROJECTOR_KEYS
             or any(key.endswith("." + suffix) for suffix in _ARCH_KEY_SUFFIXES)
         )
         if not keep:

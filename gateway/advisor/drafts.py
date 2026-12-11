@@ -11,7 +11,10 @@ llama.cpp appliquée aux empreintes de vocabulaire :
   résolus par `bootstrap.hub` exactement comme `evaruntime models pull`
   (éditeur, puis ggml-org ; jamais un tiers d'office). L'en-tête GGUF du
   candidat est lu à distance sur ses premiers mégaoctets, vocabulaire compris :
-  la compatibilité est établie AVANT le téléchargement, pas espérée.
+  la compatibilité est établie AVANT le téléchargement, pas espérée. La table
+  n'est qu'un point de départ : `discovery.py` cherche en plus, sur le Hub, de
+  plus petits modèles du même éditeur et de la même famille, qui suivent
+  ensuite exactement le même chemin (provenance `discovered`).
 
 Un draft utile est beaucoup plus petit que sa cible : chaque token proposé
 coûte une passe du draft, et le gain vient de ce que la cible en vérifie
@@ -40,11 +43,17 @@ from . import compat
 log = logging.getLogger(__name__)
 
 Origin = Literal["local", "hub"]
+# D'où vient un candidat Hugging Face : la table revue ci-dessous, la saisie de
+# l'opérateur, ou la recherche par éditeur et famille (`advisor/discovery.py`).
+Provenance = Literal["curated", "operator", "discovered"]
 
 # Rapport de taille draft/cible : au-delà, le draft coûte presque autant que
 # la cible et le speculative decoding ne rapporte plus rien.
 MAX_USEFUL_RATIO = 0.25
 IDEAL_RATIO = 1 / 15
+# Références Hugging Face vérifiées par recherche (résolution + en-tête distant) :
+# saisie de l'opérateur, puis table, puis découvertes jusqu'à ce plafond.
+MAX_HUB_REFERENCES = 8
 
 
 @dataclass(frozen=True)
@@ -167,6 +176,7 @@ class DraftCandidate:
     quant: str | None = None
     license: str | None = None
     family: str | None = None
+    provenance: Provenance | None = None
 
     @property
     def useful(self) -> bool:
@@ -194,6 +204,7 @@ class DraftCandidate:
             "quant": self.quant,
             "license": self.license,
             "family": self.family,
+            "provenance": self.provenance,
         }
 
 
@@ -287,6 +298,16 @@ _DRAFT_QUANTS = ("Q8_0", "Q4_K_M", "Q4_0")
 
 Resolver = Callable[[str], Awaitable[Any]]
 Prober = Callable[[Any, Any], Awaitable[gguf_meta.GgufHeader | None]]
+# `discover(déjà_prévues, plafond)` → objet `discovery.Discovery` (références,
+# recherches faites, échecs, `trusted_source`). Injecté : ce module ne parle
+# jamais au réseau lui-même.
+Discoverer = Callable[[Sequence[str], int], Awaitable[Any]]
+
+NO_FAMILY = "aucune famille de draft connue pour cette architecture : indiquez un dépôt"
+NO_LEAD = (
+    "aucune famille de draft connue, et aucun petit modèle du même éditeur ni de la même "
+    "famille trouvé sur Hugging Face : indiquez un dépôt"
+)
 
 
 def pick_draft_variant(variants: Sequence[Any]) -> Any | None:
@@ -300,61 +321,151 @@ def pick_draft_variant(variants: Sequence[Any]) -> Any | None:
     return q8 or (min(variants, key=lambda v: v.total_bytes) if variants else None)
 
 
+@dataclass(frozen=True)
+class HubSearch:
+    """Résultat d'une recherche Hugging Face : candidats vérifiés, échecs, et pourquoi rien."""
+    candidates: list[DraftCandidate]
+    problems: list[str]
+    searched: list[str]
+    explanation: str | None
+
+    @property
+    def found_useful(self) -> bool:
+        return any(c.useful for c in self.candidates)
+
+
+def explain(candidates: Sequence[DraftCandidate], problems: Sequence[str]) -> str | None:
+    """Pourquoi aucun candidat n'est utilisable, en une phrase ; None s'il y en a un."""
+    if any(c.useful for c in candidates):
+        return None
+    if not candidates:
+        if problems and problems[0] in (NO_FAMILY, NO_LEAD):
+            return problems[0]
+        return "aucun candidat n'a pu être vérifié sur Hugging Face (détail des échecs ci-dessous)"
+    incompatible = sum(1 for c in candidates if c.compat.status == "incompatible")
+    unknown = sum(1 for c in candidates if c.compat.status == "unknown")
+    too_big = sum(
+        1 for c in candidates if c.compat.usable and c.size_ratio > MAX_USEFUL_RATIO
+    )
+    parts = []
+    if incompatible:
+        parts.append(f"{incompatible} au vocabulaire différent (llama.cpp les refuserait)")
+    if too_big:
+        parts.append(f"{too_big} trop gros (plus de {MAX_USEFUL_RATIO:.0%} de la cible)")
+    if unknown:
+        parts.append(f"{unknown} non vérifiable(s)")
+    return f"{len(candidates)} candidat(s) vérifié(s), aucun utilisable : " + ", ".join(parts)
+
+
+async def search_hub(
+    target: gguf_meta.GgufHeader,
+    *,
+    resolve: Resolver,
+    probe: Prober,
+    extra_references: Sequence[str] = (),
+    discover: Discoverer | None = None,
+    timeout: float = 45.0,
+) -> HubSearch:
+    """
+    Candidats Hugging Face vérifiés : saisie de l'opérateur, table, puis découverte.
+
+    `resolve(reference)` → `hub.Resolution` ; `probe(source, variant)` → en-tête
+    distant ; `discover` (facultatif) → petits modèles du même éditeur et de la
+    même famille. Injectés : la gateway leur donne son transport (proxy sortant).
+    Une référence découverte passe exactement par le même chemin qu'une
+    référence de la table ; elle n'est en plus lue à distance que si son fichier
+    est assez petit pour servir de draft, et que si le dépôt retenu vient de son
+    éditeur ou de ggml-org.
+    """
+    if target.tokenizer is None or not target.file_size:
+        problem = "vocabulaire de la cible illisible : aucune vérification possible"
+        return HubSearch([], [problem], [], problem)
+
+    async def run() -> HubSearch:
+        references: list[tuple[str, str | None, Provenance]] = [
+            (ref, None, "operator") for ref in extra_references
+        ]
+        for family in families_for(target):
+            references += [(base, family.key, "curated") for base in family.bases]
+        references = references[:MAX_HUB_REFERENCES]
+        searched: list[str] = []
+        problems: list[str] = []
+        found: Any = None
+        room = MAX_HUB_REFERENCES - len(references)
+        if discover is not None and room > 0:
+            found = await discover([ref for ref, _, _ in references], room)
+            searched = list(found.searched)
+            problems += list(found.problems)
+            references += [(ref, None, "discovered") for ref in list(found.references)[:room]]
+        if not references:
+            problems.insert(0, NO_LEAD if discover is not None else NO_FAMILY)
+            return HubSearch([], problems, searched, problems[0])
+
+        async def one(reference: str, family: str | None, provenance: Provenance) -> DraftCandidate | str:
+            try:
+                resolution = await resolve(reference)
+            except Exception as exc:  # noqa: BLE001 — chaque échec devient une ligne lisible
+                return f"{reference} : {exc}"
+            source = resolution.source
+            if provenance == "discovered" and not found.trusted_source(reference, source.repo_id):
+                return f"{reference} : conversion {source.repo_id} d'un tiers, jamais retenue d'office"
+            variant = pick_draft_variant(source.variants)
+            if variant is None:
+                return f"{reference} : aucune quantisation GGUF"
+            ratio = variant.total_bytes / target.file_size
+            if provenance == "discovered" and ratio > MAX_USEFUL_RATIO:
+                # Inutile de lire l'en-tête d'un candidat qui ne servirait pas.
+                return f"{reference} : trop gros pour servir de draft ({ratio:.0%} de la cible)"
+            header = await probe(source, variant)
+            if header is None or header.tokenizer is None:
+                return f"{reference} : en-tête GGUF illisible à distance"
+            return DraftCandidate(
+                origin="hub",
+                label=f"{source.repo_id}:{variant.label}",
+                size_bytes=variant.total_bytes,
+                size_ratio=ratio,
+                compat=compat.check(target.tokenizer, header.tokenizer),
+                reference=f"{source.repo_id}:{variant.label}",
+                repo_id=source.repo_id,
+                revision=source.revision,
+                quant=variant.label,
+                license=source.license_name or source.license_raw,
+                family=family,
+                provenance=provenance,
+            )
+
+        results = await asyncio.gather(*(one(*ref) for ref in references))
+        candidates: list[DraftCandidate] = []
+        seen: set[str] = set()
+        for result in results:
+            if isinstance(result, str):
+                problems.append(result)
+            elif (result.repo_id or "").lower() not in seen:
+                # Deux références résolues vers le même dépôt GGUF : la première (table) l'emporte.
+                seen.add((result.repo_id or "").lower())
+                candidates.append(result)
+        candidates.sort(key=DraftCandidate.rank_key)
+        return HubSearch(candidates, problems, searched, explain(candidates, problems))
+
+    try:
+        return await asyncio.wait_for(run(), timeout=timeout)
+    except asyncio.TimeoutError:
+        problem = f"Hugging Face n'a pas répondu en {timeout:.0f} s"
+        return HubSearch([], [problem], [], problem)
+
+
 async def hub_candidates(
     target: gguf_meta.GgufHeader,
     *,
     resolve: Resolver,
     probe: Prober,
     extra_references: Sequence[str] = (),
+    discover: Discoverer | None = None,
     timeout: float = 45.0,
 ) -> tuple[list[DraftCandidate], list[str]]:
-    """
-    Candidats Hugging Face vérifiés, et les raisons des échecs (lisibles).
-
-    `resolve(reference)` → `hub.Resolution` ; `probe(source, variant)` → en-tête
-    distant. Injectés : la gateway leur donne son transport (proxy sortant).
-    """
-    if target.tokenizer is None or not target.file_size:
-        return [], ["vocabulaire de la cible illisible : aucune vérification possible"]
-    references: list[tuple[str, str | None]] = [(ref, None) for ref in extra_references]
-    for family in families_for(target):
-        references += [(base, family.key) for base in family.bases]
-    if not references:
-        return [], ["aucune famille de draft connue pour cette architecture : indiquez un dépôt"]
-
-    async def one(reference: str, family: str | None) -> DraftCandidate | str:
-        try:
-            resolution = await resolve(reference)
-        except Exception as exc:  # noqa: BLE001 — chaque échec devient une ligne lisible
-            return f"{reference} : {exc}"
-        variant = pick_draft_variant(resolution.source.variants)
-        if variant is None:
-            return f"{reference} : aucune quantisation GGUF"
-        header = await probe(resolution.source, variant)
-        if header is None or header.tokenizer is None:
-            return f"{reference} : en-tête GGUF illisible à distance"
-        ratio = variant.total_bytes / target.file_size
-        return DraftCandidate(
-            origin="hub",
-            label=f"{resolution.source.repo_id}:{variant.label}",
-            size_bytes=variant.total_bytes,
-            size_ratio=ratio,
-            compat=compat.check(target.tokenizer, header.tokenizer),
-            reference=f"{resolution.source.repo_id}:{variant.label}",
-            repo_id=resolution.source.repo_id,
-            revision=resolution.source.revision,
-            quant=variant.label,
-            license=resolution.source.license_name or resolution.source.license_raw,
-            family=family,
-        )
-
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*(one(ref, fam) for ref, fam in references)), timeout=timeout,
-        )
-    except asyncio.TimeoutError:
-        return [], [f"Hugging Face n'a pas répondu en {timeout:.0f} s"]
-    candidates = [r for r in results if isinstance(r, DraftCandidate)]
-    problems = [r for r in results if isinstance(r, str)]
-    candidates.sort(key=DraftCandidate.rank_key)
-    return candidates, problems
+    """Candidats Hugging Face vérifiés, et les raisons des échecs (lisibles)."""
+    result = await search_hub(
+        target, resolve=resolve, probe=probe, extra_references=extra_references,
+        discover=discover, timeout=timeout,
+    )
+    return result.candidates, result.problems

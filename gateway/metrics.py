@@ -23,6 +23,7 @@ from fastapi.responses import PlainTextResponse
 
 import database as db
 import llama_metrics
+import model_events
 from auth import require_admin
 from model_manager import model_manager
 from server_manager import ModelState
@@ -372,6 +373,15 @@ async def metrics_llama(
 
 # ── Exposition Prometheus texte ────────────────────────────────────────────────
 
+_EVENT_COUNTERS: tuple[tuple[str, str, str], ...] = (
+    ("eva_model_load_failures_total", model_events.LOAD_FAILED,
+     "Chargements de llama-server en échec, par modèle (depuis le démarrage)."),
+    ("eva_model_crashes_total", model_events.CRASHED,
+     "Arrêts inattendus de llama-server en service, par modèle (depuis le démarrage)."),
+    ("eva_model_evictions_total", model_events.EVICTED,
+     "Évictions LRU pour faire place à un autre modèle (depuis le démarrage)."),
+)
+
 @router.get("/prometheus", response_class=PlainTextResponse)
 async def metrics_prometheus(
     _: None = Depends(require_admin),
@@ -520,6 +530,17 @@ async def metrics_prometheus(
     ready = sum(1 for m in models if m.get("state") == "ready")
     w.declare("eva_models_loaded", "gauge", "Nombre de modèles à l'état ready.")
     w.sample("eva_models_loaded", ready)
+
+    # ── Événements de cycle de vie (model_events.py, depuis le démarrage) ─────
+    # Une série par modèle du registre, à 0 tant que rien n'est arrivé : une
+    # alerte `increase(...)` voit ainsi le premier incident. Cardinalité
+    # bornée par le registre.
+    for name, kind, help_text in _EVENT_COUNTERS:
+        w.declare(name, "counter", help_text)
+        for entry in models:
+            model_id = entry.get("id")
+            if model_id:
+                w.sample(name, model_events.counter(kind, model_id), {"model": str(model_id)})
 
     # ── TTFT, chargement modèle et attente de capacité ────────────────────────
     _write_runtime_histograms(w)

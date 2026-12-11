@@ -32,6 +32,7 @@ import { ApplyDialog, FindingCard } from "../components/FindingCard";
 import { MemoryBar } from "../components/MemoryBar";
 import { DraftFinder } from "../components/DraftFinder";
 import { PerformanceCard, type PerfRequest } from "../components/PerformanceCard";
+import { ModelEventsCard } from "../components/ModelEventsCard";
 
 type Notify = (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 
@@ -147,6 +148,10 @@ export function ModelWorkspace({
   const [perfRequest, setPerfRequest] = useState<PerfRequest | null>(null);
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);
+  const onAcknowledged = useCallback(() => {
+    onRefreshStatus();
+    reload();
+  }, [onRefreshStatus, reload]);
   const onMeasured = useCallback(() => {
     onRefreshStatus();
     reload();
@@ -235,6 +240,11 @@ export function ModelWorkspace({
   const params = advice?.config.llama_params;
   const isLoaded = model.state === "ready" || model.state === "loading";
   const reserved = model.reserved_by_lab === true;
+  // Sans diagnostic possible (en-tête illisible), le journal est la seule piste : en tête aussi.
+  const incidentsFirst = (model.unacked_incidents ?? 0) > 0 || advice?.header_readable === false;
+  const eventsCard = (
+    <ModelEventsCard model={model} onAcknowledged={onAcknowledged} onNotify={onNotify} />
+  );
 
   const command = useMemo(() => {
     if (!advice) return "";
@@ -355,6 +365,9 @@ export function ModelWorkspace({
         </div>
       )}
 
+      {/* Journal des événements : un incident non acquitté reste en tête jusqu'à acquittement. */}
+      {incidentsFirst && eventsCard}
+
       {advice && !advice.header_readable && (
         <div className="rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] px-4 py-3 text-xs text-[var(--signal-warn-text)]">
           L&apos;en-tête GGUF de ce modèle est illisible : aucun diagnostic n&apos;est possible.
@@ -449,6 +462,7 @@ export function ModelWorkspace({
 
           {/* Colonne latérale */}
           <div className="space-y-4 min-w-0">
+            {!incidentsFirst && eventsCard}
             {memory && (
               <Card
                 title="Mémoire"

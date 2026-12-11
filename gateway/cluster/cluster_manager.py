@@ -32,7 +32,9 @@ from typing import NoReturn
 from urllib.parse import urlparse
 from uuid import uuid4
 
+import model_events
 from model_registry import ModelDefinition, ModelRegistry
+from server_manager import admin_load_error_message
 from telemetry import MODEL_LOAD_SECONDS
 
 from .node_client import NodeClient, NodeUnreachableError, NodeProtocolError
@@ -1021,7 +1023,24 @@ class ClusterManager:
                 self._admitted_model(model_id)
                 return reused
 
-            handle = await self._place_and_load(model)
+            started_at = time.monotonic()
+            try:
+                handle = await self._place_and_load(model)
+            except Exception as exc:
+                # Échec vu par la gateway (nœud en erreur, placement épuisé).
+                # Les événements internes au node-agent ne remontent pas ici.
+                model_events.record(
+                    model_id, model_events.LOAD_FAILED,
+                    detail=admin_load_error_message(exc),
+                )
+                raise
+            model_events.record(
+                model_id, model_events.LOAD_OK,
+                data={
+                    "load_seconds": round(time.monotonic() - started_at, 2),
+                    "node": handle.telemetry_node,
+                },
+            )
             self._admitted_model(model_id)
             return handle
 
@@ -2449,6 +2468,7 @@ class ClusterManager:
                     "uptime_seconds": None,
                     **common_meta,
                 }
+            entry.update(model_events.incident_summary(model.id))
             models_status.append(entry)
 
         return {

@@ -3,6 +3,7 @@ import { Check, Download, Loader2, Search, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatGb } from "../lib/format";
 import type {
+  AdviceFinding,
   AdvicePatch,
   DraftCandidate,
   DraftSearchResponse,
@@ -41,6 +42,16 @@ function CompatBadge({ c }: { c: DraftCandidate }) {
   );
 }
 
+// Provenance d'un candidat Hugging Face : table revue, saisie, ou recherche élargie.
+const PROVENANCE: Record<NonNullable<DraftCandidate["provenance"]>, { label: string; title: string }> = {
+  curated: { label: "table revue", title: "Famille connue d'EVARuntime, revue à la main" },
+  operator: { label: "dépôt saisi", title: "Dépôt indiqué dans le champ de recherche" },
+  discovered: {
+    label: "découvert",
+    title: "Trouvé par recherche sur le Hub (même éditeur, même famille), vérifié comme les autres",
+  },
+};
+
 const FULL_PRECISION = new Set(["f32", "f16", "bf16"]);
 
 /** Cache du draft : celui de la cible s'il est quantisé, q8_0 sinon (même règle que la gateway). */
@@ -71,6 +82,13 @@ function CandidateRow({
     <tr className="align-top">
       <td className="py-2 pr-3">
         <div className="font-mono text-[11.5px] text-[var(--text-primary)] break-all">{c.label}</div>
+        {c.provenance && (
+          <div className="mt-0.5" title={PROVENANCE[c.provenance].title}>
+            <Badge tone={c.provenance === "discovered" ? "info" : "neutral"}>
+              {PROVENANCE[c.provenance].label}
+            </Badge>
+          </div>
+        )}
         {c.compat.reasons.length > 0 && (
           <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
             {c.compat.reasons.join(" ; ")}
@@ -93,6 +111,54 @@ function CandidateRow({
       </td>
       <td className="py-2 pl-2 text-right whitespace-nowrap">{action}</td>
     </tr>
+  );
+}
+
+/** Accélérations sans draft à télécharger, quand la recherche ne trouve rien d'utilisable. */
+function Alternatives({
+  items,
+  busy,
+  onApply,
+}: {
+  items: AdviceFinding[];
+  busy: boolean;
+  onApply: (patch: AdvicePatch, label: string) => void;
+}) {
+  return (
+    <div className="mt-2 space-y-1.5">
+      <p className="text-[11px] font-medium text-[var(--text-secondary)]">Sans téléchargement :</p>
+      <ul className="space-y-1.5">
+        {items.map((a) => (
+          <li
+            key={a.id}
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-medium text-[var(--text-primary)]">{a.title}</div>
+                <p className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">{a.detail}</p>
+              </div>
+              {a.patch && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => a.patch && onApply(a.patch, a.patch.speculative?.type ?? a.title)}
+                >
+                  <Check className="w-3 h-3" />
+                  <span>Essayer</span>
+                </Button>
+              )}
+            </div>
+            {a.action?.kind === "convert" && (
+              <code className="mt-1 block text-[10.5px] font-mono break-all text-[var(--text-secondary)]">
+                {a.action.convert_command}
+              </code>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -141,7 +207,7 @@ export function DraftFinder({
       const res = await api.searchHubDrafts(modelId, extraRef.trim() || undefined);
       setResults(res);
       if (res.candidates.length === 0) {
-        onNotify("warning", "Aucun candidat trouvé sur Hugging Face.");
+        onNotify("warning", res.explanation ?? "Aucun candidat trouvé sur Hugging Face.");
       }
     } catch (err) {
       onNotify("error", err instanceof ApiError ? err.detail : "Recherche Hugging Face impossible.");
@@ -265,7 +331,7 @@ export function DraftFinder({
             placeholder={
               families.length > 0
                 ? `en plus de ${families.flatMap((f) => f.bases).slice(0, 2).join(", ")}… (org/nom)`
-                : "org/nom d'un dépôt à vérifier"
+                : "org/nom (facultatif : la recherche suit l'éditeur et la famille)"
             }
             className="flex-1 min-w-[220px] h-7 px-2.5 text-[11.5px] font-mono rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--border-focus)] focus:outline-none"
           />
@@ -346,6 +412,20 @@ export function DraftFinder({
               ))}
             </CandidateTable>
           </div>
+        )}
+        {results && results.searched.length > 0 && (
+          <p className="mt-2 text-[10.5px] text-[var(--text-muted)]">
+            Recherche élargie sur le Hub :{" "}
+            <span className="font-mono">{results.searched.join(", ")}</span>
+          </p>
+        )}
+        {results && results.explanation && (
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            {results.explanation}
+          </p>
+        )}
+        {results && results.alternatives.length > 0 && (
+          <Alternatives items={results.alternatives} busy={busy} onApply={onUseDraft} />
         )}
         {results && results.problems.length > 0 && (
           <ul className="mt-2 space-y-0.5 text-[10.5px] font-mono text-[var(--text-muted)]">

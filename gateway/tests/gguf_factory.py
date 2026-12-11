@@ -79,6 +79,8 @@ class Spec:
     name: str = "Synthetic 8B"
     basename: str | None = "Synthetic"
     size_label: str | None = "8B"
+    organization: str | None = None
+    base_model_url: str | None = None
     blocks: int = 36
     embd: int = 4096
     heads: int = 32
@@ -119,6 +121,11 @@ class Spec:
             out.append(kv_str("general.basename", self.basename))
         if self.size_label:
             out.append(kv_str("general.size_label", self.size_label))
+        if self.organization:
+            out.append(kv_str("general.organization", self.organization))
+        if self.base_model_url:
+            out.append(kv_u32("general.base_model.count", 1))
+            out.append(kv_str("general.base_model.0.repo_url", self.base_model_url))
         if self.key_length:
             out.append(kv_u32(f"{a}.attention.key_length", self.key_length))
         if self.experts:

@@ -19,10 +19,11 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 import database as db
+import events_api
 import hub_pull
 import load_report
 from admin import _hub_transport, _max_model_capacity_gb, _scan_allowed_gguf_files
-from advisor import drafts, report, usage
+from advisor import discovery, drafts, report, rules, usage
 from auth import require_admin
 from bootstrap import hub
 from config import settings
@@ -96,6 +97,7 @@ async def gather_inputs(model_id: str) -> report.Inputs:
     except Exception:  # noqa: BLE001 — sans journal d'usage, le rapport reste utile
         log.exception("Conseiller : journal d'usage illisible pour '%s'", model_id)
         profile = None
+    events = await events_api.advisor_summary(model_id)
 
     return report.Inputs(
         model_id=model_id,
@@ -112,6 +114,7 @@ async def gather_inputs(model_id: str) -> report.Inputs:
         live=live,
         usage=profile,
         loaded=_is_loaded(model_id),
+        events=events,
     )
 
 
@@ -151,12 +154,15 @@ async def search_hub_drafts(
     """
     Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.
 
+    Sources : le dépôt saisi, la table revue des familles, puis une recherche
+    bornée par éditeur et famille d'après l'en-tête GGUF (`advisor/discovery.py`).
     Chaque candidat est résolu comme `evaruntime models pull` (éditeur, puis
     ggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF
     est lu à distance : le vocabulaire est comparé à celui de la cible selon la
     règle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre
     la recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec
-    `purpose: "draft"` s'en charge ensuite.
+    `purpose: "draft"` s'en charge ensuite. Si aucun candidat n'est utilisable,
+    la réponse dit pourquoi et liste les accélérations sans téléchargement.
     """
     _require_local("La recherche de drafts")
     model = _model_or_404(model_id)
@@ -175,9 +181,29 @@ async def search_hub_drafts(
             source, variant, transport=transport, parse=hub_pull._parse_off_loop,
         )
 
+    async def search(author: str, stem: str):
+        return await discovery.hub_search(author, stem, transport=transport)
+
+    async def discover(planned, room: int) -> discovery.Discovery:
+        return await discovery.discover(header, search=search, exclude=planned, limit=room)
+
     extra = (body.reference,) if body.reference else ()
-    candidates, problems = await drafts.hub_candidates(
-        header, resolve=resolve, probe=probe, extra_references=extra,
+    result = await drafts.search_hub(
+        header, resolve=resolve, probe=probe, extra_references=extra, discover=discover,
         timeout=DRAFT_SEARCH_TIMEOUT_SECONDS,
     )
-    return {"candidates": [c.to_dict() for c in candidates], "problems": problems}
+    alternatives = []
+    if not result.found_useful:
+        spec = model.speculative
+        alternatives = [
+            f.to_dict() for f in rules.speculative_alternatives(
+                header, drafts.advanced_options(header), spec.type if spec else None,
+            )
+        ]
+    return {
+        "candidates": [c.to_dict() for c in result.candidates],
+        "problems": result.problems,
+        "searched": result.searched,
+        "explanation": result.explanation,
+        "alternatives": alternatives,
+    }
