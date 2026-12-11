@@ -22,8 +22,8 @@ from pydantic import ValidationError
 
 import database as db
 import hub_pull
+import load_report
 from auth import require_admin
-from benchmark import benchmark_runner
 from bootstrap import hub
 from bootstrap import quickstart as qs
 from bootstrap.gguf_meta import GgufError, inspect_gguf
@@ -39,7 +39,6 @@ from model_manager import (
 )
 from server_manager import admin_load_error_message
 from schemas import (
-    BenchmarkJobResponse,
     BootstrapModelSync,
     GatewayStatus,
     HubPullJobResponse,
@@ -438,6 +437,26 @@ def _refuse_provisional_mutation(model_id: str) -> None:
             detail=(
                 f"Le modèle '{model_id}' est dans une transition bootstrap "
                 f"provisoire ({state.phase}); utilisez bootstrap-sync."
+            ),
+        )
+
+
+def _refuse_while_lab_reserved(model_id: str) -> None:
+    """
+    409 si le labo de performance tient le modèle (`perf_lab.py`).
+
+    Changer, décharger ou supprimer un modèle pendant une expérience fausserait
+    la comparaison (la référence ne serait plus la configuration mesurée) ou
+    tuerait un essai en cours. Annuler l'expérience rend le modèle aussitôt.
+    """
+    is_reserved = getattr(model_manager, "is_reserved", None)
+    if is_reserved is not None and is_reserved(model_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Le modèle '{model_id}' est réservé par une expérience du labo de "
+                "performance : attendez sa fin, ou annulez-la "
+                "(POST /admin/experiments/{id}/cancel)."
             ),
         )
 
@@ -901,54 +920,6 @@ async def inspect_model_file(
     }
 
 
-@router.post("/models/{model_id}/benchmark", response_model=BenchmarkJobResponse, status_code=202)
-async def start_model_benchmark(
-    model_id: str,
-    _: None = Depends(require_admin),
-) -> dict:
-    """
-    Lance un benchmark synthétique & calibration VRAM asynchrone (1-clic)
-    sur un modèle enregistré en mode local.
-    """
-    if settings.cluster_mode != "local":
-        raise HTTPException(
-            status_code=501,
-            detail="Le benchmark 1-clic n'est disponible qu'en mode local.",
-        )
-    try:
-        job = benchmark_runner.start(model_manager, model_id)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return job.to_dict()
-
-
-@router.get("/models/{model_id}/benchmarks", response_model=list[BenchmarkJobResponse])
-async def list_model_benchmarks(
-    model_id: str,
-    _: None = Depends(require_admin),
-) -> list[dict]:
-    """Historique borné des benchmarks récents pour un modèle."""
-    if not model_manager.registry.get(model_id):
-        raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
-    return benchmark_runner.list_for_model(model_id)
-
-
-@router.get("/benchmarks/{job_id}", response_model=BenchmarkJobResponse)
-async def get_benchmark_job(
-    job_id: str,
-    _: None = Depends(require_admin),
-) -> dict:
-    """État courant et résultats d'un job de benchmark."""
-    job = benchmark_runner.get_job(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"Benchmark '{job_id}' introuvable.")
-    return job.to_dict()
-
-
 # ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────
 
 def _require_local_hub() -> None:
@@ -1358,6 +1329,7 @@ async def update_model(
     _refuse_registry_mutation_during_bootstrap()
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
     # Utilise `model_fields_set` pour distinguer un champ omis d'un champ
     # explicitement remis à null (ex. `speculative: null` pour désactiver).
@@ -1466,6 +1438,7 @@ async def delete_model(
     _refuse_registry_mutation_during_bootstrap()
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
     # Décharger d'abord si chargé (protégé contre les requêtes actives).
     # Un refus lève une 409 ici même : le registre n'est pas touché.
@@ -1486,6 +1459,8 @@ async def delete_model(
         # donc quoi corriger dans son fichier — était perdue.
         raise HTTPException(status_code=422, detail=str(exc))
 
+    # Un futur modèle du même nom ne doit pas hériter de ce relevé mémoire.
+    load_report.forget(model_id)
     log.info("Admin : modèle '%s' supprimé du registre", model_id)
     return {"message": f"Modèle '{model_id}' supprimé du registre."}
 
@@ -1503,6 +1478,7 @@ async def load_model(
     # Chargement explicite par l'opérateur : il vient peut-être de corriger
     # l'artefact sur le nœud, donc l'échec récent mémorisé en mode cluster ne
     # doit pas lui être resservi. Le mode local n'a pas ce cache.
+    _refuse_while_lab_reserved(model_id)
     forget_load_failures = getattr(model_manager, "forget_load_failures", None)
     if forget_load_failures is not None:
         forget_load_failures(model_id)
@@ -1543,6 +1519,7 @@ async def unload_model(
     _refuse_provisional_mutation(model_id)
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
     await _unload_for_admin(model_id, force=force)
     log.info("Admin : modèle '%s' déchargé", model_id)

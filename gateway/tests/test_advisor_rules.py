@@ -180,13 +180,43 @@ def test_echantillonnage_de_l_editeur(tmp_path: Path) -> None:
 
 
 def test_pas_de_mesure_puis_mesure_perimee(tmp_path: Path) -> None:
+    # Jamais chargé : la mesure charge puis chronomètre (plus de « charger » muet).
     rep = report.build(_inputs(tmp_path))
-    assert _ids(rep)["measurement.none"]["action"] == {"kind": "load_model"}
+    assert _ids(rep)["measurement.none"]["action"] == {"kind": "benchmark"}
 
     measured = {"target": {}, "draft": None, "llama_params": _params(ctx_size=8192),
                 "speculative": None, "measured_at": "2026-12-10T10:00:00+00:00"}
     rep = report.build(_inputs(tmp_path / "b", measured=measured))
-    assert _ids(rep)["measurement.stale"]["evidence"]["changed"] == ["ctx_size"]
+    stale = _ids(rep)["measurement.stale"]
+    assert stale["evidence"]["changed"] == ["ctx_size"]
+    assert stale["action"] == {"kind": "benchmark"}
+
+
+def test_charge_sans_releve_ne_propose_pas_de_charger(tmp_path: Path) -> None:
+    """Défaut terrain : « Charger pour mesurer » sur un modèle déjà chargé ne faisait rien."""
+    rep = report.build(_inputs(tmp_path, loaded=True))
+    ids = _ids(rep)
+    assert "measurement.none" not in ids
+    missing = ids["measurement.missing"]
+    assert missing["severity"] == "warning"
+    # Seule une mesure exclusive recharge le modèle et relit son journal.
+    assert missing["action"] == {"kind": "baseline"}
+    # Aucun constat ne propose plus l'action « load_model », sans effet si chargé.
+    assert all((f["action"] or {}).get("kind") != "load_model" for f in rep["findings"])
+
+
+def test_constats_de_vitesse_proposent_une_mesure_ab(tmp_path: Path) -> None:
+    rep = report.build(_inputs(
+        tmp_path,
+        llama_params=_params(cache_type_k="f16", cache_type_v="f16", ctx_size=65536),
+        usage=_usage(p50_prompt_tokens=6000, generation_share=0.05),
+    ))
+    ids = _ids(rep)
+    assert ids["memory.kv_quant"]["action"] == {"kind": "ab_test"}
+    assert ids["throughput.prompt_batch"]["action"] == {"kind": "ab_test"}
+    # Positif : chaque constat A/B porte un patch à mesurer.
+    ab = [f for f in rep["findings"] if (f["action"] or {}).get("kind") == "ab_test"]
+    assert ab and all(f["patch"] for f in ab)
 
 
 def test_tous_les_patchs_passent_la_validation_admin(tmp_path: Path) -> None:

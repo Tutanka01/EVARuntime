@@ -52,7 +52,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 import database as db
 from background import fire_and_forget
 from config import settings
-from model_manager import CapacityQueueFull, CapacityQueueTimeout, ModelManager
+from model_manager import (
+    CapacityQueueFull,
+    CapacityQueueTimeout,
+    ModelManager,
+    ModelReservedError,
+)
 from request_context import REQUEST_ID_HEADER, current_or_new_request_id
 from server_manager import ServerManager
 from telemetry import TTFT_SECONDS
@@ -445,7 +450,9 @@ async def proxy_request(
         return _openai_error(404, str(exc), "model_not_found")
     except PermissionError as exc:
         return _openai_error(403, str(exc), "model_disabled")
-    except (CapacityQueueFull, CapacityQueueTimeout) as exc:
+    except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
+        # Modèle réservé par le labo de performance : indisponibilité brève et
+        # voulue, même contrat qu'une capacité pleine (le client réessaie).
         return _openai_error(
             503,
             str(exc),

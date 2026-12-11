@@ -683,9 +683,9 @@ dépendent se taisent.
 
 ### Ce que le conseiller ne fait pas
 
-- Il ne chiffre pas les gains de vitesse (draft, EAGLE-3, `ngram-mod`,
-  `ubatch_size`) : ils dépendent du contenu servi et se confirment par un
-  benchmark, proposé avec le conseil.
+- Il ne chiffre pas d'avance les gains de vitesse (draft, EAGLE-3, `ngram-mod`,
+  `ubatch_size`) : chaque conseil de vitesse porte l'action `ab_test`, qui les
+  mesure dans le labo de performance (ci-dessous).
 - Avant le premier chargement, il ne compte pas les états récurrents des
   architectures hybrides : ils n'apparaissent qu'avec le relevé. La fenêtre
   glissante (SWA) est calculée d'après l'en-tête ou le motif connu de
@@ -693,6 +693,88 @@ dépendent se taisent.
   comptée en cache plein jusqu'au relevé.
 - Il ne fonctionne pas en cluster (501) : le relevé de chargement et
   l'inventaire des fichiers devraient remonter des node agents.
+
+## Mesure de performance et labo (`perf_workload`, `perf_lab`)
+
+Deux chemins de mesure partagent une même charge, `perf_workload.run()` :
+
+- **benchmark** (`benchmark.py`, `POST /admin/models/{id}/benchmark`) : la
+  configuration servie, modèle partagé avec ses clients ;
+- **labo** (`perf_lab.py`, `POST /admin/models/{id}/experiments`) : la
+  configuration du registre contre des variantes, modèle réservé.
+
+```
+perf_api.py (routes, historique fusionné mémoire + SQLite)
+   │
+   ├─ benchmark.BenchmarkRunner ── ensure_model_loaded → pin → perf_workload.run → unpin
+   │
+   └─ perf_lab.PerfLab
+        reserve(token)                       ← drain, déchargement, admission fermée
+        pour chaque essai :
+          ModelRegistry.trial_definition()   ← validée comme un PATCH, jamais écrite
+          load_trial(token, définition) → pin → perf_workload.run → unpin → end_trial
+          judge(référence, essai)            ← au-delà du bruit, 3 % au moins
+        finally : release(token), relevé mémoire du registre restauré,
+                  rechargement si le modèle servait avant (sauf annulation)
+```
+
+**La charge** (`perf_workload.py`) est déterministe : texte synthétique à graine
+fixe, `cache_prompt: false`, `temperature: 0`, `ignore_eos`. Elle enchaîne
+échauffement, génération répétée (médiane, min, max, dispersion), prompts de
+taille exacte (`/tokenize` puis `/completion` sur la liste de tokens ; repli
+texte signalé si le runtime ne l'accepte pas) et concurrence sur tous les
+slots. Les tailles de prompt sont communes à toutes les configurations
+comparées : elles tiennent dans le plus petit contexte par slot. Les chiffres
+sont lus dans les `timings` de llama-server ; l'acceptation du speculative vient
+des `timings`, sinon de l'écart des compteurs `/metrics`. Les requêtes clientes
+servies pendant la mesure (pins au-delà du sien) sont comptées.
+
+**L'objectif** (`perf_workload.Objective`) transforme un résultat en score :
+temps de réponse d'une requête type du trafic (prompt médian, génération
+p95/2), génération, prompt ou débit agrégé. `auto` choisit le débit si le
+trafic est significatif et concurrent (p95 ≥ 2 avec `parallel` ≥ 2), la
+latence sinon.
+
+**L'espace de recherche** (`advisor/search.py`, module pur) : dimensions
+ordonnées par gain attendu (speculative, experts MoE, cache KV, Flash
+Attention, batch, threads, slots), options venues des constats du conseiller
+qui tiennent en mémoire et des alternatives connues de llama.cpp. L'auto-tune
+procède par coordonnées dans un budget d'essais : coût linéaire en options,
+chaque essai étant un rechargement.
+
+### Invariants
+
+- **Une mesure à la fois** sur la gateway : le benchmark refuse de démarrer
+  pendant une expérience (`exclusive_check`) et inversement.
+- **Réservation exclusive** (`LocalModelManager.reserve`) : l'admission est
+  fermée avant tout `await` ; les clients reçoivent `ModelReservedError`
+  (503 + `Retry-After`), y compris ceux qui attendaient le verrou du modèle.
+  Les requêtes en cours ne sont jamais interrompues sans `force`. Le modèle
+  réservé n'est pas évincé par la LRU ; une erreur pendant la réservation la
+  rend aussitôt.
+- **Variante jamais persistée** : seul le détenteur du jeton charge la
+  définition d'essai ; `status()` affiche la configuration du registre et
+  `reserved_by_lab`. `release()` décharge le dernier essai, si bien que la
+  requête suivante relance la configuration du registre.
+- **Relevé mémoire** : celui de la configuration du registre (mesuré à
+  l'essai de référence, sinon celui d'avant) est restauré en fin d'expérience,
+  jamais celui du dernier essai.
+- **Admin pendant une expérience** : `PATCH`, `DELETE`, `load`, `unload` du
+  modèle réservé répondent 409 ; l'annulation libère le modèle sans le
+  recharger.
+- **Arrêt de la gateway** : la mesure en cours est annulée avant le
+  déchargement des modèles, sa persistance vidée par `drain_pending`.
+
+### Persistance (migration 4)
+
+`perf_runs` garde chaque benchmark et expérience terminés (corps JSON complet,
+50 derniers par modèle et par type) ; `load_reports` garde le dernier relevé
+mémoire de chaque modèle. Au démarrage, `perf_api.start_persistence()`
+réhydrate `load_report` (modèles encore au registre seulement), puis branche
+l'écriture : chaque relevé écrit l'état courant en mémoire, sous un verrou,
+pour que la base reflète le dernier état quel que soit l'ordre des tâches. Un
+run persisté qui ne respecte plus le contrat de réponse est ignoré à la
+lecture. Rien de tout cela ne contient de prompt, de réponse ni d'utilisateur.
 
 ## Budget VRAM et éviction LRU
 
@@ -1682,7 +1764,8 @@ Navigateur admin
   └─ GET /admin/metrics/overview
      GET /admin/metrics/llama         ← interroge TOUS les modèles READY
      POST /admin/models/inspect       ← header GGUF (gguf_meta) + 3 presets (tuning)
-     POST /admin/models/{id}/benchmark ← benchmark synthétique & calibration VRAM 1-clic
+     POST /admin/models/{id}/benchmark ← charge déterministe & calibration VRAM 1-clic
+     POST /admin/models/{id}/experiments ← labo : A/B et auto-tune en exclusivité
             │
             ├─ usage_log / users (SQLite)
             │

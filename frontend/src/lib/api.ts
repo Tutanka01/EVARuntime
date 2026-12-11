@@ -1,5 +1,7 @@
 import type {
   BenchmarkJob,
+  Experiment,
+  ExperimentRequest,
   ClusterResponse,
   GatewayStatus,
   HubPullJob,
@@ -137,6 +139,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     (resp.status === 401 || resp.status === 403) &&
     !opts.skipAuthExpiredHook &&
     !path.includes("/benchmark") &&
+    !path.includes("/experiments") &&
     !path.includes("/load")
   ) {
     clearStoredToken();
@@ -296,6 +299,24 @@ export const api = {
 
   getBenchmarkJob: (jobId: string) =>
     request<BenchmarkJob>(`/admin/benchmarks/${encodeURIComponent(jobId)}`),
+
+  // Labo de performance
+  startExperiment: (modelId: string, body: ExperimentRequest) =>
+    request<Experiment>(`/admin/models/${encodeURIComponent(modelId)}/experiments`, {
+      method: "POST",
+      body,
+    }),
+
+  listExperiments: (modelId: string) =>
+    request<Experiment[]>(`/admin/models/${encodeURIComponent(modelId)}/experiments`),
+
+  getExperiment: (experimentId: string) =>
+    request<Experiment>(`/admin/experiments/${encodeURIComponent(experimentId)}`),
+
+  cancelExperiment: (experimentId: string) =>
+    request<Experiment>(`/admin/experiments/${encodeURIComponent(experimentId)}/cancel`, {
+      method: "POST",
+    }),
 
   // Hugging Face
   resolveHubModel: (reference: string, ctxSize?: number) =>

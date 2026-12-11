@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
-  Gauge,
   Loader2,
   Play,
   RefreshCw,
@@ -32,6 +31,7 @@ import { BusyConflictDialog } from "../components/Modal";
 import { ApplyDialog, FindingCard } from "../components/FindingCard";
 import { MemoryBar } from "../components/MemoryBar";
 import { DraftFinder } from "../components/DraftFinder";
+import { PerformanceCard, type PerfRequest } from "../components/PerformanceCard";
 
 type Notify = (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 
@@ -103,12 +103,16 @@ const PARAM_ROWS: { key: string; label: string }[] = [
   { key: "reasoning_format", label: "reasoning_format" },
 ];
 
-function synthesizedFinding(patch: AdvicePatch, label: string): AdviceFinding {
+function synthesizedFinding(
+  patch: AdvicePatch,
+  title: string,
+  id = "manual.draft",
+): AdviceFinding {
   return {
-    id: "manual.draft",
+    id,
     category: "acceleration",
     severity: "opportunity",
-    title: `Utiliser ${label} comme draft`,
+    title,
     detail: "",
     confidence: "computed",
     patch,
@@ -140,8 +144,13 @@ export function ModelWorkspace({
   const [conflict, setConflict] = useState<string | null>(null);
   const [hubSearch, setHubSearch] = useState(0);
   const [showCmd, setShowCmd] = useState(false);
+  const [perfRequest, setPerfRequest] = useState<PerfRequest | null>(null);
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);
+  const onMeasured = useCallback(() => {
+    onRefreshStatus();
+    reload();
+  }, [onRefreshStatus, reload]);
 
   // Recalcul à l'ouverture, sur demande, et quand l'état du modèle change
   // (un chargement terminé apporte les mesures réelles).
@@ -197,12 +206,17 @@ export function ModelWorkspace({
   }
 
   function handleAction(f: AdviceFinding) {
+    const id = Date.now();
     switch (f.action?.kind) {
-      case "load_model":
-        onLoad();
-        break;
       case "benchmark":
-        onOpenBenchmark();
+        setPerfRequest({ id, kind: "benchmark" });
+        document.getElementById("performance")?.scrollIntoView({ behavior: "smooth" });
+        break;
+      case "baseline":
+        setPerfRequest({ id, kind: "baseline" });
+        break;
+      case "ab_test":
+        if (f.patch) setPerfRequest({ id, kind: "ab", label: f.title, patch: f.patch });
         break;
       case "search_hub_drafts":
         setHubSearch((n) => n + 1);
@@ -220,6 +234,7 @@ export function ModelWorkspace({
   const measured = advice?.measured ?? null;
   const params = advice?.config.llama_params;
   const isLoaded = model.state === "ready" || model.state === "loading";
+  const reserved = model.reserved_by_lab === true;
 
   const command = useMemo(() => {
     if (!advice) return "";
@@ -251,6 +266,11 @@ export function ModelWorkspace({
             <ModelStateBadge state={model.state} />
             <SpeculativeBadge speculative={model.speculative} />
             {!model.enabled && <Badge tone="neutral">désactivé</Badge>}
+            {reserved && (
+              <Badge tone="info" dot pulse>
+                réservé par le labo
+              </Badge>
+            )}
           </div>
           {model.description && (
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">{model.description}</p>
@@ -258,20 +278,21 @@ export function ModelWorkspace({
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {isLoaded ? (
-            <Button variant="secondary" size="sm" disabled={busy} onClick={onUnload}>
+            <Button variant="secondary" size="sm" disabled={busy || reserved} onClick={onUnload}>
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3.5 h-3.5" />}
               <span>Décharger</span>
             </Button>
           ) : (
-            <Button variant="secondary" size="sm" disabled={busy || !model.enabled} onClick={onLoad}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy || reserved || !model.enabled}
+              onClick={onLoad}
+            >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
               <span>Charger</span>
             </Button>
           )}
-          <Button variant="secondary" size="sm" disabled={!model.enabled} onClick={onOpenBenchmark}>
-            <Gauge className="w-3.5 h-3.5" />
-            <span>Benchmark</span>
-          </Button>
           <Button variant="secondary" size="sm" onClick={onOpenTuning}>
             <Sliders className="w-3.5 h-3.5" />
             <span>Réglage manuel</span>
@@ -344,6 +365,16 @@ export function ModelWorkspace({
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
           {/* Colonne principale */}
           <div className="space-y-4 min-w-0">
+            <PerformanceCard
+              model={model}
+              request={perfRequest}
+              onOpenHistory={onOpenBenchmark}
+              onApplyRecommendation={(patch, label) =>
+                setApplyTarget(synthesizedFinding(patch, `Recommandation du labo : ${label}`, "lab.recommendation"))
+              }
+              onFinished={onMeasured}
+              onNotify={onNotify}
+            />
             <Card
               title="Diagnostic"
               aside={
@@ -406,7 +437,9 @@ export function ModelWorkspace({
                   advice={advice}
                   busy={applying || busy}
                   searchRequest={hubSearch}
-                  onUseDraft={(patch, label) => setApplyTarget(synthesizedFinding(patch, label))}
+                  onUseDraft={(patch, label) =>
+                    setApplyTarget(synthesizedFinding(patch, `Utiliser ${label} comme draft`))
+                  }
                   onDownloaded={reload}
                   onNotify={onNotify}
                 />

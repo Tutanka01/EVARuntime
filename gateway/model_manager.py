@@ -157,6 +157,15 @@ class ModelDrainingError(RuntimeError):
 
 # ── LocalModelManager (mode local — comportement historique) ──────────────────
 
+class ModelReservedError(ModelDrainingError):
+    """
+    Modèle réservé par le labo de performance (`perf_lab.py`).
+
+    L'admission est refusée aux clients le temps de la mesure ; le proxy
+    répond 503 avec Retry-After, comme pour une capacité momentanément pleine.
+    """
+
+
 class LocalModelManager:
     """
     Gestionnaire du pool de ServerManager actifs.
@@ -202,6 +211,12 @@ class LocalModelManager:
         # Gate fail-closed du bootstrap. Il survit à un unload en échec ; seul
         # le protocole bootstrap explicite peut rouvrir l'admission.
         self._bootstrap_blocked: set[str] = set()
+        # Labo de performance : un modèle réservé n'admet que le détenteur du
+        # jeton (`reserve`). La définition d'essai, variante NON persistée de
+        # celle du registre, ne sert qu'à lui ; elle est comptée dans le budget
+        # VRAM à la place de celle du registre. Toujours vidé par `release`.
+        self._reservations: dict[str, object] = {}
+        self._trial_definitions: dict[str, ModelDefinition] = {}
 
         # Réconciliation VRAM (nvidia-smi) — additif dans status(). Le résultat
         # conserve l'identité UUID de chaque device et l'état explicite d'une
@@ -244,10 +259,16 @@ class LocalModelManager:
             }
         )
 
-    def _admitted_model(self, model_id: str) -> ModelDefinition:
+    def _admitted_model(self, model_id: str, owner: object | None = None) -> ModelDefinition:
         if model_id in self._bootstrap_blocked or model_id in self._draining:
             raise ModelDrainingError(
                 f"Le modèle '{model_id}' est fermé par une transition administrative."
+            )
+        reservation = self._reservations.get(model_id)
+        if reservation is not None and owner is not reservation:
+            raise ModelReservedError(
+                f"Le modèle '{model_id}' est réservé par une mesure de performance "
+                "en cours : réessayez dans quelques minutes."
             )
         model = self._registry.get(model_id)
         if model is None:
@@ -257,9 +278,13 @@ class LocalModelManager:
                 f"Le modèle '{model_id}' est désactivé dans le registre. "
                 f"Activez-le via PATCH /admin/models/{model_id}."
             )
+        if reservation is not None:
+            return self._trial_definitions.get(model_id, model)
         return model
 
-    async def _ensure_model_loaded_locked(self, model_id: str) -> ServerManager:
+    async def _ensure_model_loaded_locked(
+        self, model_id: str, owner: object | None = None,
+    ) -> ServerManager:
         """
         Garantit qu'un modèle est chargé et retourne son ServerManager.
 
@@ -269,12 +294,12 @@ class LocalModelManager:
            alloue un port et crée le ServerManager.
         4. Attend le chargement hors du lock.
         """
-        model = self._admitted_model(model_id)
+        model = self._admitted_model(model_id, owner)
 
         force_extra_eviction = False
         last_error: Exception | None = None
         for attempt in range(2):
-            model = self._admitted_model(model_id)
+            model = self._admitted_model(model_id, owner)
 
             manager = self._managers.get(model_id)
             if manager and manager.state == ModelState.READY:
@@ -289,19 +314,21 @@ class LocalModelManager:
                     )
                 else:
                     await manager.ensure_loaded()
-                    self._admitted_model(model_id)
+                    self._admitted_model(model_id, owner)
                     return manager
 
             async with self._capacity_cond:
                 # Un déchargement hors model_lock (inactivité, crash) peut être
                 # en cours : attendre qu'il ait rendu port et entrée de pool,
                 # sinon un second manager coexisterait avec le premier (P0-1).
-                manager = await self._wait_for_unload_locked(model_id)
+                manager = await self._wait_for_unload_locked(model_id, owner)
                 if manager and manager.state in (ModelState.READY, ModelState.LOADING, ModelState.UNLOADED):
                     pass
                 else:
-                    await self._ensure_capacity(model, force_extra_eviction=force_extra_eviction)
-                    model = self._admitted_model(model_id)
+                    await self._ensure_capacity(
+                        model, force_extra_eviction=force_extra_eviction, owner=owner,
+                    )
+                    model = self._admitted_model(model_id, owner)
 
                     port = self._port_pool.pop(0)
                     self._allocated_ports[model_id] = port
@@ -317,7 +344,7 @@ class LocalModelManager:
 
             try:
                 await manager.ensure_loaded()
-                self._admitted_model(model_id)
+                self._admitted_model(model_id, owner)
                 return manager
             except Exception as exc:
                 last_error = exc
@@ -356,7 +383,9 @@ class LocalModelManager:
         manager_ref = manager
         return manager
 
-    async def _wait_for_unload_locked(self, model_id: str) -> ServerManager | None:
+    async def _wait_for_unload_locked(
+        self, model_id: str, owner: object | None = None,
+    ) -> ServerManager | None:
         """
         Attend, sous `_capacity_cond`, la fin d'un déchargement en cours du
         modèle et retourne le manager courant (None une fois libéré).
@@ -390,7 +419,7 @@ class LocalModelManager:
                 await asyncio.wait_for(self._capacity_cond.wait(), timeout=remaining)
             except asyncio.TimeoutError as exc:
                 raise self._unload_wait_timeout(model_id) from exc
-            self._admitted_model(model_id)
+            self._admitted_model(model_id, owner)
 
     @staticmethod
     def _unload_wait_timeout(model_id: str) -> CapacityQueueTimeout:
@@ -413,7 +442,7 @@ class LocalModelManager:
         total = 0.0
         for model_id, manager in self._managers.items():
             if manager.state in (ModelState.READY, ModelState.LOADING):
-                model = self._registry.get(model_id)
+                model = self._trial_definitions.get(model_id) or self._registry.get(model_id)
                 if model:
                     total += model.vram_gb
         return total
@@ -433,6 +462,7 @@ class LocalModelManager:
         model: ModelDefinition,
         *,
         force_extra_eviction: bool = False,
+        owner: object | None = None,
     ) -> None:
         """
         Vérifie que VRAM et port sont disponibles. Évinçe LRU si nécessaire.
@@ -453,7 +483,7 @@ class LocalModelManager:
         deadline = time.monotonic() + settings.capacity_queue_timeout_seconds
         try:
             while True:
-                self._admitted_model(model.id)
+                self._admitted_model(model.id, owner)
                 is_turn = ticket is None and not self._capacity_waiters
                 is_turn = is_turn or (
                     ticket is not None
@@ -693,6 +723,7 @@ class LocalModelManager:
         candidates = [
             (mid, mgr) for mid, mgr in self._managers.items()
             if mid != exclude
+            and mid not in self._reservations
             and mgr.state == ModelState.READY
             and not mgr.is_pinned
         ]
@@ -844,6 +875,113 @@ class LocalModelManager:
             # La quarantaine ne doit jamais fuir : un modèle laissé « draining »
             # après une erreur serait définitivement inutilisable.
             self._draining.discard(model_id)
+
+    # ── Labo de performance : réservation exclusive ──────────────────────────
+
+    def is_reserved(self, model_id: str) -> bool:
+        return model_id in self._reservations
+
+    def _check_owner(self, model_id: str, token: object) -> None:
+        if self._reservations.get(model_id) is not token:
+            raise RuntimeError(f"Réservation de '{model_id}' absente ou détenue par un autre.")
+
+    async def reserve(self, model_id: str, token: object, *, force: bool = False) -> bool:
+        """
+        Prend le modèle en exclusivité pour une mesure ; True s'il était chargé.
+
+        L'admission est fermée aux clients dès l'appel, avant tout `await`. Les
+        requêtes en cours sont drainées (même délai qu'un déchargement admin),
+        puis le modèle est déchargé : chaque essai le recharge avec sa propre
+        configuration. Des requêtes encore actives après le drain font refuser
+        la réservation (`ModelBusyError`, 409), sauf `force=True` ; le modèle
+        continue alors de servir, rien n'est interrompu en silence.
+        """
+        if model_id in self._reservations:
+            raise RuntimeError(
+                f"Le modèle '{model_id}' est déjà réservé par une mesure en cours."
+            )
+        self._admitted_model(model_id)
+        self._reservations[model_id] = token
+        was_loaded = self.is_model_loaded(model_id)
+        try:
+            model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
+            async with model_lock:
+                manager = self._managers.get(model_id)
+                if manager is not None:
+                    timeout = settings.admin_unload_drain_timeout_seconds
+                    drained = await self._drain_pinned(
+                        timeout, [model_id], context=f"Mesure de performance de '{model_id}'",
+                    )
+                    manager = self._managers.get(model_id)
+                    if manager is not None and not drained and manager.is_pinned:
+                        if not force:
+                            raise ModelBusyError(
+                                f"Le modèle '{model_id}' traite encore "
+                                f"{manager.active_requests} requête(s) après {timeout:.0f}s "
+                                "de drain : mesure refusée pour ne pas interrompre les "
+                                "générations en cours. Réessayez plus tard, ou forcez."
+                            )
+                        log.critical(
+                            "Mesure FORCÉE de '%s' : requêtes actives interrompues sur "
+                            "demande explicite de l'opérateur.", model_id,
+                        )
+                    if manager is not None:
+                        await manager.unload(reason="mesure de performance")
+        except BaseException:
+            self._reservations.pop(model_id, None)
+            self._notify_capacity_changed()
+            raise
+        return was_loaded
+
+    async def load_trial(
+        self, model_id: str, token: object, definition: ModelDefinition,
+    ) -> ServerManager:
+        """
+        Charge une variante d'essai du modèle réservé (jamais écrite au registre).
+
+        Le chargement passe par le chemin normal : budget VRAM (avec le
+        `vram_gb` de la variante), éviction LRU des autres modèles inactifs,
+        port du pool, vérification d'intégrité, relevé mémoire du journal.
+        """
+        self._check_owner(model_id, token)
+        if definition.id != model_id:
+            raise ValueError("La variante doit garder l'identifiant du modèle réservé.")
+        model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
+        async with model_lock:
+            current = self._managers.get(model_id)
+            if current is not None:
+                await current.unload(reason="mesure de performance : essai suivant")
+            self._trial_definitions[model_id] = definition
+            return await self._ensure_model_loaded_locked(model_id, owner=token)
+
+    async def end_trial(self, model_id: str, token: object) -> None:
+        """Décharge l'essai en cours ; la réservation reste acquise."""
+        self._check_owner(model_id, token)
+        model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
+        async with model_lock:
+            manager = self._managers.get(model_id)
+            if manager is not None:
+                await manager.unload(reason="mesure de performance : fin d'essai")
+
+    async def release(self, model_id: str, token: object) -> None:
+        """
+        Rend le modèle à ses clients. Idempotent, et sûr dans un `finally`.
+
+        Le dernier essai est déchargé : la prochaine requête rechargera la
+        configuration du registre, jamais une variante.
+        """
+        if self._reservations.get(model_id) is not token:
+            return
+        try:
+            model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
+            async with model_lock:
+                manager = self._managers.get(model_id)
+                if manager is not None:
+                    await manager.unload(reason="fin de la mesure de performance")
+        finally:
+            self._trial_definitions.pop(model_id, None)
+            self._reservations.pop(model_id, None)
+            self._notify_capacity_changed()
 
     async def unload_all_models(self, *, force: bool = False) -> None:
         """
@@ -1135,6 +1273,12 @@ class LocalModelManager:
                 # capturée au chargement et afficherait l'ancienne valeur.
                 entry["vram_gb"] = model.vram_gb
                 entry["description"] = model.description
+                # Variante d'essai du labo : la console affiche la config du
+                # registre, pas celle, temporaire, du processus en cours.
+                if model.id in self._trial_definitions:
+                    registry_dict = model.to_dict() if hasattr(model, "to_dict") else {}
+                    entry["llama_params"] = registry_dict.get("llama_params")
+                    entry["speculative"] = registry_dict.get("speculative")
             else:
                 model_dict = (
                     model.to_dict()
@@ -1160,6 +1304,7 @@ class LocalModelManager:
                     "load_timeout_seconds": getattr(model, "load_timeout_seconds", None),
                     "sha256_configured": bool(getattr(model, "sha256", None)),
                 }
+            entry["reserved_by_lab"] = model.id in self._reservations
             models_status.append(entry)
 
         vram_budget = {

@@ -426,7 +426,7 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
   - **Diagnostic par modèle** (bouton *Diagnostic*, ou `#/models/<id>`, [détails](#diagnostic-et-conseils-par-modèle)) : ce qui bloque, ce qui est à corriger et ce qui peut être gagné, chaque conseil avec son diff de configuration, son effet mémoire et un bouton *Appliquer* ; empreinte mémoire poste par poste contre le budget ; recherche de drafts compatibles sur disque et sur Hugging Face, vérifiés avant tout téléchargement.
   - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
   - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
-  - **Benchmark & Calibration 1-clic** (`POST /admin/models/{id}/benchmark`) : mesure TTFT, prefill/decode `tok/s`, taux d'acceptation speculative et pic VRAM réel, avec application en 1 clic de la VRAM calibrée et comparaison avant/après. Chaque run recalcule tout le prompt (cache de prompt de llama-server désactivé pour ces requêtes), donc deux runs restent comparables ; le cold start n'est mesuré que si le run charge lui-même le modèle (« déjà chargé » sinon). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
+  - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
 - **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
 - **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
 - **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster`), file d'attente de capacité et déchargement global.
@@ -512,8 +512,10 @@ curl -s -X POST "$GW/admin/models/qwen3-32b/drafts/search" \
   `vram_gb`, au format de `PATCH /admin/models/{id}`. La console l'applique tel
   quel ; `memory_delta_gb` et `fits_after` donnent son effet sur l'empreinte,
   recalculée avec le patch appliqué ;
-- une **action** facultative : charger pour mesurer, lancer un benchmark,
-  chercher un draft sur Hugging Face, ou copier une commande de conversion.
+- une **action** facultative : mesurer maintenant (`benchmark`), mesure de
+  référence en exclusivité (`baseline`), mesurer le gain du patch contre la
+  configuration actuelle (`ab_test`), chercher un draft sur Hugging Face, ou
+  copier une commande de conversion.
 
 Familles de constats :
 
@@ -551,7 +553,88 @@ libre. Rien n'est écrit tant qu'aucun patch n'est appliqué.
 **Limites.** Les durées de requête mesurent la latence de bout en bout, pas le
 temps passé dans un slot : la concurrence reconstruite est un majorant. Les
 gains de vitesse (draft, EAGLE-3, `ngram-mod`, `ubatch_size`) ne sont pas
-chiffrés d'avance : ils se confirment par un benchmark, proposé avec le conseil.
+chiffrés d'avance : chaque conseil de vitesse porte l'action *Mesurer le gain
+(A/B)*, qui les mesure contre la configuration actuelle.
+
+### Mesure de performance et labo
+
+Deux outils, mode local seulement (501 en cluster) :
+
+| | Benchmark (*Mesurer*) | Labo (*Optimiser*, *Mesurer le gain*) |
+|---|---|---|
+| Route | `POST /admin/models/{id}/benchmark` | `POST /admin/models/{id}/experiments` |
+| Configuration mesurée | celle du registre, telle que servie | celle du registre (A) contre des variantes (B…) |
+| Service | continue : le modèle reste partagé | **interrompu** : modèle réservé, clients en 503 + `Retry-After` |
+| Résultat | débits, latences, VRAM calibrée, écart sur le run précédent | verdict par variante au-delà du bruit, recommandation chiffrée |
+
+**La charge** est la même pour les deux, et déterministe (texte synthétique à
+graine fixe, aucune donnée utilisateur, `cache_prompt: false`, `temperature: 0`,
+fin de génération ignorée) :
+
+1. échauffement (une requête courte, non comptée) ;
+2. génération : 3 passes de 256 tokens d'un flux seul, médiane et dispersion ;
+3. prompt : 2 passes à 512 tokens et à la **taille médiane des prompts du
+   trafic** (7 jours), envoyées en liste de tokens pour une taille exacte ;
+4. concurrence : autant de flux simultanés que de slots (`parallel`, 16 au
+   plus) pour le débit agrégé.
+
+Les chiffres viennent des `timings` de llama-server (pas d'une horloge côté
+gateway). Les requêtes clientes servies pendant un benchmark sont comptées et
+signalées : le résultat est alors « perturbé ».
+
+**Le labo** réserve le modèle (drain des requêtes en cours, 409 si elles ne
+finissent pas, sauf `force`), relance llama-server pour chaque essai avec sa
+variante — jamais écrite au registre —, mesure la même charge, puis rend le
+modèle et le recharge avec la configuration du registre s'il servait avant.
+Une variante dont le plan mémoire ne tient pas n'est pas lancée.
+
+- `kind: "baseline"` : la configuration actuelle seule ; produit aussi le relevé
+  mémoire exact du chargement.
+- `kind: "ab"` : 1 à 4 `variants` (`{label, patch}`, le format des patchs du
+  conseiller).
+- `kind: "autotune"` : recherche par coordonnées, dans `max_trials` essais (6
+  par défaut, 12 au plus), sur : speculative (longueur de draft, désactivation,
+  drafts conseillés), experts MoE sur GPU, type du cache KV, Flash Attention,
+  `ubatch_size`, threads (si le CPU calcule), slots (objectif débit). Le
+  meilleur de chaque dimension est gardé pour la suivante.
+
+L'**objectif** décide de ce que « plus rapide » veut dire : `latency` (temps de
+réponse d'une requête type du trafic), `decode`, `prefill`, `throughput` (débit
+agrégé), ou `auto` (débit si le trafic est réellement concurrent, latence
+sinon). Une variante n'est « plus rapide » que si son gain dépasse la somme des
+bruits mesurés de A et de B, et 3 % au moins. **Rien n'est appliqué** : la
+recommandation est un patch, appliqué depuis la console par
+`PATCH /admin/models/{id}`.
+
+```bash
+# Optimiser (6 essais, objectif choisi selon le trafic)
+curl -s -X POST "$GW/admin/models/qwen3-32b/experiments" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"kind": "autotune", "objective": "auto", "max_trials": 6}'
+
+# Mesurer un patch contre la configuration actuelle
+curl -s -X POST "$GW/admin/models/qwen3-32b/experiments" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"kind": "ab", "variants": [{"label": "ubatch 1024",
+       "patch": {"llama_params": {"ubatch_size": 1024}}}]}'
+
+# Suivre, annuler (le modèle est rendu aussitôt, sans rechargement)
+curl -s "$GW/admin/experiments/exp-…" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s -X POST "$GW/admin/experiments/exp-…/cancel" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+Une seule mesure à la fois sur la gateway (le GPU est partagé). Pendant une
+expérience, modifier, charger, décharger ou supprimer le modèle est refusé en
+409. Benchmarks et expériences (les 50 derniers par modèle et par type) et
+relevés mémoire du chargement sont conservés en SQLite : ils survivent aux
+redémarrages, et le premier benchmark qui suit se compare au dernier persisté.
+
+**Limites.** Le speculative n-gramme (`ngram-*`) n'est pas exploré par
+*Optimiser* : son gain vient des passages répétés du trafic réel, que la charge
+synthétique ne contient pas ; en A/B, il est mesuré avec cette réserve. La
+qualité des réponses n'est pas mesurée : les variantes proposées ne la changent
+pas (le draft est vérifié par la cible) ou restent dans les réglages sûrs (cache
+KV `f16`/`q8_0`).
 
 ### Registre des modèles (CLI)
 

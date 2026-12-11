@@ -90,6 +90,8 @@ export interface ModelStatus {
   sha256_configured?: boolean | null;
   node?: string | null;
   active_requests?: number | null;
+  /** Réservé par une expérience du labo de performance (clients refusés en 503). */
+  reserved_by_lab?: boolean | null;
 }
 
 export interface GpuVramSample {
@@ -256,10 +258,145 @@ export interface BenchmarkJob {
   vram_peak_gb?: number | null;
   recommended_vram_gb?: number | null;
   speculative_acceptance_ratio?: number | null;
+  decode_spread_pct?: number | null;
+  aggregate_tokens_per_second?: number | null;
+  concurrency_streams?: number | null;
+  foreign_requests?: number;
+  workload?: WorkloadResult | null;
+  memory?: MeasuredMemory | null;
+  notes?: string[];
   delta_decode_pct?: number | null;
   delta_ttft_pct?: number | null;
   llama_params?: Partial<LlamaParams> | null;
   speculative?: Partial<SpeculativeParams> | null;
+}
+
+// ── Mesure de performance (perf_workload / labo) ─────────────────────────────
+
+export interface WorkloadStat {
+  median: number;
+  min: number;
+  max: number;
+  n: number;
+  spread_pct: number;
+}
+
+export interface WorkloadSpec {
+  decode_tokens: number;
+  decode_repeats: number;
+  prefill_sizes: number[];
+  prefill_repeats: number;
+  concurrency: number;
+  concurrency_tokens: number;
+  warmup: boolean;
+}
+
+export interface WorkloadPrefillPoint {
+  tokens: number;
+  requested_tokens: number;
+  exact: boolean;
+  tps: WorkloadStat | null;
+  ttft_ms: WorkloadStat | null;
+}
+
+export interface WorkloadResult {
+  spec: WorkloadSpec;
+  decode_tps: WorkloadStat | null;
+  ttft_ms: WorkloadStat | null;
+  prefill: WorkloadPrefillPoint[];
+  concurrency: {
+    streams: number;
+    aggregate_tps: number;
+    per_stream_tps: WorkloadStat | null;
+    ttft_ms: WorkloadStat | null;
+    wall_s: number;
+  } | null;
+  speculative: {
+    drafted: number;
+    accepted: number;
+    acceptance: number;
+    source: "timings" | "metrics";
+  } | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  foreign_requests: number;
+  disturbed: boolean;
+  notes: string[];
+}
+
+export interface MeasuredMemory {
+  device_total_mib: number | null;
+  host_total_mib: number | null;
+  kv_bytes_per_token: number | null;
+  layers_offloaded: number | null;
+  layers_total: number | null;
+  measured_at: string | null;
+}
+
+export type ExperimentKind = "baseline" | "ab" | "autotune";
+export type ExperimentObjectiveKey = "latency" | "decode" | "prefill" | "throughput";
+export type TrialVerdict = "baseline" | "faster" | "slower" | "same" | "failed" | "skipped";
+
+export interface ExperimentTrial {
+  trial_id: string;
+  label: string;
+  patch: AdvicePatch;
+  source: string;
+  dimension: string | null;
+  status: "pending" | "running" | "completed" | "failed" | "skipped";
+  phase: string | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  cold_start_seconds: number | null;
+  estimated_vram_gb: number | null;
+  memory: MeasuredMemory | null;
+  workload: WorkloadResult | null;
+  score: number | null;
+  noise_pct: number | null;
+  delta_pct: number | null;
+  verdict: TrialVerdict | null;
+  reference: string | null;
+}
+
+export interface Experiment {
+  experiment_id: string;
+  model_id: string;
+  kind: ExperimentKind;
+  objective: {
+    key: ExperimentObjectiveKey;
+    prompt_tokens: number;
+    completion_tokens: number;
+    description: string;
+  };
+  workload_spec: WorkloadSpec;
+  max_trials: number;
+  status: "pending" | "running" | "completed" | "failed";
+  phase: string;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+  trials: ExperimentTrial[];
+  plan: { key: string; label: string; options: { label: string; patch: AdvicePatch; source: string }[] }[];
+  recommendation: {
+    trial_id: string;
+    label: string;
+    patch: AdvicePatch;
+    gain_pct: number | null;
+  } | null;
+  was_loaded: boolean | null;
+  restored: boolean | null;
+  notes: string[];
+  llama_params: Partial<LlamaParams> | null;
+  speculative: Partial<SpeculativeParams> | null;
+}
+
+export interface ExperimentRequest {
+  kind: ExperimentKind;
+  variants?: { label: string; patch: AdvicePatch }[];
+  objective?: "auto" | ExperimentObjectiveKey;
+  max_trials?: number;
+  force?: boolean;
 }
 
 export interface SystemHardwareResponse {
@@ -609,8 +746,9 @@ export interface AdvicePatch {
 }
 
 export type AdviceAction =
-  | { kind: "load_model" }
   | { kind: "benchmark" }
+  | { kind: "baseline" }
+  | { kind: "ab_test" }
   | { kind: "search_hub_drafts" }
   | {
       kind: "convert";

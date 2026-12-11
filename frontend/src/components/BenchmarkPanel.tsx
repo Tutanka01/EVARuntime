@@ -25,28 +25,20 @@ interface BenchmarkPanelProps {
 
 const PHASES = [
   { key: "loading", label: "Chargement" },
-  { key: "short_pass", label: "Decode" },
-  { key: "long_pass", label: "Prefill" },
+  { key: "warmup", label: "Échauffement" },
+  { key: "decode", label: "Génération" },
+  { key: "prefill", label: "Prompt" },
+  { key: "concurrency", label: "Concurrence" },
   { key: "done", label: "Terminé" },
 ] as const;
+
+const PHASE_ORDER = ["queued", ...PHASES.map((p) => p.key)];
 
 function phaseProgressPct(job: BenchmarkJob | null): number {
   if (!job) return 0;
   if (job.status === "completed" || job.status === "failed") return 100;
-  switch (job.phase) {
-    case "queued":
-      return 10;
-    case "loading":
-      return 30;
-    case "short_pass":
-      return 60;
-    case "long_pass":
-      return 85;
-    case "done":
-      return 100;
-    default:
-      return 20;
-  }
+  const idx = PHASE_ORDER.indexOf(job.phase);
+  return idx < 0 ? 10 : Math.max(8, (idx / (PHASE_ORDER.length - 1)) * 100);
 }
 
 function DeltaTag({
@@ -214,7 +206,7 @@ export function BenchmarkPanel({
       open={model !== null}
       onClose={onClose}
       title={`Benchmark & Calibration — ${model?.id ?? ""}`}
-      subtitle="Passes synthétiques déterministes (aucune donnée utilisateur) + sonde GPU réelle"
+      subtitle="Charge synthétique déterministe (aucune donnée utilisateur), répétée, + sonde GPU réelle"
       size="xl"
       footer={
         <div className="w-full flex items-center justify-between gap-3">
@@ -300,10 +292,9 @@ export function BenchmarkPanel({
                 size="xs"
               />
 
-              <div className="grid grid-cols-4 gap-2 text-[11px]">
+              <div className="grid grid-cols-3 md:grid-cols-6 gap-2 text-[11px]">
                 {PHASES.map((p, idx) => {
-                  const order = ["queued", "loading", "short_pass", "long_pass", "done"];
-                  const curIdx = order.indexOf(activeJob.phase);
+                  const curIdx = PHASE_ORDER.indexOf(activeJob.phase);
                   const stepIdx = idx + 1;
                   const reached =
                     activeJob.status === "completed" ||
@@ -422,6 +413,27 @@ export function BenchmarkPanel({
                   </div>
                 </div>
 
+                {((activeJob.notes ?? []).length > 0 ||
+                  activeJob.aggregate_tokens_per_second != null) && (
+                  <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-1 text-[11px]">
+                    {activeJob.aggregate_tokens_per_second != null && (
+                      <p className="text-[var(--text-secondary)]">
+                        Débit agrégé sur {activeJob.concurrency_streams ?? "?"} flux simultanés :{" "}
+                        <strong className="font-mono text-[var(--text-primary)]">
+                          {activeJob.aggregate_tokens_per_second} tok/s
+                        </strong>
+                        {activeJob.decode_spread_pct != null &&
+                          ` · écart entre passes de génération ${activeJob.decode_spread_pct.toFixed(1)} %`}
+                      </p>
+                    )}
+                    {(activeJob.notes ?? []).map((n) => (
+                      <p key={n} className="text-[var(--signal-warn-text)]">
+                        {n}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
                 {activeJob.recommended_vram_gb !== null &&
                   activeJob.recommended_vram_gb !== undefined && (
                     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
@@ -458,8 +470,8 @@ export function BenchmarkPanel({
               Aucun benchmark enregistré pour ce modèle.
             </p>
             <p>
-              Lancez un benchmark pour mesurer Decode tok/s, Prefill tok/s, TTFT et calibrer
-              la VRAM réelle.
+              Lancez un benchmark pour mesurer la génération, le prompt, le premier token, le
+              débit sur tous les slots et calibrer la VRAM réelle.
             </p>
           </div>
         )}
@@ -479,6 +491,7 @@ export function BenchmarkPanel({
                     <th className="text-right px-3 py-2">Decode</th>
                     <th className="text-right px-3 py-2">Prefill</th>
                     <th className="text-right px-3 py-2">Short TTFT</th>
+                    <th className="text-right px-3 py-2">Débit agrégé</th>
                     <th className="text-right px-3 py-2">Pic VRAM</th>
                     <th className="text-right px-3 py-2">Spec.</th>
                   </tr>
@@ -524,6 +537,11 @@ export function BenchmarkPanel({
                       </td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatMs(j.short_ttft_ms)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                        {j.aggregate_tokens_per_second != null
+                          ? `${j.aggregate_tokens_per_second} tok/s`
+                          : "—"}
                       </td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {formatGb(j.vram_peak_gb, 2)}

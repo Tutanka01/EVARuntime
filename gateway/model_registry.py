@@ -30,7 +30,7 @@ import os
 import re
 import logging
 import stat
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -1415,6 +1415,47 @@ class ModelRegistry:
         self._models[model_id] = updated
         self._save(precedent)
         return updated
+
+    _KEEP: Any = object()
+
+    def trial_definition(
+        self,
+        model_id: str,
+        *,
+        llama_params: Mapping[str, Any] | None = None,
+        speculative: Any = _KEEP,
+        vram_gb: float | None = None,
+    ) -> ModelDefinition:
+        """
+        Variante d'essai validée comme `update`, JAMAIS persistée ni enregistrée.
+
+        Sert au labo de performance (`perf_lab.py`) : les contrôles d'un PATCH
+        (types et bornes de `LlamaParams`, chemin du draft sous
+        ALLOWED_MODEL_DIRS) avant de lancer llama-server avec une configuration
+        qui n'est pas celle du registre. `llama_params` est fusionné dans la
+        configuration courante ; `speculative=None` désactive le speculative.
+        """
+        model = self._models.get(model_id)
+        if not model:
+            raise KeyError(f"Modèle inconnu : '{model_id}'")
+        new_llama_params = model.llama_params
+        if llama_params is not None:
+            try:
+                new_llama_params = LlamaParams(**{**asdict(model.llama_params), **llama_params})
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"llama_params invalide : {exc}") from exc
+        new_speculative = model.speculative
+        if speculative is not self._KEEP:
+            new_speculative = self._parse_speculative(model_id, speculative)
+        new_vram = model.vram_gb if vram_gb is None else float(vram_gb)
+        if not new_vram > 0:
+            raise ValueError(f"vram_gb doit être > 0, reçu : {new_vram}")
+        return replace(
+            model,
+            llama_params=new_llama_params,
+            speculative=new_speculative,
+            vram_gb=new_vram,
+        )
 
     def remove(self, model_id: str) -> None:
         """
