@@ -21,7 +21,14 @@ export const EVENT_SOURCE_LABEL: Record<string, string> = {
   unknown: "—",
 };
 
-export function eventKindMeta(kind: string): { label: string; tone: BadgeTone } {
+/** Copie déchargée parce que son nœud est en drain (cluster) : même genre, autre cause. */
+const DRAINED_UNLOAD_META = { label: "Déchargé (drain du nœud)", tone: "neutral" } as const;
+
+export function eventKindMeta(
+  kind: string,
+  data?: ModelEvent["data"] | null,
+): { label: string; tone: BadgeTone } {
+  if (kind === "idle_unloaded" && data?.reason === "drained") return DRAINED_UNLOAD_META;
   return EVENT_KIND_META[kind as ModelEventKind] ?? { label: kind, tone: "neutral" };
 }
 

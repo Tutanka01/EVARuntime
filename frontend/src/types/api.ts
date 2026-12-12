@@ -142,6 +142,8 @@ export interface ModelEvent {
     changed_keys?: string[] | null;
     idle_seconds?: number | null;
     node?: string | null;
+    /** `idle_unloaded` : "drained" = copie déchargée parce que son nœud est en drain. */
+    reason?: string | null;
   };
   acknowledged_at: string | null;
 }
