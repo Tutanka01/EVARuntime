@@ -29,6 +29,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from aio_compat import wait_for
+
 log = logging.getLogger(__name__)
 
 # llama.cpp écrit sur stderr une ligne de build canonique :
@@ -162,7 +164,7 @@ async def probe_llama_version(binary: Path) -> LlamaVersion:
         return LlamaVersion(build=None, raw=f"<binaire injoignable : {exc}>")
 
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=_PROBE_TIMEOUT_SECONDS)
+        stdout, _ = await wait_for(proc.communicate(), timeout=_PROBE_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         try:
             proc.kill()

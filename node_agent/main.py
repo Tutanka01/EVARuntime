@@ -50,6 +50,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.security.utils import get_authorization_scheme_param
 
 # Chargé APRÈS avoir ajusté sys.path
+from aio_compat import wait_for  # → gateway/aio_compat.py
 from config import retired_settings_in, settings  # → node_agent/config.py
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from integrity import attest_model_artifacts
@@ -999,7 +1000,7 @@ class _AgentState:
                     ),
                 )
             try:
-                await asyncio.wait_for(
+                await wait_for(
                     self._validate_model_runtime(operation.model), timeout=remaining
                 )
             except asyncio.TimeoutError as exc:
@@ -1028,7 +1029,7 @@ class _AgentState:
                     )
                 load_task = asyncio.create_task(self._load_serialized(operation.model))
                 try:
-                    response = await asyncio.wait_for(
+                    response = await wait_for(
                         asyncio.shield(load_task),
                         timeout=remaining,
                     )

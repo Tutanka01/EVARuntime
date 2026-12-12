@@ -1021,7 +1021,7 @@ class TestPendingElsewhereAndBusyNodes:
             await asyncio.wait_for(a.load_started.wait(), 1.0)
             task.cancel()  # le client se déconnecte, le pending est conservé
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(task, 2.0)  # borné, cf. aio_compat
             assert "m1" in mgr._nodes["a"].pending_loads
 
             await mgr.unload_model("m1")
@@ -1311,8 +1311,10 @@ class TestResumedLoadFailure:
             task = asyncio.create_task(mgr.ensure_model_loaded("m1"))
             await asyncio.wait_for(a.load_started.wait(), 1.0)
             task.cancel()  # déconnexion : le pending est conservé
+            # Borné : une annulation avalée (Python 3.11, aio_compat) échoue
+            # ici au lieu de figer la suite jusqu'à l'échéance du polling.
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(task, 2.0)
             a.release_load.set()
             await _until(lambda: "m1" not in a._loading)
 

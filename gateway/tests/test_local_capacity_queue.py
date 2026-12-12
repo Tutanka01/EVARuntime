@@ -232,6 +232,36 @@ async def test_waits_for_pinned_model_then_evicts(capacity_settings, monkeypatch
 
 
 @pytest.mark.anyio
+async def test_waiter_cancelled_while_being_woken_never_evicts(capacity_settings, monkeypatch):
+    # Python 3.11 : `asyncio.wait_for` avalait l'annulation reçue entre la fin
+    # de `_capacity_cond.wait()` et la reprise du waiter ; la requête
+    # abandonnée évinçait puis chargeait. Le réveil traverse plusieurs tours
+    # de boucle (tâche de notification, réacquisition du lock) : on annule à
+    # chacun d'eux.
+    for turns in range(8):
+        old = FakeModelDef("old", 10.0)
+        new = FakeModelDef("new", 10.0)
+        manager = make_manager(monkeypatch, [old, new])
+        old_server = add_loaded(manager, old, active_requests=1)
+        task = asyncio.create_task(manager.ensure_model_loaded("new"))
+        await wait_until(lambda: len(manager._capacity_waiters) == 1)
+
+        old_server.unpin()
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        if task.done():
+            # Réveil complet avant l'annulation : requête servie, légitime.
+            assert task.result().model.id == "new"
+            continue
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+        assert old_server.unload_calls == 0, turns
+        assert new.load_attempts == 0, turns
+        assert manager.status()["capacity_queue"]["waiters"] == 0
+
+
+@pytest.mark.anyio
 async def test_evicts_idle_model_without_queue(capacity_settings, monkeypatch):
     old = FakeModelDef("old", 10.0)
     new = FakeModelDef("new", 10.0)

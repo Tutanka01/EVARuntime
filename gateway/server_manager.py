@@ -34,6 +34,7 @@ from enum import Enum
 
 import httpx
 
+from aio_compat import wait_for
 from child_env import inherited_child_env
 from config import settings
 from integrity import attest_model_artifacts
@@ -114,7 +115,7 @@ _health_poll_sleep = asyncio.sleep
 async def _wait_signal(signal: asyncio.Event, timeout: float) -> None:
     """Attend `signal` au plus `timeout` secondes, sans lever à l'échéance."""
     try:
-        await asyncio.wait_for(signal.wait(), timeout=timeout)
+        await wait_for(signal.wait(), timeout=timeout)
     except asyncio.TimeoutError:
         pass
 
@@ -508,7 +509,7 @@ class ServerManager:
 
         effective_timeout = (self._model.load_timeout_seconds or settings.model_load_timeout_seconds) + 10
         try:
-            await asyncio.wait_for(event.wait(), timeout=effective_timeout)
+            await wait_for(event.wait(), timeout=effective_timeout)
         except asyncio.TimeoutError as exc:
             # Le délai porte sur le chargement partagé : abandonner l'appelant
             # sans arrêter _load_task libérerait ensuite le manager et son port
@@ -932,7 +933,7 @@ class ServerManager:
             os.killpg(pgid, signal.SIGTERM)
 
             try:
-                await asyncio.wait_for(self._process.wait(), timeout=10.0)
+                await wait_for(self._process.wait(), timeout=10.0)
                 log.debug("llama-server '%s' terminé proprement (PID %d)", self._model.id, pid)
             except asyncio.TimeoutError:
                 log.warning("SIGTERM ignoré, SIGKILL → '%s' PID %d", self._model.id, pid)
@@ -960,7 +961,7 @@ class ServerManager:
         déjà mort, perdre la fin de son journal est sans conséquence.
         """
         try:
-            await asyncio.wait_for(process.wait(), timeout=REAP_WAIT_SECONDS)
+            await wait_for(process.wait(), timeout=REAP_WAIT_SECONDS)
             log.debug("llama-server tué (PID %d)", pid)
             return
         except asyncio.TimeoutError:
@@ -977,7 +978,7 @@ class ServerManager:
                 except Exception:
                     pass
         try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
+            await wait_for(process.wait(), timeout=5.0)
         except Exception:
             log.critical(
                 "Reap de llama-server (PID %d) toujours bloqué après fermeture "
