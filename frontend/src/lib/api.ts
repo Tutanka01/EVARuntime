@@ -3,6 +3,7 @@ import type {
   ConfigCard,
   Experiment,
   ExperimentRequest,
+  ClusterNodeStatus,
   ClusterResponse,
   GatewayStatus,
   HubPullJob,
@@ -207,6 +208,13 @@ export const api = {
     request<SystemHardwareResponse>("/admin/system/hardware"),
 
   getCluster: () => request<ClusterResponse>("/admin/cluster"),
+
+  /** Met un nœud en drain (true) ou l'en sort (false). Idempotent ; renvoie l'entrée du nœud. */
+  setNodeDraining: (nodeId: string, draining: boolean) =>
+    request<ClusterNodeStatus>(
+      `/admin/cluster/nodes/${encodeURIComponent(nodeId)}/drain`,
+      { method: draining ? "POST" : "DELETE" }
+    ),
 
   // Metrics
   getMetricsOverview: () => request<MetricsOverview>("/admin/metrics/overview"),

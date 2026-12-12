@@ -5,10 +5,13 @@ import {
   CheckCircle2,
   XCircle,
   MinusCircle,
+  Pause,
+  Play,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import { formatGb } from "../lib/format";
 import type {
+  ClusterNodeStatus,
   ClusterResponse,
   GatewayStatus,
   ReadinessResponse,
@@ -39,6 +42,148 @@ function CheckIcon({ status }: { status: "pass" | "fail" | "warn" | "skip" }) {
   }
 }
 
+/** Nœud en drain sans copie ni requête en vol : prêt pour la maintenance. */
+function isEmptied(n: ClusterNodeStatus): boolean {
+  return n.draining && n.active_requests === 0 && n.loaded_models.length === 0;
+}
+
+function NodeStatus({ node }: { node: ClusterNodeStatus }) {
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap gap-1">
+        {node.online ? (
+          <Badge tone="ok" dot mono>
+            ONLINE
+          </Badge>
+        ) : (
+          <Badge tone="danger" dot mono>
+            OFFLINE ({node.consecutive_failures})
+          </Badge>
+        )}
+        {node.draining &&
+          (isEmptied(node) ? (
+            <span title="Aucune copie chargée ni requête en vol : prêt pour la maintenance">
+              <Badge tone="info" dot>
+                Vidé
+              </Badge>
+            </span>
+          ) : (
+            <span title="Les requêtes en vol finissent, chaque copie est déchargée dès qu'elle est libre">
+              <Badge tone="warn" dot pulse>
+                En drain
+              </Badge>
+            </span>
+          ))}
+        {node.compatible === false && <Badge tone="danger">Protocole incompatible</Badge>}
+      </div>
+      {node.compatible === false && (
+        <p className="flex items-start gap-1 max-w-[240px] text-[11px] leading-snug text-[var(--signal-danger-text)]">
+          <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+          <span>
+            Protocole {node.protocol_version ?? "non annoncé"} non pris en charge par cette
+            gateway : aligner les versions de la gateway et du node-agent.
+          </span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface DrainTarget {
+  node: ClusterNodeStatus;
+  /** État demandé : true = mettre en drain, false = reprendre. */
+  draining: boolean;
+}
+
+function DrainNodeDialog({
+  target,
+  noFallback,
+  pinnedModels,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  target: DrainTarget | null;
+  /** Aucun autre nœud en ligne hors drain ne peut prendre le relais. */
+  noFallback: boolean;
+  pinnedModels: string[];
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const id = target?.node.node_id ?? "";
+  const draining = target?.draining ?? true;
+  return (
+    <Modal
+      open={target !== null}
+      onClose={onCancel}
+      dismissible={!busy}
+      title={draining ? `Drainer le nœud « ${id} » ?` : `Reprendre le nœud « ${id} » ?`}
+      subtitle={
+        draining
+          ? `POST /admin/cluster/nodes/${id}/drain — maintenance du nœud`
+          : `DELETE /admin/cluster/nodes/${id}/drain — retour en service`
+      }
+      size="md"
+      footer={
+        <>
+          <Button variant="secondary" disabled={busy} onClick={onCancel}>
+            Annuler
+          </Button>
+          <Button variant="primary" disabled={busy} onClick={onConfirm}>
+            {draining
+              ? busy
+                ? "Mise en drain…"
+                : "Drainer le nœud"
+              : busy
+                ? "Reprise…"
+                : "Reprendre le nœud"}
+          </Button>
+        </>
+      }
+    >
+      {draining ? (
+        <div className="space-y-3 text-xs text-[var(--text-secondary)] leading-relaxed">
+          <p>
+            Le nœud ne reçoit plus aucun placement : les nouvelles requêtes sont servies par un
+            autre nœud, qui charge le modèle au besoin. Les requêtes en cours finissent
+            normalement, puis chaque copie est déchargée dès qu&apos;elle est libre.
+          </p>
+          {(noFallback || pinnedModels.length > 0) && (
+            <div className="flex gap-3 p-3 rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] text-[var(--signal-warn-text)]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                {noFallback && (
+                  <p>
+                    Aucun autre nœud en ligne hors drain : les nouvelles requêtes seront
+                    refusées (503) jusqu&apos;à la reprise.
+                  </p>
+                )}
+                {pinnedModels.length > 0 && (
+                  <p>
+                    Modèles épinglés sur ce nœud, refusés pendant le drain :{" "}
+                    <span className="font-mono">{pinnedModels.join(", ")}</span>.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+          <p className="text-[11px] text-[var(--text-muted)]">
+            État non persisté, perdu au redémarrage de la gateway : pour une maintenance
+            durable, poser <code className="font-mono">draining: true</code> dans{" "}
+            <code className="font-mono">nodes.yaml</code>.
+          </p>
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+          Le nœud redevient candidat au placement et au routage. Rien n&apos;est rechargé
+          d&apos;avance : les modèles y reviennent au fil des requêtes.
+        </p>
+      )}
+    </Modal>
+  );
+}
+
 export function SystemView({
   status,
   refreshTick,
@@ -50,6 +195,8 @@ export function SystemView({
   const [cluster, setCluster] = useState<ClusterResponse | null>(null);
   const [confirmUnloadAll, setConfirmUnloadAll] = useState(false);
   const [unloadingAll, setUnloadingAll] = useState(false);
+  const [drainTarget, setDrainTarget] = useState<DrainTarget | null>(null);
+  const [drainBusy, setDrainBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,6 +214,52 @@ export function SystemView({
       cancelled = true;
     };
   }, [refreshTick]);
+
+  // Drain en cours (copies ou requêtes restantes) : la table suit la
+  // convergence jusqu'à « Vidé » sans attendre un rafraîchissement manuel.
+  const drainConverging = cluster?.nodes.some((n) => n.draining && !isEmptied(n)) ?? false;
+  useEffect(() => {
+    if (!drainConverging) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .getCluster()
+        .then(setCluster)
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [drainConverging]);
+
+  async function handleSetDraining() {
+    if (!drainTarget) return;
+    const { node, draining } = drainTarget;
+    setDrainBusy(true);
+    try {
+      const entry = await api.setNodeDraining(node.node_id, draining);
+      setCluster((c) =>
+        c ? { ...c, nodes: c.nodes.map((n) => (n.node_id === entry.node_id ? entry : n)) } : c
+      );
+      setDrainTarget(null);
+      onNotify(
+        "success",
+        !draining
+          ? `Nœud « ${entry.node_id} » sorti du drain : il reçoit de nouveau des placements.`
+          : isEmptied(entry)
+            ? `Nœud « ${entry.node_id} » en drain, déjà vidé : prêt pour la maintenance.`
+            : `Nœud « ${entry.node_id} » en drain : ${entry.active_requests} requête(s) en cours, ` +
+              `${entry.loaded_models.length} copie(s) à décharger.`
+      );
+      onRefreshStatus();
+    } catch (err) {
+      setDrainTarget(null);
+      onNotify(
+        "error",
+        err instanceof ApiError ? err.detail : "Impossible de modifier le drain du nœud."
+      );
+    } finally {
+      setDrainBusy(false);
+    }
+  }
 
   async function handleUnloadAll() {
     setUnloadingAll(true);
@@ -91,6 +284,19 @@ export function SystemView({
   const budget = hw?.vram_budget ?? status?.vram_budget;
   const gpuMeasurement = budget?.gpu_measurement;
   const loadedCount = status?.models.filter((m) => m.state === "ready").length ?? 0;
+  const isCluster = cluster?.cluster_mode === "cluster";
+  // Drain du dernier nœud capable de servir : les requêtes seraient refusées.
+  const drainNoFallback =
+    drainTarget !== null &&
+    !(cluster?.nodes ?? []).some(
+      (n) => n.node_id !== drainTarget.node.node_id && n.online && !n.draining
+    );
+  const drainPinnedModels =
+    drainTarget === null
+      ? []
+      : (status?.models ?? [])
+          .filter((m) => m.pin_to_node === drainTarget.node.node_id)
+          .map((m) => m.id);
 
   return (
     <div className="space-y-5">
@@ -229,18 +435,17 @@ export function SystemView({
             {/* VRAM Admission Queue */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
                   File d&apos;admission VRAM
+                  {isCluster && <TechTag>cluster</TechTag>}
                 </span>
-                {status?.capacity_queue ? (
+                {status?.capacity_queue && (
                   <Badge
                     tone={status.capacity_queue.enabled ? "ok" : "neutral"}
                     dot
                   >
                     {status.capacity_queue.enabled ? "Active" : "Désactivée"}
                   </Badge>
-                ) : (
-                  <TechTag>cluster</TechTag>
                 )}
               </div>
 
@@ -267,7 +472,7 @@ export function SystemView({
                 </div>
               ) : (
                 <p className="text-xs text-[var(--text-muted)]">
-                  Aucune file d&apos;admission locale exposée en mode cluster.
+                  File d&apos;admission non exposée par la gateway.
                 </p>
               )}
             </div>
@@ -403,7 +608,9 @@ export function SystemView({
                   <th className="text-left px-4 py-2.5">Statut</th>
                   <th className="text-left px-4 py-2.5">VRAM</th>
                   <th className="text-right px-4 py-2.5">Ports libres</th>
+                  <th className="text-right px-4 py-2.5">Requêtes</th>
                   <th className="text-left px-4 py-2.5">Modèles chargés</th>
+                  <th className="text-right px-4 py-2.5">Maintenance</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -411,6 +618,12 @@ export function SystemView({
                   const total = n.total_vram_gb ?? 0;
                   const used = n.used_vram_gb ?? 0;
                   const pct = total > 0 ? (used / total) * 100 : 0;
+                  const agent = [
+                    n.agent_version ? `agent ${n.agent_version}` : null,
+                    n.protocol_version != null ? `protocole ${n.protocol_version}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
                   return (
                     <tr
                       key={n.node_id}
@@ -423,17 +636,14 @@ export function SystemView({
                         <div className="text-[11px] font-mono text-[var(--text-muted)]">
                           {n.base_url}
                         </div>
+                        {agent && (
+                          <div className="text-[11px] font-mono text-[var(--text-muted)]">
+                            {agent}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
-                        {n.online ? (
-                          <Badge tone="ok" dot mono>
-                            ONLINE
-                          </Badge>
-                        ) : (
-                          <Badge tone="danger" dot mono>
-                            OFFLINE ({n.consecutive_failures})
-                          </Badge>
-                        )}
+                        <NodeStatus node={n} />
                       </td>
                       <td className="px-4 py-3 min-w-[170px]">
                         <div className="space-y-1.5 max-w-[200px]">
@@ -451,6 +661,9 @@ export function SystemView({
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-[var(--text-secondary)]">
                         {n.free_ports ?? "—"}
                       </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                        {n.active_requests}
+                      </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1">
                           {n.loaded_models.length === 0 ? (
@@ -459,10 +672,26 @@ export function SystemView({
                             n.loaded_models.map((lm) => (
                               <TechTag key={lm.model_id}>
                                 {lm.model_id} · {formatGb(lm.vram_gb)}
+                                {lm.active_requests > 0 ? ` · ${lm.active_requests} req.` : ""}
                               </TechTag>
                             ))
                           )}
                         </div>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={drainBusy}
+                          onClick={() => setDrainTarget({ node: n, draining: !n.draining })}
+                        >
+                          {n.draining ? (
+                            <Play className="w-3 h-3" />
+                          ) : (
+                            <Pause className="w-3 h-3" />
+                          )}
+                          <span>{n.draining ? "Reprendre" : "Drainer"}</span>
+                        </Button>
                       </td>
                     </tr>
                   );
@@ -472,6 +701,15 @@ export function SystemView({
           </div>
         </section>
       )}
+
+      <DrainNodeDialog
+        target={drainTarget}
+        noFallback={drainNoFallback}
+        pinnedModels={drainPinnedModels}
+        busy={drainBusy}
+        onCancel={() => setDrainTarget(null)}
+        onConfirm={() => void handleSetDraining()}
+      />
 
       {/* Unload All Confirmation Modal */}
       <Modal

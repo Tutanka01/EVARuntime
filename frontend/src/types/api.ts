@@ -93,6 +93,8 @@ export interface ModelStatus {
   load_timeout_seconds?: number | null;
   idle_timeout_seconds?: number | null;
   sha256_configured?: boolean | null;
+  /** Cluster : nœud imposé par le registre (null = placement automatique). */
+  pin_to_node?: string | null;
   node?: string | null;
   active_requests?: number | null;
   /** Réservé par une expérience du labo de performance (clients refusés en 503). */
@@ -706,6 +708,14 @@ export interface ClusterNodeStatus {
   node_id: string;
   base_url: string;
   online: boolean;
+  /** En drain : plus de placement ni de nouvelle requête, copies déchargées une fois libres. */
+  draining: boolean;
+  /** Requêtes en vol, toutes copies du nœud confondues. */
+  active_requests: number;
+  /** Version et protocole annoncés par le node-agent : absents si la gateway ne les expose pas. */
+  agent_version?: string | null;
+  protocol_version?: number | null;
+  compatible?: boolean;
   consecutive_failures: number;
   total_vram_gb: number | null;
   used_vram_gb: number | null;
