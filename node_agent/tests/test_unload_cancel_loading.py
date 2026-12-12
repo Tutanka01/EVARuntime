@@ -22,6 +22,8 @@ from fastapi.testclient import TestClient
 import main
 from server_manager import ModelState, ServerManager
 from test_main import FakeServerManager, load_and_wait, make_model_dict
+# Fixture autouse : remet à zéro l'état de classe du double entre les tests.
+from test_main import _reset_fake_manager_failures  # noqa: F401
 
 SECRET = "s3cret-fort-de-test-assez-long-123"
 AUTH = {"Authorization": f"Bearer {SECRET}"}
@@ -278,3 +280,170 @@ def test_cancel_kills_a_real_llama_server_process(monkeypatch, tmp_path: Path):
     with pytest.raises(ProcessLookupError):
         os.kill(process.pid, 0)
     assert len(pool) == 1 and managers == {}
+
+
+# ── Revue : nettoyage jamais interrompu, annulation jamais perdue ────────────
+
+def test_cancel_during_deadline_cleanup_still_kills_a_term_ignoring_process(
+    monkeypatch, tmp_path: Path
+):
+    """
+    L'échéance d'opération déclenche le nettoyage (SIGTERM, puis SIGKILL après
+    10 s). Un unload `cancel_loading` qui arrive pendant ces 10 s annulait la
+    tâche : SIGKILL n'était jamais envoyé, l'unload rendait port et VRAM et un
+    llama-server qui ignore SIGTERM restait vivant, hors de toute comptabilité.
+    Désormais le nettoyage va jusqu'au bout, l'unload l'attend.
+    """
+    binary = tmp_path / "llama-server"
+    binary.write_text("#!/bin/sh\ntrap '' TERM\nexec sleep 300\n", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setattr(main.settings, "llama_server_bin", binary)
+    monkeypatch.setattr(main.settings, "log_dir", tmp_path)
+    monkeypatch.setattr(main.settings, "llama_server_health_host", "127.0.0.1")
+    monkeypatch.setattr(main, "ServerManager", ServerManager)
+    monkeypatch.setattr(main, "_validate_model_files", lambda model: None)
+    pids: list[int] = []
+
+    async def scenario():
+        state = main._AgentState()
+        state._port_pool = [_free_port()]
+        await state.start_load(
+            make_model_dict("real"), operation_id="op-real", deadline_seconds=1.0
+        )
+        await _until(
+            lambda: "real" in state._managers
+            and state._managers["real"]._process is not None,
+            timeout=5.0,
+        )
+        manager = state._managers["real"]
+        process = manager._process
+        pids.append(process.pid)
+        # Contrôle positif : le nettoyage de l'échéance est bien en cours.
+        await _until(lambda: manager.state == ModelState.UNLOADING, timeout=5.0)
+        await asyncio.sleep(0.3)
+        response = await asyncio.wait_for(
+            state.unload("real", cancel_loading=True), timeout=30.0
+        )
+        operation = await state.operation_status("op-real")
+        return process, response, operation, list(state._port_pool), dict(state._managers)
+
+    try:
+        process, response, operation, pool, managers = asyncio.run(scenario())
+        assert process.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
+        assert response.unloaded is True
+        assert operation.state == "deadline_exceeded"
+        assert len(pool) == 1 and managers == {}
+    finally:
+        for pid in pids:
+            try:
+                os.killpg(pid, 9)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+class _StuckUnloadingManager(FakeServerManager):
+    """Comme le vrai ServerManager : unload() rend la main si déjà UNLOADING."""
+
+    async def unload(self, reason: str = "manuel") -> None:
+        if self.state in (ModelState.UNLOADED, ModelState.UNLOADING):
+            return
+        await super().unload(reason)
+
+
+def test_a_manager_still_unloading_is_never_released(monkeypatch):
+    """
+    Défense en profondeur : tant qu'un arrêt est en cours ailleurs (processus
+    peut-être encore vivant), ni port ni VRAM ne sont rendus et l'unload ne se
+    dit pas réussi.
+    """
+    monkeypatch.setattr(main, "ServerManager", _StuckUnloadingManager)
+    monkeypatch.setattr(main, "_validate_model_files", lambda model: None)
+
+    async def scenario():
+        state = main._AgentState()
+        await load_and_wait(state, make_model_dict("m", vram_gb=4.0), operation_id="op")
+        manager = state._managers["m"]
+        manager.state = ModelState.UNLOADING  # arrêt lancé par un autre chemin
+        pool_before = len(state._port_pool)
+        with pytest.raises(HTTPException) as exc:
+            await state.unload("m")
+        state._release_manager("m", manager)
+        return state, manager, pool_before, exc.value
+
+    state, manager, pool_before, error = asyncio.run(scenario())
+    assert error.status_code == 409
+    assert state._managers.get("m") is manager
+    assert len(state._port_pool) == pool_before
+    # Contrôle positif : une fois l'arrêt terminé, la libération a lieu.
+    manager.state = ModelState.UNLOADED
+    state._release_manager("m", manager)
+    assert "m" not in state._managers
+    assert len(state._port_pool) == pool_before + 1
+
+
+def test_a_swallowed_cancellation_is_honoured_after_validation(state, monkeypatch):
+    """
+    Python 3.11 : `wait_for` peut rendre le résultat de la validation au lieu de
+    lever l'annulation quand les deux coïncident. L'annulation était perdue, et
+    le verrou `cancel_requested` empêchait d'en redemander une : chaque unload
+    répondait 409 jusqu'à la fin du chargement (des minutes). Simulé ici par une
+    validation qui avale l'annulation : déterministe à partir de 3.12, où
+    `wait_for` exécute la coroutine dans la tâche appelante. Sur 3.11, c'est le
+    test suivant, non simulé, qui reproduit le défaut.
+    """
+    monkeypatch.setattr(main, "_LOAD_CANCEL_SETTLE_SECONDS", 0.5)
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        async def swallowing_validation(model) -> None:
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                return  # annulation avalée, comme wait_for sur 3.11
+
+        monkeypatch.setattr(state, "_validate_model_runtime", swallowing_validation)
+        FakeServerManager.LOAD_GATES["m"] = asyncio.Event()  # chargement long
+        await state.start_load(make_model_dict("m"), operation_id="op")
+        await asyncio.sleep(0)
+        response = await asyncio.wait_for(
+            state.unload("m", cancel_loading=True), timeout=5.0
+        )
+        operation = await state.operation_status("op")
+        return response, operation, dict(state._active_operations)
+
+    response, operation, active = asyncio.run(scenario())
+    assert response.load_cancelled is True
+    assert operation.error_code == "cancelled"
+    assert active == {}
+    # Aucun llama-server n'a été lancé pour un chargement annulé.
+    assert FakeServerManager.ENSURE_CALLS.get("m") is None
+
+
+@pytest.mark.parametrize("spins", [0, 1, 2, 3, 4])
+def test_cancel_racing_validation_completion(state, monkeypatch, spins):
+    """Forme non simulée du cas précédent : échouait sur Python 3.11.15 (spins 0 et 1)."""
+    monkeypatch.setattr(main, "_LOAD_CANCEL_SETTLE_SECONDS", 0.5)
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        async def validation(model) -> None:
+            await gate.wait()
+
+        monkeypatch.setattr(state, "_validate_model_runtime", validation)
+        FakeServerManager.LOAD_GATES["m"] = asyncio.Event()
+        await state.start_load(make_model_dict("m"), operation_id="op")
+        for _ in range(3):
+            await asyncio.sleep(0)
+        gate.set()
+        for _ in range(spins):
+            await asyncio.sleep(0)
+        return await asyncio.wait_for(
+            state.unload("m", cancel_loading=True), timeout=5.0
+        )
+
+    response = asyncio.run(scenario())
+    assert response.unloaded is True
