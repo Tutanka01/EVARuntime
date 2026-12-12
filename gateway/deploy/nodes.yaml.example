@@ -39,6 +39,10 @@ nodes:
   - id: gpu-node-b
     base_url: https://gpu-node-b.internal.example:9443
     description: "Nœud GPU B"
+    # Optionnel : nœud en drain dès le démarrage (maintenance longue). Aucun
+    # placement, copies déchargées après leur dernière requête. Booléen strict.
+    # Bascule à chaud, non persistée : POST|DELETE /admin/cluster/nodes/<id>/drain.
+    # draining: true
 
 # ── Notes de configuration ────────────────────────────────────────────────────
 #

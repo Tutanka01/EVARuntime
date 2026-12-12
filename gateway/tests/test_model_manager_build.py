@@ -175,3 +175,26 @@ def test_build_manager_local_mode_returns_local_manager(monkeypatch, tmp_path, c
     messages = [rec.getMessage() for rec in caplog.records if rec.name == mm.log.name]
     assert any("CLUSTER_MODE=local" in m for m in messages), messages
     assert not any("Nœuds cluster configurés" in m for m in messages), messages
+
+
+def test_build_manager_cluster_mode_applies_boot_drain(monkeypatch, tmp_path):
+    """`draining: true` dans nodes.yaml : nœud en drain dès le démarrage."""
+    nodes_path = _write_nodes_yaml(
+        tmp_path,
+        """
+nodes:
+  - id: dgx-spark-a
+    base_url: https://dgx-a.internal.test:9443
+  - id: dgx-spark-b
+    base_url: https://dgx-b.internal.test:9443
+    draining: true
+""",
+    )
+    _apply_settings(monkeypatch, tmp_path, cluster_mode="cluster", nodes_path=nodes_path)
+
+    manager = mm._build_manager()
+    try:
+        assert manager._nodes["dgx-spark-a"].draining is False
+        assert manager._nodes["dgx-spark-b"].draining is True
+    finally:
+        _close_node_clients(manager)

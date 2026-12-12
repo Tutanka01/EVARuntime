@@ -141,6 +141,16 @@ class TestPickNodeFiltering:
         with pytest.raises(NoPlacementError, match="Aucun nœud joignable"):
             pick_node(make_model("m", 10.0), [offline, draining])
 
+    def test_no_candidates_message_names_the_drain(self):
+        # Le refus « aucun placement » d'un cluster drainé dit pourquoi.
+        draining = make_node("a", draining=True)
+        with pytest.raises(NoPlacementError, match="en drain"):
+            pick_node(make_model("m", 10.0), [draining])
+        # Contrôle : un cluster seulement hors ligne ne parle pas de drain.
+        with pytest.raises(NoPlacementError) as caught:
+            pick_node(make_model("m", 10.0), [make_node("a", online=False)])
+        assert "drain" not in str(caught.value)
+
     def test_empty_node_list_raises(self):
         with pytest.raises(NoPlacementError):
             pick_node(make_model("m", 10.0), [])

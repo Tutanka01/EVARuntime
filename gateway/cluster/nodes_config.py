@@ -20,6 +20,7 @@ Structure du fichier :
 
       - id: dgx-spark-b
         base_url: https://dgx-b.internal.uppa.fr:9443
+        draining: true   # optionnel : en drain dès le démarrage (maintenance)
 """
 from __future__ import annotations
 
@@ -52,6 +53,10 @@ class NodeConfig:
     id: str
     base_url: str
     description: str = ""
+    # Drain au démarrage : aucun placement, copies déchargées dès leur dernière
+    # requête. Forme durable du drain ; la bascule à chaud par l'API admin
+    # n'est pas persistée.
+    draining: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,7 +139,7 @@ def load_nodes_config(path: Path) -> ClusterConfig:
 
 # Clés autorisées dans une entrée de nœud : une faute de frappe ne doit pas
 # être ignorée en silence.
-_NODE_KEYS = frozenset({"id", "base_url", "description"})
+_NODE_KEYS = frozenset({"id", "base_url", "description", "draining"})
 
 
 def _url_identity(base_url: str) -> tuple[str, str, int]:
@@ -172,7 +177,18 @@ def _parse_node_entry(entry: object, *, source: Path) -> NodeConfig:
 
     description = str(entry.get("description", "")).strip()
 
-    return NodeConfig(id=node_id, base_url=base_url, description=description)
+    # Booléen YAML réel : `"true"` ou `1` ne doivent pas mettre un nœud en drain
+    # (ni l'en sortir) par accident.
+    draining = entry.get("draining", False)
+    if type(draining) is not bool:
+        raise ValueError(
+            f"[{node_id}] draining doit être un booléen YAML réel "
+            f"(true ou false non quoté), reçu : {draining!r}"
+        )
+
+    return NodeConfig(
+        id=node_id, base_url=base_url, description=description, draining=draining
+    )
 
 
 def _validate_base_url(node_id: str, base_url: str) -> None:

@@ -523,6 +523,7 @@ def make_manager(
     health_interval: int = 1,
     failures_threshold: int = 3,
     data_plane_transport: httpx.AsyncBaseTransport | None = None,
+    draining_nodes: tuple[str, ...] = (),
 ) -> ClusterManager:
     if models is None:
         models = [FakeModelDef("m1", 20.0), FakeModelDef("m2", 40.0)]
@@ -534,6 +535,7 @@ def make_manager(
         health_interval=health_interval,
         health_failures_to_offline=failures_threshold,
         data_plane_transport=data_plane_transport or alive_data_plane(),
+        draining_nodes=draining_nodes,
     )
 
 

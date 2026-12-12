@@ -9,12 +9,15 @@ Responsabilités :
     avec une queue d'admission bornée quand seule la capacité manque
   - Charger / décharger des modèles en délégant aux agents via NodeClient,
     y compris le déchargement d'inactivité (les agents ne voient pas le trafic)
+  - Drain opérable d'un nœud (nodes.yaml ou API admin) et `pin_to_node` :
+    ni placement ni nouvelle requête sur un nœud en drain ou hors pin
   - Retourner un ClusterModelHandle compatible avec l'interface ServerManager
     attendue par proxy.py (pin/unpin/llama_url/.model)
 
 Interface publique (même forme que LocalModelManager) :
   ensure_model_loaded(model_id)    → ClusterModelHandle
   unload_model(model_id)
+  set_node_draining(node_id, bool) → entrée de cluster_status() (cluster seul)
   shutdown()
   status()
   registry                         → ModelRegistry
@@ -26,8 +29,9 @@ Concurrence :
   - aucun I/O réseau long n'est effectué sous le lock global ;
   - ordre de prise : lock modèle → operation_lock du nœud → lock global ;
     la sonde data-plane ne prend aucun lock pendant ses I/O, le déchargement
-    d'inactivité n'attend jamais un operation_lock occupé, et une attente de
-    capacité ne tient ni lock ni pin.
+    d'inactivité (et la convergence du drain, qui le réutilise) n'attend
+    jamais un operation_lock occupé, et une attente de capacité ne tient ni
+    lock ni pin.
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import NoReturn
+from typing import Iterable, NoReturn
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -45,7 +49,7 @@ import httpx
 import model_events
 from capacity_errors import CapacityQueueFull, CapacityQueueTimeout
 from config import settings
-from model_registry import ModelDefinition, ModelRegistry
+from model_registry import PLACEMENT_ONLY_KEYS, ModelDefinition, ModelRegistry
 from server_manager import admin_load_error_message
 from telemetry import CAPACITY_QUEUE_SECONDS, MODEL_LOAD_SECONDS
 
@@ -79,6 +83,24 @@ _BUSY_NODE_GRACE_SECONDS = 1.0
 _HEARTBEAT_LOCK_WAIT_SECONDS = 0.05
 # Libellé `node` de CAPACITY_QUEUE_SECONDS : la queue cluster est globale.
 _QUEUE_METRIC_NODE = "cluster"
+
+
+def _runtime_definition(model: ModelDefinition) -> dict:
+    """
+    Définition d'EXÉCUTION envoyée à l'agent et hachée dans le digest de
+    déploiement : `to_dict()` sans les clés de placement (`pin_to_node`).
+
+    Changer le pin ne change pas le processus lancé : la copie déjà chargée
+    sur le nœud épinglé reste la même génération (aucun rechargement, aucun
+    409 « génération en service »), et une copie hors pin devient un simple
+    doublon évictable. Un agent non encore mis à jour, qui refuse toute clé
+    inconnue, accepte aussi cette définition (mise à jour nœud par nœud).
+    """
+    return {
+        key: value
+        for key, value in model.to_dict().items()
+        if key not in PLACEMENT_ONLY_KEYS
+    }
 
 
 class ClusterUnloadUncertainError(RuntimeError):
@@ -285,6 +307,9 @@ class _NodeState:
     # Réconciliation status() différée : l'operation_lock était tenu (load long)
     # et le heartbeat ne l'attend jamais. Rejouée au tour suivant.
     reconcile_pending: bool = False
+    # Drain (maintenance) : aucun placement, aucune copie distribuée à une
+    # nouvelle requête, chaque copie déchargée dès sa dernière requête.
+    draining: bool = False
 
     def snapshot(self) -> NodeSnapshot:
         """Construit un NodeSnapshot à partir de l'état courant."""
@@ -332,7 +357,7 @@ class _NodeState:
         return NodeSnapshot(
             node_id=self.node_id,
             online=self.online,
-            draining=False,
+            draining=self.draining,
             total_vram_gb=h.total_vram_gb,
             used_vram_gb=h.used_vram_gb,
             reported_available_vram_gb=max(
@@ -438,6 +463,7 @@ class ClusterManager:
         health_interval: int = 10,
         health_failures_to_offline: int = 3,
         data_plane_transport: httpx.AsyncBaseTransport | None = None,
+        draining_nodes: Iterable[str] = (),
     ) -> None:
         self._registry = registry
         self._health_interval = health_interval
@@ -448,6 +474,13 @@ class ClusterManager:
             n.node_id: _NodeState(node_id=n.node_id, client=n)
             for n in nodes
         }
+
+        # Drain de boot (clé `draining` de nodes.yaml) ; bascule à chaud par
+        # `set_node_draining`, non persistée.
+        for node_id in draining_nodes:
+            if node_id not in self._nodes:
+                raise ValueError(f"Nœud en drain inconnu : '{node_id}'")
+            self._nodes[node_id].draining = True
 
         # model_id → node_id (vue globale du placement)
         self._placement: dict[str, str] = {}
@@ -488,6 +521,11 @@ class ClusterManager:
 
         self._monitor_task: asyncio.Task | None = None
         self._idle_task: asyncio.Task | None = None
+        # Convergence du drain : une passe à la fois, rejouée si un changement
+        # de capacité survient pendant qu'elle tourne.
+        self._drain_task: asyncio.Task | None = None
+        self._drain_rerun = False
+        self._closed = False
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
@@ -653,7 +691,7 @@ class ClusterManager:
                 and (
                     not model.deployment_digest
                     or model.deployment_digest
-                    == deployment_digest(desired.to_dict())
+                    == deployment_digest(_runtime_definition(desired))
                 )
             )
             if not desired_matches:
@@ -664,7 +702,7 @@ class ClusterManager:
                 model.deployment_digest
                 and model.generation_id
                 and desired is not None
-                and model.deployment_digest == deployment_digest(desired.to_dict())
+                and model.deployment_digest == deployment_digest(_runtime_definition(desired))
             ):
                 # Après redémarrage de l'orchestrateur, la génération live du
                 # nœud fait autorité pour éviter un rechargement redondant.
@@ -696,7 +734,7 @@ class ClusterManager:
             registry_model = self._registry.get(model_id)
             if registry_model is None:
                 continue
-            if model.deployment_digest != deployment_digest(registry_model.to_dict()):
+            if model.deployment_digest != deployment_digest(_runtime_definition(registry_model)):
                 state.suspect_models.add(model_id)
                 continue
             existing = state.pending_loads.get(model_id)
@@ -840,7 +878,8 @@ class ClusterManager:
         gracieux de l'orchestrateur ne doit pas vider tout le cluster. Le mode
         destructif reste disponible explicitement pour les tests/opérations.
         """
-        for task in (self._monitor_task, self._idle_task):
+        self._closed = True
+        for task in (self._monitor_task, self._idle_task, self._drain_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -1045,9 +1084,25 @@ class ClusterManager:
         return current
 
     def _notify_capacity_changed(self) -> None:
-        """Réveille toutes les attentes de capacité (synchrone, sans lock)."""
+        """
+        Réveille toutes les attentes de capacité (synchrone, sans lock) et,
+        si un nœud est en drain, relance sa convergence : une copie redevenue
+        libre (unpin), un chargement terminé ou un tour de heartbeat sont
+        autant d'occasions de décharger les copies sans requête active.
+        """
         event, self._capacity_event = self._capacity_event, asyncio.Event()
         event.set()
+        self._schedule_drain_convergence()
+
+    @staticmethod
+    def _accepts_new_requests(state: _NodeState, model: ModelDefinition) -> bool:
+        """
+        Le nœud peut-il servir une NOUVELLE requête de ce modèle ? Non s'il est
+        en drain, ni s'il n'est pas le nœud épinglé (`pin_to_node`). Les
+        requêtes en vol sur ses copies, elles, ne sont jamais interrompues.
+        """
+        pin = getattr(model, "pin_to_node", None)
+        return not state.draining and (pin is None or state.node_id == pin)
 
     async def ensure_model_loaded(self, model_id: str) -> ClusterModelHandle:
         """
@@ -1149,7 +1204,7 @@ class ClusterManager:
             # Le registre ou le gate bootstrap peuvent changer pendant l'attente
             # du lock. Ce recheck ferme la course rollback/admission.
             model = self._admitted_model(model_id)
-            model_digest = deployment_digest(model.to_dict())
+            model_digest = deployment_digest(_runtime_definition(model))
             refresh_state: _NodeState | None = None
             pending_to_resume: tuple[_NodeState, _PendingLoad] | None = None
             async with self._lock:
@@ -1175,7 +1230,12 @@ class ClusterManager:
                             f"Le modèle '{model_id}' possède déjà une opération "
                             "de chargement pour une autre définition."
                         )
-                    if pending_node is not None:
+                    if pending_node is not None and self._accepts_new_requests(
+                        pending_node, model
+                    ):
+                        # Un chargement sur un nœud en drain ou hors pin n'est
+                        # pas repris : il se termine côté agent et l'inventaire
+                        # le réconcilie en doublon (déchargé par le drain).
                         pending_to_resume = (pending_node, pending)
                 node_id = self._placement.get(model_id)
                 node_state = self._nodes.get(node_id) if node_id else None
@@ -1186,6 +1246,7 @@ class ClusterManager:
                     and node_state is not None
                     and pending_to_resume[0] is not node_state
                     and self._placed_copy(model_id) is not None
+                    and self._accepts_new_requests(node_state, model)
                     and not info.unload_uncertain
                     and not info.evicting
                     and (
@@ -1234,6 +1295,13 @@ class ClusterManager:
                             model_id,
                             node_state.node_id,
                         )
+                    elif not self._accepts_new_requests(node_state, model):
+                        # Nœud en drain ou hors du nœud épinglé : la copie reste
+                        # suivie (requêtes en vol, VRAM comptée) mais n'est plus
+                        # distribuée. Le drain la décharge après sa dernière
+                        # requête ; hors pin, c'est un doublon évictable.
+                        if self._placement.get(model_id) == node_state.node_id:
+                            self._placement.pop(model_id, None)
                     elif info.evicting:
                         # L'éviction de ce modèle est décidée (unload en cours
                         # pour placer un autre modèle sur ce nœud) : elle ne
@@ -1413,6 +1481,7 @@ class ClusterManager:
                     info is None
                     or state.node_id in exclude
                     or not state.online
+                    or not self._accepts_new_requests(state, model)
                     or state.last_health is None
                     or model.id not in state.last_health.loaded_model_ids
                     or model.id in state.pending_loads
@@ -1609,7 +1678,7 @@ class ClusterManager:
         """Démarre l'opération `pending` sur le nœud et en résout l'issue."""
         try:
             initial = await node_state.client.start_load_model(
-                model.to_dict(),
+                _runtime_definition(model),
                 deployment_digest=pending.deployment_digest,
                 generation_id=pending.generation_id,
                 operation_id=pending.operation_id,
@@ -1782,7 +1851,7 @@ class ClusterManager:
         # temporairement POUR CETTE DEMANDE tant qu'une alternative existe.
         busy_skipped: set[str] = set()
         wait_on_busy = False
-        model_digest = deployment_digest(model.to_dict())
+        model_digest = deployment_digest(_runtime_definition(model))
 
         async with self._lock:
             _, generation_id = self._identity_for_model_locked(model.id, model_digest)
@@ -2084,7 +2153,10 @@ class ClusterManager:
     ) -> tuple[NodeSnapshot, EvictionPlan]:
         if self._unloading_all:
             raise RuntimeError("Déchargement global en cours, réessayer.")
-        digest = deployment_digest(model.to_dict())
+        pin = getattr(model, "pin_to_node", None)
+        if pin is not None:
+            self._raise_if_pinned_node_unavailable_locked(model.id, pin)
+        digest = deployment_digest(_runtime_definition(model))
         snapshots: list[NodeSnapshot] = []
         blocked: list[str] = []
         for state in self._nodes.values():
@@ -2117,12 +2189,39 @@ class ClusterManager:
             snapshots.append(snapshot)
         try:
             return pick_node(
-                ModelToPlace(id=model.id, vram_gb=model.vram_gb), snapshots
+                ModelToPlace(id=model.id, vram_gb=model.vram_gb, pin_to_node=pin),
+                snapshots,
             )
         except NoPlacementError as exc:
             if blocked:
                 raise _StaleGenerationBlocked(str(exc)) from exc
             raise
+
+    def _raise_if_pinned_node_unavailable_locked(
+        self, model_id: str, pin: str
+    ) -> None:
+        """
+        Refus immédiat (jamais une attente de capacité) si le nœud épinglé est
+        inconnu, hors ligne ou en drain : aucun autre nœud ne peut servir. Le
+        nom du nœud reste dans les journaux, hors du message client.
+        """
+        state = self._nodes.get(pin)
+        if state is None:
+            reason = "inconnu de la gateway (absent de nodes.yaml)"
+        elif not state.online:
+            reason = "hors ligne"
+        elif state.draining:
+            reason = "en drain"
+        else:
+            return
+        log.warning(
+            "Modèle '%s' épinglé au nœud '%s' %s — placement refusé.",
+            model_id, pin, reason,
+        )
+        raise NoPlacementError(
+            f"Le modèle '{model_id}' est épinglé (pin_to_node) à un nœud {reason}. "
+            "Vérifier /admin/cluster et le registre des modèles."
+        )
 
     def _account_load_locked(
         self,
@@ -2167,7 +2266,7 @@ class ClusterManager:
         clé interne + l'URL de confiance. En cas d'échec, on invalide l'entrée et
         on retombe sur un placement frais sur un autre nœud.
         """
-        model_digest = deployment_digest(model.to_dict())
+        model_digest = deployment_digest(_runtime_definition(model))
         async with self._lock:
             _, generation_id = self._identity_for_model_locked(model.id, model_digest)
         pending = _PendingLoad(
@@ -2764,7 +2863,11 @@ class ClusterManager:
     def _idle_for_locked(
         self, state: _NodeState, model_id: str, info: _LoadedInfo
     ) -> float | None:
-        """Inactivité (s) d'une copie à décharger maintenant, sinon None (sous `_lock`)."""
+        """
+        Inactivité (s) d'une copie à décharger maintenant, sinon None (sous
+        `_lock`). Nœud en drain : délai effectif nul, y compris pour un modèle
+        réglé à « jamais » (0) — le drain doit converger.
+        """
         if (
             self._unloading_all
             or not state.online
@@ -2776,21 +2879,26 @@ class ClusterManager:
             or model_id in state.pending_loads
         ):
             return None
+        if state.draining:
+            return info.idle_seconds
         timeout = self._idle_timeout_for(model_id)
         if timeout is None:
             return None
         idle = info.idle_seconds
         return idle if idle >= timeout else None
 
-    async def _unload_idle_copies(self) -> None:
+    async def _unload_idle_copies(self, *, draining_only: bool = False) -> None:
         """
         Décharge les copies inactives au-delà de leur délai, nœud par nœud en
         parallèle. Le trafic d'inférence ne passe pas par les agents : seule la
         gateway (pin/unpin des handles) sait qu'une copie est inactive.
+        `draining_only` : passe de convergence du drain (nœuds en drain seuls).
         """
         async with self._lock:
             by_node: dict[str, list[tuple[str, _LoadedInfo]]] = {}
             for state in self._nodes.values():
+                if draining_only and not state.draining:
+                    continue
                 for model_id, info in state.loaded.items():
                     if self._idle_for_locked(state, model_id, info) is not None:
                         by_node.setdefault(state.node_id, []).append((model_id, info))
@@ -2835,14 +2943,22 @@ class ClusterManager:
                 idle = self._idle_for_locked(state, model_id, info)
                 if idle is None:
                     return
+                drained = state.draining
                 info.evicting = True
-            log.info(
-                "Inactivité détectée sur '%s' (nœud '%s', %.0fs sans requête) "
-                "— déchargement.",
-                model_id,
-                state.node_id,
-                idle,
-            )
+            if drained:
+                log.info(
+                    "Nœud '%s' en drain : '%s' sans requête active — déchargement.",
+                    state.node_id,
+                    model_id,
+                )
+            else:
+                log.info(
+                    "Inactivité détectée sur '%s' (nœud '%s', %.0fs sans requête) "
+                    "— déchargement.",
+                    model_id,
+                    state.node_id,
+                    idle,
+                )
             try:
                 confirmed = await self._do_unload(state, model_id, info)
             except _UnloadRefused:
@@ -2851,13 +2967,89 @@ class ClusterManager:
         finally:
             state.operation_lock.release()
         if confirmed:
+            # Drain : même genre d'événement (copie déchargée faute de requête,
+            # hors compteur d'évictions qui signale une pression VRAM), cause
+            # distincte dans `reason`.
             model_events.record(
                 model_id,
                 model_events.IDLE_UNLOADED,
                 source="watchdog",
                 with_request_id=False,
-                data={"idle_seconds": round(idle, 1), "node": state.node_id},
+                data=(
+                    {"reason": "drained", "node": state.node_id}
+                    if drained
+                    else {"idle_seconds": round(idle, 1), "node": state.node_id}
+                ),
             )
+
+    # ── Drain d'un nœud (maintenance) ─────────────────────────────────────────
+
+    async def set_node_draining(self, node_id: str, draining: bool) -> dict:
+        """
+        Met un nœud en drain ou l'en sort, à chaud et de façon idempotente.
+        KeyError si le nœud est inconnu. Retourne son entrée de
+        `cluster_status()`.
+
+        En drain : aucun placement (scheduler), aucune copie distribuée à une
+        nouvelle requête (fast path, réutilisation, reprise de chargement), les
+        requêtes en vol finissent normalement (pins intacts) et chaque copie
+        est déchargée dès qu'elle n'a plus de requête active. Sortie du drain :
+        routage normal, rien n'est rechargé de façon proactive. État runtime
+        non persisté : la clé `draining` de nodes.yaml en est la forme durable.
+        """
+        state = self._nodes.get(node_id)
+        if state is None:
+            raise KeyError(node_id)
+        async with self._lock:
+            changed = state.draining != draining
+            state.draining = draining
+            copies = len(state.loaded)
+            active = sum(info.active_requests for info in state.loaded.values())
+        if changed:
+            log.warning(
+                "Nœud '%s' %s (%d copie(s), %d requête(s) active(s)).",
+                node_id,
+                "mis en drain" if draining else "sorti du drain",
+                copies,
+                active,
+            )
+        # Les attentes de capacité retentent : un nœud qui revient libère de la
+        # place, un nœud qui part transforme l'attente en refus explicite.
+        # Lance aussi la convergence du drain.
+        self._notify_capacity_changed()
+        return self._node_status_entry(node_id, state)
+
+    def _schedule_drain_convergence(self) -> None:
+        """
+        Planifie (sans attendre) une passe de déchargement des copies libres
+        des nœuds en drain. Synchrone : appelé depuis `unpin()`. Sans boucle
+        asyncio active, la passe est laissée au moniteur d'inactivité.
+        """
+        if self._closed or not any(s.draining for s in self._nodes.values()):
+            return
+        if self._drain_task is not None and not self._drain_task.done():
+            self._drain_rerun = True
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._drain_rerun = False
+        self._drain_task = loop.create_task(self._converge_drain())
+
+    async def _converge_drain(self) -> None:
+        """Passes de drain jusqu'à ce qu'aucun changement ne les ait invalidées."""
+        while True:
+            self._drain_rerun = False
+            try:
+                await self._unload_idle_copies(draining_only=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Convergence du drain : erreur inattendue")
+                return
+            if not self._drain_rerun:
+                return
 
     async def _check_all_nodes(self) -> None:
         results = await asyncio.gather(
@@ -3041,44 +3233,57 @@ class ClusterManager:
 
     def cluster_status(self) -> list[dict]:
         """Retourne l'état de chaque nœud pour GET /admin/cluster."""
-        result = []
-        for node_id, state in self._nodes.items():
-            h = state.last_health
-            result.append({
-                "node_id": node_id,
-                "base_url": state.client.base_url,
-                "online": state.online,
-                "consecutive_failures": state.consecutive_failures,
-                "total_vram_gb": h.total_vram_gb if h else None,
-                "used_vram_gb": h.used_vram_gb if h else None,
-                "available_vram_gb": h.available_vram_gb if h else None,
-                "free_ports": h.free_ports if h else None,
-                "gpu_measurement": (
-                    h.gpu_measurement.model_dump(mode="json")
-                    if h and h.gpu_measurement is not None
-                    else None
-                ),
-                "loaded_models": [
-                    {
-                        "model_id": mid,
-                        "llama_url": info.llama_url,
-                        "vram_gb": info.vram_gb,
-                        "state": (
-                            "unload_uncertain"
-                            if info.unload_uncertain
-                            else "ready"
-                        ),
-                        "deployment_digest": info.deployment_digest,
-                        "generation_id": info.generation_id,
-                        "operation_id": info.operation_id,
-                        "progress": 1.0,
-                        "idle_seconds": round(info.idle_seconds, 1),
-                        "active_requests": info.active_requests,
-                    }
-                    for mid, info in state.loaded.items()
-                ],
-            })
-        return result
+        return [
+            self._node_status_entry(node_id, state)
+            for node_id, state in self._nodes.items()
+        ]
+
+    @staticmethod
+    def _node_status_entry(node_id: str, state: _NodeState) -> dict:
+        """
+        Entrée d'un nœud. `draining` + `active_requests` (somme des requêtes
+        en vol sur ses copies) disent à l'opérateur quand un nœud drainé est
+        vide : `active_requests == 0` et `loaded_models` vide.
+        """
+        h = state.last_health
+        return {
+            "node_id": node_id,
+            "base_url": state.client.base_url,
+            "online": state.online,
+            "draining": state.draining,
+            "active_requests": sum(
+                info.active_requests for info in state.loaded.values()
+            ),
+            "consecutive_failures": state.consecutive_failures,
+            "total_vram_gb": h.total_vram_gb if h else None,
+            "used_vram_gb": h.used_vram_gb if h else None,
+            "available_vram_gb": h.available_vram_gb if h else None,
+            "free_ports": h.free_ports if h else None,
+            "gpu_measurement": (
+                h.gpu_measurement.model_dump(mode="json")
+                if h and h.gpu_measurement is not None
+                else None
+            ),
+            "loaded_models": [
+                {
+                    "model_id": mid,
+                    "llama_url": info.llama_url,
+                    "vram_gb": info.vram_gb,
+                    "state": (
+                        "unload_uncertain"
+                        if info.unload_uncertain
+                        else "ready"
+                    ),
+                    "deployment_digest": info.deployment_digest,
+                    "generation_id": info.generation_id,
+                    "operation_id": info.operation_id,
+                    "progress": 1.0,
+                    "idle_seconds": round(info.idle_seconds, 1),
+                    "active_requests": info.active_requests,
+                }
+                for mid, info in state.loaded.items()
+            ],
+        }
 
     async def collect_llama_metrics(self) -> dict:
         """

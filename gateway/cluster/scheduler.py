@@ -198,6 +198,12 @@ def pick_node(model: ModelToPlace, nodes: list[NodeSnapshot]) -> tuple[NodeSnaps
                 f"Modèle '{model.id}' épinglé au nœud '{model.pin_to_node}' "
                 f"qui est offline ou en drain."
             )
+        if any(n.online and n.draining for n in nodes):
+            # Cluster drainé (maintenance) : même refus, cause explicite.
+            raise NoPlacementError(
+                f"Aucun nœud joignable pour charger '{model.id}' : les nœuds en "
+                f"ligne sont en drain. Vérifier /admin/cluster."
+            )
         raise NoPlacementError(
             f"Aucun nœud joignable pour charger '{model.id}'. "
             f"Vérifier /admin/cluster."
