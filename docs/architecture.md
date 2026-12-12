@@ -2404,7 +2404,12 @@ arrêté, port et VRAM rendus), attend au plus 20 s qu'elle retombe (au-delà :
 chargement a atteint READY dans la course. L'opération reste consultable via
 `GET /agent/operations/{id}` en `failed` / `error_code: cancelled` /
 `error_status: 409`, et la réponse porte `load_cancelled: true` avec
-`unloaded: true`. Le refus 409 n'est ni une panne de nœud, ni un
+`unloaded: true`. Un nettoyage déjà lancé (échéance d'opération : SIGTERM puis
+SIGKILL après 10 s) n'est jamais réinterrompu : l'unload l'attend. L'annulation
+est relue avant le lancement de llama-server, car Python 3.11 peut l'avaler
+(`wait_for`). L'agent ne rend jamais port ni VRAM d'un manager encore
+`UNLOADING` ou dont le processus n'est pas récolté : l'unload répond alors 409.
+Le refus 409 n'est ni une panne de nœud, ni un
 `unload_uncertain`, et ne libère aucune VRAM ; avec plusieurs cibles, les
 suivantes sont quand même déchargées et le refus est signalé à la fin. Les nœuds offline sont
 sautés et journalisés ; leur copie est réconciliée comme doublon évictable à

@@ -323,6 +323,27 @@ _UNLOAD_CANCEL_DETAIL = (
 )
 
 
+async def _run_to_completion(coro) -> None:
+    """
+    Exécute `coro` jusqu'au bout même si la tâche appelante est annulée, puis
+    propage l'annulation. Réservé au nettoyage d'un chargement : interrompu
+    entre SIGTERM et SIGKILL, il laisserait vivant un llama-server qui ignore
+    SIGTERM, hors de toute comptabilité de ports et de VRAM.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.done():
+                raise  # le nettoyage lui-même a été annulé (boucle arrêtée)
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 @dataclass
 class _LoadOperation:
     model_id: str
@@ -343,9 +364,13 @@ class _LoadOperation:
     # que CE manager reste le manager READY du modèle : après un unload, le
     # port est rendu au pool et réattribué au prochain modèle chargé.
     manager: object | None = None
-    # Annulation demandée par un unload `cancel_loading` (CLU-009). Posée une
-    # seule fois : une seconde annulation interromprait le nettoyage en cours.
+    # Annulation demandée par un unload `cancel_loading` (CLU-009). Relue par
+    # `_run_load` à chaque étape : Python 3.11 peut avaler une annulation
+    # (`wait_for`), le drapeau la rend tout de même effective.
     cancel_requested: bool = False
+    # Nettoyage commencé (échéance ou annulation) : plus jamais de
+    # `task.cancel()`, il interromprait l'arrêt de llama-server à mi-chemin.
+    cleanup_started: bool = False
     # Statut et message de l'état terminal `cancelled` ; par défaut, l'arrêt
     # de l'agent (503, comportement historique).
     cancel_status: int = 503
@@ -872,6 +897,21 @@ class _AgentState:
         async with self._lock:
             self._release_manager(model_id, manager)
 
+    async def _abort_load(
+        self, operation: _LoadOperation, load_task: asyncio.Task, reason: str
+    ) -> None:
+        """Arrête le chargement en vol puis llama-server ; à lancer via _run_to_completion."""
+        load_task.cancel()
+        await asyncio.wait({load_task})
+        if not load_task.cancelled():
+            load_task.exception()  # consommée : l'échec est déjà remplacé
+        await self._cancel_model_load(operation.model_id, reason=reason)
+
+    @staticmethod
+    def _raise_if_cancel_requested(operation: _LoadOperation) -> None:
+        if operation.cancel_requested:
+            raise asyncio.CancelledError()
+
     def _mark_cancelled_locked(self, operation: _LoadOperation) -> None:
         """État terminal `cancelled` (arrêt de l'agent ou unload qui annule)."""
         if self._active_operations.get(operation.model_id) == operation.operation_id:
@@ -914,6 +954,11 @@ class _AgentState:
                 operation.cancel_requested = True
                 operation.cancel_status = 409
                 operation.cancel_detail = _UNLOAD_CANCEL_DETAIL
+            if not operation.cleanup_started:
+                # Redemandée à chaque appel tant que rien n'est nettoyé : une
+                # annulation avalée (Python 3.11) ne doit pas bloquer les
+                # unloads suivants. Une fois le nettoyage lancé (échéance ou
+                # annulation), on se contente de l'attendre.
                 operation.task.cancel()
             task = operation.task
         done, _ = await asyncio.wait({task}, timeout=_LOAD_CANCEL_SETTLE_SECONDS)
@@ -965,10 +1010,13 @@ class _AgentState:
                         "a dépassé l'échéance négociée."
                     ),
                 ) from exc
+            self._raise_if_cancel_requested(operation)
             async with self._lock:
                 operation.progress = 0.25
             model_lock = self._model_locks.setdefault(operation.model_id, asyncio.Lock())
             async with model_lock:
+                # Dernier point avant de lancer llama-server.
+                self._raise_if_cancel_requested(operation)
                 remaining = deadline_at - time.monotonic()
                 if remaining <= 0:
                     raise HTTPException(
@@ -985,9 +1033,10 @@ class _AgentState:
                         timeout=remaining,
                     )
                 except asyncio.TimeoutError as exc:
-                    load_task.cancel()
-                    await asyncio.gather(load_task, return_exceptions=True)
-                    await self._cancel_model_load(operation.model_id)
+                    operation.cleanup_started = True
+                    await _run_to_completion(
+                        self._abort_load(operation, load_task, "deadline d'opération")
+                    )
                     raise HTTPException(
                         status_code=504,
                         detail=(
@@ -996,10 +1045,9 @@ class _AgentState:
                         ),
                     ) from exc
                 except asyncio.CancelledError:
-                    load_task.cancel()
-                    await asyncio.gather(load_task, return_exceptions=True)
-                    await self._cancel_model_load(
-                        operation.model_id, reason="chargement annulé"
+                    operation.cleanup_started = True
+                    await _run_to_completion(
+                        self._abort_load(operation, load_task, "chargement annulé")
                     )
                     raise
 
@@ -1245,6 +1293,14 @@ class _AgentState:
                 # Le vrai ServerManager appelle déjà le callback; ce fallback
                 # couvre un backend custom/idempotent sans callback.
                 self._release_manager(model_id, mgr)
+                still_stopping = self._managers.get(model_id) is mgr
+            if still_stopping:
+                # `ServerManager.unload` rend la main sans attendre quand un
+                # autre arrêt est en cours : rien n'est confirmé arrêté.
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Le modèle '{model_id}' est en cours de déchargement; réessayez.",
+                )
             return UnloadResponse(
                 model_id=model_id,
                 unloaded=True,
@@ -1294,6 +1350,14 @@ class _AgentState:
             if isinstance(result, BaseException):
                 raise result
 
+    @staticmethod
+    def _may_still_run(mgr) -> bool:
+        """Arrêt en cours, ou processus llama-server pas encore récolté."""
+        if getattr(mgr, "state", None) == ModelState.UNLOADING:
+            return True
+        process = getattr(mgr, "_process", None)
+        return process is not None and getattr(process, "returncode", 0) is None
+
     def _on_unloaded(self, model_id: str, expected: ServerManager | None) -> None:
         self._release_manager(model_id, expected)
 
@@ -1301,6 +1365,14 @@ class _AgentState:
         """Libère uniquement le manager attendu; callback ancien = no-op sûr."""
         current = self._managers.get(model_id)
         if expected is None or current is not expected:
+            return
+        if self._may_still_run(expected):
+            # Port et VRAM ne sont rendus qu'une fois l'arrêt confirmé : sinon
+            # un nouveau llama-server pourrait recevoir ce port ou cette VRAM
+            # alors que l'ancien tourne encore.
+            log.warning(
+                "Arrêt de '%s' non confirmé : port et VRAM conservés.", model_id
+            )
             return
         port = self._allocated_ports.pop(model_id, None)
         if port is not None and port not in self._port_pool:
