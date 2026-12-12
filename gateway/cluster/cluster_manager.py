@@ -31,6 +31,9 @@ Concurrence :
   - un lock par modèle déduplique les chargements concurrents ;
   - aucun I/O réseau long n'est effectué sous le lock global ;
   - ordre de prise : lock modèle → operation_lock du nœud → lock global ;
+    exception voulue : l'unload admin envoie l'annulation d'un chargement en
+    cours (CLU-009) AVANT d'attendre le lock modèle, que le chargeur tient
+    pendant tout le chargement ;
     la sonde data-plane ne prend aucun lock pendant ses I/O, le déchargement
     d'inactivité (et la convergence du drain, qui le réutilise) n'attend
     jamais un operation_lock occupé, et une attente de capacité ne tient ni
@@ -161,6 +164,22 @@ class ClusterLoadAbandonedError(RuntimeError):
         )
 
 
+class ClusterLoadCancelledError(RuntimeError):
+    """
+    Chargement annulé par un déchargement admin (CLU-009). Ni échec du modèle
+    (aucun cache négatif), ni panne du nœud, ni motif de failover : la requête
+    qui l'attendait reçoit l'échec de chargement ordinaire (503).
+    """
+
+    def __init__(self, model_id: str, node_id: str) -> None:
+        self.model_id = model_id
+        self.node_id = node_id
+        super().__init__(
+            f"Le chargement du modèle '{model_id}' a été annulé par un "
+            "déchargement administrateur ; réessayez."
+        )
+
+
 # Statuts d'un `failed` agent qui décrivent la capacité du nœud ou une course
 # transitoire, pas le modèle : jamais mémorisés comme échec du modèle.
 _TRANSIENT_FAILURE_STATUSES = frozenset({409, 429, 503})
@@ -285,6 +304,9 @@ class _PendingLoad:
     # 404 ultérieur signifie alors qu'il l'a perdue (redémarrage, purge), et
     # non qu'un POST serait encore en vol.
     acknowledged: bool = False
+    # Un unload admin a demandé l'annulation de ce chargement (CLU-009) : une
+    # issue `failed`/`cancelled` est alors voulue, jamais un échec du modèle.
+    cancel_requested: bool = False
 
 
 # ── État interne par nœud ─────────────────────────────────────────────────────
@@ -1361,6 +1383,12 @@ class ClusterManager:
                         raise
                 if response is not None and response.state in {
                     "failed", "deadline_exceeded"
+                } and self._cancelled_by_unload(pending, response.error_code):
+                    # CLU-009 : annulé par un unload admin, pas de replacement.
+                    await self._clear_pending_load(pending_node, pending)
+                    raise ClusterLoadCancelledError(model_id, pending_node.node_id)
+                if response is not None and response.state in {
+                    "failed", "deadline_exceeded"
                 }:
                     # Même comptabilité qu'un échec vu dans `_place_and_load` :
                     # sans trace, le replacement retenterait aussitôt ce nœud.
@@ -1401,9 +1429,10 @@ class ClusterManager:
             started_at = time.monotonic()
             try:
                 handle = await self._place_and_load(model)
-            except _CapacityBlocked:
-                # Attente de capacité, pas un incident du modèle (comme le
-                # refus de capacité local, jamais journalisé `load_failed`).
+            except (_CapacityBlocked, ClusterLoadCancelledError):
+                # Attente de capacité ou annulation par un unload admin : pas
+                # un incident du modèle (comme le refus de capacité local,
+                # jamais journalisé `load_failed`).
                 raise
             except Exception as exc:
                 # Échec vu par la gateway (nœud en erreur, placement épuisé).
@@ -1422,6 +1451,11 @@ class ClusterManager:
             )
             self._admitted_model(model_id)
             return handle
+
+    @staticmethod
+    def _cancelled_by_unload(pending: _PendingLoad, error_code: str | None) -> bool:
+        """L'opération a fini `cancelled` après une annulation admin demandée."""
+        return pending.cancel_requested and error_code == "cancelled"
 
     def _recent_failure_nodes(self, model_id: str, digest: str) -> set[str]:
         """Nœuds écartés pour cette définition (échec récent propre au modèle)."""
@@ -2061,6 +2095,17 @@ class ClusterManager:
                     await self._clear_pending_load(chosen_state, pending)
                     raise
                 except Exception as exc:
+                    if isinstance(
+                        exc, ClusterModelLoadFailedError
+                    ) and self._cancelled_by_unload(pending, exc.error_code):
+                        # CLU-009 : annulation voulue par un unload admin. Le
+                        # failover rechargerait ailleurs ce que l'opérateur
+                        # décharge ; ni panne du nœud ni échec du modèle.
+                        load_outcome = "cancelled"
+                        await self._clear_pending_load(chosen_state, pending)
+                        raise ClusterLoadCancelledError(
+                            model.id, chosen_state.node_id
+                        ) from exc
                     # Inclut ClusterLoadAbandonedError, les refus 4xx et les
                     # échecs rapportés : l'agent ne produira pas ce résultat,
                     # la réservation est purgée.
@@ -2374,16 +2419,34 @@ class ClusterManager:
         revenu d'un nœud offline ou une ancienne génération retirée du
         placement après un changement de définition. Ne regarder que
         `_placement` laissait ces copies en VRAM pendant que la route admin
-        annonçait « VRAM libérée ». Refus global (aucun unload partiel) si une
-        copie traite encore des requêtes, ou si un chargement du modèle est en
-        cours sur un nœud en ligne : ce chargement aboutirait, serait adopté
-        par l'inventaire et le modèle reviendrait après l'annonce de VRAM
-        libérée. Un refus de l'agent (409, chargement en cours) ou un unload
-        incertain sur une cible n'interrompt pas les suivantes : toutes sont
-        traitées, puis l'erreur est levée une fois. Les nœuds offline sont
-        sautés : leur copie éventuelle est réconciliée comme doublon évictable
-        à leur retour.
+        annonçait « VRAM libérée ». Refus global (rien d'annulé ni de
+        déchargé) si une copie traite encore des requêtes.
+
+        Un chargement du modèle en cours sur un nœud en ligne est annulé
+        (CLU-009, `cancel_loading=true`) au lieu d'être refusé : sinon il
+        aboutirait, serait adopté par l'inventaire et le modèle reviendrait
+        après l'annonce de VRAM libérée. L'annulation part AVANT l'attente du
+        lock modèle, que le chargeur tient pendant tout le chargement ; il voit
+        l'opération finir `failed`/`cancelled` par son poll habituel et rend un
+        échec ordinaire, sans failover ni cache négatif. Un refus 409 de
+        l'agent (agent antérieur au protocole 2, annulation encore en cours de
+        nettoyage) reste un refus : rien n'est annoncé libéré.
+
+        Un refus de l'agent ou un unload incertain sur une copie chargée
+        n'interrompt pas les suivantes : toutes sont traitées, puis l'erreur
+        est levée une fois. Les nœuds offline (ou incompatibles) sont sautés :
+        leur copie éventuelle est réconciliée comme doublon évictable à leur
+        retour.
         """
+        async with self._lock:
+            self._raise_if_unload_busy_locked(model_id)
+            in_flight = [
+                (state, state.pending_loads[model_id])
+                for state in self._nodes.values()
+                if state.online and model_id in state.pending_loads
+            ]
+        confirmed = await self._cancel_pending_loads(model_id, in_flight)
+
         model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
         async with model_lock:
             async with self._lock:
@@ -2407,28 +2470,23 @@ class ClusterManager:
                     placement_state = self._nodes.get(placement_node)
                     if placement_state is None or model_id not in placement_state.loaded:
                         self._placement.pop(model_id, None)
-                loading_on = [
-                    state.node_id
+                self._raise_if_unload_busy_locked(model_id)
+                # Sous le lock modèle, aucun chargeur ne suit plus ces
+                # réservations : orphelines (demandeur déconnecté, issue
+                # incertaine) ou annulées ci-dessus sans avoir été purgées.
+                orphans = [
+                    (state, state.pending_loads[model_id])
                     for state in self._nodes.values()
                     if state.online and model_id in state.pending_loads
                 ]
-                if loading_on:
-                    # Aucun appel au nœud ne l'arrêterait : le chargement
-                    # aboutirait et le modèle reviendrait après l'annonce de
-                    # VRAM libérée. Refus explicite (409 côté admin).
-                    raise RuntimeError(
-                        f"Le modèle '{model_id}' est en cours de chargement "
-                        f"sur '{', '.join(loading_on)}' et ne peut pas être "
-                        "déchargé ; réessayer une fois le chargement terminé."
-                    )
-                active = sum(
-                    state.loaded[model_id].active_requests for state in targets
-                )
-                if active > 0:
-                    raise RuntimeError(
-                        f"Le modèle '{model_id}' traite encore {active} "
-                        "requête(s) et ne peut pas être déchargé."
-                    )
+            to_cancel = [
+                (state, pending)
+                for state, pending in orphans
+                if not any(pending is done for done in confirmed)
+            ]
+            await self._cancel_pending_loads(model_id, to_cancel)
+            for state, pending in orphans:
+                await self._clear_pending_load(state, pending)
 
             uncertain: ClusterUnloadUncertainError | None = None
             refused: list[str] = []
@@ -2448,13 +2506,13 @@ class ClusterManager:
                     # `_do_unload` remet `evicting` à False sur toute issue,
                     # annulation comprise (finally).
                     try:
-                        confirmed = await self._do_unload(
+                        confirmed_unload = await self._do_unload(
                             node_state, model_id, info
                         )
                     except _UnloadRefused:
                         refused.append(node_state.node_id)
                         continue
-                if not confirmed and uncertain is None:
+                if not confirmed_unload and uncertain is None:
                     uncertain = ClusterUnloadUncertainError(
                         model_id, node_state.node_id
                     )
@@ -2466,6 +2524,85 @@ class ClusterManager:
                 )
             if uncertain is not None:
                 raise uncertain
+
+    def _raise_if_unload_busy_locked(self, model_id: str) -> None:
+        """INVARIANT : une copie qui traite une requête n'est jamais déchargée."""
+        active = sum(
+            state.loaded[model_id].active_requests
+            for state in self._nodes.values()
+            if state.online and model_id in state.loaded
+        )
+        if active > 0:
+            raise RuntimeError(
+                f"Le modèle '{model_id}' traite encore {active} "
+                "requête(s) et ne peut pas être déchargé."
+            )
+
+    async def _cancel_pending_loads(
+        self,
+        model_id: str,
+        pendings: list[tuple[_NodeState, _PendingLoad]],
+    ) -> list[_PendingLoad]:
+        """
+        Annule côté agent chaque chargement en cours (CLU-009) et retourne les
+        réservations dont l'annulation est confirmée. Tous les nœuds sont
+        traités ; un refus 409 (agent antérieur au protocole 2, annulation
+        encore en nettoyage) lève ensuite `_UnloadRefused` (409 admin), toute
+        autre erreur une RuntimeError (503 admin) : issue inconnue, rien n'est
+        annoncé libéré.
+        """
+        confirmed: list[_PendingLoad] = []
+        refused: list[str] = []
+        failure: Exception | None = None
+        for state, pending in pendings:
+            # Posé avant le RPC : l'issue `cancelled` peut atteindre le poll du
+            # chargeur avant la réponse de l'agent.
+            pending.cancel_requested = True
+            try:
+                response = await state.client.unload_model(
+                    model_id, cancel_loading=True
+                )
+            except NodeProtocolError as exc:
+                if exc.status_code == 409:
+                    log.warning(
+                        "Annulation du chargement de '%s' refusée par '%s' "
+                        "(409) : %s",
+                        model_id, state.node_id, exc,
+                    )
+                    refused.append(state.node_id)
+                    continue
+                failure = failure or exc
+                continue
+            except NodeUnreachableError as exc:
+                failure = failure or exc
+                continue
+            if response.model_id != model_id:
+                failure = failure or NodeProtocolError(
+                    f"réponse pour '{response.model_id}'"
+                )
+                continue
+            log.info(
+                "Chargement de '%s' annulé sur '%s' par un déchargement admin "
+                "(chargement interrompu : %s).",
+                model_id, state.node_id, response.load_cancelled,
+            )
+            confirmed.append(pending)
+        if refused:
+            raise _UnloadRefused(
+                f"Le modèle '{model_id}' est en cours de chargement sur "
+                f"'{', '.join(refused)}' et ne peut pas être déchargé ; "
+                "réessayer une fois le chargement terminé."
+            )
+        if failure is not None:
+            log.warning(
+                "Annulation du chargement de '%s' non confirmée : %s",
+                model_id, failure,
+            )
+            raise RuntimeError(
+                f"L'annulation du chargement en cours de '{model_id}' n'a pas "
+                "été confirmée par le nœud ; réessayer."
+            ) from failure
+        return confirmed
 
     async def _do_unload(
         self,
