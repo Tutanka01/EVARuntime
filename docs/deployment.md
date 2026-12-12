@@ -1931,7 +1931,8 @@ CUDA_VISIBLE_DEVICES=0          # index du GPU (0 = premier)
 # ── Comportement idle (commun à tous les modèles) ────────────────────────────
 IDLE_TIMEOUT_SECONDS=300        # décharger après 5 min sans requête
 # Un modèle peut avoir son propre délai : `idle_timeout_seconds` dans models.yaml
-# (0 = jamais déchargé pour inactivité ; local uniquement, sans effet en cluster).
+# (0 = jamais déchargé pour inactivité). En cluster, l'orchestrateur applique
+# les mêmes règles (IDLE_* et CAPACITY_QUEUE_* valent pour les deux modes).
 PRELOAD_MODELS=                 # modèles chargés au démarrage (CSV), sans éviction
 # ↑ Augmenter si les utilisateurs reviennent souvent (ex: 600 pour 10 min)
 # ↓ Diminuer pour économiser l'électricité (ex: 120 pour 2 min)
@@ -4181,6 +4182,8 @@ inertes sans GPU / `nvidia-smi` / port occupé. Détails :
 | `CLUSTER_STRICT_TLS_VERIFY` | `false` | Si `true`, refuse au démarrage une config `tls_verify: false` combinée à un nœud `https://` (fail-fast). Par défaut : simple avertissement (compatibilité dev/certs auto-signés). |
 | `CLUSTER_LOAD_TIMEOUT` | `300.0` | Timeout (s) dédié au chargement d'un modèle sur un agent — un gros GGUF prend plusieurs minutes, bien au-delà de `CLUSTER_REQUEST_TIMEOUT` (défaut `10.0`, plan de contrôle). |
 | `CLUSTER_UNLOAD_TIMEOUT` | `30.0` | Timeout (s) de `POST /agent/models/{id}/unload` et `/agent/unload-all`. L'agent attend l'arrêt du `llama-server` (SIGTERM, 10 s de grâce, puis SIGKILL et reap jusqu'à 15 s) ; unload-all arrête les modèles en parallèle sous ce même budget. Non défini : `max(30, CLUSTER_REQUEST_TIMEOUT)` — une installation existante qui ne le définit pas démarre donc sans changement. Défini explicitement sous `CLUSTER_REQUEST_TIMEOUT`, la gateway refuse de démarrer. Trop court, un unload simplement lent est déclaré « non confirmé » (`unload_uncertain`). |
+| `CLUSTER_DATA_PLANE_PROBE_TIMEOUT` | `5.0` | Délai (s) de la sonde `GET /health` envoyée à chaque heartbeat directement à chaque `llama-server` routé. Seules une erreur de transport ou l'absence de réponse dans ce délai comptent comme un échec ; tout statut HTTP prouve que le processus répond. |
+| `CLUSTER_DATA_PLANE_FAILURES` | `3` | Échecs consécutifs de cette sonde avant d'invalider la route de la copie (même effet qu'un échec vu par le proxy). `0` désactive la sonde. |
 
 `tls_verify` lui-même (bundle CA, `true`/`false`) se déclare dans `nodes.yaml`
 (section `cluster:`), pas via une variable d'environnement — voir
@@ -4188,7 +4191,10 @@ inertes sans GPU / `nvidia-smi` / port occupé. Détails :
 (défaut `10`) et `CLUSTER_HEALTH_FAILURES_TO_OFFLINE` (défaut `3`) pilotent le
 heartbeat.
 
-Ces variables s'appliquent à l'**orchestrateur**.
+Ces variables s'appliquent à l'**orchestrateur**. En cluster, il applique aussi
+`IDLE_TIMEOUT_SECONDS`, `IDLE_CHECK_INTERVAL_SECONDS` (et `idle_timeout_seconds`
+par modèle) et `CAPACITY_QUEUE_*`, avec la même sémantique qu'en local : voir
+[architecture.md](architecture.md#sonde-data-plane-inactivité-et-queue-dadmission-audit-cluster-2026-12).
 
 ### Node-agent (`/etc/llm-gateway-agent/env`)
 

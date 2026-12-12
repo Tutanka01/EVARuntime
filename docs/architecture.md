@@ -156,10 +156,11 @@ pas dans l'empreinte de calibration). Absent, le modèle suit `IDLE_TIMEOUT_SECO
 s'applique toujours) ; sinon un entier de 1 à 86 400 s. Le moniteur le lit au
 chargement : un `PATCH` qui ne change que ce champ ne décharge pas le modèle et
 vaut dès son prochain chargement. La granularité reste `IDLE_CHECK_INTERVAL_SECONDS`.
-Local uniquement : en cluster, l'orchestrateur et les nœuds ne déchargent pas
-pour inactivité (`idle_unload_enabled=False`), le champ est accepté, transmis dans
-la définition du modèle mais sans effet, et le conseiller (`_require_local`) ne le
-propose pas.
+En cluster, c'est l'orchestrateur qui décharge pour inactivité, avec les mêmes
+règles (les nœuds, aveugles au trafic direct, ne le font pas) ; il lit le
+registre courant à chaque passage, sans attendre un rechargement. Voir
+« Sonde data-plane, inactivité et queue d'admission ». Le conseiller
+(`_require_local`) ne propose ce réglage qu'en local.
 
 ### Speculative decoding
 
@@ -2224,7 +2225,9 @@ absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
 ### Heartbeat robuste & dégradation gracieuse
 
 - Toutes les `CLUSTER_HEALTH_INTERVAL` secondes (défaut 10 s) :
-  `GET /agent/health` vers chaque nœud.
+  `GET /agent/health` vers chaque nœud, et en parallèle `GET /health` direct
+  vers chaque `llama-server` routé (sonde du plan de données, voir « Sonde
+  data-plane, inactivité et queue d'admission »).
 - ≥ `CLUSTER_HEALTH_FAILURES_TO_OFFLINE` (défaut 3) échecs consécutifs →
   nœud marqué `offline`. Plus aucune requête routée vers lui.
 - **Heartbeat robuste** : toute exception inattendue du client (pas seulement
@@ -2388,6 +2391,45 @@ libérée ».
   `base_url` portant identifiants, query ou fragment, sur un port invalide ou
   nul, et sur deux nœuds désignant le même schéma + hôte + port (casse
   ignorée, ports par défaut résolus).
+
+### Sonde data-plane, inactivité et queue d'admission (audit cluster 2026-12)
+
+- **Sonde du plan de données (CLU-007).** Le heartbeat ne voit que l'agent.
+  À chaque tour, en parallèle du health, l'orchestrateur envoie
+  `GET <llama_url>/health` à chaque copie READY non suspecte d'un nœud en
+  ligne, avec la clé interne de la copie (même en-tête que le proxy), via un
+  client sans proxy d'environnement ni keep-alive. Seules une erreur de
+  transport ou l'absence de réponse en `CLUSTER_DATA_PLANE_PROBE_TIMEOUT`
+  (5 s) comptent : tout statut HTTP, même 503, prouve que le processus répond.
+  Après `CLUSTER_DATA_PLANE_FAILURES` (3) échecs consécutifs, la copie suit le
+  chemin d'un échec vu par le proxy (route invalidée, copie suspecte) ; un
+  doublon hors route devient seulement suspect. Une réponse remet le compteur à
+  zéro. Aucun lock pendant les I/O ; un tour attend la sonde au plus son
+  timeout. `0` désactive la sonde. Un `llama-server` dont tous les threads HTTP
+  sont occupés plus de trois tours de suite serait vu comme mort : la route est
+  alors reconstruite, sans jamais évincer une copie pinnée.
+- **Inactivité (CLU-008).** Une tâche de l'orchestrateur, au rythme de
+  `IDLE_CHECK_INTERVAL_SECONDS`, décharge toute copie suivie sans requête
+  active depuis son délai effectif (`idle_timeout_seconds` du modèle, `0` =
+  jamais, sinon `IDLE_TIMEOUT_SECONDS`). Même chemin qu'une éviction :
+  `operation_lock` du nœud (jamais attendu : nœud occupé = passage suivant),
+  revérification sous le lock global (copie toujours suivie, non pinnée, hors
+  chargement en cours, pas `unload_uncertain`), `evicting` posé, puis unload.
+  Un unload non confirmé garde la sémantique `unload_uncertain`. Journal
+  `idle_unloaded` (`source=watchdog`, `node`).
+- **Queue d'admission (COR-019).** Un placement refusé pour la seule capacité
+  (copies pinnées ou en chargement sur un nœud qui accueillerait sinon le
+  modèle) attend comme en local : mêmes réglages `CAPACITY_QUEUE_*`, mêmes
+  exceptions `CapacityQueueFull` / `CapacityQueueTimeout` (503 +
+  `Retry-After`). L'attente ne tient ni lock ni pin ; elle est réveillée par un
+  unpin à zéro, un unload confirmé, un chargement terminé ou abandonné, le
+  retour d'un nœud et chaque tour de heartbeat, puis le placement est retenté.
+  Pas d'ordre FIFO strict : chaque attente retente à chaque réveil. Restent
+  immédiats : aucun nœud en ligne, modèle plus gros que tout nœud, échec de
+  chargement récent, ancienne génération encore en service. Le contournement
+  d'un nœud occupé (1 s) est inchangé. `CAPACITY_QUEUE_ENABLED=false` rend le
+  refus immédiat d'avant. `/admin/status` et `/v1/capacity` exposent la queue
+  en cluster aussi ; la métrique d'attente y porte `node="cluster"`.
 
 ### Durcissement du node-agent (audit cluster 2026-12)
 
