@@ -479,6 +479,77 @@ def test_update_model_refuses_invalid_idle_timeout(
     assert temp_registry.get("test-model").idle_timeout_seconds is None
 
 
+# ── pin_to_node par modèle : création, PATCH, persistance ────────────────────
+
+def test_register_model_persists_pin_to_node_and_shows_it_in_the_status(
+    client, admin_headers, temp_registry, tmp_path,
+):
+    entry = _gguf_entry(tmp_path, pin_to_node="dgx-spark-b")
+    response = client.post("/admin/models", json=entry, headers=admin_headers)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["pin_to_node"] == "dgx-spark-b"
+    assert temp_registry.get("test-model").pin_to_node == "dgx-spark-b"
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["test-model"]["pin_to_node"] == "dgx-spark-b"
+    # Relu depuis le disque : la valeur est réellement persistée.
+    reloaded = ModelRegistry(config_path=temp_registry._path)
+    assert reloaded.get("test-model").pin_to_node == "dgx-spark-b"
+    # Positif : un modèle sans pin dit null.
+    other = _gguf_entry(tmp_path, id="other-model")
+    assert client.post("/admin/models", json=other, headers=admin_headers).status_code == 201
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["other-model"]["pin_to_node"] is None
+
+
+def test_update_model_pin_to_node_persists_without_unloading(
+    client, admin_headers, temp_registry, tmp_path, monkeypatch,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    unloads: list[str] = []
+
+    async def fake_unload(model_id, force=False):
+        unloads.append(model_id)
+
+    monkeypatch.setattr(admin, "_unload_for_admin", fake_unload)
+
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": "node-a"}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["pin_to_node"] == "node-a"
+    assert ModelRegistry(config_path=temp_registry._path).get("test-model").pin_to_node == "node-a"
+    # Métadonnée de placement : aucune relance du processus.
+    assert unloads == []
+
+    # `null` retire le pin (écrit `pin_to_node: null` : même sens qu'absent,
+    # comme les autres scalaires remis à null par PATCH).
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": None}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["pin_to_node"] is None
+    assert ModelRegistry(config_path=temp_registry._path).get("test-model").pin_to_node is None
+    assert unloads == []
+
+    # Contrôle : l'enable/disable préserve le pin (reconstruction complète).
+    client.patch("/admin/models/test-model", json={"pin_to_node": "node-b"}, headers=admin_headers)
+    temp_registry.set_enabled("test-model", False)
+    assert temp_registry.get("test-model").pin_to_node == "node-b"
+
+
+@pytest.mark.parametrize("value", ["Node-A", "", "a b", 42])
+def test_update_model_refuses_invalid_pin_to_node(
+    client, admin_headers, temp_registry, tmp_path, value,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": value}, headers=admin_headers,
+    )
+    assert response.status_code == 422
+    assert temp_registry.get("test-model").pin_to_node is None
+
+
 # ── 5. delete_model / delete_user / revoke_key sur ID inconnu ────────────────
 
 def test_delete_model_unknown_id_returns_404(client, admin_headers, temp_registry):

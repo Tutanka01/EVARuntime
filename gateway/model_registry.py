@@ -246,9 +246,15 @@ _MODEL_ENTRY_KEYS = frozenset({
     "mmproj_sha256",
     "load_timeout_seconds",
     "idle_timeout_seconds",
+    "pin_to_node",
     "speculative",
     "sha256",
 })
+
+# Clés de `to_dict()` qui décrivent le PLACEMENT et non le processus lancé :
+# persistées dans le registre, mais jamais envoyées à un node-agent ni hachées
+# dans le digest de déploiement (cf. `cluster_manager._runtime_definition`).
+PLACEMENT_ONLY_KEYS = frozenset({"pin_to_node"})
 
 # Bornes de `idle_timeout_seconds` (par modèle) : 0 = jamais déchargé pour
 # inactivité, sinon 1 s à 24 h. Le plancher suit celui du réglage global
@@ -285,6 +291,18 @@ def _strict_idle_timeout(model_id: str, value: object) -> int | None:
             f"[{model_id}] idle_timeout_seconds doit être un entier compris entre 0 "
             f"(jamais déchargé pour inactivité) et {IDLE_TIMEOUT_MAX_SECONDS}, "
             f"reçu : {value!r}"
+        )
+    return value
+
+
+def _strict_pin_to_node(model_id: str, value: object) -> str | None:
+    """Valide `pin_to_node` : None ou un id de nœud (même grammaire que nodes.yaml)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _MODEL_ID_RE.match(value):
+        raise ValueError(
+            f"[{model_id}] pin_to_node doit être un id de nœud (minuscules, chiffres, "
+            f"tirets, points, underscores ; 63 caractères max), reçu : {value!r}"
         )
     return value
 
@@ -751,6 +769,11 @@ class ModelDefinition:
     # LRU, elle, s'applique toujours). Lu au chargement : un changement vaut dès
     # le prochain chargement. Ignoré sur un nœud (pas de déchargement idle en cluster).
     idle_timeout_seconds: int | None = None
+    # Cluster : id du nœud qui doit héberger le modèle (nodes.yaml). Nœud
+    # inconnu, hors ligne ou en drain ⇒ refus immédiat, jamais de repli
+    # ailleurs. Métadonnée de placement, hors du digest de déploiement.
+    # Ignoré en mode local.
+    pin_to_node: str | None = None
     # Speculative decoding MTP (tête intégrée au GGUF). None = désactivé.
     # N'ajoute pas de VRAM (pas de modèle draft séparé) — vram_gb inchangé.
     speculative: SpeculativeParams | None = None
@@ -940,6 +963,8 @@ class ModelDefinition:
             d["load_timeout_seconds"] = self.load_timeout_seconds
         if self.idle_timeout_seconds is not None:
             d["idle_timeout_seconds"] = self.idle_timeout_seconds
+        if self.pin_to_node is not None:
+            d["pin_to_node"] = self.pin_to_node
         if self.sha256 is not None:
             d["sha256"] = self.sha256
         if self.mmproj_sha256 is not None:
@@ -1213,6 +1238,7 @@ class ModelRegistry:
         idle_timeout_seconds = _strict_idle_timeout(
             model_id, entry.get("idle_timeout_seconds")
         )
+        pin_to_node = _strict_pin_to_node(model_id, entry.get("pin_to_node"))
 
         # sha256 — empreinte GGUF optionnelle (opt-in supply-chain). Si présente,
         # doit être 64 caractères hexadécimaux. Normalisée en minuscules.
@@ -1251,6 +1277,7 @@ class ModelRegistry:
             mmproj_path=mmproj_path,
             load_timeout_seconds=load_timeout_seconds,
             idle_timeout_seconds=idle_timeout_seconds,
+            pin_to_node=pin_to_node,
             speculative=speculative,
             sha256=sha256,
             mmproj_sha256=mmproj_sha256,
@@ -1390,6 +1417,7 @@ class ModelRegistry:
             mmproj_path=model.mmproj_path,
             load_timeout_seconds=model.load_timeout_seconds,
             idle_timeout_seconds=model.idle_timeout_seconds,
+            pin_to_node=model.pin_to_node,
             speculative=model.speculative,
             sha256=model.sha256,
             mmproj_sha256=model.mmproj_sha256,
@@ -1404,7 +1432,7 @@ class ModelRegistry:
         """
         Met à jour les champs d'un modèle (vram_gb, description, enabled,
         llama_params, speculative, capabilities, mmproj_path, mmproj_sha256,
-        load_timeout_seconds, idle_timeout_seconds, sha256).
+        load_timeout_seconds, idle_timeout_seconds, pin_to_node, sha256).
         Ne modifie pas l'ID ni le path (pour ça, supprimer et re-créer).
 
         llama_params — remplacement complet si fourni (dict ou objet avec .model_dump()).
@@ -1500,6 +1528,10 @@ class ModelRegistry:
                 model_id, kwargs["idle_timeout_seconds"]
             )
 
+        new_pin = model.pin_to_node
+        if "pin_to_node" in kwargs:
+            new_pin = _strict_pin_to_node(model_id, kwargs["pin_to_node"])
+
         new_sha256 = model.sha256
         if "sha256" in kwargs:
             new_sha256 = _strict_sha256(model_id, "sha256", kwargs["sha256"])
@@ -1519,6 +1551,7 @@ class ModelRegistry:
             mmproj_path=new_mmproj_path,
             load_timeout_seconds=new_timeout,
             idle_timeout_seconds=new_idle_timeout,
+            pin_to_node=new_pin,
             speculative=new_speculative,
             sha256=new_sha256,
             mmproj_sha256=new_mmproj_sha256,
@@ -1879,6 +1912,7 @@ class ModelRegistry:
         _clearable_scalars = {
             "load_timeout_seconds",
             "idle_timeout_seconds",
+            "pin_to_node",
             "sha256",
             "mmproj_path",
             "mmproj_sha256",

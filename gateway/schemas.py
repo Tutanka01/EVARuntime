@@ -301,6 +301,14 @@ class ModelEntryCreate(BaseModel):
     mmproj_sha256: Optional[str] = None
     load_timeout_seconds: Optional[int] = Field(None, ge=30)
     idle_timeout_seconds: Optional[int] = Field(None, ge=0, le=86_400)
+    pin_to_node: Optional[str] = Field(
+        None,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,62}$",
+        description=(
+            "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. "
+            "Ignoré en mode local."
+        ),
+    )
     speculative: Optional[SpeculativeParamsSchema] = None
     sha256: Optional[str] = None
 
@@ -359,6 +367,14 @@ class ModelEntryUpdate(BaseModel):
     mmproj_sha256: Optional[str] = None
     load_timeout_seconds: Optional[int] = Field(None, ge=30)
     idle_timeout_seconds: Optional[int] = Field(None, ge=0, le=86_400)
+    pin_to_node: Optional[str] = Field(
+        None,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,62}$",
+        description=(
+            "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. "
+            "Ignoré en mode local."
+        ),
+    )
     sha256: Optional[str] = None
 
     @field_validator("capabilities")
@@ -438,6 +454,8 @@ class ModelStatusResponse(BaseModel):
     # Inactivité avant déchargement propre au modèle (None = réglage global,
     # 0 = jamais déchargé pour inactivité).
     idle_timeout_seconds: Optional[int] = None
+    # Cluster : nœud imposé par le registre (None = placement libre).
+    pin_to_node: Optional[str] = None
     sha256_configured: Optional[bool] = None
     # Cluster uniquement : nœud d'hébergement et charge live. `llama_url` reste
     # volontairement hors de ce schéma (détail d'infra interne) — il n'est

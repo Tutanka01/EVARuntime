@@ -4478,6 +4478,19 @@
             "title": "Path",
             "type": "string"
           },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. Ignoré en mode local.",
+            "title": "Pin To Node"
+          },
           "sha256": {
             "anyOf": [
               {
@@ -4612,6 +4625,19 @@
               }
             ],
             "title": "Mmproj Sha256"
+          },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. Ignoré en mode local.",
+            "title": "Pin To Node"
           },
           "sha256": {
             "anyOf": [
@@ -4987,6 +5013,17 @@
               }
             ],
             "title": "Pid"
+          },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pin To Node"
           },
           "port": {
             "anyOf": [
