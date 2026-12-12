@@ -281,7 +281,7 @@ Métriques exposées (noms exacts) :
 | `eva_model_load_failures_total` | counter | `model` | Chargements en échec depuis le démarrage de la gateway (une série à 0 par modèle du registre) |
 | `eva_model_crashes_total` | counter | `model` | Arrêts inattendus de llama-server en service (watchdog), depuis le démarrage |
 | `eva_model_evictions_total` | counter | `model` | Évictions LRU au profit d'un autre modèle, depuis le démarrage |
-| `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue locale de capacité VRAM/ports |
+| `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue de capacité VRAM/ports (`node="local"` en local, `node="cluster"` pour la queue globale de l'orchestrateur) |
 | `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé (b13079), qui ne publie plus cette série |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
@@ -414,7 +414,13 @@ sum(eva_requests_total{status="503"}) / sum(eva_requests_total) > 0.05
 ```
 
 L'état exact de la queue (waiters/max) est aussi lisible via `/admin/status`
-(`capacity_queue`) et `/v1/capacity`.
+(`capacity_queue`) et `/v1/capacity`, dans les deux modes.
+
+En cluster, deux lignes de journal de l'orchestrateur complètent ce tableau :
+`Sonde data-plane : '<modèle>' sur '<nœud>' sans réponse N fois de suite`
+(un `llama-server` ne répond plus alors que son agent, oui) et
+`Inactivité détectée sur '<modèle>' (nœud '<nœud>', …)`, doublée d'un
+événement `idle_unloaded` portant `node`.
 
 ### Taux d'erreurs 5xx élevé
 
