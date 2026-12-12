@@ -56,10 +56,10 @@ class SlowHealthBackend(FakeNodeBackend):
 class BlockingUnloadBackend(FakeNodeBackend):
     block: asyncio.Event | None = None
 
-    async def unload_model(self, model_id: str):
+    async def unload_model(self, model_id: str, **kwargs):
         if self.block is not None:
             await self.block.wait()
-        return await super().unload_model(model_id)
+        return await super().unload_model(model_id, **kwargs)
 
 
 class DigestModelDef(FakeModelDef):
@@ -1008,9 +1008,9 @@ class TestPendingElsewhereAndBusyNodes:
             await mgr.shutdown()
 
     @pytest.mark.anyio
-    async def test_admin_unload_refuses_while_load_in_progress(self):
-        from admin import _unload_conflict_detail
-
+    async def test_admin_unload_cancels_orphan_pending_load(self):
+        # CLU-009 : l'unload admin annule le chargement resté en suspens au
+        # lieu de le refuser ; le modèle reste rechargeable aussitôt.
         a = FakeNodeBackend("a", total_vram=48.0)
         a.load_started = asyncio.Event()
         a.release_load = asyncio.Event()
@@ -1024,16 +1024,14 @@ class TestPendingElsewhereAndBusyNodes:
                 await task
             assert "m1" in mgr._nodes["a"].pending_loads
 
-            with pytest.raises(RuntimeError, match="chargement") as excinfo:
-                await mgr.unload_model("m1")
-            assert _unload_conflict_detail(excinfo.value) is not None
-            assert a.unload_calls == []
+            await mgr.unload_model("m1")
+            assert a.cancel_unload_calls == ["m1"]
+            assert "m1" not in mgr._nodes["a"].pending_loads
+            assert "m1" not in a._loaded
 
             a.release_load.set()
-            await _until(lambda: "m1" not in a._loading)
-            await mgr._check_node(mgr._nodes["a"])
-            await mgr.unload_model("m1")
-            assert a.unload_calls == ["m1"]
+            handle = await asyncio.wait_for(mgr.ensure_model_loaded("m1"), 2.0)
+            assert handle.telemetry_node == "a"
         finally:
             a.release_load.set()
             await mgr.shutdown()

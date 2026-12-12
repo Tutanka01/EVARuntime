@@ -162,6 +162,8 @@ class FakeNodeBackend:
         # Réponse explicite de l'agent, utile pour vérifier que l'orchestrateur
         # ne traite pas `unloaded=False` comme une confirmation.
         self.unload_response: UnloadResponse | None = None
+        # Unloads demandés avec `cancel_loading=true` (CLU-009).
+        self.cancel_unload_calls: list[str] = []
         # Versions annoncées par health() : un agent à jour par défaut.
         self.agent_version = "test-agent"
         self.protocol_version = NODE_PROTOCOL_VERSION
@@ -284,7 +286,7 @@ class FakeNodeBackend:
                 state="failed",
                 progress=0.25,
                 deadline_seconds=op["deadline"],
-                error_code="load_failed",
+                error_code=op.get("error_code", "load_failed"),
                 error_status=op["error_status"],
                 message=op["message"],
             )
@@ -407,10 +409,34 @@ class FakeNodeBackend:
         self._instances.pop(model_id, None)
         return self._loaded.pop(model_id, 0.0)
 
-    async def unload_model(self, model_id: str) -> UnloadResponse:
+    async def unload_model(
+        self, model_id: str, *, cancel_loading: bool = False
+    ) -> UnloadResponse:
         self.unload_calls.append(model_id)
+        if cancel_loading:
+            self.cancel_unload_calls.append(model_id)
         if self.unload_exc is not None:
             raise self.unload_exc
+        if cancel_loading and model_id in self._loading:
+            # Agent protocole 2 : le chargement en cours est annulé, son
+            # opération finit `failed`/`cancelled` (409), VRAM et port rendus.
+            op = self._operations[self._active.pop(model_id)]
+            op.update(
+                state="failed",
+                error_status=409,
+                error_code="cancelled",
+                message="Chargement annulé : déchargement demandé.",
+            )
+            task = op.get("task")
+            if task is not None:
+                task.cancel()
+            freed = self._drop(model_id)
+            return UnloadResponse(
+                model_id=model_id,
+                unloaded=True,
+                freed_vram_gb=freed,
+                load_cancelled=True,
+            )
         if self.fail_unload:
             # Nœud flaky : l'appel réseau échoue et le modèle reste chargé.
             raise NodeUnreachableError("simulated unload failure")
