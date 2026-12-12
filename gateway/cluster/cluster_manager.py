@@ -1822,6 +1822,10 @@ class ClusterManager:
                 )
                 info.vram_gb = model.vram_gb
                 info.unload_uncertain = False
+                # Les échecs de sonde comptés visaient l'ancien processus :
+                # sans remise à zéro, la nouvelle copie serait déclarée
+                # suspecte avant d'avoir atteint le seuil.
+                info.data_plane_failures = 0
             if not response.already_loaded:
                 info.last_load_seconds = load_seconds
             info.deployment_digest = pending.deployment_digest
@@ -2404,6 +2408,7 @@ class ClusterManager:
                     # READY confirmé par l'agent pour cette entrée : même
                     # règle que _finish_pending_load.
                     info.unload_uncertain = False
+                    info.data_plane_failures = 0
                 info.deployment_digest = model_digest
                 info.generation_id = generation_id
                 info.operation_id = pending.operation_id

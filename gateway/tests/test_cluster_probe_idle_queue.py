@@ -21,7 +21,7 @@ import capacity_errors
 import model_events
 from capacity_errors import CapacityQueueError, CapacityQueueFull, CapacityQueueTimeout
 from cluster.cluster_manager import ClusterLoadConflictError, _LoadedInfo, _PendingLoad
-from cluster.node_protocol import deployment_digest
+from cluster.node_protocol import LoadResponse, deployment_digest
 from cluster.scheduler import NoPlacementError
 from config import settings
 from tests.test_cluster_manager import FakeModelDef, FakeNodeBackend, make_manager
@@ -132,6 +132,58 @@ class TestDataPlaneProbe:
             sent = len(transport.requests)
             await mgr._probe_data_plane()
             assert len(transport.requests) == sent
+        finally:
+            await mgr.shutdown()
+
+    @pytest.mark.anyio
+    async def test_in_place_update_resets_the_probe_counter(self, monkeypatch):
+        # Les échecs comptés visaient l'ancien processus : hérités, la copie
+        # mise à jour en place serait suspecte avant d'atteindre le seuil.
+        monkeypatch.setattr(settings, "cluster_data_plane_failures", 3)
+        transport = ProbeTransport()
+        backend = FakeNodeBackend("a")
+        model = FakeModelDef("m1", 20.0)
+        mgr = make_manager([backend], models=[model], data_plane_transport=transport)
+        await mgr.start_health_monitor()
+        try:
+            handle = await mgr.ensure_model_loaded("m1")
+            info = handle._info
+            state = mgr._nodes["a"]
+            transport.modes["a:8081"] = "down"
+            await mgr._probe_data_plane()
+            await mgr._probe_data_plane()
+            assert info.data_plane_failures == 2  # contrôle : compteur entamé
+
+            # Échec vu par le proxy, puis reprise de la même entrée sur le même
+            # nœud par un load idempotent (`_refresh_reconciled`).
+            await handle.report_backend_failure()
+            again = await mgr.ensure_model_loaded("m1")
+            assert again._info is info
+            assert info.data_plane_failures == 0
+
+            # Chargement abouti sur l'entrée existante (`_finish_pending_load`).
+            info.data_plane_failures = 2
+            pending = _PendingLoad(
+                model_id="m1",
+                deployment_digest=deployment_digest(model.to_dict()),
+                generation_id="generation-2",
+                operation_id="operation-2",
+                vram_gb=20.0,
+            )
+            state.pending_loads["m1"] = pending
+            response = LoadResponse(
+                model_id="m1",
+                deployment_digest=pending.deployment_digest,
+                generation_id="generation-2",
+                operation_id="operation-2",
+                state="ready",
+                llama_url="http://a:8082",
+                internal_api_key="new-key",
+                port=8082,
+            )
+            finished = await mgr._finish_pending_load(state, model, pending, response)
+            assert finished._info is info
+            assert info.data_plane_failures == 0
         finally:
             await mgr.shutdown()
 
