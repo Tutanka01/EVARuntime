@@ -3309,6 +3309,62 @@ son comportement en panne. Valider le SHA-256 avant d'activer le modèle.
 > gateway refuse de démarrer en `CLUSTER_MODE=cluster` tant que ce secret
 > n'est pas défini.
 
+#### Rotation d'`AGENT_SECRET` sans coupure
+
+`AGENT_SECRET` est partagé par la gateway et tous les agents (un secret par
+nœud n'est pas encore géré). Pour le changer sans couper tout le plan de
+contrôle à la fois, chaque agent accepte, en plus d'`AGENT_SECRET`, un
+`AGENT_SECRET_NEXT` facultatif (SEC-023). Les deux sont comparés en temps
+constant à chaque requête, sans court-circuit. `AGENT_SECRET_NEXT` obéit aux
+mêmes règles que le secret courant (32 caractères minimum, pas de
+`CHANGE_ME_*`) et doit en différer : le préflight (`ExecStartPre`) refuse
+sinon de démarrer l'agent. La valeur n'est jamais journalisée ni affichée.
+
+Redémarrer un agent arrête ses `llama-server` : les générations en cours sur ce
+nœud sont interrompues et ses modèles se rechargent à la demande. Procédez nœud
+par nœud, dans une fenêtre calme, en attendant le retour `online` du nœud
+(`/admin/cluster`) avant de passer au suivant.
+
+1. **Nouveau secret.** Sur l'orchestrateur, générez-le dans un fichier
+   root-only, puis transférez-le sur chaque nœud par stdin (jamais en argument) :
+
+   ```bash
+   sudo sh -c 'umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(48))" \
+     > /root/evaruntime-agent-secret.next'
+   sudo cat /root/evaruntime-agent-secret.next | \
+     ssh root@gpu-node-a 'umask 077; cat > /root/evaruntime-agent-secret.next'
+   ```
+
+2. **Agents : accepter le nouveau secret.** Sur chaque nœud, un par un, ajoutez
+   `AGENT_SECRET_NEXT` puis redémarrez. L'agent accepte désormais l'ancien et le
+   nouveau secret ; la gateway continue d'utiliser l'ancien.
+
+   ```bash
+   sudo sh -c '{ printf "AGENT_SECRET_NEXT="; cat /root/evaruntime-agent-secret.next; } \
+     >> /etc/llm-gateway-agent/env'
+   sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
+     --env /etc/llm-gateway-agent/env
+   sudo systemctl restart llm-gateway-agent
+   sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
+     --env /etc/llm-gateway-agent/env --check-health
+   ```
+
+3. **Gateway : basculer.** Une fois **tous** les agents à l'étape 2, remplacez
+   `AGENT_SECRET` par le nouveau secret dans `/etc/llm-gateway/env`
+   (`sudoedit`, en collant le contenu de `/root/evaruntime-agent-secret.next`),
+   puis `sudo systemctl restart llm-gateway` et vérifiez que tous les nœuds sont
+   `online` dans `/admin/cluster`. Retour arrière possible à ce stade : remettre
+   l'ancien secret, que les agents acceptent toujours.
+
+4. **Agents : retirer l'ancien secret.** Sur chaque nœud, un par un, remplacez
+   `AGENT_SECRET` par le nouveau secret, **supprimez** la ligne
+   `AGENT_SECRET_NEXT` (`sudoedit /etc/llm-gateway-agent/env`), redémarrez
+   l'agent et relancez `preflight.py --check-health` comme à l'étape 2. Effacez
+   enfin `/root/evaruntime-agent-secret.next` sur l'orchestrateur et les nœuds.
+
+Laisser `AGENT_SECRET_NEXT` en place après la rotation garderait deux secrets
+valides : l'étape 4 n'est pas facultative.
+
 ### Configuration TLS (certificats auto-signés)
 
 Si vous utilisez des certificats auto-signés générés par `install-agent.sh` :
@@ -4204,6 +4260,7 @@ par modèle) et `CAPACITY_QUEUE_*`, avec la même sémantique qu'en local : voir
 | `AGENT_HOST`, `AGENT_PORT` | `0.0.0.0`, `9443` | Écoute HTTPS du plan de contrôle. |
 | `AGENT_TLS_CERT`, `AGENT_TLS_KEY` | `/etc/llm-gateway-agent/tls/agent.crt`, `agent.key` | Certificat et clé de l'agent. Obligatoires. |
 | `AGENT_SECRET` | — | Secret partagé avec l'orchestrateur. Obligatoire, 32 caractères minimum. |
+| `AGENT_SECRET_NEXT` | vide | Secret suivant, accepté en plus d'`AGENT_SECRET` pendant une rotation ([procédure](#rotation-dagent_secret-sans-coupure)). Mêmes exigences, différent du courant ; à retirer une fois la rotation terminée. |
 | `INTERNAL_API_KEY` | — | Clé du plan de données, propre au nœud. Obligatoire, 32 caractères minimum. |
 | `ALLOWED_MODEL_DIRS` | — | Répertoires de GGUF autorisés (absolus, CSV ou JSON). **Obligatoire.** |
 | `LLAMA_SERVER_BIN` | `/opt/llama.cpp/current/llama-server` | Binaire lancé par l'agent. |

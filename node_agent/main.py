@@ -87,10 +87,17 @@ def _agent_secret_error(token: str | None) -> tuple[int, str] | None:
             "Définissez un secret fort identique sur l'orchestrateur et l'agent."
         )
         return 503, "Agent désactivé : AGENT_SECRET non configuré."
-    # Comparaison constant-time — évite les attaques par timing sur le secret
-    if not secrets.compare_digest(
-        (token or "").encode(), settings.agent_secret.encode()
-    ):
+    # Comparaisons constant-time — évitent les attaques par timing sur le
+    # secret. Rotation (SEC-023) : AGENT_SECRET_NEXT est aussi accepté. Les
+    # DEUX comparaisons sont toujours évaluées et combinées sans court-circuit
+    # (`|`, `&`) : la durée ne révèle ni lequel a été présenté, ni qu'un secret
+    # suivant existe.
+    presented = (token or "").encode()
+    matches_current = secrets.compare_digest(presented, settings.agent_secret.encode())
+    matches_next = secrets.compare_digest(
+        presented, settings.agent_secret_next.encode()
+    )
+    if not (matches_current | (matches_next & settings.agent_secret_next_enabled())):
         return 401, "Agent secret invalide."
     return None
 

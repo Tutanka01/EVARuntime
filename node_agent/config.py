@@ -49,6 +49,11 @@ class AgentSettings(BaseSettings):
 
     # ── Sécurité ───────────────────────────────────────────────────────────────
     agent_secret: str = "CHANGE_ME_AGENT_SECRET"
+    # Rotation sans coupure (SEC-023) : secret suivant, accepté EN PLUS
+    # d'AGENT_SECRET pendant la bascule de la gateway. Vide = désactivé.
+    # Aucun validateur pydantic ici : son message d'erreur citerait la valeur ;
+    # le contrôle vit dans validate_runtime_security().
+    agent_secret_next: str = ""
 
     # ── llama-server ──────────────────────────────────────────────────────────
     llama_server_bin: Path = Path("/opt/llama.cpp/current/llama-server")
@@ -253,9 +258,17 @@ class AgentSettings(BaseSettings):
             - self.total_vram_gb * self.vram_safety_margin
         )
 
+    @staticmethod
+    def _is_placeholder(value: str) -> bool:
+        return not value or value.strip().upper().startswith("CHANGE_ME")
+
     def agent_secret_is_placeholder(self) -> bool:
         """True si AGENT_SECRET est vide ou laissé à sa valeur d'exemple."""
-        return not self.agent_secret or self.agent_secret.strip().upper().startswith("CHANGE_ME")
+        return self._is_placeholder(self.agent_secret)
+
+    def agent_secret_next_enabled(self) -> bool:
+        """True si un AGENT_SECRET_NEXT utilisable est défini (rotation en cours)."""
+        return not self._is_placeholder(self.agent_secret_next)
 
     def internal_api_key_is_placeholder(self) -> bool:
         """True si la clé protégeant le data-plane n'est pas configurée."""
@@ -266,6 +279,19 @@ class AgentSettings(BaseSettings):
         errors: list[str] = []
         if self.agent_secret_is_placeholder() or len(self.agent_secret) < 32:
             errors.append("AGENT_SECRET doit être un secret non-placeholder d'au moins 32 caractères")
+        if self.agent_secret_next:
+            # Mêmes exigences que le secret courant : il le deviendra à l'étape
+            # suivante de la rotation (SEC-023). Messages sans la valeur.
+            if not self.agent_secret_next_enabled() or len(self.agent_secret_next) < 32:
+                errors.append(
+                    "AGENT_SECRET_NEXT, s'il est défini, doit être un secret "
+                    "non-placeholder d'au moins 32 caractères"
+                )
+            elif self.agent_secret_next == self.agent_secret:
+                errors.append(
+                    "AGENT_SECRET_NEXT doit différer d'AGENT_SECRET "
+                    "(retirez-le une fois la rotation terminée)"
+                )
         if self.internal_api_key_is_placeholder() or len(self.internal_api_key) < 32:
             errors.append("INTERNAL_API_KEY doit être une clé non-placeholder d'au moins 32 caractères")
         if self.agent_tls_cert is None or self.agent_tls_key is None:
