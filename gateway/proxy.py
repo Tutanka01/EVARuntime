@@ -296,6 +296,62 @@ async def _discard_opened(opened: _OpenedStream) -> None:
         log.debug("Fermeture du stream upstream ignorée : %s", exc)
 
 
+# Délai au-delà duquel un stream pré-ouvert que le générateur n'a jamais
+# réclamé (déconnexion immédiate) est rendu au pool et son pin de garde relâché.
+_STREAM_GUARD_SECONDS = 30.0
+
+
+class _StreamGuard:
+    """
+    Pin de garde d'UN handle entre le pré-flight et le démarrage du générateur.
+
+    Entre le return de `proxy_request` et le démarrage effectif du générateur
+    par Starlette, le modèle n'est pas encore pinné par le stream et pourrait
+    être évincé par une requête concurrente. Le pin posé ici est relâché dès
+    que le générateur démarre (`release`, passé en `on_start`) — ou par timer
+    si le générateur ne démarre jamais, pour ne pas bloquer l'éviction
+    indéfiniment.
+
+    Un garde par tentative : une nouvelle tentative sur un autre handle
+    (mode cluster) pose le sien après avoir relâché le précédent, si bien que
+    chaque handle est pinné et relâché exactement une fois.
+    """
+
+    def __init__(self, manager: ServerManager) -> None:
+        self._manager = manager
+        self._released = False
+        self.opened: _OpenedStream | None = None
+        manager.pin()
+        self._timer = asyncio.get_running_loop().call_later(
+            _STREAM_GUARD_SECONDS, self._close_unclaimed
+        )
+
+    def release(self) -> None:
+        """Relâche le pin de garde. Idempotent."""
+        if self._released:
+            return
+        self._released = True
+        self._timer.cancel()
+        self._manager.unpin()
+
+    def _close_unclaimed(self) -> None:
+        """Timer : le générateur n'a jamais démarré (jamais itéré).
+
+        Le stream ouvert en pré-flight est alors orphelin — le générateur
+        ne le réclamera jamais et son finally ne le fermera pas. On le
+        rend au pool ici, sinon la connexion resterait ouverte jusqu'au
+        GC. Quand le générateur a démarré, `release` a déjà annulé ce
+        timer : le stream réclamé n'est jamais fermé ici (pas de double
+        fermeture possible).
+        """
+        if self._released:
+            return
+        if self.opened is not None:
+            orphan, self.opened = self.opened, None
+            fire_and_forget(_discard_opened(orphan), name="discard_stream")
+        self.release()
+
+
 # Borne des nombres de « forme de requête » (tokens, millisecondes) : au-delà,
 # la valeur est jugée aberrante et ignorée plutôt que stockée.
 _SHAPE_MAX = 2**31 - 1
@@ -342,7 +398,8 @@ def _schedule_usage_log(
     pré-flight (échec avant tout octet envoyé), soit dans le finally du
     générateur — y compris sur déconnexion client (GeneratorExit), sinon la
     ligne était perdue : rien après le finally d'un générateur fermé ne
-    s'exécute jamais.
+    s'exécute jamais. Sert aussi à l'échec du rechargement d'une nouvelle
+    tentative, streaming ou non.
 
     Retourne la tâche pour que l'appelant puisse l'attendre sous annulation
     (voir le finally de _stream_proxy).
@@ -532,6 +589,80 @@ async def _load_model(
         return _openai_error(500, "Erreur interne du serveur.", "server_error")
 
 
+# ── Nouvelle tentative avant le premier octet (mode cluster) ─────────────────
+#
+# Un backend injoignable (`_BACKEND_UNREACHABLE_ERRORS`) AVANT que le moindre
+# octet ne soit parti vers le client — pré-flight du stream, ou n'importe quel
+# point d'un appel non streamant — a déjà été signalé : le ClusterManager a
+# retiré ce placement. Un second `ensure_model_loaded` bascule alors sur une
+# autre copie, ou recharge ailleurs, et la même requête est rejouée UNE fois.
+#
+# Jamais sur `ReadTimeout`/`PoolTimeout` (le backend travaille, ou le pool de
+# la gateway est plein), jamais sur un statut HTTP reçu du backend, jamais
+# après le premier octet SSE. En mode local, le seul llama-server du modèle
+# n'a pas de placement de rechange : rejouer doublerait la latence de l'échec.
+
+def _retry_before_first_byte_enabled() -> bool:
+    return settings.cluster_mode != "local"
+
+
+async def _reload_for_retry(
+    model_manager: ModelManager,
+    model_id: str,
+    request_id: str,
+    exc: BaseException,
+) -> ServerManager | JSONResponse:
+    """Nouveau handle pour l'unique nouvelle tentative, ou l'erreur mappée de son chargement."""
+    log.warning(
+        "Backend de '%s' injoignable avant le premier octet (%s) : nouvelle "
+        "tentative unique sur un nouveau placement (rid=%s).",
+        model_id, type(exc).__name__, request_id,
+    )
+    return await _load_model(model_manager, model_id)
+
+
+def _stream_preflight_failure(
+    exc: Exception,
+    manager: ServerManager,
+    user: dict,
+    request_id: str,
+    start_time: float,
+) -> JSONResponse:
+    """
+    Réponse d'un pré-flight de stream en échec, sans nouvelle tentative, et sa
+    ligne d'usage — aucun octet n'a encore été envoyé au client. Le pin de
+    garde est déjà relâché et l'échec déjà signalé par l'appelant.
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        response = _openai_error(
+            504, "Timeout : le modèle n'a pas répondu à temps.", "server_error"
+        )
+    elif isinstance(exc, httpx.RequestError):
+        log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
+        response = _openai_error(
+            502, "Impossible de joindre le backend d'inférence.", "server_error"
+        )
+    else:
+        # Ni timeout ni erreur transport : panne inattendue du client HTTP
+        # (client fermé au shutdown, StreamClosed…). On reflète le catch-all
+        # du chargement de modèle plutôt que de laisser fuir le pin de garde
+        # et la ligne d'usage dans un 500 framework nu.
+        log.error(
+            "Ouverture du stream impossible pour '%s'", manager.model.id, exc_info=exc
+        )
+        response = _openai_error(500, "Erreur interne du serveur.", "server_error")
+    _schedule_usage_log(
+        user=user,
+        model_id=manager.model.id,
+        request_id=request_id,
+        prompt_tokens=0,
+        completion_tokens=0,
+        status_code=response.status_code,
+        start_time=start_time,
+    )
+    return response
+
+
 # ── Handler principal ─────────────────────────────────────────────────────────
 
 async def proxy_request(
@@ -548,7 +679,8 @@ async def proxy_request(
     - Lit le body et résout le modèle cible
     - Refuse la requête si la route exige une capability non déclarée
     - Assure que le modèle est chargé (charge si nécessaire, évinçe LRU si besoin)
-    - Proxy la requête vers le bon llama-server
+    - Proxy la requête vers le bon llama-server (mode cluster : une nouvelle
+      tentative si le backend est injoignable avant le premier octet)
     - Log l'usage
 
     required_capability : capability que le modèle doit déclarer pour cette
@@ -630,104 +762,45 @@ async def proxy_request(
         # transport) est donc converti en vraie réponse HTTP AVANT le premier
         # octet SSE, au lieu d'être relayé comme un flux 200 contenant un JSON
         # d'erreur brut. Le générateur ne fait plus que relayer les chunks.
-        #
-        # Pin de garde : entre le return de cette fonction et le démarrage
-        # effectif du générateur par Starlette, le modèle n'est pas encore
-        # pinné par le stream et pourrait être évincé par une requête
-        # concurrente. On pose donc un pin temporaire, relâché dès que le
-        # générateur démarre (on_start) — ou par timer si le générateur ne
-        # démarre jamais (déconnexion immédiate), pour ne pas bloquer
-        # l'éviction indéfiniment.
-        manager.pin()
-        guard_released = False
-        opened: _OpenedStream | None = None
-
-        def _release_stream_guard() -> None:
-            nonlocal guard_released
-            if guard_released:
-                return
-            guard_released = True
-            guard_timer.cancel()
-            manager.unpin()
-
-        def _close_unclaimed_stream() -> None:
-            """Timer 30 s : le générateur n'a jamais démarré (jamais itéré).
-
-            Le stream ouvert en pré-flight est alors orphelin — le générateur
-            ne le réclamera jamais et son finally ne le fermera pas. On le
-            rend au pool ici, sinon la connexion resterait ouverte jusqu'au
-            GC. Quand le générateur a démarré, `_release_stream_guard` a déjà
-            annulé ce timer et posé `guard_released` : le stream réclamé n'est
-            jamais fermé ici (pas de double fermeture possible).
-            """
-            nonlocal opened
-            if guard_released:
-                return
-            if opened is not None:
-                orphan, opened = opened, None
-                fire_and_forget(_discard_opened(orphan), name="discard_stream")
-            _release_stream_guard()
-
-        guard_timer = asyncio.get_running_loop().call_later(
-            30.0, _close_unclaimed_stream
-        )
-
+        # Chaque tentative pose son propre pin de garde (`_StreamGuard`).
         body_with_usage = {**body, "stream_options": {"include_usage": True}}
+        retry_allowed = _retry_before_first_byte_enabled()
 
-        try:
-            opened = await _open_upstream_stream(
-                manager, path, body_with_usage, request_id
-            )
-        except httpx.TimeoutException as exc:
-            _release_stream_guard()
-            await _report_if_unreachable(manager, exc)
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=504,
-                start_time=request_start_time,
-            )
-            return _openai_error(
-                504, "Timeout : le modèle n'a pas répondu à temps.", "server_error"
-            )
-        except httpx.RequestError as exc:
-            _release_stream_guard()
-            await _report_if_unreachable(manager, exc)
-            log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=502,
-                start_time=request_start_time,
-            )
-            return _openai_error(
-                502, "Impossible de joindre le backend d'inférence.", "server_error"
-            )
-        except Exception:
-            # Ni timeout ni erreur transport : panne inattendue du client HTTP
-            # (client fermé au shutdown, StreamClosed…). On reflète le
-            # catch-all du chargement de modèle ci-dessus plutôt que de
-            # laisser fuir le pin de garde et la ligne d'usage dans un 500
-            # framework nu.
-            log.exception("Ouverture du stream impossible pour '%s'", manager.model.id)
-            _release_stream_guard()
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=500,
-                start_time=request_start_time,
-            )
-            return _openai_error(500, "Erreur interne du serveur.", "server_error")
+        while True:
+            guard = _StreamGuard(manager)
+            try:
+                guard.opened = await _open_upstream_stream(
+                    manager, path, body_with_usage, request_id
+                )
+            except Exception as exc:
+                guard.release()
+                await _report_if_unreachable(manager, exc)
+                if not (retry_allowed and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS)):
+                    return _stream_preflight_failure(
+                        exc, manager, user, request_id, request_start_time
+                    )
+                failure = exc
+            else:
+                break
+            # Aucun octet n'est parti : unique nouvelle tentative sur le
+            # placement que retient le gestionnaire après le signalement.
+            retry_allowed = False
+            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+            if isinstance(loaded, Response):
+                # Issue finale de la requête : sa ligne d'usage, une seule.
+                _schedule_usage_log(
+                    user=user,
+                    model_id=manager.model.id,
+                    request_id=request_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    status_code=loaded.status_code,
+                    start_time=request_start_time,
+                )
+                return loaded
+            manager = loaded
 
+        opened = guard.opened
         upstream_status = opened.response.status_code
         if upstream_status >= 400:
             # Statut d'erreur reçu avant tout octet SSE : on lit le corps pour
@@ -750,7 +823,7 @@ async def proxy_request(
                 # pool et pin de garde relâché — jamais de fuite, même si la
                 # lecture du corps a échoué.
                 await _discard_opened(opened)
-                _release_stream_guard()
+                guard.release()
             try:
                 data = json.loads(raw_body) if raw_body is not None else None
             except ValueError:
@@ -796,7 +869,7 @@ async def proxy_request(
                 start_time=start_time,
                 manager=manager,
                 opened=opened,
-                on_start=_release_stream_guard,
+                on_start=guard.release,
                 telemetry_start_time=request_start_time,
             ),
             media_type="text/event-stream",
@@ -807,14 +880,38 @@ async def proxy_request(
             },
         )
     else:
-        manager.pin()
-        try:
-            return await _non_stream_proxy(
-                path, body, user, request_id, start_time, manager,
-                request=request,
-            )
-        finally:
-            manager.unpin()
+        retry_allowed = _retry_before_first_byte_enabled()
+        while True:
+            manager.pin()
+            try:
+                return await _non_stream_proxy(
+                    path, body, user, request_id, start_time, manager,
+                    request=request, raise_unreachable=retry_allowed,
+                )
+            except _BACKEND_UNREACHABLE_ERRORS as exc:
+                # Relevée seulement si `raise_unreachable` : déjà signalée,
+                # et aucune réponse client n'existe encore.
+                failure = exc
+            finally:
+                manager.unpin()
+            # Pin de cette tentative relâché : le placement fautif reste
+            # évinçable pendant le rechargement.
+            retry_allowed = False
+            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+            if isinstance(loaded, Response):
+                # Issue finale de la requête : sa ligne d'usage, une seule,
+                # comme pour un échec de transport sans nouvelle tentative.
+                _schedule_usage_log(
+                    user=user,
+                    model_id=manager.model.id,
+                    request_id=request_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    status_code=loaded.status_code,
+                    start_time=start_time,
+                )
+                return loaded
+            manager = loaded
 
 
 # ── Proxy non-streaming ───────────────────────────────────────────────────────
@@ -875,6 +972,7 @@ async def _non_stream_proxy(
     manager: ServerManager,
     *,
     request: Request | None = None,
+    raise_unreachable: bool = False,
 ) -> Response:
     """
     Relaie une requête non streamante.
@@ -887,6 +985,10 @@ async def _non_stream_proxy(
     upstream contre la déconnexion ; si elle gagne, l'appel est annulé (la
     connexion fermée libère le slot llama.cpp) et une ligne d'usage 499 est
     écrite. Le pin reste relâché par le finally de `proxy_request`.
+
+    raise_unreachable : une erreur de `_BACKEND_UNREACHABLE_ERRORS` est
+    signalée puis relevée au lieu d'être convertie en 502/504, pour que
+    `proxy_request` rejoue la requête sur un nouveau placement (mode cluster).
     """
     # Client partagé : on emprunte une connexion keep-alive du pool. Ne
     # jamais fermer ce client ici — il vit toute la durée du processus.
@@ -945,12 +1047,15 @@ async def _non_stream_proxy(
                     "invalid_request_error",
                 )
         response = await upstream
-    except httpx.TimeoutException as exc:
-        await _report_if_unreachable(manager, exc)
-        _log_failure(504)
-        return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
     except httpx.RequestError as exc:
         await _report_if_unreachable(manager, exc)
+        if raise_unreachable and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS):
+            # Aucune ligne d'usage ici : la nouvelle tentative écrira celle de
+            # l'issue finale de la requête.
+            raise
+        if isinstance(exc, httpx.TimeoutException):
+            _log_failure(504)
+            return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
         log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
         _log_failure(502)
         return _openai_error(502, "Impossible de joindre le backend d'inférence.", "server_error")

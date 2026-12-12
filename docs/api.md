@@ -1336,6 +1336,19 @@ Toutes les erreurs suivent le format OpenAI standard :
 > réponse porte aussi `Retry-After`
 > (`CAPACITY_QUEUE_RETRY_AFTER_SECONDS`).
 
+### Nouvelle tentative transparente (mode cluster)
+
+En mode cluster, si le nœud qui sert le modèle est injoignable (connexion
+refusée ou coupée, erreur de protocole) **avant que le moindre octet de la
+réponse ne soit parti**, la gateway écarte ce placement et rejoue la requête
+**une fois** sur un nouveau placement. Le client ne voit que l'issue finale, et
+l'historique d'usage n'en garde qu'une ligne. Pas de nouvelle tentative sur un
+timeout de génération, sur une erreur HTTP renvoyée par le moteur, ni une fois
+le flux SSE commencé : un flux interrompu se termine par un événement
+`error` puis `[DONE]`, comme en mode local. Une requête non streamante
+interrompue en cours de génération peut donc être générée deux fois côté
+serveur ; le client n'en reçoit qu'une réponse.
+
 ### Identifier une requête — `X-Request-Id`
 
 Chaque réponse porte un en-tête `X-Request-Id`, succès comme erreur. C'est
