@@ -27,6 +27,11 @@ from collections import deque
 from collections.abc import Callable, Sequence
 
 import model_events
+from capacity_errors import (  # noqa: F401 — réexport (imports historiques)
+    CapacityQueueError,
+    CapacityQueueFull,
+    CapacityQueueTimeout,
+)
 from config import settings
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from model_registry import ModelDefinition, ModelRegistry
@@ -152,17 +157,9 @@ def _record_manager_event(model_id: str, kind: str, data: dict) -> None:
 
 
 # ── Erreurs d'admission VRAM ──────────────────────────────────────────────────
-
-class CapacityQueueError(RuntimeError):
-    """Erreur temporaire liée à la queue d'admission VRAM."""
-
-
-class CapacityQueueFull(CapacityQueueError):
-    """La queue d'admission est pleine."""
-
-
-class CapacityQueueTimeout(CapacityQueueError):
-    """La requête a trop attendu une libération de capacité."""
+# `CapacityQueueError`, `CapacityQueueFull` et `CapacityQueueTimeout` vivent dans
+# `capacity_errors` (partagées avec le ClusterManager, qui ne peut pas importer
+# ce module) et sont réexportées par l'import en tête de fichier.
 
 
 # ── Erreurs de cycle de vie (opérations admin) ────────────────────────────────
