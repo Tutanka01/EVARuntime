@@ -111,6 +111,10 @@ class UnloadResponse(BaseModel):
     unloaded: bool
     freed_vram_gb: float = 0.0
     message: str = ""
+    # Additif (protocole 2, CLU-009) : True si l'unload, demandé avec
+    # `cancel_loading=true`, a annulé un chargement en cours du modèle.
+    # `unloaded` vaut alors True : plus rien de ce modèle ne tourne sur le nœud.
+    load_cancelled: bool = False
 
 
 # ── Health & Status ───────────────────────────────────────────────────────────

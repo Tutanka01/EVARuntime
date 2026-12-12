@@ -231,6 +231,57 @@ class TestRemoteClientHappyPath:
         assert isinstance(resp, UnloadResponse)
         assert resp.unloaded is True
         assert resp.freed_vram_gb == 42.0
+        # Agent antérieur au protocole 2 : champ absent, lu comme False.
+        assert resp.load_cancelled is False
+
+    @pytest.mark.anyio
+    async def test_unload_model_sends_no_cancel_flag_by_default(self):
+        """
+        CLU-009 : sans demande explicite, l'agent garde son 409 sur un
+        chargement en cours. Le client ne doit donc rien ajouter à l'URL.
+        """
+        seen: list[httpx.URL] = []
+
+        def handler(request):
+            seen.append(request.url)
+            return httpx.Response(200, json={"model_id": "m1", "unloaded": True})
+
+        client = make_client(handler)
+        try:
+            await client.unload_model("m1")
+        finally:
+            await client.close()
+
+        assert seen[0].path == "/agent/models/m1/unload"
+        assert seen[0].query == b""
+
+    @pytest.mark.anyio
+    async def test_unload_model_can_cancel_an_inflight_load(self):
+        seen: list[httpx.URL] = []
+
+        def handler(request):
+            seen.append(request.url)
+            return httpx.Response(
+                200,
+                json={
+                    "model_id": "m1",
+                    "unloaded": True,
+                    "freed_vram_gb": 8.0,
+                    "message": "Chargement en cours annulé (opération op-1).",
+                    "load_cancelled": True,
+                },
+            )
+
+        client = make_client(handler)
+        try:
+            resp = await client.unload_model("m1", cancel_loading=True)
+        finally:
+            await client.close()
+
+        assert seen[0].path == "/agent/models/m1/unload"
+        assert seen[0].params.get("cancel_loading") == "true"
+        assert resp.load_cancelled is True
+        assert resp.freed_vram_gb == 8.0
 
     @pytest.mark.anyio
     async def test_unload_all(self):
@@ -635,3 +686,32 @@ class TestLocalNodeAdapter:
     def test_base_url_is_inprocess(self):
         adapter = LocalNodeAdapter("local", FakeBackend())
         assert adapter.base_url == "in-process"
+
+    @pytest.mark.anyio
+    async def test_cancel_loading_is_forwarded_only_when_requested(self):
+        """
+        Un backend in-process existant (`unload_model(model_id)`) reste appelé
+        à l'identique ; le drapeau n'est transmis que s'il est demandé.
+        """
+        calls: list[tuple[str, dict]] = []
+
+        class CancellingBackend(FakeBackend):
+            async def unload_model(self, model_id: str, **kwargs) -> UnloadResponse:
+                calls.append((model_id, kwargs))
+                return UnloadResponse(
+                    model_id=model_id,
+                    unloaded=True,
+                    load_cancelled=bool(kwargs.get("cancel_loading")),
+                )
+
+        adapter = LocalNodeAdapter("local", CancellingBackend())
+        legacy = LocalNodeAdapter("local", FakeBackend())
+
+        plain = await adapter.unload_model("m1")
+        cancelled = await adapter.unload_model("m1", cancel_loading=True)
+        legacy_plain = await legacy.unload_model("m1")
+
+        assert calls == [("m1", {}), ("m1", {"cancel_loading": True})]
+        assert plain.load_cancelled is False
+        assert cancelled.load_cancelled is True
+        assert legacy_plain.unloaded is True
