@@ -2273,7 +2273,11 @@ absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
 2. **Éviction LRU simulée** : si aucun nœud n'a assez de VRAM libre, on simule
    l'éviction des modèles les moins récemment utilisés et on choisit le nœud
    qui doit évincer le moins de VRAM (moins de churn).
-3. **Contrainte de pin** : `pin_to_node` force le placement sur un nœud précis.
+3. **Contrainte de pin** : `pin_to_node` (champ optionnel du registre) force
+   le placement sur un nœud précis ; nœud inconnu, hors ligne ou en drain ⇒
+   refus immédiat, jamais de repli ailleurs.
+4. **Drain** : un nœud en drain (nodes.yaml ou API admin) n'est jamais
+   candidat. Voir « Drain opérable et `pin_to_node` ».
 
 ### Heartbeat robuste & dégradation gracieuse
 
@@ -2478,7 +2482,8 @@ libérée ».
   revérification sous le lock global (copie toujours suivie, non pinnée, hors
   chargement en cours, pas `unload_uncertain`), `evicting` posé, puis unload.
   Un unload non confirmé garde la sémantique `unload_uncertain`. Journal
-  `idle_unloaded` (`source=watchdog`, `node`).
+  `idle_unloaded` (`source=watchdog`, `node`). Sur un nœud en drain, le délai
+  effectif est nul (voir ci-dessous).
 - **Queue d'admission (COR-019).** Un placement refusé pour la seule capacité
   (copies pinnées ou en chargement sur un nœud qui accueillerait sinon le
   modèle) attend comme en local : mêmes réglages `CAPACITY_QUEUE_*`, mêmes
@@ -2492,6 +2497,54 @@ libérée ».
   d'un nœud occupé (1 s) est inchangé. `CAPACITY_QUEUE_ENABLED=false` rend le
   refus immédiat d'avant. `/admin/status` et `/v1/capacity` exposent la queue
   en cluster aussi ; la métrique d'attente y porte `node="cluster"`.
+
+### Drain opérable et `pin_to_node` (audit cluster 2026-12)
+
+- **Drain.** Valeur de démarrage : clé `draining: true` d'un nœud dans
+  `nodes.yaml` (booléen strict). Bascule à chaud, idempotente :
+  `POST|DELETE /admin/cluster/nodes/{id}/drain`, état runtime non persisté.
+  Un nœud en drain :
+  - n'est jamais candidat au placement (`NodeSnapshot.draining`) ;
+  - ne confie plus ses copies aux nouvelles requêtes : le fast path retire la
+    route primaire comme pour un nœud hors ligne, la réutilisation d'une copie
+    existante et la reprise d'un chargement en suspens l'ignorent ; la requête
+    place donc ailleurs, ou attend dans la queue d'admission si la capacité
+    manque ;
+  - laisse finir les requêtes en vol (pins intacts) ;
+  - voit chaque copie sans requête active déchargée par le chemin
+    d'inactivité, avec un délai effectif nul (même pour `idle_timeout_seconds:
+    0`). La convergence est déclenchée par chaque changement de capacité
+    (unpin à zéro, unload, chargement terminé, tour de heartbeat, bascule de
+    drain) : une seule tâche à la fois, rejouée si un changement survient
+    pendant sa passe. Elle n'attend jamais un `operation_lock` occupé ; le
+    tour de heartbeat suivant la relance. Journal `idle_unloaded` avec
+    `reason=drained`, hors compteur d'évictions (qui mesure une pression VRAM).
+
+  Un chargement accepté avant le drain se termine et sert sa requête, puis la
+  copie part comme les autres. La sortie du drain réveille les attentes de
+  capacité et ne recharge rien ; l'entrée en drain les réveille aussi, et une
+  attente qui n'a plus de nœud candidat échoue aussitôt. Tous les nœuds en
+  ligne en drain ⇒ refus « aucun placement » habituel (503), message
+  mentionnant le drain. `/admin/cluster` expose `draining` et le total
+  `active_requests` par nœud.
+- **`pin_to_node`.** Champ optionnel du registre (id de nœud, même grammaire
+  qu'un id de modèle), persisté et modifiable par `POST`/`PATCH
+  /admin/models` ; ignoré en local. `_pick_locked` le transmet au scheduler et
+  refuse d'abord, en `NoPlacementError` simple (donc jamais une attente de
+  capacité), un nœud épinglé inconnu, hors ligne ou en drain ; le message
+  client ne nomme pas le nœud (journal seulement). Le fast path, la
+  réutilisation et la reprise de chargement n'acceptent qu'une copie du nœud
+  épinglé : après un changement de pin, l'ancienne copie n'est plus jamais
+  routée et redevient un doublon évictable (LRU ou inactivité). Un nœud
+  épinglé simplement plein reste une attente de capacité.
+- **Pin hors digest.** Le pin décrit le placement, pas le processus lancé :
+  `_runtime_definition()` retire les clés `PLACEMENT_ONLY_KEYS` de `to_dict()`
+  avant de hacher le digest de déploiement et avant l'envoi à l'agent. Changer
+  ou retirer le pin ne périme donc pas la génération (pas de rechargement, pas
+  de 409 sur une copie pinnée), et un agent pas encore mis à jour, dont le
+  registre refuse toute clé inconnue, continue d'accepter les chargements
+  pendant une mise à jour nœud par nœud. La visibilité d'un changement de pin
+  passe par le routage, pas par l'identité.
 
 ### Durcissement du node-agent (audit cluster 2026-12)
 

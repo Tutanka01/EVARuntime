@@ -3234,10 +3234,16 @@ sudo nano /etc/llm-gateway/nodes.yaml
 ```
 
 Le démarrage de la gateway refuse un `nodes.yaml` ambigu : clé inconnue dans
-une entrée de nœud (autorisées : `id`, `base_url`, `description`), `base_url`
-avec identifiants, query ou fragment, port invalide ou `0`, et deux nœuds qui
-désignent le même schéma, hôte et port (casse ignorée, ports par défaut
-résolus). Un nœud n'est `online` qu'après son premier health réussi.
+une entrée de nœud (autorisées : `id`, `base_url`, `description`, `draining`),
+`base_url` avec identifiants, query ou fragment, port invalide ou `0`, et deux
+nœuds qui désignent le même schéma, hôte et port (casse ignorée, ports par
+défaut résolus). Un nœud n'est `online` qu'après son premier health réussi.
+
+`draining: true` (booléen YAML réel, `false` par défaut) démarre la gateway avec
+ce nœud en drain : aucun placement, copies déchargées dès leur dernière
+requête. C'est la forme durable du drain ; la bascule à chaud
+`POST|DELETE /admin/cluster/nodes/<id>/drain` n'est pas persistée et se perd au
+redémarrage (voir [admin.md](admin.md#cluster--nœuds-drain-et-maintenance)).
 
 ### Installation — chaque nœud GPU
 
@@ -3469,8 +3475,12 @@ nœuds — raison de plus pour ne pas s'en contenter.
 
 Mettre les agents à jour un par un et attendre leur retour `online` avant de
 continuer maintient la capacité si le cluster possède au moins un autre nœud
-capable d'héberger les modèles. L'orchestrateur ne fait aucune mise à jour SSH
-ou distante implicite.
+capable d'héberger les modèles. Drainer le nœud d'abord évite de couper des
+streams : `POST /admin/cluster/nodes/<id>/drain`, attendre
+`active_requests == 0` et `loaded_models` vide dans `GET /admin/cluster`, lancer
+`update-agent.sh`, puis `DELETE …/drain` une fois le nœud `online`
+([procédure](admin.md#cluster--nœuds-drain-et-maintenance)). L'orchestrateur ne
+fait aucune mise à jour SSH ou distante implicite.
 
 > **Cohérence orchestrateur ↔ agents obligatoire.** Depuis l'introduction du
 > protocole de chargement identifié, `POST /agent/models/load` transporte des

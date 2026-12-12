@@ -416,11 +416,16 @@ sum(eva_requests_total{status="503"}) / sum(eva_requests_total) > 0.05
 L'état exact de la queue (waiters/max) est aussi lisible via `/admin/status`
 (`capacity_queue`) et `/v1/capacity`, dans les deux modes.
 
-En cluster, deux lignes de journal de l'orchestrateur complètent ce tableau :
+En cluster, des lignes de journal de l'orchestrateur complètent ce tableau :
 `Sonde data-plane : '<modèle>' sur '<nœud>' sans réponse N fois de suite`
-(un `llama-server` ne répond plus alors que son agent, oui) et
+(un `llama-server` ne répond plus alors que son agent, oui),
 `Inactivité détectée sur '<modèle>' (nœud '<nœud>', …)`, doublée d'un
-événement `idle_unloaded` portant `node`.
+événement `idle_unloaded` portant `node`, et pour la maintenance
+`Nœud '<nœud>' mis en drain` / `sorti du drain` puis
+`Nœud '<nœud>' en drain : '<modèle>' sans requête active — déchargement`
+(événement `idle_unloaded` avec `reason=drained`). Un modèle épinglé à un nœud
+indisponible journalise `Modèle '<modèle>' épinglé au nœud '<nœud>' …` ; le
+message client, lui, ne nomme pas le nœud.
 
 ### Taux d'erreurs 5xx élevé
 
