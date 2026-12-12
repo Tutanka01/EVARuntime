@@ -10,7 +10,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20NVIDIA%20%7C%20macOS%20Apple%20Silicon-black.svg)](#quick-start)
 [![API](https://img.shields.io/badge/API-OpenAI%20Compatible-10a37f.svg)](docs/api.md)
-[![Tests](https://img.shields.io/badge/Tests-3%2C100%2B%20automated-brightgreen.svg)](ROADMAP.md#vérification-locale-du-23-novembre-2026)
+[![Tests](https://img.shields.io/badge/Tests-3%2C100%2B%20automated-brightgreen.svg)](.github/workflows/ci.yml)
 
 [Quick Start](#quick-start) · [Why EVARuntime](#why-evaruntime) · [Capabilities](#built-for-real-gpu-operations) · [CLI](#day-to-day-operations) · [Docs](#documentation)
 
@@ -173,7 +173,7 @@ eva uninstall           # cleanly remove the service (--purge removes config/dat
 | Installation, nginx/TLS, upgrades, backups & cluster setup | [docs/deployment.md](docs/deployment.md) |
 | Readiness probes, Prometheus metrics & alerts | [docs/observability.md](docs/observability.md) |
 | Model registry & environment template | [gateway/models.yaml](gateway/models.yaml) · [gateway/.env.example](gateway/.env.example) |
-| Product vision & prioritized roadmap | [docs/vision.md](docs/vision.md) · [ROADMAP.md](ROADMAP.md) |
+| Product vision & planned work | [docs/vision.md](docs/vision.md) · [GitHub Issues](https://github.com/Tutanka01/EVARuntime/issues) |
 
 ---
 
