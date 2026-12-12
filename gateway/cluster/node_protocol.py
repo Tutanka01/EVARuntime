@@ -167,7 +167,8 @@ class NodeHealth(BaseModel):
     # Version produit de l'agent (gateway/version.py), informative.
     agent_version: str = "1.0.0"
     # Version de protocole annoncée (cf. NODE_PROTOCOL_VERSION). 0 = agent
-    # antérieur à l'annonce. La gateway ne la compare pas encore.
+    # antérieur à l'annonce. La gateway exige l'égalité stricte : sinon le
+    # nœud est incompatible, hors service (ClusterManager._mark_incompatible).
     protocol_version: int = Field(default=0, ge=0)
     total_vram_gb: float
     used_vram_gb: float
