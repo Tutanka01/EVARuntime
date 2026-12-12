@@ -27,6 +27,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 
 import model_events
+from aio_compat import wait_for
 from capacity_errors import (  # noqa: F401 — réexport (imports historiques)
     CapacityQueueError,
     CapacityQueueFull,
@@ -532,7 +533,7 @@ class LocalModelManager:
             if remaining <= 0:
                 raise self._unload_wait_timeout(model_id)
             try:
-                await asyncio.wait_for(self._capacity_cond.wait(), timeout=remaining)
+                await wait_for(self._capacity_cond.wait(), timeout=remaining)
             except asyncio.TimeoutError as exc:
                 raise self._unload_wait_timeout(model_id) from exc
             self._admitted_model(model_id, owner)
@@ -685,7 +686,7 @@ class LocalModelManager:
                 if is_turn and self._measured_cap_blocks(model):
                     wait_seconds = min(remaining, GPU_REPROBE_INTERVAL_SECONDS)
                 try:
-                    await asyncio.wait_for(self._capacity_cond.wait(), timeout=wait_seconds)
+                    await wait_for(self._capacity_cond.wait(), timeout=wait_seconds)
                 except asyncio.TimeoutError as exc:
                     if wait_seconds < remaining:
                         continue

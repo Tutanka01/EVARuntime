@@ -226,7 +226,7 @@ class TestDrainRouting:
             await asyncio.wait_for(a.load_started.wait(), 1.0)
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await first
+                await asyncio.wait_for(first, 2.0)  # borné, cf. aio_compat
             assert "m1" in mgr._nodes["a"].pending_loads
 
             await mgr.set_node_draining("a", True)

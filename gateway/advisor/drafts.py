@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Literal, Sequence
 
+from aio_compat import wait_for
 from bootstrap import gguf_meta
 
 from . import compat
@@ -448,7 +449,7 @@ async def search_hub(
         return HubSearch(candidates, problems, searched, explain(candidates, problems))
 
     try:
-        return await asyncio.wait_for(run(), timeout=timeout)
+        return await wait_for(run(), timeout=timeout)
     except asyncio.TimeoutError:
         problem = f"Hugging Face n'a pas répondu en {timeout:.0f} s"
         return HubSearch([], [problem], [], problem)

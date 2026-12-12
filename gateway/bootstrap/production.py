@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 import httpx
 
+from aio_compat import wait_for
 from child_env import inherited_child_env
 from llama_version import probe_llama_version
 
@@ -1108,7 +1109,7 @@ class LlamaServerCalibrationProbes:
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(process.wait(), timeout=10.0)
+                await wait_for(process.wait(), timeout=10.0)
             except asyncio.TimeoutError:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -1132,7 +1133,7 @@ async def _subprocess_output(
     except (FileNotFoundError, PermissionError, OSError) as exc:
         return 127, "", f"{command[0]} indisponible : {exc}"
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        stdout, stderr = await wait_for(process.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()

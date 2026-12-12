@@ -28,6 +28,7 @@ from typing import AsyncGenerator, Awaitable, Callable, Sequence
 
 import aiosqlite
 
+from aio_compat import wait_for
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -383,7 +384,7 @@ async def close_shared_db(timeout: float = _SHARED_CLOSE_TIMEOUT_SECONDS) -> Non
         if entry.users:
             entry.idle = asyncio.Event()
             try:
-                await asyncio.wait_for(entry.idle.wait(), timeout)
+                await wait_for(entry.idle.wait(), timeout)
             except asyncio.TimeoutError:
                 logger.warning(
                     "Fermeture de la connexion SQLite partagée '%s' : %d "

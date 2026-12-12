@@ -26,6 +26,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Generic, Literal, Mapping, Protocol, Sequence, TypeVar
 
+from aio_compat import wait_for
+
 
 # ``nounits`` rend les valeurs de mémoire stables et faciles à parser (MiB).
 # L'UUID est conservé dans la même ligne afin de ne jamais dépendre d'un index
@@ -605,7 +607,7 @@ async def probe_gpu_memory(
         )
 
     try:
-        stdout, _ = await asyncio.wait_for(
+        stdout, _ = await wait_for(
             process.communicate(), timeout=timeout
         )
     except asyncio.TimeoutError:

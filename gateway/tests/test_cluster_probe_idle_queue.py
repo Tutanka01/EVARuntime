@@ -501,6 +501,32 @@ class TestAdmissionQueue:
             await mgr.shutdown()
 
     @pytest.mark.anyio
+    async def test_waiter_cancelled_in_the_wake_up_round_does_not_load(
+        self, queue_settings
+    ):
+        # Python 3.11 : `asyncio.wait_for` avalait l'annulation reçue au tour
+        # même du réveil ; la requête abandonnée évinçait puis chargeait.
+        backend = FakeNodeBackend("a", total_vram=48.0)
+        mgr = make_manager([backend], models=_blocking_models())
+        await mgr.start_health_monitor()
+        try:
+            blocker = await mgr.ensure_model_loaded("old")
+            blocker.pin()
+            waiter = asyncio.create_task(mgr.ensure_model_loaded("new"))
+            await _until(lambda: len(mgr._capacity_waiters) == 1)
+
+            blocker.unpin()  # réveil de capacité...
+            waiter.cancel()  # ... et client parti, dans le même tour
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 2.0)
+
+            assert backend.unload_calls == []
+            assert [d["id"] for d in backend.load_calls] == ["old"]
+            assert len(mgr._capacity_waiters) == 0
+        finally:
+            await mgr.shutdown()
+
+    @pytest.mark.anyio
     async def test_waiter_is_woken_when_a_node_comes_online(self, queue_settings):
         a = FakeNodeBackend("a", total_vram=48.0)
         b = FakeNodeBackend("b", total_vram=48.0, fail_health=True)

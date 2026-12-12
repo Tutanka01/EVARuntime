@@ -53,6 +53,7 @@ from uuid import uuid4
 import httpx
 
 import model_events
+from aio_compat import wait_for
 from capacity_errors import CapacityQueueFull, CapacityQueueTimeout
 from config import settings
 from model_registry import PLACEMENT_ONLY_KEYS, ModelDefinition, ModelRegistry
@@ -1204,7 +1205,10 @@ class ClusterManager:
                 try:
                     if remaining <= 0:
                         raise TimeoutError
-                    await asyncio.wait_for(capacity_changed.wait(), timeout=remaining)
+                    # Pas `asyncio.wait_for` : en 3.11, une annulation reçue
+                    # au tour même du réveil y est avalée, et cette requête
+                    # abandonnée évincerait puis chargerait (aio_compat).
+                    await wait_for(capacity_changed.wait(), timeout=remaining)
                 except TimeoutError:
                     queue_outcome = "timeout"
                     raise CapacityQueueTimeout(
@@ -1666,7 +1670,11 @@ class ClusterManager:
                     pending.model_id, node_state.node_id, pending.operation_id
                 )
             try:
-                response = await asyncio.wait_for(
+                # Pas `asyncio.wait_for` : en 3.11, une annulation reçue au
+                # tour où le GET aboutit y est avalée, et cette boucle tournait
+                # jusqu'à l'échéance du chargement (5 min par défaut) en gardant
+                # operation_lock et le lock du modèle.
+                response = await wait_for(
                     getter(pending.operation_id), timeout=min(remaining, 1.0)
                 )
             except asyncio.CancelledError:
