@@ -301,6 +301,17 @@ _LOAD_DEADLINE_MAX_SECONDS = 86_400.0
 _OPERATION_RETENTION_SECONDS = 600.0
 _MAX_RETAINED_OPERATIONS = 256
 _GPU_MEASUREMENT_CACHE_SECONDS = 5.0
+_TERMINAL_OPERATION_STATES = frozenset(
+    {"ready", "failed", "conflict", "deadline_exceeded"}
+)
+# Attente bornée d'un chargement annulé par un unload `cancel_loading`
+# (CLU-009) : le chemin d'annulation arrête llama-server (SIGTERM, 10 s de
+# grâce, puis SIGKILL et reap). Au-delà, l'unload répond 409 et l'annulation se
+# poursuit ; la borne reste sous CLUSTER_UNLOAD_TIMEOUT (30 s par défaut).
+_LOAD_CANCEL_SETTLE_SECONDS = 20.0
+_UNLOAD_CANCEL_DETAIL = (
+    "Chargement annulé : déchargement du modèle demandé par l'orchestrateur."
+)
 
 
 @dataclass
@@ -323,6 +334,13 @@ class _LoadOperation:
     # que CE manager reste le manager READY du modèle : après un unload, le
     # port est rendu au pool et réattribué au prochain modèle chargé.
     manager: object | None = None
+    # Annulation demandée par un unload `cancel_loading` (CLU-009). Posée une
+    # seule fois : une seconde annulation interromprait le nettoyage en cours.
+    cancel_requested: bool = False
+    # Statut et message de l'état terminal `cancelled` ; par défaut, l'arrêt
+    # de l'agent (503, comportement historique).
+    cancel_status: int = 503
+    cancel_detail: str = "Opération interrompue pendant l'arrêt de l'agent."
 
 
 def _build_llama_metrics_client() -> httpx.AsyncClient:
@@ -623,7 +641,7 @@ class _AgentState:
             if primary not in self._operations:
                 self._operation_aliases.pop(alias, None)
         now = time.monotonic()
-        terminal = {"ready", "failed", "conflict", "deadline_exceeded"}
+        terminal = _TERMINAL_OPERATION_STATES
         for operation_id, operation in list(self._operations.items()):
             finished_at = operation.completed_at
             if (
@@ -831,17 +849,84 @@ class _AgentState:
         # lorsqu'aucun client ne repolle l'opération.
         task.exception()
 
-    async def _cancel_model_load(self, model_id: str) -> None:
+    async def _cancel_model_load(
+        self, model_id: str, *, reason: str = "deadline d'opération"
+    ) -> None:
         async with self._lock:
             manager = self._managers.get(model_id)
         if manager is None:
             return
         try:
-            await manager.unload(reason="deadline d'opération")
+            await manager.unload(reason=reason)
         except Exception as exc:
             log.warning("Nettoyage du chargement '%s' échoué : %s", model_id, exc)
         async with self._lock:
             self._release_manager(model_id, manager)
+
+    def _mark_cancelled_locked(self, operation: _LoadOperation) -> None:
+        """État terminal `cancelled` (arrêt de l'agent ou unload qui annule)."""
+        if self._active_operations.get(operation.model_id) == operation.operation_id:
+            self._active_operations.pop(operation.model_id, None)
+        operation.state = "failed"
+        operation.completed_at = time.monotonic()
+        operation.error_status = operation.cancel_status
+        operation.error_detail = operation.cancel_detail
+        operation.response = LoadResponse(
+            model_id=operation.model_id,
+            deployment_digest=operation.deployment_digest,
+            generation_id=operation.generation_id,
+            operation_id=operation.operation_id,
+            state="failed",
+            progress=operation.progress,
+            deadline_seconds=operation.deadline_seconds,
+            error_code="cancelled",
+            error_status=operation.error_status,
+            message=operation.error_detail,
+        )
+
+    async def _cancel_active_load(
+        self, model_id: str
+    ) -> tuple[_LoadOperation, float] | None:
+        """
+        Annule le chargement actif du modèle et attend qu'il soit retombé (CLU-009).
+
+        L'annulation passe par le chemin existant de `_run_load` : llama-server
+        arrêté, port et VRAM rendus (`_cancel_model_load`). Retourne l'opération
+        annulée et la VRAM qu'elle réservait, ou None sans chargement actif.
+        """
+        async with self._lock:
+            operation_id = self._active_operations.get(model_id)
+            operation = self._operations.get(operation_id) if operation_id else None
+            if operation is None or operation.task is None:
+                return None
+            manager = self._managers.get(model_id)
+            reserved = manager.model.vram_gb if manager is not None else 0.0
+            if not operation.cancel_requested:
+                operation.cancel_requested = True
+                operation.cancel_status = 409
+                operation.cancel_detail = _UNLOAD_CANCEL_DETAIL
+                operation.task.cancel()
+            task = operation.task
+        done, _ = await asyncio.wait({task}, timeout=_LOAD_CANCEL_SETTLE_SECONDS)
+        if not done:
+            # Nettoyage encore en cours (arrêt lent de llama-server) : rien n'est
+            # annoncé déchargé, l'orchestrateur réessaiera.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Annulation du chargement de '{model_id}' en cours; réessayez."
+                ),
+            )
+        async with self._lock:
+            if operation.state not in _TERMINAL_OPERATION_STATES:
+                # Tâche annulée avant sa première étape : son gestionnaire
+                # d'annulation n'a jamais tourné, l'opération resterait active.
+                self._mark_cancelled_locked(operation)
+        log.info(
+            "Chargement de '%s' annulé par un déchargement (opération %s).",
+            model_id, operation.operation_id,
+        )
+        return operation, reserved
 
     async def _run_load(self, operation: _LoadOperation) -> None:
         load_task: asyncio.Task | None = None
@@ -904,7 +989,9 @@ class _AgentState:
                 except asyncio.CancelledError:
                     load_task.cancel()
                     await asyncio.gather(load_task, return_exceptions=True)
-                    await self._cancel_model_load(operation.model_id)
+                    await self._cancel_model_load(
+                        operation.model_id, reason="chargement annulé"
+                    )
                     raise
 
             response = response.model_copy(
@@ -932,24 +1019,7 @@ class _AgentState:
                     self._active_operations.pop(operation.model_id, None)
         except asyncio.CancelledError:
             async with self._lock:
-                if self._active_operations.get(operation.model_id) == operation.operation_id:
-                    self._active_operations.pop(operation.model_id, None)
-                operation.state = "failed"
-                operation.completed_at = time.monotonic()
-                operation.error_status = 503
-                operation.error_detail = "Opération interrompue pendant l'arrêt de l'agent."
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state="failed",
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code="cancelled",
-                    error_status=operation.error_status,
-                    message=operation.error_detail,
-                )
+                self._mark_cancelled_locked(operation)
             raise
         except HTTPException as exc:
             async with self._lock:
@@ -1108,9 +1178,18 @@ class _AgentState:
         )
 
     async def unload(
-        self, model_id: str, *, reject_if_loading: bool = False
+        self,
+        model_id: str,
+        *,
+        reject_if_loading: bool = False,
+        cancel_loading: bool = False,
     ) -> UnloadResponse:
-        if reject_if_loading:
+        cancelled: tuple[_LoadOperation, float] | None = None
+        if cancel_loading:
+            # CLU-009 : annuler le chargement en cours au lieu de le refuser.
+            # Le chemin d'annulation rend port et VRAM avant la suite.
+            cancelled = await self._cancel_active_load(model_id)
+        elif reject_if_loading:
             # Un unload ne doit ni attendre la fin d'un chargement (verrou tenu
             # pendant tout le démarrage) ni répondre « déchargé » alors qu'il
             # continue : conflit typé, l'orchestrateur réessaiera.
@@ -1125,21 +1204,45 @@ class _AgentState:
         async with model_lock:
             async with self._lock:
                 if reject_if_loading and model_id in self._active_operations:
-                    # Un load s'est enregistré entre le contrôle et le verrou.
+                    # Un load s'est enregistré entre le contrôle et le verrou
+                    # (avec cancel_loading : plus récent que celui annulé).
                     raise HTTPException(
                         status_code=409,
                         detail=f"Le modèle '{model_id}' est en cours de chargement; réessayez.",
                     )
                 mgr = self._managers.get(model_id)
+            cancel_message = (
+                f"Chargement en cours annulé (opération {cancelled[0].operation_id})."
+                if cancelled is not None
+                else ""
+            )
             if mgr is None:
+                if cancelled is not None:
+                    # Le chargement annulé a déjà rendu sa réservation : rien
+                    # de ce modèle ne tourne plus sur le nœud.
+                    return UnloadResponse(
+                        model_id=model_id,
+                        unloaded=True,
+                        freed_vram_gb=cancelled[1],
+                        message=cancel_message,
+                        load_cancelled=True,
+                    )
                 return UnloadResponse(model_id=model_id, unloaded=False, message="Modèle non chargé.")
+            # Course : le chargement annulé avait déjà atteint READY ; il est
+            # arrêté ici comme un modèle chargé.
             vram = mgr.model.vram_gb
             await mgr.unload(reason="orchestrateur request")
             async with self._lock:
                 # Le vrai ServerManager appelle déjà le callback; ce fallback
                 # couvre un backend custom/idempotent sans callback.
                 self._release_manager(model_id, mgr)
-            return UnloadResponse(model_id=model_id, unloaded=True, freed_vram_gb=vram)
+            return UnloadResponse(
+                model_id=model_id,
+                unloaded=True,
+                freed_vram_gb=vram,
+                message=cancel_message,
+                load_cancelled=cancelled is not None,
+            )
 
     async def shutdown(self) -> None:
         """Arrête les opérations acceptées avant de libérer les processus."""
@@ -1484,10 +1587,19 @@ async def operation_status(
 @app.post("/agent/models/{model_id}/unload", response_model=UnloadResponse)
 async def unload_model(
     model_id: str,
+    cancel_loading: bool = False,
     _: None = Depends(require_agent_secret),
     state: _AgentState = Depends(_get_state),
 ) -> UnloadResponse:
-    return await state.unload(model_id, reject_if_loading=True)
+    """
+    Sans `cancel_loading`, un chargement en cours du modèle répond 409 (contrat
+    historique, conservé pour les appelants qui ignorent le drapeau). Avec
+    `?cancel_loading=true` (protocole 2, CLU-009), ce chargement est annulé
+    puis l'unload terminé ; `load_cancelled` le signale dans la réponse.
+    """
+    return await state.unload(
+        model_id, reject_if_loading=True, cancel_loading=cancel_loading
+    )
 
 
 @app.post("/agent/unload-all")

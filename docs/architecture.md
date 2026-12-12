@@ -2354,7 +2354,16 @@ modèle est en cours sur un nœud online** (il aboutirait, serait adopté par
 l'inventaire et le modèle reviendrait après l'annonce de VRAM libérée). Le même
 409 s'applique aux appelants internes de l'unload (désactivation d'un modèle,
 changement de paramètres). L'agent refuse de son côté (409) d'arrêter un modèle
-en cours de chargement. Ce refus n'est ni une panne de nœud, ni un
+en cours de chargement, sauf si l'appel porte `?cancel_loading=true`
+(protocole 2, CLU-009 ; `NodeClient.unload_model(..., cancel_loading=True)`) :
+il annule alors l'opération par le chemin d'annulation existant (llama-server
+arrêté, port et VRAM rendus), attend au plus 20 s qu'elle retombe (au-delà :
+409, l'annulation continue), puis termine l'unload — y compris si le
+chargement a atteint READY dans la course. L'opération reste consultable via
+`GET /agent/operations/{id}` en `failed` / `error_code: cancelled` /
+`error_status: 409`, et la réponse porte `load_cancelled: true` avec
+`unloaded: true`. L'orchestrateur n'envoie pas encore ce drapeau. Le refus 409
+n'est ni une panne de nœud, ni un
 `unload_uncertain`, et ne libère aucune VRAM ; avec plusieurs cibles, les
 suivantes sont quand même déchargées et le refus est signalé à la fin. Les nœuds offline sont
 sautés et journalisés ; leur copie est réconciliée comme doublon évictable à
