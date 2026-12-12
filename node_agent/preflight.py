@@ -253,8 +253,8 @@ def _local_agent_client(configured: AgentSettings, timeout: float) -> httpx.Asyn
     return httpx.AsyncClient(verify=context, timeout=timeout, trust_env=False)
 
 
-def _auth_headers(configured: AgentSettings) -> dict[str, str]:
-    return {"Authorization": f"Bearer {configured.agent_secret}"}
+def _auth_headers(configured: AgentSettings, secret: str | None = None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {secret or configured.agent_secret}"}
 
 
 async def _get_health(client: httpx.AsyncClient, url: str, headers: dict) -> dict:
@@ -266,10 +266,19 @@ async def _get_health(client: httpx.AsyncClient, url: str, headers: dict) -> dic
     return body
 
 
-async def check_local_health(configured: AgentSettings, timeout: float) -> None:
-    """Vérifie l'agent local après restart sans exposer AGENT_SECRET à `ps`."""
+async def check_local_health(
+    configured: AgentSettings, timeout: float, *, secret: str | None = None
+) -> None:
+    """
+    Vérifie l'agent local après restart sans exposer AGENT_SECRET à `ps`.
+
+    `secret` : jeton à présenter à la place d'AGENT_SECRET (preuve que l'agent
+    en service accepte AGENT_SECRET_NEXT, SEC-023).
+    """
     async with _local_agent_client(configured, timeout) as client:
-        await _get_health(client, local_health_url(configured), _auth_headers(configured))
+        await _get_health(
+            client, local_health_url(configured), _auth_headers(configured, secret)
+        )
 
 
 # Code de sortie de `--wait-idle` quand des générations tournent encore au
@@ -448,6 +457,14 @@ def main() -> int:
     parser.add_argument("--check-health", action="store_true", help="sonde aussi l'agent local")
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument(
+        "--use-next-secret",
+        action="store_true",
+        help=(
+            "avec --check-health : s'authentifier avec AGENT_SECRET_NEXT, pour "
+            "prouver que l'agent en service l'accepte avant de basculer la gateway"
+        ),
+    )
+    parser.add_argument(
         "--wait-idle",
         action="store_true",
         help=(
@@ -462,6 +479,8 @@ def main() -> int:
 
     if not args.env.is_file():
         parser.error(f"fichier env introuvable : {args.env}")
+    if args.use_next_secret and not args.check_health:
+        parser.error("--use-next-secret exige --check-health")
 
     if args.wait_idle:
         if args.drain_timeout < 0 or args.poll_interval <= 0:
@@ -502,11 +521,36 @@ def main() -> int:
         return 1
 
     if args.check_health:
+        probe_secret = None
+        if args.use_next_secret:
+            if not configured.agent_secret_next_enabled():
+                print(
+                    f"[ERREUR] --use-next-secret : AGENT_SECRET_NEXT absent de {args.env}."
+                )
+                return 1
+            probe_secret = configured.agent_secret_next
         try:
-            asyncio.run(check_local_health(configured, args.timeout))
+            asyncio.run(
+                check_local_health(configured, args.timeout, secret=probe_secret)
+            )
+        except httpx.HTTPStatusError as exc:
+            if args.use_next_secret and exc.response.status_code in (401, 403):
+                # Agent antérieur à SEC-023 (il ignore AGENT_SECRET_NEXT) ou
+                # pas redémarré depuis l'ajout de la variable.
+                print(
+                    "[ERREUR] L'agent en service refuse AGENT_SECRET_NEXT "
+                    f"(HTTP {exc.response.status_code}) : agent antérieur à la "
+                    "rotation sans coupure, ou pas redémarré depuis l'ajout. "
+                    "Ne basculez pas la gateway vers ce secret."
+                )
+            else:
+                print(f"[ERREUR] Health-check node-agent : {exc}")
+            return 1
         except Exception as exc:
             print(f"[ERREUR] Health-check node-agent : {exc}")
             return 1
+        if args.use_next_secret:
+            print("[OK] L'agent en service accepte AGENT_SECRET_NEXT.")
 
     last_port = configured.base_llama_port + configured.max_loaded_models - 1
     print(

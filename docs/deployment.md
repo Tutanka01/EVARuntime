@@ -3329,8 +3329,14 @@ sinon de démarrer l'agent. La valeur n'est jamais journalisée ni affichée.
 
 Redémarrer un agent arrête ses `llama-server` : les générations en cours sur ce
 nœud sont interrompues et ses modèles se rechargent à la demande. Procédez nœud
-par nœud, dans une fenêtre calme, en attendant le retour `online` du nœud
-(`/admin/cluster`) avant de passer au suivant.
+par nœud : drainez-le d'abord (`POST /admin/cluster/nodes/<id>/drain`, attendre
+`active_requests == 0`, [procédure](admin.md#cluster--nœuds-drain-et-maintenance)),
+redémarrez, attendez son retour `online` dans `/admin/cluster`, sortez-le du
+drain (`DELETE …/drain`) puis passez au suivant.
+
+Prérequis : chaque agent doit être à une version qui connaît
+`AGENT_SECRET_NEXT`. Un agent plus ancien **ignore la variable sans erreur** ;
+la preuve de l'étape 2 est là pour l'attraper avant que la gateway ne bascule.
 
 1. **Nouveau secret.** Sur l'orchestrateur, générez-le dans un fichier
    root-only, puis transférez-le sur chaque nœud par stdin (jamais en argument) :
@@ -3342,21 +3348,33 @@ par nœud, dans une fenêtre calme, en attendant le retour `online` du nœud
      ssh root@gpu-node-a 'umask 077; cat > /root/evaruntime-agent-secret.next'
    ```
 
-2. **Agents : accepter le nouveau secret.** Sur chaque nœud, un par un, ajoutez
-   `AGENT_SECRET_NEXT` puis redémarrez. L'agent accepte désormais l'ancien et le
-   nouveau secret ; la gateway continue d'utiliser l'ancien.
+2. **Agents : accepter le nouveau secret, et le prouver.** Sur chaque nœud, un
+   par un, ajoutez `AGENT_SECRET_NEXT` puis redémarrez. L'agent accepte
+   désormais l'ancien et le nouveau secret ; la gateway continue d'utiliser
+   l'ancien. L'ajout n'utilise que des commandes internes du shell (`read`,
+   `printf`) : le secret n'apparaît dans la ligne de commande d'aucun processus.
+   Il commence par un saut de ligne, pour ne jamais se coller à une dernière
+   ligne qui n'en aurait pas (une ligne vide est sans effet).
 
    ```bash
-   sudo sh -c '{ printf "AGENT_SECRET_NEXT="; cat /root/evaruntime-agent-secret.next; } \
-     >> /etc/llm-gateway-agent/env'
+   sudo sh -c 'IFS= read -r s < /root/evaruntime-agent-secret.next && printf "\nAGENT_SECRET_NEXT=%s\n" "$s" >> /etc/llm-gateway-agent/env'
    sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
      --env /etc/llm-gateway-agent/env
    sudo systemctl restart llm-gateway-agent
+   # Preuve OBLIGATOIRE : l'agent en service accepte le NOUVEAU secret.
    sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
-     --env /etc/llm-gateway-agent/env --check-health
+     --env /etc/llm-gateway-agent/env --check-health --use-next-secret
    ```
 
-3. **Gateway : basculer.** Une fois **tous** les agents à l'étape 2, remplacez
+   `--use-next-secret` s'authentifie avec `AGENT_SECRET_NEXT` au lieu
+   d'`AGENT_SECRET`. Il échoue si la variable manque, si l'agent n'a pas été
+   redémarré depuis l'ajout, ou si l'agent est antérieur à cette fonctionnalité
+   (il ignore alors la variable ; un `preflight.py` aussi ancien rejette
+   l'option elle-même). Dans tous ces cas, mettez l'agent à jour et
+   recommencez : **ne passez pas à l'étape 3**.
+
+3. **Gateway : basculer.** Une fois que **tous** les agents ont réussi la preuve
+   de l'étape 2, remplacez
    `AGENT_SECRET` par le nouveau secret dans `/etc/llm-gateway/env`
    (`sudoedit`, en collant le contenu de `/root/evaruntime-agent-secret.next`),
    puis `sudo systemctl restart llm-gateway` et vérifiez que tous les nœuds sont
@@ -3366,7 +3384,8 @@ par nœud, dans une fenêtre calme, en attendant le retour `online` du nœud
 4. **Agents : retirer l'ancien secret.** Sur chaque nœud, un par un, remplacez
    `AGENT_SECRET` par le nouveau secret, **supprimez** la ligne
    `AGENT_SECRET_NEXT` (`sudoedit /etc/llm-gateway-agent/env`), redémarrez
-   l'agent et relancez `preflight.py --check-health` comme à l'étape 2. Effacez
+   l'agent et relancez `preflight.py --check-health` (sans `--use-next-secret`,
+   la variable n'existe plus). Effacez
    enfin `/root/evaruntime-agent-secret.next` sur l'orchestrateur et les nœuds.
 
 Laisser `AGENT_SECRET_NEXT` en place après la rotation garderait deux secrets
