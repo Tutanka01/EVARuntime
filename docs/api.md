@@ -1302,7 +1302,7 @@ print("Requêtes en attente :", capacity["waiters"])
 | `403` | `model_disabled` | Modèle désactivé par l'administrateur | Utiliser un modèle disponible via `GET /v1/models` |
 | `404` | `model_not_found` | Identifiant de modèle inconnu | Vérifier l'ID du modèle via `GET /v1/models` |
 | `429` | `rate_limit_error` | Limite de débit dépassée | Attendre 60 s ; consulter l'en-tête `Retry-After` |
-| `503` | `server_error` | Queue VRAM pleine/expirée, modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
+| `503` | `server_error` | Queue VRAM pleine/expirée, aucun nœud avec la capacité (mode cluster), modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
 | `504` | `server_error` | Timeout de génération | Réduire `max_tokens` ou simplifier le prompt |
 | `502` | `server_error` | Moteur d'inférence injoignable | Transitoire — réessayer dans 30 s |
 | `500` | `server_error` | Erreur interne inattendue | Contacter l'admin avec le `X-Request-Id` de la réponse (voir ci-dessous) |
@@ -1327,6 +1327,14 @@ Toutes les erreurs suivent le format OpenAI standard :
 > message générique identifiant le modèle ; le détail technique complet reste
 > dans les journaux serveur (corrélation avec l'`request_id` du journal
 > d'usage).
+>
+> En mode cluster, tout `503` d'un échec de chargement porte le même message
+> générique, « Le modèle est momentanément indisponible ; réessayez plus
+> tard. » : jamais d'identifiant de nœud ou d'opération, d'URL, de port ni de
+> chemin. Quand la cause est une indisponibilité temporaire (queue
+> d'admission, modèle réservé, aucun nœud capable d'accueillir le modèle), la
+> réponse porte aussi `Retry-After`
+> (`CAPACITY_QUEUE_RETRY_AFTER_SECONDS`).
 
 ### Identifier une requête — `X-Request-Id`
 

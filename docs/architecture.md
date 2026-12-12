@@ -1842,6 +1842,18 @@ data-plane, inactivité et queue d'admission ») et protège les requêtes
 suivantes ; la requête en cours reste bornée par le timeout de lecture
 (600 s), modèle pinné, sans annulation anticipée.
 
+**Messages d'erreur de chargement en cluster (SEC-022).** Les erreurs du
+ClusterManager portent l'identifiant du nœud et de l'opération, parfois un
+message d'agent (URL, port, chemin). En mode cluster, tout `503` de
+chargement renvoie donc un message générique ; le détail complet est
+journalisé avec l'identifiant du modèle. Un `503` « aucun placement »
+porte `Retry-After` comme la queue d'admission (COR-019) : refus de capacité
+quand `CAPACITY_QUEUE_ENABLED=false`, ou refus immédiat (aucun nœud en
+ligne, modèle trop gros, ancienne génération en service). Le proxy le
+reconnaît à une `NoPlacementError` directe ou en cause (`__cause__`) de
+l'erreur relayée par le ClusterManager. En mode local, les messages sont
+inchangés.
+
 **Points critiques nginx :**
 ```nginx
 proxy_buffering        off;

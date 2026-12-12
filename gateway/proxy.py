@@ -53,6 +53,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 import database as db
 import model_events
 from background import fire_and_forget
+from cluster.scheduler import NoPlacementError
 from config import settings
 from model_manager import (
     CapacityQueueFull,
@@ -454,6 +455,83 @@ def _resolve_model_id(body: dict, model_manager: ModelManager) -> str:
     return ""
 
 
+# ── Chargement du modèle et mapping de ses erreurs ───────────────────────────
+
+# Message client d'un 503 de chargement en mode cluster (SEC-022).
+_CLUSTER_UNAVAILABLE_MESSAGE = "Le modèle est momentanément indisponible ; réessayez plus tard."
+
+
+def _client_load_message(exc: Exception) -> str:
+    """
+    Message client d'un 503 de chargement.
+
+    Mode cluster (SEC-022) : les erreurs du ClusterManager portent l'identifiant
+    du nœud et de l'opération, voire un message relayé d'un agent (URL, port,
+    chemin GGUF) — la topologie interne n'a rien à faire chez un utilisateur
+    ordinaire. Le client reçoit un message générique ; l'appelant a journalisé
+    le détail avec l'identifiant du modèle. Mode local : message inchangé, sûr
+    par construction (server_manager._wait_for_health).
+    """
+    if settings.cluster_mode == "local":
+        return str(exc)
+    return _CLUSTER_UNAVAILABLE_MESSAGE
+
+
+def _is_no_placement(exc: BaseException) -> bool:
+    """
+    Aucun nœud n'a la capacité : `NoPlacementError` directe, ou relayée par le
+    ClusterManager (`raise RuntimeError(...) from NoPlacementError`).
+    """
+    return isinstance(exc, NoPlacementError) or isinstance(exc.__cause__, NoPlacementError)
+
+
+def _capacity_unavailable(model_id: str, exc: Exception) -> JSONResponse:
+    """503 de capacité temporairement épuisée : le client sait quand réessayer."""
+    log.warning("Capacité indisponible pour '%s' : %s", model_id, exc)
+    return _openai_error(
+        503,
+        _client_load_message(exc),
+        "server_error",
+        headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
+    )
+
+
+async def _load_model(
+    model_manager: ModelManager, model_id: str
+) -> ServerManager | JSONResponse:
+    """
+    `ensure_model_loaded`, ou la réponse d'erreur OpenAI qui correspond à son
+    échec. Partagé par le chargement initial et la nouvelle tentative.
+    """
+    try:
+        return await model_manager.ensure_model_loaded(model_id)
+    except LookupError as exc:
+        return _openai_error(404, str(exc), "model_not_found")
+    except PermissionError as exc:
+        return _openai_error(403, str(exc), "model_disabled")
+    except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
+        # Modèle réservé par le labo de performance : indisponibilité brève et
+        # voulue, même contrat qu'une capacité pleine (le client réessaie).
+        return _capacity_unavailable(model_id, exc)
+    except TimeoutError as exc:
+        # Le message local est sûr par construction (server_manager.
+        # _wait_for_health) : ni stderr, ni chemin, ni URL interne. On le
+        # journalise côté serveur pour corrélation avec le détail technique
+        # (OPS-004).
+        log.error("Chargement de '%s' impossible (timeout) : %s", model_id, exc)
+        return _openai_error(503, _client_load_message(exc), "server_error")
+    except RuntimeError as exc:
+        if _is_no_placement(exc):
+            # COR-019 : aucun placement possible, temporaire comme la queue
+            # d'admission locale — même Retry-After.
+            return _capacity_unavailable(model_id, exc)
+        log.error("Chargement de '%s' impossible : %s", model_id, exc)
+        return _openai_error(503, _client_load_message(exc), "server_error")
+    except Exception:
+        log.exception("Erreur inattendue lors du chargement du modèle '%s'", model_id)
+        return _openai_error(500, "Erreur interne du serveur.", "server_error")
+
+
 # ── Handler principal ─────────────────────────────────────────────────────────
 
 async def proxy_request(
@@ -522,33 +600,10 @@ async def proxy_request(
 
     # ── Charger le modèle ─────────────────────────────────────────────────────
     model_events.set_load_source("v1")
-    try:
-        manager = await model_manager.ensure_model_loaded(model_id)
-    except LookupError as exc:
-        return _openai_error(404, str(exc), "model_not_found")
-    except PermissionError as exc:
-        return _openai_error(403, str(exc), "model_disabled")
-    except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
-        # Modèle réservé par le labo de performance : indisponibilité brève et
-        # voulue, même contrat qu'une capacité pleine (le client réessaie).
-        return _openai_error(
-            503,
-            str(exc),
-            "server_error",
-            headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
-        )
-    except TimeoutError as exc:
-        # Le message est sûr par construction (server_manager._wait_for_health) :
-        # ni stderr, ni chemin, ni URL interne. On le journalise côté serveur
-        # pour corrélation avec le détail technique (OPS-004).
-        log.error("Chargement de '%s' impossible (timeout) : %s", model_id, exc)
-        return _openai_error(503, str(exc), "server_error")
-    except RuntimeError as exc:
-        log.error("Chargement de '%s' impossible : %s", model_id, exc)
-        return _openai_error(503, str(exc), "server_error")
-    except Exception:
-        log.exception("Erreur inattendue lors du chargement du modèle '%s'", model_id)
-        return _openai_error(500, "Erreur interne du serveur.", "server_error")
+    loaded = await _load_model(model_manager, model_id)
+    if isinstance(loaded, Response):
+        return loaded
+    manager = loaded
 
     if allow_streaming:
         is_streaming = body.get("stream", False)
