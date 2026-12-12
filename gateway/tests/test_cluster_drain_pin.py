@@ -550,18 +550,22 @@ class TestPinToNode:
 
 # ── pin_to_node : registre et API admin ───────────────────────────────────────
 
-def test_real_definition_runtime_dict_drops_only_the_pin(tmp_path):
+def test_real_definition_runtime_dict_drops_only_gateway_keys(tmp_path):
     cfg = tmp_path / "models.yaml"
     cfg.write_text(
         "models:\n"
         "  - id: m1\n"
         "    path: /models/m1.gguf\n"
         "    vram_gb: 4.0\n"
-        "    pin_to_node: dgx-spark-b\n",
+        "    pin_to_node: dgx-spark-b\n"
+        "    idle_timeout_seconds: 600\n",
         encoding="utf-8",
     )
     model = ModelRegistry(config_path=cfg).get("m1")
     assert model.pin_to_node == "dgx-spark-b"
+    assert model.idle_timeout_seconds == 600
+    gateway_only = {"pin_to_node", "idle_timeout_seconds"}
+    persisted = model.to_dict()
+    assert gateway_only <= persisted.keys()  # contrôle : persistés
     runtime = _runtime_definition(model)
-    assert "pin_to_node" not in runtime
-    assert {k: v for k, v in model.to_dict().items() if k != "pin_to_node"} == runtime
+    assert {k: v for k, v in persisted.items() if k not in gateway_only} == runtime

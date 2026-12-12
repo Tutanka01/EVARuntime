@@ -158,7 +158,9 @@ chargement : un `PATCH` qui ne change que ce champ ne décharge pas le modèle e
 vaut dès son prochain chargement. La granularité reste `IDLE_CHECK_INTERVAL_SECONDS`.
 En cluster, c'est l'orchestrateur qui décharge pour inactivité, avec les mêmes
 règles (les nœuds, aveugles au trafic direct, ne le font pas) ; il lit le
-registre courant à chaque passage, sans attendre un rechargement. Voir
+registre courant à chaque passage, sans attendre un rechargement : le champ
+n'entre pas dans le digest de déploiement, un `PATCH` ne recharge donc pas la
+copie en service. Voir
 « Sonde data-plane, inactivité et queue d'admission ». Le conseiller
 (`_require_local`) ne propose ce réglage qu'en local.
 
@@ -2572,14 +2574,19 @@ libérée ».
   épinglé : après un changement de pin, l'ancienne copie n'est plus jamais
   routée et redevient un doublon évictable (LRU ou inactivité). Un nœud
   épinglé simplement plein reste une attente de capacité.
-- **Pin hors digest.** Le pin décrit le placement, pas le processus lancé :
-  `_runtime_definition()` retire les clés `PLACEMENT_ONLY_KEYS` de `to_dict()`
-  avant de hacher le digest de déploiement et avant l'envoi à l'agent. Changer
-  ou retirer le pin ne périme donc pas la génération (pas de rechargement, pas
-  de 409 sur une copie pinnée), et un agent pas encore mis à jour, dont le
-  registre refuse toute clé inconnue, continue d'accepter les chargements
-  pendant une mise à jour nœud par nœud. La visibilité d'un changement de pin
-  passe par le routage, pas par l'identité.
+- **Clés de la gateway hors digest.** Le pin (`pin_to_node`) décrit le
+  placement et le délai d'inactivité (`idle_timeout_seconds`) est appliqué par
+  l'orchestrateur (CLU-008) : aucun ne change le processus lancé.
+  `_runtime_definition()` retire ces `GATEWAY_ONLY_KEYS` de `to_dict()` avant
+  de hacher le digest de déploiement et avant l'envoi à l'agent. Les changer
+  ne périme donc pas la génération (pas de rechargement, pas de 503 « génération
+  en service » pendant un stream, pas de 409 sur une copie pinnée), et un agent
+  pas encore mis à jour, dont le registre refuse toute clé inconnue, continue
+  d'accepter les chargements pendant une mise à jour nœud par nœud. La
+  visibilité d'un changement de pin passe par le routage, pas par l'identité.
+  Mise à jour : une copie chargée par une version antérieure d'un modèle dont
+  `idle_timeout_seconds` est renseigné porte un digest qui l'incluait ; elle
+  est vue comme une ancienne génération et rechargée une fois.
 
 ### Durcissement du node-agent (audit cluster 2026-12)
 
