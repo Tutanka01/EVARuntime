@@ -2232,7 +2232,13 @@ absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
   réellement KO mais qui lève une erreur non prévue resterait `online`
   indéfiniment.
 - Retour à `online` dès qu'un health répond OK (les échecs consécutifs sont
-  remis à zéro).
+  remis à zéro). Un nœud n'est `online` qu'**après** son premier health
+  réussi : au démarrage de l'orchestrateur, un nœud injoignable n'est ni
+  compté dans `nodes_online` (`/admin/cluster`, `/ready`) ni routable.
+- **Le heartbeat n'attend jamais l'`operation_lock` d'un nœud** (quelques
+  dizaines de ms au plus) : un load long ne masque plus la panne des autres
+  nœuds. La réconciliation `status()` du tour est alors différée et rejouée
+  aux tours suivants jusqu'à ce qu'elle soit réellement appliquée.
 - L'orchestrateur **ne recharge pas proactivement** un modèle après le retour
   d'un nœud : le rechargement se fait à la demande (prochaine requête ou
   `POST /admin/models/{id}/load`).
@@ -2294,7 +2300,14 @@ drapeau.
 `POST /admin/models/{id}/unload` décharge **toutes** les copies suivies du
 modèle sur les nœuds online (route primaire, doublon revenu d'un nœud offline,
 copie suspecte ou ancienne génération retirée du placement), et refuse en bloc
-(409) si l'une d'elles traite encore une requête. Les nœuds offline sont
+(409) si l'une d'elles traite encore une requête **ou si un chargement de ce
+modèle est en cours sur un nœud online** (il aboutirait, serait adopté par
+l'inventaire et le modèle reviendrait après l'annonce de VRAM libérée). Le même
+409 s'applique aux appelants internes de l'unload (désactivation d'un modèle,
+changement de paramètres). L'agent refuse de son côté (409) d'arrêter un modèle
+en cours de chargement. Ce refus n'est ni une panne de nœud, ni un
+`unload_uncertain`, et ne libère aucune VRAM ; avec plusieurs cibles, les
+suivantes sont quand même déchargées et le refus est signalé à la fin. Les nœuds offline sont
 sautés et journalisés ; leur copie est réconciliée comme doublon évictable à
 leur retour. Avant, seul `_placement` était consulté : une copie suspecte ou
 d'ancienne génération restait en VRAM alors que la route annonçait « VRAM
@@ -2340,6 +2353,61 @@ libérée ».
   `health()` d'un unload admin), et une série d'évictions interrompue le remet
   sur toutes ses victimes. La boucle de placement cède la main à chaque replan
   et s'arrête après 64 tentatives.
+
+### Durcissement de l'orchestrateur (audit cluster 2026-12)
+
+- **Chargement resté en suspens.** Un chargement encore en attente sur un
+  autre nœud (nœud revenu après un failover) ne prend plus la route d'une
+  copie saine déjà placée : à son terme, il est adopté comme doublon évictable
+  et la route ne bouge pas. S'il échoue à la reprise, l'échec est enregistré
+  comme n'importe quel échec de chargement (pas de nouvelle tentative
+  immédiate sur le même nœud).
+- **Nœud occupé.** Le placement attend l'`operation_lock` d'un nœud une courte
+  grâce (1 s) puis replanifie sur un autre nœud. Sans alternative, l'attente
+  est bornée (échéance de chargement + grâce) et échoue en 503 avec un message
+  générique, sans identifiant de nœud.
+- **Route périmée.** Quand l'URL `llama-server` d'une entrée est posée ou
+  rafraîchie, toute autre entrée du même nœud portant la même URL (port
+  réattribué) perd sa route et devient suspecte ; une entrée pinnée est
+  conservée comme suspecte jusqu'à la fin de ses requêtes.
+  `is_model_loaded()` applique le même filtre que `status()` (nœud online,
+  modèle non suspect).
+- **Polling d'un chargement.** Jusqu'à 5 statuts transitoires consécutifs
+  (5xx, 408/425/429) sont tolérés avant de déclarer l'opération incertaine.
+- **`unload-all`.** La remise à zéro du drapeau n'est plus annulable, les
+  erreurs par nœud sont rapportées, et un 4xx d'un agent ne compte plus vers
+  le seuil offline.
+- **Métriques llama.** Une copie en double d'un modèle est exposée sous la clé
+  `model@node` (le label Prometheus `model` reste le modèle) ; un échantillon
+  non fini renvoyé par un agent est ignoré avec un avertissement au lieu de
+  faire échouer `/admin/metrics/prometheus`.
+- **Usage.** Une requête non streamée en échec 502/504 écrit une ligne
+  `usage_log` (zéro token), comme le chemin streaming.
+- **`nodes.yaml` strict.** Le démarrage échoue sur une clé inconnue dans une
+  entrée de nœud (autorisées : `id`, `base_url`, `description`), sur un
+  `base_url` portant identifiants, query ou fragment, sur un port invalide ou
+  nul, et sur deux nœuds désignant le même schéma + hôte + port (casse
+  ignorée, ports par défaut résolus).
+
+### Durcissement du node-agent (audit cluster 2026-12)
+
+- **Authentification avant lecture du corps.** Un middleware ASGI contrôle le
+  secret avant d'en lire le moindre octet, puis borne le corps à 1 MiB (413).
+  Une requête portant plusieurs en-têtes `Authorization` est refusée (401) ;
+  un appelant non authentifié ne reçoit plus un 422 qui révèle les noms de
+  champs.
+- **Pool de ports FIFO.** Un port libéré est réattribué en dernier : un
+  `llama-server` crashé ne voit plus son port donné aussitôt à un autre
+  modèle.
+- **Renvoi d'un load.** Un `POST /agent/models/load` portant un nouvel
+  `operation_id` pendant qu'un chargement du même modèle (même digest, même
+  génération) est en cours reçoit une réponse immédiate et peut être
+  interrogé sous cet identifiant (8 alias au plus par chargement).
+- **Crash détecté sans attendre le watchdog.** Un `llama-server` sorti est
+  constaté à `health`, `status` et `load` : il n'est plus annoncé prêt, et le
+  load suivant est un vrai rechargement.
+- **Préflight.** `[AVERTISSEMENT]` si le certificat TLS est expiré ou expire
+  sous 30 jours ; le code de sortie ne change pas.
 
 ### Protocole de chargement identifié (CLU-003, CLU-005)
 
@@ -2421,7 +2489,9 @@ Conséquences opérationnelles :
   évictable.
 
   ⚠️ `POST /admin/models/{id}/unload` ne purge **pas** une réservation en
-  cours : la purge reste pilotée par les bornes ci-dessus. Une réservation
+  cours : tant qu'un chargement du modèle est en attente sur un nœud online,
+  il répond 409 (réessayer une fois le chargement terminé ; il n'est pas
+  annulé). La purge reste pilotée par les bornes ci-dessus. Une réservation
   orpheline (load annulé) est en revanche purgée par l'inventaire ou par un
   unload confirmé du modèle sur ce nœud (section « Inventaire, pins et
   comptabilité VRAM »).

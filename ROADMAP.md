@@ -95,7 +95,7 @@ proposés ; ils peuvent être regroupés dans les epics GitHub.
 
 | ID | Priorité | Constat | Conséquence | Acceptation minimale |
 |---|:---:|---|---|---|
-| `SEC-018` | P1 | `llama-server` tourne sous le même UID que la gateway ou l’agent | Un backend compromis lit `/proc/<parent>/environ` et l’EnvironmentFile, donc `ADMIN_SECRET` et `AGENT_SECRET` | UID dédié au backend, ou EnvironmentFile en 600 et parent non dumpable, vérifié sur une pile réelle |
+| `SEC-018` | P1 | `llama-server` tourne sous le même UID que la gateway ou l’agent | Un backend compromis lit `/proc/<parent>/environ` et l’EnvironmentFile, donc `ADMIN_SECRET` et `AGENT_SECRET`. `AGENT_SECRET` étant partagé par tout le cluster, un backend compromis sur un seul nœud pilote tous les agents : le rayon d’impact est le cluster entier | UID dédié au backend, ou EnvironmentFile en 600 et parent non dumpable, vérifié sur une pile réelle |
 | `SEC-019` | P2 | Une `INTERNAL_API_KEY` courte mais non placeholder reste acceptée en mode local | Clé devinable sur le loopback, alors que le node-agent exige 32 caractères | Générer ou refuser une clé de moins de 32 caractères |
 | `SEC-020` | P3 | Le 422 du node-agent pour un chemin hors allowlist cite le chemin et les répertoires autorisés | Détail de l’arborescence d’un nœud visible des routes admin | Message sans chemin, détail dans le journal de l’agent |
 | `SEC-021` | P2 | Le proxy relaie tel quel le corps JSON du client à `llama-server` : seuls `max_tokens` et ses variantes sont bornés. Des champs propres à llama.cpp passent donc (`id_slot`, `n_cache_reuse`, `cache_prompt`, `n_probs`…) | Un client peut viser le slot d'un autre client et évincer son préfixe en cache, ou activer le décalage du KV que le registre n'expose pas ; constat par lecture de code, sans test | Liste d'autorisation ou de refus des champs non OpenAI, décidée par ADR (compatibilité des clients existants), avec tests |
@@ -121,7 +121,7 @@ polling `GET /agent/operations/{id}`, unload non confirmé exposé 503 avec éta
 | `CLU-003` ✅ | P0 | L’idempotence du node agent dépend seulement de `model.id` | Une nouvelle définition peut continuer à servir une ancienne génération | `deployment_digest` et `generation_id` obligatoires |
 | `CLU-005` ✅ | P0 | Le timeout cluster fixe est inférieur aux chargements de certains modèles | L’orchestrateur abandonne alors que l’agent continue, créant des doublons | `operation_id`, progression et deadline négociée |
 | `CFG-001` ✅ | P0 | VRAM, ports, quotas et timeouts peuvent prendre des valeurs incohérentes | Échecs tardifs et interprétation accidentelle d’un quota négatif | Validation de bornes et invariants croisés au démarrage |
-| `SEC-006` | P0 production | Le data-plane cluster reconstruit des URLs HTTP | Sur un réseau partagé ou non maîtrisé, prompts et secret interne peuvent transiter en clair | En développement, HTTP autorisé uniquement sur un LAN privé avec firewall limité à l'orchestrateur et avertissement explicite ; en production, profil fail-closed sans data-plane chiffré (proxy HTTPS, mTLS ou WireGuard) |
+| `SEC-006` | P0 production | Le data-plane cluster reconstruit des URLs HTTP | Sur un réseau partagé ou non maîtrisé, prompts et secret interne peuvent transiter en clair | En développement, HTTP autorisé uniquement sur un LAN privé avec firewall limité à l'orchestrateur et avertissement explicite ; en production, profil fail-closed sans data-plane chiffré (proxy HTTPS, mTLS ou WireGuard). Aujourd'hui `install-agent.sh` ne crée les règles de firewall que si `--orchestrator-cidr` est fourni et qu'ufw est actif (sinon un simple avertissement) : l'hypothèse « LAN filtré » n'est donc pas appliquée |
 | `TST-004` | P0 | La recette sur vrai runtime/GPU/GGUF/nginx n’est pas archivée ; le parcours `install.sh` → `evaruntime setup` n’a tourné que contre des faux (`nvidia-smi`, archives, gateway) | Le chemin installé jusqu’au premier token reste une hypothèse | Rapport reproductible signé par environnement, dont l’installation en une commande sur Ubuntu 24.04 + NVIDIA et sur Mac Apple Silicon |
 | `TST-005` | P0 | Les tests cluster utilisent surtout des fakes in-process | Les sockets, délais, streams, pannes et processus réels ne sont pas prouvés | E2E avec vrais agents/processus et injections de panne |
 | `REG-001` ✅ | P1 | Le parseur YAML accepte des types invalides ou trop permissifs | Le contrat YAML diffère du contrat admin | Schémas stricts et erreurs identiques |
@@ -170,8 +170,8 @@ comme une nouvelle forêt d’issues :
 | `COR-008` | Enveloppe d’erreur OpenAI stable sur tous les chemins | Reliability |
 | `COR-010` | Révocation par préfixe sans interprétation wildcard SQL | Reliability |
 | `COR-012` | Réservation atomique des quotas | Reliability |
-| `COR-018` | Ne pas annoncer READY pour un modèle d’un nœud offline/stale | Cluster |
-| `COR-019` | Queue d’admission cohérente en mode cluster | Cluster |
+| `COR-018` | Ne pas annoncer READY pour un modèle d’un nœud offline/stale — `status()`, `health` et `is_model_loaded()` partagent désormais le même filtre (nœud online, modèle non suspect) et un nœud n'est `online` qu'après son premier health réussi. Reste la fenêtre avant le seuil offline (`CLUSTER_HEALTH_FAILURES_TO_OFFLINE` × `CLUSTER_HEALTH_INTERVAL`), atténuée par les signalements d'échec backend | Cluster |
+| `COR-019` | Queue d’admission cohérente en mode cluster — reste ouvert ; un 503 « aucun placement » n'envoie toujours pas `Retry-After`, contrairement au mode local | Cluster |
 | `PERF-002` | Corriger la sémantique des Counters 24 h | Observabilité |
 | `PERF-003` | Benchmarker les performances SQLite WAL et la rétention | Observabilité |
 | `PERF-004` | Contrat tools/reasoning/streaming entre client et backend | Runtime abstraction |
@@ -214,7 +214,7 @@ présentes dans les modèles de données ou dans les tests :
 - inventaire des artefacts présents par digest avant placement ;
 - plusieurs réplicas et routage selon charge, queue et cache ;
 - epoch/lease/fencing contre le split-brain ;
-- négociation de version et de capabilities du protocole agent ;
+- négociation de version et de capabilities du protocole agent : l'agent annonce un `agent_version="1.0.0"` codé en dur que l'orchestrateur ne compare jamais, donc un décalage de version est silencieux ;
 - agrégation des métriques par `(node, deployment, model)` sans écrasement ;
 - câblage réel de `pin_to_node` ou retrait de cette promesse documentaire.
 
@@ -283,9 +283,49 @@ Reste ouvert, constaté pendant ce travail :
 | `TST-008` | P2 | `ruff` ne vérifie que E et F ; ni typage ni couverture en CI ; la suite gateway attend plus qu'elle ne calcule | 77 `except` trop larges et 59 fonctions trop complexes ne sont pas surveillés | Règles `B`, `ASYNC` et `RUF006` activées par paliers ; décision sur un vérificateur de types et sur `pytest-xdist` (dépendances à verrouiller) |
 | `COR-031` | P3 | `_build_applier_config` (plus de 300 lignes, 28 paramètres) vit dans le module CLI ; `bootstrap_sync_model` porte trois machines d'état | Logique de câblage difficile à tester sans Typer | Câblage déplacé dans `bootstrap/production.py`, handler découpé |
 
-`OBS-002` reste ouvert et précisé : le chemin non streamé n'écrit toujours
-aucune ligne d'usage quand le backend répond 502 ou 504, contrairement au
-chemin streaming.
+`OBS-002` reste ouvert, mais plus réduit : le chemin non streamé écrit
+désormais une ligne d'usage (zéro token) quand le backend répond 502 ou 504
+(12 décembre 2026).
+
+### Audit du mode cluster du 12 décembre 2026
+
+Audit de lecture du mode cluster (orchestrateur et node-agent), corrigé dans la
+foulée ; chaque correctif a son test de régression. Comportement décrit dans
+[`docs/architecture.md`](docs/architecture.md) (« Durcissement de
+l'orchestrateur » et « Durcissement du node-agent »).
+
+Corrigé :
+
+- **Placement et routes.** Un chargement resté en suspens ne prend plus la
+  route d'une copie saine (adopté comme doublon évictable), un chargement repris
+  puis échoué est mémorisé, un nœud occupé est attendu 1 s puis contourné (attente
+  bornée, 503 générique sans alternative), une URL `llama-server` réattribuée
+  invalide l'ancienne entrée, `is_model_loaded()` suit le filtre de `status()`.
+- **Unload.** `unload` répond 409 pendant un chargement en attente (l'agent
+  refuse aussi), sans `unload_uncertain` ni VRAM libérée ; `unload-all` ne laisse
+  plus son drapeau levé et un 4xx d'agent ne compte plus vers l'état offline.
+- **Santé.** Un nœud n'est `online` qu'après son premier health ; le heartbeat
+  n'attend plus l'`operation_lock` (réconciliation différée puis rejouée) ; le
+  polling d'un chargement tolère 5 statuts transitoires.
+- **Observabilité et usage.** Doublons exposés `model@node`, échantillons non
+  finis ignorés ; une ligne `usage_log` pour un 502/504 non streamé.
+- **`nodes.yaml` strict** (clés, userinfo/query/fragment, port, doublons).
+- **Node-agent.** Authentification avant lecture du corps (1 MiB, 413, un seul
+  `Authorization`, plus de 422 non authentifié), ports en FIFO, renvoi d'un load
+  rattaché au chargement actif, crash détecté sans attendre le watchdog,
+  avertissement d'expiration du certificat dans le préflight.
+
+Reste ouvert, constaté pendant ce travail (`COR-018`, `COR-019`, `SEC-006` et
+`SEC-018` sont précisés dans leurs lignes plus haut) :
+
+| ID | Priorité | Constat | Conséquence | Acceptation minimale |
+|---|:---:|---|---|---|
+| `CLU-007` | P1 | Un nœud qui disparaît sans RST laisse les requêtes pendues jusqu'au timeout de lecture de 600 s, modèle pinné ; un `llama-server` vivant mais bloqué n'est jamais détecté (le heartbeat ne sonde que le plan de contrôle) ; aucune nouvelle tentative sur une autre copie avant le premier octet | Clients bloqués dix minutes, modèle non évinçable pendant ce temps, panne partielle invisible | Sonde de santé du data-plane ou comptage des timeouts de lecture consécutifs, et une nouvelle tentative sur une autre copie tant qu'aucun octet n'a été envoyé |
+| `SEC-022` | P2 | `ClusterLoadUncertainError` place l'identifiant du nœud et de l'opération dans le corps du 503 renvoyé aux clients `/v1` | Topologie interne visible d'un utilisateur ordinaire | Message client générique, détail au journal |
+| `CLU-008` | P2 | L'idle unload n'existe pas en mode cluster : l'agent force `idle_unload_enabled=False` et `IDLE_TIMEOUT_SECONDS` de l'agent est une configuration morte | VRAM de modèles inactifs jamais libérée, réglage par modèle sans effet | Idle unload piloté par la gateway et respectueux des réglages par modèle ; configuration morte retirée |
+| `SEC-023` | P2 | Aucun chemin de rotation d'`AGENT_SECRET` : secret unique et partagé, donc rotation = panne simultanée | Un secret divulgué ne peut être changé sans coupure | L'agent accepte le secret courant et le suivant, procédure documentée ; secrets par nœud ensuite |
+| `OPS-032` | P2 | L'unité de l'agent a `OOMPolicy=stop` : un `llama-server` tué par le noyau arrête tous les modèles du nœud ; un préflight `ExecStartPre` en échec relance l'unité sans fin (`RestartSec=5s` sans `StartLimit` explicite ne rejoint jamais la limite par défaut) ; `update-agent.sh` arrête tous les modèles sans drain ni contrôle des requêtes actives | Une OOM isolée coupe tout le nœud, une erreur de configuration boucle en silence, une mise à jour interrompt des générations | Politique OOM par modèle ou justifiée, `StartLimit*` explicites, drain ou refus de mise à jour tant que des requêtes sont actives |
+| `CLU-009` | P2 | Un unload pendant un chargement est refusé (409) au lieu d'annuler le chargement | L'opérateur doit réessayer après plusieurs minutes pour désactiver ou modifier un modèle en cours de chargement | Annulation propre d'un chargement, ou unload mis en file derrière lui |
 
 ### Installation en une commande (8 décembre 2026)
 

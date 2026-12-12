@@ -677,3 +677,43 @@ async def test_duplicate_model_key_is_never_relayed_raw(restore_http_client, usa
     response = await _proxy_body(raw)
     assert b"secret.gguf" not in response.body
     assert json.loads(response.body)["model"] == "public-model"
+
+
+# ── Échecs upstream : une ligne d'usage par requête ───────────────────────────
+
+def _raising(exc: Exception):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+    return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "handler, expected",
+    [
+        (_raising(httpx.ReadTimeout("timeout")), 504),
+        (_raising(httpx.ConnectError("refused")), 502),
+        (lambda request: httpx.Response(200, content=b"<html>not json"), 502),
+    ],
+    ids=["timeout-504", "request-error-502", "non-json-502"],
+)
+async def test_non_stream_failures_log_one_usage_row(
+    restore_http_client, usage_rows, handler, expected
+):
+    _inject(handler)
+    manager = FakeManager()
+
+    response = await proxy.proxy_request(
+        _Request(None), "/v1/chat/completions", USER, _EnsureModelManager(manager)
+    )
+    await _settle()
+
+    assert response.status_code == expected
+    assert len(usage_rows) == 1
+    row = usage_rows[0]
+    assert row["status_code"] == expected
+    assert row["prompt_tokens"] == row["completion_tokens"] == 0
+    assert row["model"] == "public-model"
+    assert row["user_id"] == 1 and row["key_id"] == 2
+    assert row["request_id"]
+    assert manager.pin_calls == manager.unpin_calls == 1

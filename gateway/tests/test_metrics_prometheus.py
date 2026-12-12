@@ -540,3 +540,49 @@ def test_prometheus_exposes_model_event_counters_per_registry_model(
     assert 'eva_model_load_failures_total{model="fragile"} 1' in body
     assert 'eva_model_crashes_total{model="calme"} 0' in body
     assert "absent-du-registre" not in body
+
+
+def test_prometheus_skips_non_finite_llama_samples(client, admin_headers, monkeypatch):
+    """
+    Un agent en décalage de version peut envoyer chaîne/dict/None/inf/nan :
+    l'échantillon est ignoré, le reste de l'exposition reste servi (pas de 500).
+    """
+    async def fake_collect():
+        return {
+            "bad": {
+                "tokens_per_second": "fast",
+                "requests_processing": {"x": 1},
+                "requests_deferred": float("inf"),
+                "busy_slots_per_decode": float("nan"),
+                "kv_cache_usage_ratio": None,
+            },
+            "good": {"tokens_per_second": 12.5, "requests_processing": 2},
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    resp = client.get("/admin/metrics/prometheus", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'eva_llama_tokens_per_second{model="good"} 12.5' in body
+    assert 'eva_llama_requests_processing{model="good"} 2' in body
+    assert 'model="bad"' not in body
+    for line in body.splitlines():
+        if line and not line.startswith("#"):
+            assert _SAMPLE_RE.match(line), f"Ligne mal formée : {line!r}"
+
+
+def test_prometheus_labels_cluster_duplicate_copy_with_real_model(
+    client, admin_headers, monkeypatch
+):
+    """Une copie dupliquée (clé `m1@b`) reste étiquetée model="m1", node="b"."""
+    async def fake_collect():
+        return {
+            "m1": {"tokens_per_second": 10.0, "node": "a"},
+            "m1@b": {"tokens_per_second": 20.0, "node": "b", "model": "m1"},
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    assert 'model="m1",node="a"' in body or 'node="a",model="m1"' in body
+    assert 'model="m1",node="b"' in body or 'node="b",model="m1"' in body
+    assert "m1@b" not in body

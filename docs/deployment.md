@@ -3232,6 +3232,12 @@ sudo bash gateway/deploy/install.sh --mode cluster
 sudo nano /etc/llm-gateway/nodes.yaml
 ```
 
+Le démarrage de la gateway refuse un `nodes.yaml` ambigu : clé inconnue dans
+une entrée de nœud (autorisées : `id`, `base_url`, `description`), `base_url`
+avec identifiants, query ou fragment, port invalide ou `0`, et deux nœuds qui
+désignent le même schéma, hôte et port (casse ignorée, ports par défaut
+résolus). Un nœud n'est `online` qu'après son premier health réussi.
+
 ### Installation — chaque nœud GPU
 
 Voir [la procédure de compilation CUDA](#2-installation-de-llamacpp) pour
@@ -3334,6 +3340,11 @@ Sur le nœud, `AGENT_TLS_CERT` peut être auto-signé, une feuille d'AC seule ou
 fullchain : le health-check local l'épingle tel quel. Le bundle de l'orchestrateur
 doit, lui, contenir de quoi valider le nom du nœud : racine de l'AC, ou certificat
 auto-signé portant ce nom en SAN.
+
+Le préflight de l'agent (`ExecStartPre`) affiche `[AVERTISSEMENT]` lorsque
+`AGENT_TLS_CERT` est expiré ou expire dans moins de 30 jours ; il ne bloque
+pas le démarrage (code de sortie inchangé). L'agent authentifie chaque requête
+avant d'en lire le corps (1 MiB au plus, sinon 413).
 
 ### Démarrage et vérification
 

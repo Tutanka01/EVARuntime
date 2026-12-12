@@ -15,6 +15,7 @@ Endpoints :
 from __future__ import annotations
 
 import logging
+import math
 from typing import Literal
 
 import httpx
@@ -69,6 +70,30 @@ def _fmt_value(value: float | int) -> str:
     if f.is_integer():
         return str(int(f))
     return repr(f)
+
+
+def _is_finite_number(value: object) -> bool:
+    """Vrai pour un int/float fini (bool exclu) ; faux pour str, dict, inf, nan."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+_bad_llama_samples_seen: set[tuple[str, str]] = set()
+
+
+def _warn_bad_llama_sample(model_id: str, key: str) -> None:
+    """Journalise une fois par (modèle, métrique) — pas de spam à chaque scrape."""
+    pair = (str(model_id), key)
+    if pair in _bad_llama_samples_seen or len(_bad_llama_samples_seen) >= 256:
+        return
+    _bad_llama_samples_seen.add(pair)
+    log.warning(
+        "Métrique llama '%s' non numérique/non finie ignorée pour le modèle '%s'.",
+        key, model_id,
+    )
 
 
 class _PromWriter:
@@ -553,13 +578,21 @@ async def metrics_prometheus(
         for model_id, m in llama.items():
             if not isinstance(m, dict):
                 continue
-            labels = {"model": model_id}
+            # Un doublon cluster est clé `model@node` : le label reste le modèle.
+            labels = {"model": str(m.get("model") or model_id)}
             # Le collecteur cluster peut ajouter un node_id — le propager en label.
             node = m.get("node")
             if node:
                 labels["node"] = str(node)
             for name, key, _help in _LLAMA_GAUGES:
-                w.sample(name, m.get(key), labels)
+                raw = m.get(key)
+                if raw is None:
+                    continue
+                if not _is_finite_number(raw):
+                    # Agent en décalage de version : on ignore l'échantillon.
+                    _warn_bad_llama_sample(model_id, key)
+                    continue
+                w.sample(name, raw, labels)
 
     return PlainTextResponse(
         content=w.render(),
