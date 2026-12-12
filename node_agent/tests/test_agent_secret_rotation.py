@@ -157,3 +157,186 @@ class TestValidation:
         assert "AGENT_SECRET_NEXT" in result.stdout
         assert short not in result.stdout + result.stderr
         assert CURRENT not in result.stdout + result.stderr
+
+
+# ── Revue : preuve que l'agent en service accepte VRAIMENT le secret suivant ─
+# Un agent antérieur à SEC-023 ignore AGENT_SECRET_NEXT (extra="ignore") : sans
+# vérification positive, la gateway basculerait (étape 3) vers un secret que ce
+# nœud refuse, et le nœud tomberait `offline`.
+
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import ssl  # noqa: E402
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+needs_openssl = pytest.mark.skipif(
+    shutil.which("openssl") is None, reason="binaire openssl requis"
+)
+DEPLOYMENT_DOC = AGENT_DIR.parent / "docs" / "deployment.md"
+
+
+class _RunningAgent(BaseHTTPRequestHandler):
+    """/agent/health d'un agent en service : 200 pour les jetons acceptés, sinon 401."""
+
+    accepted: set[str] = set()
+    seen: list[str | None] = []
+
+    def do_GET(self) -> None:  # noqa: N802 — nom imposé par http.server
+        cls = type(self)
+        authorization = self.headers.get("Authorization")
+        cls.seen.append(authorization)
+        token = (authorization or "").removeprefix("Bearer ")
+        if token not in cls.accepted:
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        payload = json.dumps({"status": "ok", "loaded_model_ids": []}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args) -> None:
+        return None
+
+
+@pytest.fixture
+def running_agent(tmp_path):
+    """Agent HTTPS simulé + EnvironmentFile complet qui le désigne."""
+    from test_preflight_tls import _self_signed
+
+    cert, key = _self_signed(tmp_path, "agent")
+    key.chmod(0o640)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RunningAgent)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.handle_error = lambda *args: None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _RunningAgent.accepted = {CURRENT}
+    _RunningAgent.seen = []
+
+    models = tmp_path / "models"
+    models.mkdir()
+    binary = tmp_path / "llama-server"
+    binary.write_text("#!/bin/sh\necho 'version: 7000 (a1b2c3d)'\n", encoding="utf-8")
+    binary.chmod(0o750)
+
+    def write_env(*, next_secret: str | None) -> Path:
+        env = tmp_path / "agent.env"
+        lines = [
+            f"AGENT_SECRET={CURRENT}",
+            "INTERNAL_API_KEY=" + "b" * 32,
+            f"LLAMA_SERVER_BIN={binary}",
+            "LLAMA_SERVER_MIN_BUILD=6000",
+            "AGENT_HOST=127.0.0.1",
+            f"AGENT_PORT={server.server_address[1]}",
+            f"AGENT_TLS_CERT={cert}",
+            f"AGENT_TLS_KEY={key}",
+            f"ALLOWED_MODEL_DIRS={models}",
+        ]
+        if next_secret is not None:
+            lines.append(f"AGENT_SECRET_NEXT={next_secret}")
+        env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        env.chmod(0o600)
+        return env
+
+    yield write_env
+    server.shutdown()
+    server.server_close()
+
+
+def _preflight(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "preflight.py", *args],
+        cwd=str(AGENT_DIR),
+        env={k: v for k, v in os.environ.items() if not k.startswith("AGENT_")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@needs_openssl
+class TestNextSecretProof:
+    def test_agent_accepting_next_passes(self, running_agent):
+        _RunningAgent.accepted = {CURRENT, NEXT}
+        env = running_agent(next_secret=NEXT)
+        result = _preflight("--env", str(env), "--check-health", "--use-next-secret")
+        assert result.returncode == 0, result.stdout + result.stderr
+        # Contrôle positif : c'est bien le secret SUIVANT qui a été présenté.
+        assert _RunningAgent.seen == [f"Bearer {NEXT}"]
+        assert NEXT not in result.stdout + result.stderr
+
+    def test_agent_ignoring_next_fails(self, running_agent):
+        """Agent pré-SEC-023 (ou pas redémarré) : seul le secret courant passe."""
+        env = running_agent(next_secret=NEXT)
+        result = _preflight("--env", str(env), "--check-health", "--use-next-secret")
+        assert result.returncode == 1
+        assert "AGENT_SECRET_NEXT" in result.stdout
+        assert _RunningAgent.seen == [f"Bearer {NEXT}"]
+        assert NEXT not in result.stdout + result.stderr
+        assert CURRENT not in result.stdout + result.stderr
+
+    def test_missing_next_secret_fails_without_probing(self, running_agent):
+        env = running_agent(next_secret=None)
+        result = _preflight("--env", str(env), "--check-health", "--use-next-secret")
+        assert result.returncode == 1
+        assert "AGENT_SECRET_NEXT" in result.stdout
+        assert _RunningAgent.seen == []
+
+    def test_plain_health_check_still_uses_the_current_secret(self, running_agent):
+        env = running_agent(next_secret=NEXT)
+        result = _preflight("--env", str(env), "--check-health")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _RunningAgent.seen == [f"Bearer {CURRENT}"]
+
+    def test_option_requires_check_health(self, running_agent):
+        env = running_agent(next_secret=NEXT)
+        result = _preflight("--env", str(env), "--use-next-secret")
+        assert result.returncode == 2
+        assert "exige --check-health" in result.stderr
+        assert "unrecognized arguments" not in result.stderr
+
+
+def _documented_append_command() -> str:
+    """La commande d'ajout d'AGENT_SECRET_NEXT telle que documentée (étape 2)."""
+    text = DEPLOYMENT_DOC.read_text(encoding="utf-8")
+    matches = [
+        line.strip() for line in text.splitlines()
+        if "AGENT_SECRET_NEXT=" in line and ">>" in line
+    ]
+    assert len(matches) == 1, matches
+    return re.sub(r"^sudo\s+", "", matches[0])
+
+
+@pytest.mark.parametrize("trailing_newline", [True, False])
+def test_documented_append_never_glues_onto_the_last_line(tmp_path, trailing_newline):
+    """
+    Un EnvironmentFile dont la dernière ligne n'a pas de fin de ligne devenait
+    `ALLOWED_MODEL_DIRS=/modelsAGENT_SECRET_NEXT=…` : réglage cassé, secret
+    jamais défini. Exécute la commande documentée elle-même.
+    """
+    env = tmp_path / "env"
+    env.write_text(
+        "AGENT_SECRET=x\nALLOWED_MODEL_DIRS=/models" + ("\n" if trailing_newline else ""),
+        encoding="utf-8",
+    )
+    secret_file = tmp_path / "next"
+    secret_file.write_text(NEXT + "\n", encoding="utf-8")
+    command = (
+        _documented_append_command()
+        .replace("/root/evaruntime-agent-secret.next", str(secret_file))
+        .replace("/etc/llm-gateway-agent/env", str(env))
+    )
+    # Contrôle positif : la substitution a bien eu lieu.
+    assert str(env) in command and str(secret_file) in command
+    subprocess.run(["sh", "-c", command.removeprefix("sh -c ").strip("'")], check=True)
+    lines = env.read_text(encoding="utf-8").splitlines()
+    assert "ALLOWED_MODEL_DIRS=/models" in lines
+    assert f"AGENT_SECRET_NEXT={NEXT}" in lines
+    assert env.read_text(encoding="utf-8").endswith("\n")
