@@ -2190,10 +2190,13 @@ class ClusterManager:
                 model.id,
                 "; ".join(failures),
             )
+            # Pas `from exc` : le proxy lit `__cause__` et classerait un échec
+            # de chargement (GGUF absent partout) comme une capacité épuisée
+            # (503 + Retry-After) alors qu'il est définitif.
             raise RuntimeError(
                 f"Le modèle '{model.id}' n'a pas pu être chargé sur les nœuds "
                 "disponibles (détail dans les logs)."
-            ) from exc
+            ) from None
         if isinstance(exc, _StaleGenerationBlocked):
             raise ClusterLoadConflictError(
                 f"Une génération précédente du modèle '{model.id}' traite encore "

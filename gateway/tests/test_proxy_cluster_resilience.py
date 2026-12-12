@@ -894,3 +894,40 @@ async def test_real_cluster_capacity_refusal_reaches_client_with_retry_after(
     assert response.headers["retry-after"] == "17"
     assert json.loads(response.body)["error"]["message"] == proxy._CLUSTER_UNAVAILABLE_MESSAGE
     assert "Capacité indisponible pour 'new'" in _logged(caplog)
+
+
+@pytest.mark.anyio
+async def test_real_cluster_load_failure_everywhere_is_not_a_capacity_wait(
+    cluster_mode, monkeypatch, caplog,
+):
+    """
+    Échec de chargement sur tous les nœuds (GGUF absent partout) : définitif,
+    jamais présenté comme une capacité épuisée. `_raise_placement_exhausted`
+    chaînait la `NoPlacementError` finale ; le proxy, qui lit `__cause__`,
+    répondait au premier appel `Retry-After` (puis plus au suivant, l'échec
+    étant en cache).
+    """
+    monkeypatch.setattr(proxy.settings, "capacity_queue_retry_after_seconds", 17)
+    backend = FakeNodeBackend("gpu-node-7", fail_load="GGUF introuvable", fail_load_status=500)
+    manager = make_manager([backend], models=[ClusterModelDef(MODEL_ID, 20.0)])
+    await manager.start_health_monitor()
+    try:
+        with caplog.at_level(logging.WARNING, logger="proxy"):
+            responses = [
+                await proxy.proxy_request(
+                    _Request(_body(stream=False)), "/v1/chat/completions",
+                    USER, manager,
+                )
+                for _ in range(2)
+            ]
+    finally:
+        await manager.shutdown()
+
+    assert len(backend.load_calls) == 1  # contrôle : un vrai échec de chargement
+    for response in responses:
+        assert response.status_code == 503
+        assert "retry-after" not in response.headers
+        assert json.loads(response.body)["error"]["message"] == proxy._CLUSTER_UNAVAILABLE_MESSAGE
+    logged = _logged(caplog)
+    assert f"Chargement de '{MODEL_ID}' impossible" in logged
+    assert "Capacité indisponible" not in logged
