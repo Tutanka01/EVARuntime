@@ -429,7 +429,7 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
   - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
 - **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
 - **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
-- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster`), file d'attente de capacité et déchargement global.
+- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
 
 La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
 
@@ -1025,6 +1025,10 @@ du `llama-server`) :
 3. Mettre à jour le nœud (agent, runtime), puis vérifier qu'il revient
    `online: true`.
 4. `DELETE /admin/cluster/nodes/<id>/drain`.
+
+Depuis la console (**Système & Cluster**), les étapes 1 et 4 sont les boutons
+*Drainer* et *Reprendre* du nœud ; l'étape 2 est atteinte quand son statut passe
+de *En drain* à *Vidé* (la table se rafraîchit seule pendant le drain).
 
 Pour une maintenance qui doit survivre à un redémarrage de la gateway, poser
 `draining: true` dans `nodes.yaml`, redémarrer, puis retirer la clé une fois le
