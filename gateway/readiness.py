@@ -573,7 +573,9 @@ def _check_cluster_nodes_online(config: Any, nodes_online: int | None) -> CheckR
     l'équivalent structurel de « binaire + fichiers présents » est « l'inventaire
     des nœuds est configuré ET au moins un nœud répond au heartbeat en annonçant
     son inventaire ». Sans nœud joignable, aucun placement n'est possible : la
-    gateway est structurellement incapable de servir.
+    gateway est structurellement incapable de servir. Un agent joignable mais de
+    protocole incompatible n'est pas compté (`nodes_online` l'exclut) : il ne
+    reçoit ni placement ni requête.
     """
     if str(getattr(config, "cluster_mode", "local")) != "cluster":
         return CheckResult(
@@ -588,8 +590,9 @@ def _check_cluster_nodes_online(config: Any, nodes_online: int | None) -> CheckR
     if nodes_online <= 0:
         return CheckResult(
             "cluster_nodes_online", "fail", "all_nodes_offline",
-            "Aucun node-agent en ligne : aucun placement de modèle possible. "
-            "Vérifiez les services node-agent et le heartbeat du plan de contrôle.",
+            "Aucun node-agent en ligne et compatible : aucun placement de modèle "
+            "possible. Vérifiez les services node-agent, le heartbeat du plan de "
+            "contrôle et le protocole annoncé par les agents (GET /admin/cluster).",
         )
     return CheckResult(
         "cluster_nodes_online", "pass", "ok", f"{nodes_online} nœud(s) en ligne."

@@ -31,7 +31,12 @@ import telemetry
 import integrity
 from cluster.cluster_manager import ClusterManager
 from cluster.node_client import LocalNodeAdapter, NodeProtocolError
-from cluster.node_protocol import NodeHealth, NodeStatus, UnloadResponse
+from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
+    NodeHealth,
+    NodeStatus,
+    UnloadResponse,
+)
 from model_manager import LocalModelManager
 from proxy import proxy_request
 from server_manager import LOAD_CAPACITY_MARKERS, ServerManager
@@ -229,6 +234,7 @@ class _BackendQuiRefuse:
     async def health(self) -> NodeHealth:
         return NodeHealth(
             status="ok",
+            protocol_version=NODE_PROTOCOL_VERSION,
             total_vram_gb=80.0,
             used_vram_gb=0.0,
             available_vram_gb=80.0,

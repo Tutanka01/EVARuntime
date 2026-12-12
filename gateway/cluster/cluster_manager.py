@@ -11,6 +11,9 @@ Responsabilités :
     y compris le déchargement d'inactivité (les agents ne voient pas le trafic)
   - Drain opérable d'un nœud (nodes.yaml ou API admin) et `pin_to_node` :
     ni placement ni nouvelle requête sur un nœud en drain ou hors pin
+  - Garde de protocole : un agent qui annonce un `protocol_version` différent
+    de NODE_PROTOCOL_VERSION est hors service (traité comme offline, sans
+    compter comme une panne réseau) jusqu'à son premier health compatible
   - Retourner un ClusterModelHandle compatible avec l'interface ServerManager
     attendue par proxy.py (pin/unpin/llama_url/.model)
 
@@ -55,6 +58,7 @@ from telemetry import CAPACITY_QUEUE_SECONDS, MODEL_LOAD_SECONDS
 
 from .node_client import NodeClient, NodeUnreachableError, NodeProtocolError
 from .node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadResponse,
     ModelStateOnNode,
     NodeHealth,
@@ -83,6 +87,9 @@ _BUSY_NODE_GRACE_SECONDS = 1.0
 _HEARTBEAT_LOCK_WAIT_SECONDS = 0.05
 # Libellé `node` de CAPACITY_QUEUE_SECONDS : la queue cluster est globale.
 _QUEUE_METRIC_NODE = "cluster"
+# `agent_version` est une chaîne libre de l'agent : bornée avant d'être
+# conservée, journalisée et exposée par /admin/cluster.
+_AGENT_VERSION_MAX = 64
 
 
 def _runtime_definition(model: ModelDefinition) -> dict:
@@ -310,6 +317,12 @@ class _NodeState:
     # Drain (maintenance) : aucun placement, aucune copie distribuée à une
     # nouvelle requête, chaque copie déchargée dès sa dernière requête.
     draining: bool = False
+    # Versions annoncées par le dernier health (None avant le premier).
+    agent_version: str | None = None
+    protocol_version: int | None = None
+    # Protocole annoncé ≠ NODE_PROTOCOL_VERSION : nœud joignable mais hors
+    # service (`online` reste False), sans compter comme une panne réseau.
+    incompatible: bool = False
 
     def snapshot(self) -> NodeSnapshot:
         """Construit un NodeSnapshot à partir de l'état courant."""
@@ -3092,11 +3105,19 @@ class ClusterManager:
                 self._record_failure_locked(state, exc)
             return
 
+        if health.protocol_version != NODE_PROTOCOL_VERSION:
+            await self._mark_incompatible(state, health)
+            return
+
         # Succès
         needs_status = False
         async with self._lock:
             was_offline = not state.online
+            was_incompatible = state.incompatible
             previous_failures = state.consecutive_failures
+            state.incompatible = False
+            state.agent_version = health.agent_version[:_AGENT_VERSION_MAX]
+            state.protocol_version = health.protocol_version
             state.online = True
             state.consecutive_failures = 0
             stale = revision != state.inventory_revision
@@ -3141,11 +3162,20 @@ class ClusterManager:
                 )
 
         if was_offline:
-            log.info(
-                "Nœud '%s' revient ONLINE (était offline depuis %d échecs).",
-                state.node_id,
-                previous_failures,
-            )
+            if was_incompatible:
+                log.warning(
+                    "Nœud '%s' de nouveau compatible (agent %r, protocole %d) : "
+                    "remis en service.",
+                    state.node_id,
+                    state.agent_version,
+                    NODE_PROTOCOL_VERSION,
+                )
+            else:
+                log.info(
+                    "Nœud '%s' revient ONLINE (était offline depuis %d échecs).",
+                    state.node_id,
+                    previous_failures,
+                )
             # Nouvelle capacité candidate pour les attentes en queue.
             self._notify_capacity_changed()
         if needs_status:
@@ -3168,6 +3198,41 @@ class ClusterManager:
                     state.operation_lock.release()
             # Rejouée au tour suivant tant qu'elle n'a pas été appliquée.
             state.reconcile_pending = not applied
+
+    async def _mark_incompatible(self, state: _NodeState, health: NodeHealth) -> None:
+        """
+        Garde de protocole : l'agent répond mais annonce un `protocol_version`
+        différent de NODE_PROTOCOL_VERSION (égalité stricte, 0 = agent antérieur
+        à l'annonce). Il est traité comme offline pour tout le reste (ni
+        placement, ni copie distribuée, ni déchargement de ses copies suivies,
+        inventaire gelé), mais ce n'est pas une panne réseau : aucun échec
+        compté vers le seuil offline. Journalisé en erreur une fois par
+        transition ; le premier health compatible le remet en service.
+        """
+        agent_version = health.agent_version[:_AGENT_VERSION_MAX]
+        async with self._lock:
+            transition = not state.incompatible
+            announced = (agent_version, health.protocol_version)
+            changed = announced != (state.agent_version, state.protocol_version)
+            was_online = state.online
+            state.incompatible = True
+            state.online = False
+            state.consecutive_failures = 0
+            state.agent_version, state.protocol_version = announced
+        if transition or changed:
+            log.error(
+                "Nœud '%s' INCOMPATIBLE : l'agent %r annonce le protocole %d, "
+                "la gateway attend %d. Nœud hors service (ni placement ni "
+                "routage, copies conservées) jusqu'à un agent compatible : "
+                "mettre à jour les agents avant la gateway.",
+                state.node_id,
+                agent_version,
+                health.protocol_version,
+                NODE_PROTOCOL_VERSION,
+            )
+        if was_online:
+            # Un candidat disparaît : les attentes de capacité réévaluent.
+            self._notify_capacity_changed()
 
     @staticmethod
     def _counts_as_node_failure(exc: Exception) -> bool:
@@ -3251,6 +3316,10 @@ class ClusterManager:
             "base_url": state.client.base_url,
             "online": state.online,
             "draining": state.draining,
+            "agent_version": state.agent_version,
+            "protocol_version": state.protocol_version,
+            # False seulement si le dernier health annonçait un autre protocole.
+            "compatible": not state.incompatible,
             "active_requests": sum(
                 info.active_requests for info in state.loaded.values()
             ),

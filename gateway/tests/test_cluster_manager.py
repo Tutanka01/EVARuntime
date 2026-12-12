@@ -37,6 +37,7 @@ from cluster.node_client import (
     NodeUnreachableError,
 )
 from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadResponse,
     ModelStateOnNode,
     NodeHealth,
@@ -161,6 +162,9 @@ class FakeNodeBackend:
         # Réponse explicite de l'agent, utile pour vérifier que l'orchestrateur
         # ne traite pas `unloaded=False` comme une confirmation.
         self.unload_response: UnloadResponse | None = None
+        # Versions annoncées par health() : un agent à jour par défaut.
+        self.agent_version = "test-agent"
+        self.protocol_version = NODE_PROTOCOL_VERSION
 
     @property
     def _used(self) -> float:
@@ -188,6 +192,8 @@ class FakeNodeBackend:
             raise NodeUnreachableError("simulated network failure")
         return NodeHealth(
             status="ok",
+            agent_version=self.agent_version,
+            protocol_version=self.protocol_version,
             total_vram_gb=self._total,
             used_vram_gb=self._used,
             available_vram_gb=max(
