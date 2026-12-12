@@ -118,7 +118,7 @@ export function ModelEventsCard({
         {!error && events !== null && events.length > 0 && (
           <ul className="space-y-2">
             {visible.map((event) => {
-              const meta = eventKindMeta(event.kind);
+              const meta = eventKindMeta(event.kind, event.data);
               const facts = eventFacts(event);
               return (
                 <li
