@@ -1834,6 +1834,19 @@ signalée comme ci-dessus, au lieu d'une attente de 600 s modèle pinné. Une
 génération longue n'est pas un faux positif : le noyau d'un nœud vivant
 répond aux sondes même quand `llama-server` n'émet rien.
 
+**Nouvelle tentative avant le premier octet (mode cluster).** Quand l'échec
+signalé survient avant tout octet envoyé au client — pré-flight du stream, ou
+n'importe quel point d'un appel non streamant —, `proxy_request` relâche le
+pin du handle fautif, rappelle `ensure_model_loaded` (le placement vient
+d'être invalidé : une autre copie ou un rechargement ailleurs) et rejoue la
+même requête **une seule fois**. Jamais sur `ReadTimeout`/`PoolTimeout`, sur
+un statut HTTP du backend, ni après le premier octet SSE. Chaque handle est
+pinné et relâché exactement une fois (pin de garde du stream compris), et la
+requête n'écrit qu'une ligne d'usage, celle de son issue finale. Un échec du
+second chargement est mappé comme un premier chargement. Pas de nouvelle
+tentative en mode local : le seul `llama-server` du modèle n'a pas de
+placement de rechange.
+
 Limite résiduelle : une requête déjà en cours vers un `llama-server` **vivant
 mais bloqué** (socket ouverte, plus aucun token) n'est pas interrompue — son
 noyau répond aux sondes keepalive. La sonde data-plane de l'orchestrateur

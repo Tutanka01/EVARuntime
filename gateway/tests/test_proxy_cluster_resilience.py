@@ -4,13 +4,20 @@ Résilience du data-plane côté proxy en mode cluster (CLU-007, SEC-022, COR-01
 - Keepalive TCP du client d'inférence partagé : un nœud disparu sans RST
   remonte en erreur de lecture en une trentaine de secondes, au lieu de laisser
   la requête pendue (modèle pinné) jusqu'au timeout de lecture de 600 s.
+- Nouvelle tentative unique avant le premier octet, mode cluster seulement :
+  un backend injoignable est signalé, le modèle replacé par un second
+  `ensure_model_loaded`, la même requête rejouée UNE fois. Jamais sur un
+  timeout de lecture, un PoolTimeout, un statut HTTP du backend, ni après le
+  premier octet SSE. Chaque handle est pinné et relâché exactement une fois,
+  pin de garde du stream compris, et la requête ne laisse qu'une ligne d'usage.
 - SEC-022 : en cluster, un 503 de chargement ne porte ni identifiant de nœud
   ou d'opération, ni URL, port ou chemin ; le détail reste au journal.
 - COR-019 : un 503 « aucun placement » porte `Retry-After`, comme la queue
   d'admission.
 
 Règle des tests d'absence (AGENTS.md) : chaque « absent du corps » est adossé
-à un contrôle positif : le même détail lu dans le journal.
+à un contrôle positif — le même détail lu dans le journal, ou le même montage
+qui produit bien une nouvelle tentative en mode cluster.
 """
 from __future__ import annotations
 
@@ -19,9 +26,16 @@ import json
 import logging
 import socket
 
+import httpx
 import pytest
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
+import main
 import proxy
+import request_context
+import telemetry
 from cluster.cluster_manager import ClusterLoadUncertainError
 from cluster.scheduler import NoPlacementError
 from model_manager import CapacityQueueFull, CapacityQueueTimeout, ModelReservedError
@@ -30,6 +44,27 @@ from tests.test_cluster_manager import FakeNodeBackend, make_manager
 
 USER = {"user_id": "u1", "key_id": "k1"}
 MODEL_ID = "test-model"
+REQUEST_ID = "rid-cluster-retry"
+
+_SSE_OK = (
+    b'data: {"model":"upstream","choices":[{"delta":{"content":"ok"}}]}\n\n'
+    b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":7}}\n\n'
+    b"data: [DONE]\n\n"
+)
+_JSON_OK = {
+    "model": "upstream",
+    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 7},
+}
+
+# Erreurs qui prouvent un backend injoignable (proxy._BACKEND_UNREACHABLE_ERRORS).
+_UNREACHABLE = [
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+]
 
 
 @pytest.fixture
@@ -38,6 +73,41 @@ def anyio_backend() -> str:
 
 
 # ── Doubles de test ───────────────────────────────────────────────────────────
+
+class FakeModel:
+    def __init__(self, mid: str = MODEL_ID) -> None:
+        self.id = mid
+
+
+class FakeHandle:
+    """Handle de placement : compte pin/unpin et signalements d'échec."""
+
+    def __init__(self, port: int, mid: str = MODEL_ID) -> None:
+        self.model = FakeModel(mid)
+        self.port = port
+        self.pin_calls = 0
+        self.unpin_calls = 0
+        self.backend_failure_calls = 0
+
+    def pin(self) -> None:
+        self.pin_calls += 1
+
+    def unpin(self) -> None:
+        self.unpin_calls += 1
+
+    def llama_url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def auth_headers(self) -> dict[str, str]:
+        return {"Authorization": "Bearer test-internal"}
+
+    async def report_backend_failure(self) -> None:
+        self.backend_failure_calls += 1
+
+    @property
+    def pins(self) -> tuple[int, int]:
+        return self.pin_calls, self.unpin_calls
+
 
 class SequenceModelManager:
     """ModelManager factice : chaque appel rend le résultat suivant (handle ou exception)."""
@@ -72,6 +142,49 @@ def _body(*, stream: bool, model: str = MODEL_ID) -> bytes:
     }).encode()
 
 
+class UsageRecorder:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self.tasks: list[asyncio.Task] = []
+
+    async def flush(self) -> None:
+        tasks, self.tasks = self.tasks, []
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @property
+    def statuses(self) -> list[int]:
+        return [row["status_code"] for row in self.rows]
+
+
+@pytest.fixture(autouse=True)
+def usage(monkeypatch) -> UsageRecorder:
+    """Capture les lignes d'usage (et les tâches fire-and-forget) sans DB."""
+    recorder = UsageRecorder()
+
+    async def _capture(**kwargs) -> None:
+        recorder.rows.append(dict(kwargs))
+
+    def _plan(coro, name=None):
+        task = asyncio.get_running_loop().create_task(coro, name=name)
+        recorder.tasks.append(task)
+        return task
+
+    monkeypatch.setattr(proxy.db, "log_usage", _capture)
+    monkeypatch.setattr(proxy, "fire_and_forget", _plan)
+    telemetry.reset_all()
+    yield recorder
+    telemetry.reset_all()
+
+
+@pytest.fixture(autouse=True)
+def restore_http_client():
+    saved = proxy._http_client
+    proxy.set_http_client(None)
+    yield
+    proxy.set_http_client(saved)
+
+
 @pytest.fixture
 def cluster_mode(monkeypatch) -> None:
     monkeypatch.setattr(proxy.settings, "cluster_mode", "cluster")
@@ -80,6 +193,36 @@ def cluster_mode(monkeypatch) -> None:
 @pytest.fixture
 def local_mode(monkeypatch) -> None:
     monkeypatch.setattr(proxy.settings, "cluster_mode", "local")
+
+
+@pytest.fixture
+def request_id():
+    request_context.set_request_id(REQUEST_ID)
+    yield REQUEST_ID
+    request_context.set_request_id("")
+
+
+def _inject(handler) -> list[int]:
+    """Client partagé sur MockTransport ; retourne les ports effectivement appelés."""
+    ports: list[int] = []
+
+    def _recording(request: httpx.Request) -> httpx.Response:
+        ports.append(request.url.port)
+        return handler(request)
+
+    proxy.set_http_client(httpx.AsyncClient(
+        transport=httpx.MockTransport(_recording), timeout=proxy._INFERENCE_TIMEOUT,
+    ))
+    return ports
+
+
+async def _drain(response) -> str:
+    assert isinstance(response, StreamingResponse)
+    return b"".join([chunk async for chunk in response.body_iterator]).decode()
+
+
+def _retry_logs(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "nouvelle tentative" in r.getMessage()]
 
 
 # ── 1. Keepalive TCP du client d'inférence partagé ───────────────────────────
@@ -147,6 +290,451 @@ def test_shared_client_transport_keeps_pool_limits_timeout_and_no_env(monkeypatc
         assert client.timeout == proxy._INFERENCE_TIMEOUT
     finally:
         asyncio.run(client.aclose())
+
+
+# ── 2. Nouvelle tentative avant le premier octet — streaming ─────────────────
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exc_type", _UNREACHABLE)
+async def test_stream_preflight_unreachable_is_retried_once_on_new_placement(
+    cluster_mode, request_id, usage, caplog, monkeypatch, exc_type,
+):
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.05)
+    dead, alive = FakeHandle(8001), FakeHandle(8002)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == dead.port:
+            raise exc_type("nœud disparu", request=request)
+        return httpx.Response(200, content=_SSE_OK)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(dead, alive)
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy.proxy_request(
+            _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+        )
+        text = await _drain(response)
+    await asyncio.sleep(0.15)  # au-delà du garde : aucun unpin tardif
+    await usage.flush()
+
+    assert '"content": "ok"' in text
+    assert ports == [dead.port, alive.port]
+    assert models.calls == 2
+    assert dead.backend_failure_calls == 1
+    assert alive.backend_failure_calls == 0
+    assert dead.pins == (1, 1)    # pin de garde seul
+    assert alive.pins == (2, 2)   # pin de garde + pin du générateur
+    assert usage.statuses == [200]
+    assert usage.rows[0]["request_id"] == REQUEST_ID
+    retry = _retry_logs(caplog)
+    assert len(retry) == 1
+    assert retry[0].levelno == logging.WARNING
+    assert MODEL_ID in retry[0].getMessage()
+    assert REQUEST_ID in retry[0].getMessage()
+
+
+@pytest.mark.anyio
+async def test_stream_retry_happens_at_most_once(cluster_mode, usage):
+    first, second, never = FakeHandle(8001), FakeHandle(8002), FakeHandle(8003)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(first, second, never)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 502
+    assert ports == [first.port, second.port]
+    assert models.calls == 2
+    assert first.pins == second.pins == (1, 1)
+    assert first.backend_failure_calls == second.backend_failure_calls == 1
+    assert never.pins == (0, 0)
+    assert usage.statuses == [502], "une ligne pour la requête, pas une par tentative"
+
+
+@pytest.mark.anyio
+async def test_stream_retry_guard_released_once_when_generator_never_starts(
+    cluster_mode, usage, monkeypatch,
+):
+    """
+    Le générateur n'est jamais itéré (déconnexion immédiate) après une
+    nouvelle tentative réussie : le timer du garde de la SECONDE tentative
+    rend le stream au pool et relâche son pin ; celui de la première, déjà
+    relâché à l'échec, ne relâche rien une seconde fois.
+    """
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.05)
+
+    class _TrackedSSE(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield _SSE_OK
+
+        async def aclose(self) -> None:
+            type(self).closed = True
+
+    dead, alive = FakeHandle(8001), FakeHandle(8002)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == dead.port:
+            raise httpx.ConnectError("connexion refusée", request=request)
+        return httpx.Response(200, stream=_TrackedSSE())
+
+    _inject(handler)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER,
+        SequenceModelManager(dead, alive),
+    )
+    assert isinstance(response, StreamingResponse)
+    assert alive.pins == (1, 0), "pin de garde posé tant que le générateur n'a pas démarré"
+
+    await asyncio.sleep(0.2)
+    await usage.flush()
+
+    assert dead.pins == (1, 1)
+    assert alive.pins == (1, 1)
+    assert _TrackedSSE.closed, "stream orphelin rendu au pool par le timer du garde"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exc_type", [httpx.ReadTimeout, httpx.PoolTimeout])
+async def test_stream_timeouts_are_never_retried(cluster_mode, usage, exc_type):
+    handle = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_type("trop lent", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 504
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.pins == (1, 1)
+    assert usage.statuses == [504]
+
+
+@pytest.mark.anyio
+async def test_stream_backend_http_error_is_never_retried(cluster_mode, usage):
+    handle = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"message": "slots occupés"}})
+
+    ports = _inject(handler)
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 503
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.pins == (1, 1)
+    assert usage.statuses == [503]
+
+
+@pytest.mark.anyio
+async def test_stream_failure_after_first_byte_is_never_retried(cluster_mode, usage):
+    class _FailAfterFirstEvent(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+            raise httpx.ReadError("nœud disparu en plein flux")
+
+    handle = FakeHandle(8001)
+    ports = _inject(lambda request: httpx.Response(200, stream=_FailAfterFirstEvent()))
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    text = await _drain(response)
+    await usage.flush()
+
+    assert '"content":"a"' in text
+    assert '"error"' in text and "data: [DONE]" in text
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.backend_failure_calls == 1
+    assert handle.pins == (2, 2)
+    assert usage.statuses == [502]
+
+
+@pytest.mark.anyio
+async def test_stream_local_mode_never_retries(local_mode, usage):
+    """Contrôle : même montage que la nouvelle tentative cluster, mais en local."""
+    handle = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 502
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.pins == (1, 1)
+    assert usage.statuses == [502]
+
+
+@pytest.mark.anyio
+async def test_stream_retry_reload_failure_returns_its_mapped_error(
+    cluster_mode, usage, monkeypatch,
+):
+    monkeypatch.setattr(proxy.settings, "capacity_queue_retry_after_seconds", 17)
+    dead = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    _inject(handler)
+    models = SequenceModelManager(
+        dead, NoPlacementError("gpu-secret-7 : VRAM insuffisante"),
+    )
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "17"
+    assert "gpu-secret-7" not in response.body.decode()
+    assert models.calls == 2
+    assert dead.pins == (1, 1)
+    assert dead.backend_failure_calls == 1
+    assert usage.statuses == [503], "issue finale de la requête, journalisée une fois"
+
+
+# ── 3. Nouvelle tentative avant le premier octet — non streaming ─────────────
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exc_type", _UNREACHABLE)
+async def test_non_stream_unreachable_is_retried_once_on_new_placement(
+    cluster_mode, request_id, usage, caplog, exc_type,
+):
+    dead, alive = FakeHandle(8001), FakeHandle(8002)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == dead.port:
+            raise exc_type("nœud disparu", request=request)
+        return httpx.Response(200, json=_JSON_OK)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(dead, alive)
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy.proxy_request(
+            _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+        )
+    await usage.flush()
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["model"] == MODEL_ID
+    assert ports == [dead.port, alive.port]
+    assert models.calls == 2
+    assert dead.backend_failure_calls == 1
+    assert dead.pins == alive.pins == (1, 1)
+    assert usage.statuses == [200]
+    retry = _retry_logs(caplog)
+    assert len(retry) == 1
+    assert MODEL_ID in retry[0].getMessage()
+    assert REQUEST_ID in retry[0].getMessage()
+
+
+@pytest.mark.anyio
+async def test_non_stream_retry_happens_at_most_once(cluster_mode, usage):
+    first, second, never = FakeHandle(8001), FakeHandle(8002), FakeHandle(8003)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(first, second, never)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 502
+    assert ports == [first.port, second.port]
+    assert models.calls == 2
+    assert first.pins == second.pins == (1, 1)
+    assert never.pins == (0, 0)
+    assert usage.statuses == [502], "une ligne pour la requête, pas une par tentative"
+
+
+def _real_app(models: SequenceModelManager) -> FastAPI:
+    """Même forme que main.app : middleware HTTP de main.py + route proxifiée."""
+    app = FastAPI()
+    app.add_middleware(main.RequestLogMiddleware)
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request):
+        return await proxy.proxy_request(request, "/v1/chat/completions", USER, models)
+
+    return app
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("http", ["h11", "httptools"])
+async def test_real_uvicorn_disconnect_still_cancels_the_retried_request(
+    cluster_mode, usage, http,
+):
+    """
+    La première tentative annule son veilleur de déconnexion ; celui de la
+    seconde doit encore voir `http.disconnect` à travers le middleware HTTP
+    de main.py, sinon une génération rejouée tournerait pour personne.
+    """
+    dead, alive = FakeHandle(8001), FakeHandle(8002)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == dead.port:
+            raise httpx.ConnectError("connexion refusée", request=request)
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return httpx.Response(200, json=_JSON_OK)
+
+    _inject(handler)
+    models = SequenceModelManager(dead, alive)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(
+        _real_app(models), log_level="warning", lifespan="off",
+        access_log=False, ws="none", http=http,
+    ))
+    task = asyncio.ensure_future(server.serve(sockets=[sock]))
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        body = _body(stream=False)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+        )
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), timeout=5)
+        writer.close()  # le client abandonne pendant la seconde tentative
+
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
+        for _ in range(500):
+            if alive.unpin_calls:
+                break
+            await asyncio.sleep(0.01)
+        await usage.flush()
+        assert models.calls == 2
+        assert dead.pins == alive.pins == (1, 1)
+        assert usage.statuses == [499]
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=10)
+
+
+@pytest.mark.anyio
+async def test_non_stream_retry_reload_failure_returns_its_mapped_error(
+    cluster_mode, usage, monkeypatch,
+):
+    monkeypatch.setattr(proxy.settings, "capacity_queue_retry_after_seconds", 17)
+    dead = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    _inject(handler)
+    models = SequenceModelManager(
+        dead, NoPlacementError("gpu-secret-7 : VRAM insuffisante"),
+    )
+    response = await proxy.proxy_request(
+        _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "17"
+    assert "gpu-secret-7" not in response.body.decode()
+    assert models.calls == 2
+    assert dead.pins == (1, 1)
+    assert dead.backend_failure_calls == 1
+    assert usage.statuses == [503], "issue finale de la requête, journalisée une fois"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exc_type", [httpx.ReadTimeout, httpx.PoolTimeout])
+async def test_non_stream_timeouts_are_never_retried(cluster_mode, usage, exc_type):
+    handle = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_type("trop lent", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 504
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.pins == (1, 1)
+    assert usage.statuses == [504]
+
+
+@pytest.mark.anyio
+async def test_non_stream_backend_http_error_is_never_retried(cluster_mode, usage):
+    handle = FakeHandle(8001)
+    ports = _inject(lambda request: httpx.Response(500, json={"error": {"message": "boom"}}))
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+    )
+    await usage.flush()
+
+    assert response.status_code == 500
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.pins == (1, 1)
+    assert usage.statuses == [500]
+
+
+@pytest.mark.anyio
+async def test_non_stream_local_mode_never_retries(local_mode):
+    handle = FakeHandle(8001)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connexion refusée", request=request)
+
+    ports = _inject(handler)
+    models = SequenceModelManager(handle, FakeHandle(8002))
+    response = await proxy.proxy_request(
+        _Request(_body(stream=False)), "/v1/chat/completions", USER, models,
+    )
+
+    assert response.status_code == 502
+    assert ports == [handle.port]
+    assert models.calls == 1
+    assert handle.backend_failure_calls == 1
+    assert handle.pins == (1, 1)
 
 
 # ── 4. SEC-022 : aucun détail d'infrastructure dans un 503 cluster ───────────
