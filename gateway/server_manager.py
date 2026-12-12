@@ -101,12 +101,22 @@ REAP_WAIT_SECONDS = 10.0
 # attendait la sonde suivante). On commence court — un petit modèle déjà en
 # cache de pages est prêt en quelques centaines de ms — puis on espace jusqu'au
 # plafond pour ne pas marteler un chargement de plusieurs dizaines de secondes.
+# Le plafond ne sert plus que de filet : la sonde est d'abord réveillée par
+# la ligne « model loaded » du journal de llama-server (`_loaded_signal`).
 HEALTH_POLL_INITIAL_SECONDS = 0.1
-HEALTH_POLL_MAX_SECONDS = 1.0
+HEALTH_POLL_MAX_SECONDS = 0.5
 HEALTH_POLL_BACKOFF = 1.5
 # Attente entre deux sondes. Indirection pour les tests, qui vérifient les
 # intervalles DEMANDÉS plutôt que du temps écoulé (instable sur une CI chargée).
 _health_poll_sleep = asyncio.sleep
+
+
+async def _wait_signal(signal: asyncio.Event, timeout: float) -> None:
+    """Attend `signal` au plus `timeout` secondes, sans lever à l'échéance."""
+    try:
+        await asyncio.wait_for(signal.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
 
 
 # Marqueurs de saturation GPU/CUDA recherchés dans le stderr de llama-server.
@@ -345,6 +355,11 @@ class ServerManager:
         # Relevé mémoire du chargement en cours (journal de llama-server) ;
         # None hors chargement : une fois prêt, plus aucune ligne n'est analysée.
         self._load_parser: LoadReportParser | None = None
+        # Posé quand le journal du chargement en cours annonce « model loaded » :
+        # réveille la sonde /health au lieu d'attendre la fin de sa pause (jusqu'à
+        # HEALTH_POLL_MAX_SECONDS perdues à chaque démarrage à froid). Neuf à
+        # chaque lancement ; None tant qu'aucun processus n'a été lancé.
+        self._loaded_signal: asyncio.Event | None = None
         # Tâches de drainage des pipes : asyncio ne garde qu'une référence
         # faible vers une tâche ; sans celle-ci, une tâche de drainage pouvait
         # être ramassée par le GC en cours de route, et plus personne ne vidait
@@ -646,6 +661,7 @@ class ServerManager:
         env = build_child_env()
 
         self._load_parser = LoadReportParser()
+        self._loaded_signal = asyncio.Event()
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -690,6 +706,9 @@ class ServerManager:
             if parser.exhausted:
                 self._load_parser = None
                 self._store_load_report(parser)
+                signal = self._loaded_signal
+                if parser.complete and signal is not None:
+                    signal.set()
         llama_log.debug(decoded)
 
     async def _drain_stream(self, stream: asyncio.StreamReader | None) -> None:
@@ -801,9 +820,18 @@ class ServerManager:
                     pass
 
                 # Jamais au-delà de l'échéance : le timeout de santé reste exact.
-                await _health_poll_sleep(
-                    max(0.0, min(interval, deadline - time.monotonic()))
-                )
+                remaining = max(0.0, deadline - time.monotonic())
+                signal = self._loaded_signal
+                if signal is not None and signal.is_set():
+                    # « model loaded » déjà lu : /health passe à « ok » dans
+                    # l'instant. Sonde courte, sans croissance.
+                    await _health_poll_sleep(min(HEALTH_POLL_INITIAL_SECONDS, remaining))
+                    continue
+                pause = min(interval, remaining)
+                if signal is None:
+                    await _health_poll_sleep(pause)
+                else:
+                    await _wait_signal(signal, pause)
                 interval = min(interval * HEALTH_POLL_BACKOFF, HEALTH_POLL_MAX_SECONDS)
 
         log.error(

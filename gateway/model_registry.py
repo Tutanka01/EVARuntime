@@ -257,6 +257,25 @@ _MODEL_ENTRY_KEYS = frozenset({
 IDLE_TIMEOUT_MAX_SECONDS = 86_400
 
 
+# Threads HTTP de llama-server au-delà des slots d'inférence. Son serveur HTTP
+# (cpp-httplib) occupe un thread par connexion ouverte, y compris une connexion
+# keep-alive au repos, jusqu'à l'expiration de celle-ci. Avec `threads_http`
+# ≤ `parallel`, la sonde de santé, la collecte /metrics ou une connexion au
+# repos du pool de la gateway suffisaient à faire attendre une requête avant
+# même sa lecture, alors qu'un slot était libre. llama.cpp lui-même retient au
+# moins `parallel + 2`.
+HTTP_THREADS_HEADROOM = 4
+
+
+def effective_threads_http(params: "LlamaParams") -> int:
+    """
+    Threads HTTP réellement passés à llama-server : `threads_http`, relevé si
+    besoin à `parallel + HTTP_THREADS_HEADROOM`. Un plancher, jamais un
+    plafond : une valeur plus haute du registre est conservée telle quelle.
+    """
+    return max(params.threads_http, params.parallel + HTTP_THREADS_HEADROOM)
+
+
 def _strict_idle_timeout(model_id: str, value: object) -> int | None:
     """Valide `idle_timeout_seconds` : None, 0 (jamais) ou 1..24 h, entier réel."""
     if value is None:
@@ -809,6 +828,9 @@ class ModelDefinition:
         cmd = [
             str(binary),
             "--model", str(self.path),
+            # Le backend répond sous l'identifiant public : le proxy relaie alors
+            # ses réponses telles quelles, sans réécrire le champ `model`.
+            "--alias", self.id,
             "--host", host,
             "--port", str(port),
             "-ngl", str(p.n_gpu_layers),
@@ -819,7 +841,7 @@ class ModelDefinition:
             "-ctk", p.cache_type_k,
             "-ctv", p.cache_type_v,
             "-t", str(p.threads),
-            "--threads-http", str(p.threads_http),
+            "--threads-http", str(effective_threads_http(p)),
             "--cont-batching",
             "--cache-prompt",
             "--metrics",

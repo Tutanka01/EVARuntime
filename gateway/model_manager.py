@@ -24,7 +24,7 @@ import logging
 import socket
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import model_events
 from config import settings
@@ -289,6 +289,52 @@ class LocalModelManager:
                     log.exception("Réservation de '%s' : rappel de contention en échec", model_id)
             raise
 
+    async def preload_models(self, model_ids: Sequence[str]) -> list[str]:
+        """
+        Charge en séquence les modèles de `PRELOAD_MODELS`, sans jamais évincer.
+
+        Lancé en tâche de fond au démarrage : la première requête après un
+        redémarrage ou une mise à jour trouve son modèle déjà chargé. Un modèle
+        inconnu, désactivé, sans place dans le budget VRAM ou en échec de
+        chargement est journalisé puis sauté : le préchargement n'empêche
+        jamais la gateway de servir. Retourne les identifiants chargés.
+        """
+        loaded: list[str] = []
+        for model_id in dict.fromkeys(model_ids):
+            model = self._registry.get(model_id)
+            if model is None or not model.enabled:
+                log.warning(
+                    "Préchargement de '%s' ignoré : modèle inconnu ou désactivé.",
+                    model_id,
+                )
+                continue
+            if self.is_model_loaded(model_id):
+                loaded.append(model_id)
+                continue
+            # Un préchargement n'évince personne : un modèle déjà chargé (par
+            # le préchargement ou par une requête) garde sa place. Contrôle
+            # refait sous verrou par `_ensure_capacity(evict=False)`.
+            if not self._has_capacity_for(model):
+                log.warning(
+                    "Préchargement de '%s' ignoré : %.1f GB de VRAM requis, "
+                    "budget ou ports insuffisants sans éviction.",
+                    model_id, model.vram_gb,
+                )
+                continue
+            try:
+                # Même sérialisation par modèle qu'une requête, sans éviction et
+                # sans compter comme activité client (`last_request_at`).
+                async with self._model_locks.setdefault(model_id, asyncio.Lock()):
+                    await self._ensure_model_loaded_locked(model_id, evict=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — jamais fatal au démarrage
+                log.warning("Préchargement de '%s' en échec : %s", model_id, exc)
+                continue
+            log.info("Modèle '%s' préchargé.", model_id)
+            loaded.append(model_id)
+        return loaded
+
     def has_active_requests(self) -> bool:
         """Au moins un modèle chargé traite une requête (pinné)."""
         return any(manager.is_pinned for manager in self._managers.values())
@@ -336,7 +382,7 @@ class LocalModelManager:
         return model
 
     async def _ensure_model_loaded_locked(
-        self, model_id: str, owner: object | None = None,
+        self, model_id: str, owner: object | None = None, *, evict: bool = True,
     ) -> ServerManager:
         """
         Garantit qu'un modèle est chargé et retourne son ServerManager.
@@ -383,6 +429,7 @@ class LocalModelManager:
                 else:
                     await self._ensure_capacity(
                         model, force_extra_eviction=force_extra_eviction, owner=owner,
+                        evict=evict,
                     )
                     model = self._admitted_model(model_id, owner)
 
@@ -418,7 +465,9 @@ class LocalModelManager:
                         detail=admin_load_error_message(exc),
                     )
                 await self._forget_failed_manager(model_id, manager)
-                if attempt == 0 and self._is_load_capacity_error(exc):
+                # Sans droit d'éviction (préchargement), un refus CUDA reste
+                # un échec : la retry libérerait la place en évinçant.
+                if evict and attempt == 0 and self._is_load_capacity_error(exc):
                     force_extra_eviction = True
                     log.warning(
                         "Chargement de '%s' refusé par CUDA malgré le budget estimé. "
@@ -533,10 +582,15 @@ class LocalModelManager:
         *,
         force_extra_eviction: bool = False,
         owner: object | None = None,
+        evict: bool = True,
     ) -> None:
         """
         Vérifie que VRAM et port sont disponibles. Évinçe LRU si nécessaire.
         Doit être appelé sous _capacity_cond.
+
+        `evict=False` (préchargement) : la place doit être libre tout de suite,
+        sans éviction ni file d'attente, et sans passer devant une requête déjà
+        en file ; sinon refus immédiat.
         """
         budget = settings.effective_vram_budget_gb()
         if model.vram_gb > budget:
@@ -544,6 +598,10 @@ class LocalModelManager:
                 f"Impossible de charger '{model.id}' : besoin {model.vram_gb:.1f} GB, "
                 f"budget VRAM net {budget:.1f} GB. Ce modèle ne peut pas tenir seul."
             )
+        if not evict:
+            if self._capacity_waiters or not await self._has_fresh_capacity_for(model):
+                raise self._capacity_unavailable_error(model)
+            return
 
         ticket: object | None = None
         queue_started_at: float | None = None

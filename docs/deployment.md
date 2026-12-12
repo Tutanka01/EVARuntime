@@ -1932,6 +1932,7 @@ CUDA_VISIBLE_DEVICES=0          # index du GPU (0 = premier)
 IDLE_TIMEOUT_SECONDS=300        # décharger après 5 min sans requête
 # Un modèle peut avoir son propre délai : `idle_timeout_seconds` dans models.yaml
 # (0 = jamais déchargé pour inactivité ; local uniquement, sans effet en cluster).
+PRELOAD_MODELS=                 # modèles chargés au démarrage (CSV), sans éviction
 # ↑ Augmenter si les utilisateurs reviennent souvent (ex: 600 pour 10 min)
 # ↓ Diminuer pour économiser l'électricité (ex: 120 pour 2 min)
 
@@ -3905,6 +3906,16 @@ large_client_header_buffers 4 16k;
 ```
 
 `client_max_body_size 10m` reste **inchangé** (prompts longs).
+`client_body_buffer_size` reste à 128k exprès : nginx lit le corps AVANT que la
+gateway n'authentifie la requête. Un tampon plus grand multiplierait la
+mémoire qu'un client anonyme peut immobiliser en envoyant lentement son corps,
+y compris sur `/admin/`, qui n'a pas de `limit_conn`. Au-delà, le corps passe
+par un fichier temporaire, en pratique servi depuis le cache de pages.
+
+Côté gateway, uvicorn est lancé avec `--timeout-keep-alive 75`, au-dessus du
+`keepalive_timeout 60s` de l'upstream nginx : sinon uvicorn (5 s par défaut)
+fermait des connexions que nginx croyait encore réutilisables (reconnexions,
+502 occasionnels).
 
 ### Granularité du rate-limiting
 
@@ -4108,6 +4119,7 @@ le runtime de la gateway locale.
 |----------|--------|------|
 | `LLAMA_SERVER_HOST` | `127.0.0.1` | Adresse d'écoute des `llama-server` en mode local. |
 | `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés ; c'est aussi la précision des délais d'inactivité, y compris `idle_timeout_seconds` par modèle (surcharge de `IDLE_TIMEOUT_SECONDS`, `0` = jamais ; voir `docs/architecture.md`). |
+| `PRELOAD_MODELS` | vide | Modèles chargés en tâche de fond au démarrage (CSV ou tableau JSON, mode local) : le premier appel après un redémarrage ou une mise à jour ne paie plus le chargement à froid. Sans éviction : un modèle qui ne tient pas dans le budget est sauté. Combiner avec `idle_timeout_seconds: 0` pour le garder chaud. |
 | `DEFAULT_RPM_LIMIT` | `20` | Requêtes par minute d'un nouvel utilisateur (de `1` à `1000`). |
 | `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota mensuel d'un nouvel utilisateur (`0` = illimité). |
 

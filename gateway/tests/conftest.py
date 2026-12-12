@@ -54,3 +54,8 @@ def _reset_last_used_debounce():
     auth = sys.modules.get("auth")
     if auth is not None:
         auth._last_used_written.clear()
+    # Même raison pour les totaux de quota en mémoire : les `user_id` de
+    # chaque base de test recommencent à 1.
+    database = sys.modules.get("database")
+    if database is not None:
+        database.reset_quota_cache()

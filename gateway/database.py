@@ -19,6 +19,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -352,6 +353,7 @@ async def open_shared_db() -> None:
     """Ouvre les connexions partagées (lifespan, après `init_db`)."""
     global _closed_loop
     _closed_loop = None
+    reset_quota_cache()
     for role in _SHARED_ROLES:
         await _shared_db(role)
 
@@ -1222,6 +1224,72 @@ async def tokens_used_last_30_days(user_id: int) -> int:
     return int(rows[0]["total"] or 0)
 
 
+# ── Total de quota en mémoire ─────────────────────────────────────────────────
+#
+# Le contrôle de quota interrogeait SQLite à CHAQUE requête d'un compte limité,
+# AVANT l'appel au modèle : une somme sur 30 jours, 14 ms pour 800 000 lignes
+# même couverte par l'index. Le total est désormais tenu en mémoire : relu
+# depuis SQLite au plus toutes les QUOTA_CACHE_TTL_SECONDS, et augmenté par
+# `log_usage` de chaque ligne écrite entre-temps. Il ne peut donc que
+# surestimer (lignes sorties de la fenêtre de 30 jours ou supprimées par la
+# rétention depuis la dernière lecture), jamais sous-estimer la consommation
+# de ce processus : le quota n'est jamais assoupli, au pire appliqué un peu
+# tôt pendant au plus un TTL.
+QUOTA_CACHE_TTL_SECONDS = 60.0
+# user_id → [total, instant de lecture (horloge monotone)]
+_quota_totals: dict[int, list] = {}
+# user_id → tokens écrits par `log_usage` depuis le démarrage (compteur
+# croissant), pour rattraper les écritures concurrentes d'une relecture.
+_quota_logged: dict[int, int] = {}
+
+
+def reset_quota_cache() -> None:
+    """Oublie les totaux en mémoire et le compteur d'écritures (nouvelle base, tests)."""
+    _quota_totals.clear()
+    _quota_logged.clear()
+
+
+def forget_quota_totals() -> None:
+    """
+    Totaux relus à la prochaine requête, après une suppression de lignes.
+
+    `_quota_logged` est conservé : il ne fait que croître. Le vider sous une
+    relecture en cours rendrait son rattrapage négatif, donc le total sous-estimé.
+    """
+    _quota_totals.clear()
+
+
+def _record_quota_usage(user_id: int, tokens: int) -> None:
+    if tokens <= 0:
+        return
+    _quota_logged[user_id] = _quota_logged.get(user_id, 0) + tokens
+    entry = _quota_totals.get(user_id)
+    if entry is not None:
+        entry[0] += tokens
+
+
+async def tokens_used_for_quota(user_id: int) -> int:
+    """
+    `tokens_used_last_30_days` pour le contrôle de quota, servi depuis la
+    mémoire tant que la dernière lecture a moins de QUOTA_CACHE_TTL_SECONDS.
+
+    Une ligne écrite PENDANT la relecture peut y figurer ou non : elle est
+    rajoutée au total lu. Le compte peut alors la compter deux fois, jusqu'à
+    la relecture suivante ; il ne peut jamais l'oublier.
+    """
+    entry = _quota_totals.get(user_id)
+    if entry is not None and time.monotonic() - entry[1] < QUOTA_CACHE_TTL_SECONDS:
+        return entry[0]
+    logged_before = _quota_logged.get(user_id, 0)
+    started_at = time.monotonic()
+    total = await tokens_used_last_30_days(user_id)
+    total += _quota_logged.get(user_id, 0) - logged_before
+    # Aucun await entre la lecture du compteur et l'écriture de l'entrée :
+    # une écriture ultérieure s'ajoute à cette entrée-ci.
+    _quota_totals[user_id] = [total, started_at]
+    return total
+
+
 async def log_usage(
     user_id: int,
     key_id: int | None,
@@ -1260,6 +1328,7 @@ async def log_usage(
                 cached_tokens, prompt_ms, predicted_ms, ttft_ms,
             ),
         )
+    _record_quota_usage(user_id, prompt_tokens + completion_tokens)
 
 
 async def _delete_usage_rows(db: aiosqlite.Connection, days: int) -> int:
@@ -1285,7 +1354,11 @@ async def delete_usage_older_than(days: int) -> int:
     if days < 0:
         raise ValueError("days doit être >= 0")
     async with get_db() as db:
-        return await _delete_usage_rows(db, days)
+        deleted = await _delete_usage_rows(db, days)
+    if deleted:
+        # Totaux de quota relus à la prochaine requête (lignes disparues).
+        forget_quota_totals()
+    return deleted
 
 
 async def purge_usage_older_than(days: int) -> int:

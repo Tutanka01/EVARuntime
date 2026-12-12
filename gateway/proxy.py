@@ -731,9 +731,9 @@ async def _wait_for_disconnect(request: Request) -> bool:
     Le corps a déjà été lu par `proxy_request` : le prochain message ASGI ne
     peut être que `http.disconnect`, émis par uvicorn à la fermeture de la
     socket (ou, sous TestClient/ASGITransport, après la réponse — la tâche
-    est annulée avant). Le `receive` vu ici traverse le
-    `@app.middleware("http")` de main.py (`BaseHTTPMiddleware`), qui relaie
-    ce message une fois le corps consommé.
+    est annulée avant). Le `receive` vu ici est celui d'uvicorn : le
+    middleware de main.py (`RequestLogMiddleware`, ASGI pur) le transmet
+    sans intermédiaire.
 
     Tout autre résultat (message inattendu, pas de canal `receive`, erreur)
     rend False : on ne sait rien, et la requête upstream suit son cours
@@ -862,6 +862,20 @@ async def _non_stream_proxy(
 
     usage: dict = {}
     shape: dict[str, int | None] = {}
+    # Le backend répond déjà sous l'identifiant public (`--alias`) : ses octets
+    # repartent tels quels, sans second encodage (la moitié du coût d'une
+    # grosse réponse d'embeddings, PERF-009). `NaN`/`Infinity`, que le décodeur
+    # Python accepte mais que JSON n'admet pas, gardent le chemin réencodé et
+    # son refus : le relais brut ne doit pas transmettre un corps invalide.
+    # Une seule clé `"model"` exigée : le décodeur ne garde que la dernière
+    # d'une clé en double, l'autre partirait telle quelle chez le client.
+    relay_raw = (
+        isinstance(data, dict)
+        and data.get("model") == manager.model.id
+        and response.content.count(b'"model"') == 1
+        and b"NaN" not in response.content
+        and b"Infinity" not in response.content
+    )
     if isinstance(data, dict):
         data["model"] = manager.model.id
         # Forme de la requête, lue dans le corps déjà décodé (aucun second parse).
@@ -886,6 +900,12 @@ async def _non_stream_proxy(
         **shape,
     ), name="log_usage")
 
+    if relay_raw:
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+        )
     if large:
         # Mêmes octets que `JSONResponse(content=data)` (verrouillé par
         # test_large_non_stream_body_is_byte_identical_to_jsonresponse).
@@ -1190,9 +1210,33 @@ async def _stream_proxy(
         ttft_ms = _bounded_int((now - start_time) * 1000)
         ttft_recorded = True
 
+    # Champ `model` tel que llama-server l'écrit quand il répond déjà sous
+    # l'identifiant public (`--alias`, JSON compact sans espace).
+    public_model_field = '"model":' + json.dumps(manager.model.id)
+
+    def _relay_unparsed(line: str) -> bool:
+        """
+        Vrai si `line` peut être relayée sans décodage : rien à lire ni à
+        réécrire dedans. C'est le cas de presque tous les tokens d'un stream.
+
+        Un guillemet non échappé n'existe dans un JSON qu'autour d'une clé ou
+        d'une valeur chaîne : `"usage"` ou `"timings"` absents, la ligne ne
+        porte ni usage ni timings ; `"model"` absent, ou présent une seule fois
+        et déjà sous l'identifiant public, il n'y a rien à réécrire. Un doute
+        (le mot dans le texte généré, un autre format) mène au décodage : le
+        chemin lent reste le seul juge, jamais l'inverse.
+        """
+        if not ttft_recorded or '"usage"' in line or '"timings"' in line:
+            return False
+        if '"model"' not in line:
+            return True
+        return line.count('"model"') == 1 and public_model_field in line
+
     def _rewrite_line(line: str) -> str:
         nonlocal prompt_tokens, completion_tokens, timings
         if not line.startswith("data: ") or line == "data: [DONE]":
+            return line
+        if _relay_unparsed(line):
             return line
         try:
             chunk = json.loads(line[6:])
@@ -1200,14 +1244,19 @@ async def _stream_proxy(
             return line
         if not isinstance(chunk, dict):
             return line
-        if "model" in chunk:
+        rewritten = False
+        if "model" in chunk and chunk["model"] != manager.model.id:
             chunk["model"] = manager.model.id
+            rewritten = True
         if usage := chunk.get("usage"):
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
         if chunk.get("timings") is not None:
             timings = chunk["timings"]
         _record_ttft(chunk)
+        if not rewritten:
+            # Rien de modifié : les octets du backend, sans réencodage.
+            return line
         return "data: " + json.dumps(chunk, ensure_ascii=False)
 
     # Un événement SSE = ses lignes non vides, terminées par une ligne vide.

@@ -464,3 +464,112 @@ async def test_dead_ready_backend_is_reloaded_instead_of_served(capacity_setting
     assert served.state == ModelState.READY
     assert model.load_attempts == 1  # rechargement effectif
     assert manager._managers["m"] is served
+
+
+# ── Préchargement au démarrage (PRELOAD_MODELS) ──────────────────────────────
+
+@pytest.mark.anyio
+async def test_preload_loads_listed_models_in_order(capacity_settings, monkeypatch):
+    monkeypatch.setattr(settings, "max_loaded_models", 3)
+    a = FakeModelDef("a", 3.0)
+    b = FakeModelDef("b", 3.0)
+    off = FakeModelDef("off", 1.0, enabled=False)
+    manager = make_manager(monkeypatch, [a, b, off])
+
+    loaded = await manager.preload_models(["b", "unknown", "off", "a", "b"])
+
+    assert loaded == ["b", "a"]
+    assert manager.is_model_loaded("a") and manager.is_model_loaded("b")
+    assert not manager.is_model_loaded("off")
+    assert b.load_attempts == 1, "un doublon de la liste ne recharge pas"
+
+
+@pytest.mark.anyio
+async def test_preload_never_evicts_a_loaded_model(capacity_settings, monkeypatch):
+    """Contrôle positif : une REQUÊTE sur `big` aurait évincé `small` (LRU)."""
+    small = FakeModelDef("small", 6.0)
+    big = FakeModelDef("big", 6.0)
+    monkeypatch.setattr(settings, "max_loaded_models", 2)
+    manager = make_manager(monkeypatch, [small, big])
+    add_loaded(manager, small, last_request_time=time.monotonic() - 3600)
+
+    assert await manager.preload_models(["big"]) == []
+    assert manager.is_model_loaded("small")
+    assert big.load_attempts == 0
+
+    await manager.ensure_model_loaded("big")
+    assert not manager.is_model_loaded("small")
+
+
+@pytest.mark.anyio
+async def test_preload_failure_does_not_stop_the_next_model(capacity_settings, monkeypatch):
+    monkeypatch.setattr(settings, "max_loaded_models", 2)
+    broken = FakeModelDef("broken", 2.0, fail_message="GGUF illisible")
+    good = FakeModelDef("good", 2.0)
+    manager = make_manager(monkeypatch, [broken, good])
+
+    assert await manager.preload_models(["broken", "good"]) == ["good"]
+    assert broken.load_attempts == 1
+    assert manager.is_model_loaded("good")
+
+
+@pytest.mark.anyio
+async def test_start_preload_is_inert_without_models_or_outside_local_mode(monkeypatch):
+    import main
+
+    monkeypatch.setattr(settings, "preload_models", [])
+    assert main._start_preload() is None
+
+    monkeypatch.setattr(settings, "preload_models", ["a"])
+    monkeypatch.setattr(main, "model_manager", SimpleNamespace())
+    assert main._start_preload() is None
+
+    calls: list[list[str]] = []
+
+    async def _preload(ids):
+        calls.append(list(ids))
+        return list(ids)
+
+    monkeypatch.setattr(main, "model_manager", SimpleNamespace(preload_models=_preload))
+    task = main._start_preload()
+    assert task is not None and await task == ["a"]
+    assert calls == [["a"]]
+
+
+def test_preload_models_setting_accepts_csv_and_empty(monkeypatch):
+    from config import Settings
+
+    monkeypatch.setenv("PRELOAD_MODELS", "qwen-7b, llama-8b")
+    assert Settings().preload_models == ["qwen-7b", "llama-8b"]
+    monkeypatch.setenv("PRELOAD_MODELS", "")
+    assert Settings().preload_models == []
+
+
+@pytest.mark.anyio
+async def test_preload_cuda_refusal_does_not_retry_by_evicting(capacity_settings, monkeypatch):
+    """
+    Un refus CUDA déclenche, pour une requête, une retry après éviction LRU.
+    Pour un préchargement, c'est un échec : le modèle déjà chargé reste.
+    """
+    monkeypatch.setattr(settings, "max_loaded_models", 2)
+    loaded = FakeModelDef("loaded", 4.0)
+    tight = FakeModelDef("tight", 4.0, fail_load_once=True)
+    manager = make_manager(monkeypatch, [loaded, tight])
+    add_loaded(manager, loaded, last_request_time=time.monotonic() - 3600)
+
+    assert await manager.preload_models(["tight"]) == []
+    assert tight.load_attempts == 1
+    assert manager.is_model_loaded("loaded")
+
+
+@pytest.mark.anyio
+async def test_preload_does_not_jump_the_capacity_queue(capacity_settings, monkeypatch):
+    """Une requête déjà en file d'attente de capacité passe avant le préchargement."""
+    monkeypatch.setattr(settings, "max_loaded_models", 2)
+    model = FakeModelDef("m", 2.0)
+    manager = make_manager(monkeypatch, [model])
+    manager._capacity_waiters.append(object())
+
+    assert await manager.preload_models(["m"]) == []
+    assert model.load_attempts == 0
+    assert manager.last_request_at <= time.monotonic()
