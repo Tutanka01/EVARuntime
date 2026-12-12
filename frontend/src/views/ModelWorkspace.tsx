@@ -21,12 +21,14 @@ import { buildLlamaCommandPreview, isDraftFileType } from "../lib/llamaCmd";
 import type {
   AdviceFinding,
   AdvicePatch,
+  ClusterNodeStatus,
   ModelAdvice,
   ModelStatus,
   SpeculativeParams,
 } from "../types/api";
 import { Badge, ModelStateBadge, SpeculativeBadge, TechTag } from "../components/Badge";
 import { Button } from "../components/Button";
+import { Field, Select } from "../components/Field";
 import { BusyConflictDialog } from "../components/Modal";
 import { ApplyDialog, FindingCard } from "../components/FindingCard";
 import { MemoryBar } from "../components/MemoryBar";
@@ -108,6 +110,111 @@ const PARAM_ROWS: { key: string; label: string }[] = [
   { key: "ubatch_size", label: "ubatch_size" },
   { key: "reasoning_format", label: "reasoning_format" },
 ];
+
+/**
+ * Cluster : nœud imposé au modèle (`pin_to_node`), ou placement automatique.
+ * Rien en mode local, où le champ est ignoré par la gateway.
+ */
+function PlacementCard({
+  model,
+  locked,
+  onSaved,
+  onNotify,
+}: {
+  model: ModelStatus;
+  locked: boolean;
+  onSaved: () => void;
+  onNotify: Notify;
+}) {
+  const [nodes, setNodes] = useState<ClusterNodeStatus[] | null>(null);
+  const current = model.pin_to_node ?? "";
+  const [draft, setDraft] = useState(current);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getCluster()
+      .then((c) => {
+        if (!cancelled) setNodes(c.cluster_mode === "cluster" ? c.nodes : null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Valeur du registre rechargée (sauvegarde, CLI) : le brouillon la suit.
+  useEffect(() => setDraft(current), [current]);
+
+  if (nodes === null) return null;
+
+  async function save() {
+    setSaving(true);
+    try {
+      await api.updateModel(model.id, { pin_to_node: draft || null });
+      onNotify(
+        "success",
+        draft
+          ? `${model.id} épinglé sur le nœud « ${draft} ».`
+          : `${model.id} : placement automatique rétabli.`
+      );
+      onSaved();
+    } catch (err) {
+      onNotify("error", err instanceof ApiError ? err.detail : "Placement refusé par la gateway.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const known = nodes.some((n) => n.node_id === current);
+  return (
+    <Card
+      title="Placement"
+      aside={
+        current ? <Badge tone="accent">épinglé</Badge> : <Badge tone="neutral">automatique</Badge>
+      }
+    >
+      <div className="flex flex-wrap items-end gap-2">
+        <Field label="Nœud imposé (pin_to_node)" htmlFor="pin-to-node" className="w-full max-w-xs">
+          <Select
+            id="pin-to-node"
+            mono
+            value={draft}
+            disabled={locked || saving}
+            onChange={(e) => setDraft(e.target.value)}
+          >
+            <option value="">Automatique</option>
+            {nodes.map((n) => (
+              <option key={n.node_id} value={n.node_id}>
+                {n.node_id}
+                {!n.online ? " (hors ligne)" : n.draining ? " (en drain)" : ""}
+              </option>
+            ))}
+            {current && !known && <option value={current}>{current} (inconnu)</option>}
+          </Select>
+        </Field>
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={locked || saving || draft === current}
+          onClick={() => void save()}
+        >
+          {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+          <span>Enregistrer</span>
+        </Button>
+      </div>
+      <div className="mt-2.5">
+        <Row label="Chargé sur" value={model.node ?? "—"} />
+      </div>
+      <p className="mt-2 text-[10.5px] leading-snug text-[var(--text-muted)]">
+        Automatique : la gateway choisit le nœud. Épinglé : le modèle n&apos;est placé et servi
+        que sur ce nœud ; s&apos;il est hors ligne ou en drain, les requêtes sont refusées (503),
+        sans repli ailleurs. Le changement ne décharge pas le modèle.
+      </p>
+    </Card>
+  );
+}
 
 function synthesizedFinding(
   patch: AdvicePatch,
@@ -436,6 +543,9 @@ export function ModelWorkspace({
           {error}
         </div>
       )}
+
+      {/* Cluster seulement : rendu vide en mode local. */}
+      <PlacementCard model={model} locked={locked} onSaved={onRefreshStatus} onNotify={onNotify} />
 
       {/* Journal des événements : un incident non acquitté reste en tête jusqu'à acquittement. */}
       {incidentsFirst && eventsCard}
