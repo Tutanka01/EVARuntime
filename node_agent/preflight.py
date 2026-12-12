@@ -7,6 +7,7 @@ import os
 import ssl
 import stat
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -220,9 +221,8 @@ async def validate_runtime_version(configured: AgentSettings) -> list[str]:
     ]
 
 
-async def check_local_health(configured: AgentSettings, timeout: float) -> None:
-    """Vérifie l'agent local après restart sans exposer AGENT_SECRET à `ps`."""
-    url = local_health_url(configured)
+def _local_agent_client(configured: AgentSettings, timeout: float) -> httpx.AsyncClient:
+    """Client vers l'agent local : certificat épinglé, aucun proxy d'environnement."""
     # Le certificat est ÉPINGLÉ plutôt que non vérifié : la sonde porte
     # AGENT_SECRET, le secret partagé qui contrôle tous les nœuds. Avec
     # `verify=False`, n'importe quel processus local capable de se lier au port
@@ -249,17 +249,113 @@ async def check_local_health(configured: AgentSettings, timeout: float) -> None:
     # HTTPS_PROXY d'environnement la détournerait vers un proxy (httpx route
     # aussi le loopback) et casserait la mise à jour, avec un risque de fuite
     # si le proxy peut intercepter TLS.
-    async with httpx.AsyncClient(
-        verify=context, timeout=timeout, trust_env=False
-    ) as client:
-        response = await client.get(
-            url,
-            headers={"Authorization": f"Bearer {configured.agent_secret}"},
-        )
+    return httpx.AsyncClient(verify=context, timeout=timeout, trust_env=False)
+
+
+def _auth_headers(configured: AgentSettings) -> dict[str, str]:
+    return {"Authorization": f"Bearer {configured.agent_secret}"}
+
+
+async def _get_health(client: httpx.AsyncClient, url: str, headers: dict) -> dict:
+    response = await client.get(url, headers=headers)
     response.raise_for_status()
     body = response.json()
     if body.get("status") != "ok" or body.get("loaded_model_ids") is None:
         raise RuntimeError(f"réponse health invalide sur {url}")
+    return body
+
+
+async def check_local_health(configured: AgentSettings, timeout: float) -> None:
+    """Vérifie l'agent local après restart sans exposer AGENT_SECRET à `ps`."""
+    async with _local_agent_client(configured, timeout) as client:
+        await _get_health(client, local_health_url(configured), _auth_headers(configured))
+
+
+# Code de sortie de `--wait-idle` quand des générations tournent encore au
+# terme de --drain-timeout (update-agent.sh le reprend tel quel).
+EXIT_BUSY = 3
+
+
+def _busy_models(loaded: list, metrics: object) -> list[str]:
+    """
+    Modèles dont l'activité n'est pas PROUVÉE nulle. Inconnu = occupé : un
+    modèle absent de /agent/metrics est en chargement ou son llama-server ne
+    répond plus ; un compteur absent (runtime sans `--metrics`) ne prouve rien.
+    """
+    samples = metrics if isinstance(metrics, dict) else {}
+    busy = []
+    for model_id in map(str, loaded):
+        sample = samples.get(model_id)
+        counters = (
+            [sample.get("requests_processing"), sample.get("requests_deferred")]
+            if isinstance(sample, dict) else [None]
+        )
+        if not all(
+            isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+            for value in counters
+        ):
+            busy.append(model_id)
+    return busy
+
+
+async def wait_until_idle(
+    configured: AgentSettings,
+    *,
+    drain_timeout: float,
+    poll_interval: float,
+    timeout: float,
+) -> int:
+    """
+    Attend qu'aucun llama-server de l'agent local ne traite de requête (OPS-032).
+
+    Lit `loaded_model_ids` (/agent/health) puis `requests_processing` et
+    `requests_deferred` (/agent/metrics, llama-server lancé avec `--metrics`) :
+    deux routes que servent déjà les agents en place, donc la mise à jour depuis
+    une version antérieure est protégée elle aussi. Le secret est lu dans
+    l'EnvironmentFile par ce processus : jamais en ligne de commande.
+
+    0 : inactif, ou agent injoignable (rien à interrompre : comportement
+    historique) ; EXIT_BUSY : toujours occupé au terme de `drain_timeout`.
+    """
+    health_url = local_health_url(configured)
+    metrics_url = health_url.rsplit("/", 1)[0] + "/metrics"
+    headers = _auth_headers(configured)
+    deadline = time.monotonic() + drain_timeout
+    async with _local_agent_client(configured, timeout) as client:
+        while True:
+            try:
+                loaded = (await _get_health(client, health_url, headers))[
+                    "loaded_model_ids"
+                ]
+                busy: list[str] = []
+                if loaded:
+                    response = await client.get(metrics_url, headers=headers)
+                    response.raise_for_status()
+                    busy = _busy_models(loaded, response.json())
+            except Exception as exc:
+                # Type seul : un message d'exception httpx peut citer l'URL,
+                # jamais le secret, mais rien de plus n'est utile ici.
+                print(
+                    "[AVERTISSEMENT] Activité de l'agent local inconnue "
+                    f"({type(exc).__name__}) : agent arrêté ou injoignable, "
+                    "aucune attente."
+                )
+                return 0
+            if not busy:
+                print("[OK] Aucune génération en cours sur l'agent local.")
+                return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(
+                    "[ERREUR] Générations toujours en cours après "
+                    f"{drain_timeout:g} s : {', '.join(busy)}"
+                )
+                return EXIT_BUSY
+            print(
+                f"[INFO] Générations en cours ({', '.join(busy)}) : "
+                f"attente encore {remaining:.0f} s au plus."
+            )
+            await asyncio.sleep(min(poll_interval, remaining))
 
 
 def local_health_url(configured: AgentSettings) -> str:
@@ -279,10 +375,37 @@ def main() -> int:
     parser.add_argument("--env", type=Path, required=True, help="EnvironmentFile systemd")
     parser.add_argument("--check-health", action="store_true", help="sonde aussi l'agent local")
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument(
+        "--wait-idle",
+        action="store_true",
+        help=(
+            "attend qu'aucune génération ne tourne sur l'agent local, puis sort "
+            f"(0 ; {EXIT_BUSY} si toujours occupé après --drain-timeout)"
+        ),
+    )
+    parser.add_argument("--drain-timeout", type=float, default=300.0)
+    parser.add_argument("--poll-interval", type=float, default=5.0)
     args = parser.parse_args()
 
     if not args.env.is_file():
         parser.error(f"fichier env introuvable : {args.env}")
+
+    if args.wait_idle:
+        if args.drain_timeout < 0 or args.poll_interval <= 0:
+            parser.error("--drain-timeout doit être >= 0 et --poll-interval > 0")
+        try:
+            configured = load_settings_file(args.env)
+        except Exception as exc:
+            print(f"[ERREUR] Configuration invalide : {exc}")
+            return 1
+        return asyncio.run(
+            wait_until_idle(
+                configured,
+                drain_timeout=args.drain_timeout,
+                poll_interval=args.poll_interval,
+                timeout=args.timeout,
+            )
+        )
 
     try:
         configured = load_settings_file(args.env)

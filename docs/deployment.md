@@ -3546,6 +3546,41 @@ readlink -f /opt/llm-gateway/venv-agent
 sudo bash node_agent/deploy/update-agent.sh --dry-run --no-pull   # annonce la purge
 ```
 
+#### Ne pas couper les générations en cours (`--drain-timeout`, `--force`)
+
+Arrêter l'agent arrête tous ses `llama-server`, donc tous les streams en cours
+sur le nœud. Avant cet arrêt, et seulement si le service tournait,
+`update-agent.sh` demande à l'agent local si un `llama-server` traite encore une
+requête (`requests_processing` ou `requests_deferred` non nuls, lus via
+`/agent/metrics`, ou un modèle chargé dont l'activité est inconnue — chargement
+en cours, `llama-server` muet). Il réessaie toutes les 5 s pendant au plus
+`--drain-timeout` secondes (défaut `300`), puis :
+
+- nœud inactif → la mise à jour continue ;
+- toujours occupé → **abandon, code `3`**, avant toute sauvegarde ou tout arrêt :
+  le nœud est laissé tel quel ;
+- agent arrêté ou injoignable → rien à interrompre, la mise à jour continue
+  comme avant (avertissement) ;
+- `--force` → aucune attente ni requête : les générations en cours sont
+  interrompues.
+
+La vérification est faite par `preflight.py --wait-idle` (root) : il lit
+`AGENT_SECRET` dans l'EnvironmentFile et ne le passe jamais en argument, et
+épingle le certificat de l'agent comme la sonde de santé. Elle utilise des routes
+que servent déjà les agents en place : la mise à jour **depuis** une version
+antérieure est protégée elle aussi.
+
+L'orchestrateur n'a pas encore de commande de drain par nœud : le garde attend
+que le trafic du nœud s'arrête, il ne l'arrête pas, et de nouvelles requêtes
+peuvent y arriver pendant l'attente. Sur un nœud qui sert en continu, planifiez
+la mise à jour dans une fenêtre calme puis relancez, ou acceptez explicitement la
+coupure avec `--force`.
+
+```bash
+sudo bash node_agent/deploy/update-agent.sh --drain-timeout 900   # attendre jusqu'à 15 min
+sudo bash node_agent/deploy/update-agent.sh --force               # couper sans attendre
+```
+
 #### Start-limit systemd et codes de sortie de `update-agent.sh`
 
 Après plusieurs redémarrages rapprochés, systemd refuse de démarrer une unité
@@ -3555,12 +3590,18 @@ qui se contente de `systemctl start` laisse alors le **nœud à terre**. Chaque
 `systemctl reset-failed` — no-op sur une unité saine, donc sans risque —, y
 compris dans le chemin de rollback et après une réinstallation.
 
+Le start-limit de l'unité node-agent est **explicite**, dans `[Unit]` :
+`StartLimitIntervalSec=60s` et `StartLimitBurst=3` (3 échecs en 60 s, avec
+`RestartSec=5s`). Il ne dépend donc plus des `DefaultStartLimit*` de l'hôte : une
+boucle de crash laisse l'unité `failed` au lieu de la relancer indéfiniment.
+
 Codes de sortie de `update-agent.sh` :
 
 | Code | Signification | Action |
 |------|---------------|--------|
 | `0` | Mise à jour déployée et health-check passé | aucune |
 | `1` | Échec : version précédente restaurée, agent **en service** | investiguer avant de réessayer |
+| `3` | **Nœud occupé** : générations toujours en cours après `--drain-timeout` ; **rien n'a été modifié** | drainer le nœud puis relancer, ou `--force` |
 | `9` | **INDISPONIBILITÉ** : rollback effectué mais l'agent ne redémarre pas | intervention immédiate |
 
 Un `9` n'est jamais un simple avertissement : le nœud ne sert plus aucune
@@ -3835,9 +3876,22 @@ provoque. La limite doit être **dérivée du profil de modèles activés**.
 MemoryHigh=80%      # pression douce (reclaim/throttle) — adapté à des pages mmap réclamables
 MemoryMax=90%       # garde-fou dur contre une fuite de mémoire ANONYME uniquement
 MemorySwapMax=0     # ne jamais swapper : refault d'une page propre ≪ swap-in d'une page anonyme
-OOMPolicy=stop      # un llama-server tué ⇒ arrêt de l'unité, Restart=on-failure repart propre
+OOMPolicy=stop      # gateway : un llama-server tué ⇒ arrêt de l'unité, Restart=on-failure repart propre
 TasksMax=4096       # ~64 tâches par llama-server × MAX_LOADED_MODELS=5
 ```
+
+**Exception node-agent : `OOMPolicy=continue`** (OPS-032). Sur un nœud, `stop`
+faisait tomber l'agent entier — donc tous les autres modèles du nœud et leurs
+générations en cours — dès que le noyau tuait **un** `llama-server`. Ce que
+`stop` protégeait est déjà couvert : le pilote NVIDIA rend la VRAM à la sortie
+du processus tué ; l'agent ignore aussitôt un `llama-server` sorti (exclu du
+budget VRAM et de `/agent/health`), puis rend son port au heartbeat suivant
+(`reap_crashed`) ou au watchdog (10 s) ; le modèle se recharge à la requête
+suivante. Si c'est l'agent lui-même que le noyau tue, `KillMode=control-group`
+arrête ses `llama-server` et `Restart=on-failure` le relance. Entre le crash et
+ce constat, le port du processus mort n'est pas encore rendu au pool : un
+chargement d'un **autre** modèle peut alors être refusé faute de port, puis
+réussir au heartbeat suivant.
 
 > **Prérequis :** les valeurs en pourcentage et `MemorySwapMax=` exigent
 > **cgroup v2** (hiérarchie unifiée) et systemd ≥ 231 — c'est le défaut sur Ubuntu
