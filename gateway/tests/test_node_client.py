@@ -19,6 +19,7 @@ from cluster.node_client import (
     RemoteNodeClient,
 )
 from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadResponse,
     NodeHealth,
     NodeStatus,
@@ -112,6 +113,32 @@ class TestRemoteClientHappyPath:
         assert h.free_ports == 5
         # Compatibilité ascendante : un ancien agent sans inventaire reste lu.
         assert h.gpu_measurement is None
+        # Un agent qui n'annonce pas sa version de protocole est lu comme 0 :
+        # reconnaissable, jamais confondu avec la version courante.
+        assert h.protocol_version == 0
+
+    @pytest.mark.anyio
+    async def test_health_parses_announced_protocol_version(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={**HEALTH_OK, "protocol_version": NODE_PROTOCOL_VERSION},
+            )
+
+        client = make_client(handler)
+        try:
+            health = await client.health()
+        finally:
+            await client.close()
+
+        assert health.protocol_version == NODE_PROTOCOL_VERSION
+
+    def test_protocol_versions_are_ordered(self):
+        """1 = protocole historique (sans annonce), 2 = annonce + cancel_loading."""
+        assert NODE_PROTOCOL_VERSION == 2
+        assert NodeHealth(
+            total_vram_gb=1.0, used_vram_gb=0.0, available_vram_gb=1.0
+        ).protocol_version == 0
 
     @pytest.mark.anyio
     async def test_health_parses_optional_gpu_measurement(self):
