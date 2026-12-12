@@ -39,6 +39,7 @@ import json
 import json.decoder
 import json.scanner
 import logging
+import socket
 import time
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -83,6 +84,40 @@ _INFERENCE_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=5.
 # set_http_client() (MockTransport).
 _http_client: httpx.AsyncClient | None = None
 
+# Keepalive TCP du data-plane (CLU-007). Un nœud qui disparaît sans RST
+# (coupure réseau, hôte gelé, VM suspendue) n'envoie plus rien : sans sondes,
+# une requête en attente de réponse pendait jusqu'au timeout de lecture
+# (600 s), modèle pinné donc non évinçable. Avec ces valeurs, le noyau ferme la
+# socket après ~30 s de silence du PAIR (15 + 3 × 5) et httpx lève une
+# ReadError, déjà traitée comme « backend injoignable ». Une génération longue
+# n'est pas un faux positif : le noyau d'un nœud vivant répond aux sondes même
+# quand llama-server n'émet rien.
+_TCP_KEEPALIVE_IDLE_SECONDS = 15
+_TCP_KEEPALIVE_INTERVAL_SECONDS = 5
+_TCP_KEEPALIVE_PROBES = 3
+
+
+def _keepalive_socket_options() -> list[tuple[int, int, int]]:
+    """
+    Options socket du keepalive, limitées à ce que la plateforme expose.
+
+    Le délai d'inactivité s'appelle TCP_KEEPIDLE sous Linux et TCP_KEEPALIVE
+    sous macOS ; une option absente du module `socket` n'est pas posée (le
+    keepalive reste alors actif avec la valeur du système).
+    """
+    idle = getattr(socket, "TCP_KEEPIDLE", None)
+    if idle is None:
+        idle = getattr(socket, "TCP_KEEPALIVE", None)
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for option, value in (
+        (idle, _TCP_KEEPALIVE_IDLE_SECONDS),
+        (getattr(socket, "TCP_KEEPINTVL", None), _TCP_KEEPALIVE_INTERVAL_SECONDS),
+        (getattr(socket, "TCP_KEEPCNT", None), _TCP_KEEPALIVE_PROBES),
+    ):
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    return options
+
 
 def _build_http_client() -> httpx.AsyncClient:
     """Construit le client partagé avec un pool dimensionné sur la config."""
@@ -92,6 +127,10 @@ def _build_http_client() -> httpx.AsyncClient:
         max_keepalive_connections=settings.httpx_max_keepalive or None,
         keepalive_expiry=settings.httpx_keepalive_expiry,
     )
+    # Transport explicite pour porter les options socket. httpx n'applique
+    # PAS les `limits` du client à un transport fourni : ils sont posés ici,
+    # sinon le pool redeviendrait illimité sans bruit.
+    #
     # trust_env=False : sans lui, httpx lit HTTP_PROXY/HTTPS_PROXY/ALL_PROXY et
     # y route AUSSI les URL loopback. Sur un hôte configuré avec un proxy
     # d'environnement (proxy campus, Environment= dans l'unité), chaque prompt
@@ -99,8 +138,14 @@ def _build_http_client() -> httpx.AsyncClient:
     # Authorization qui ouvre tous les llama-server. Le « loopback seulement »
     # n'était alors qu'une convention. Le téléchargement des modèles applique
     # déjà cette règle (SEC-014) ; le data-plane d'inférence doit la suivre.
+    # Posé aussi sur le transport, comme le faisait le transport par défaut.
+    transport = httpx.AsyncHTTPTransport(
+        limits=limits,
+        trust_env=False,
+        socket_options=_keepalive_socket_options(),
+    )
     return httpx.AsyncClient(
-        timeout=_INFERENCE_TIMEOUT, limits=limits, trust_env=False
+        transport=transport, timeout=_INFERENCE_TIMEOUT, trust_env=False
     )
 
 
