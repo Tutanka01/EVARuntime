@@ -41,11 +41,15 @@ def test_restart_policy_is_seen_in_service():
 def test_start_limit_is_explicit_and_in_unit_section():
     sections = _sections()
     unit = sections["Unit"]
-    assert unit.get("StartLimitIntervalSec") == "60s"
-    assert unit.get("StartLimitBurst") == "3"
+    # 10 essais sur 5 min : une panne transitoire au démarrage (montage tardif,
+    # GPU pas encore prêt) se rétablit seule ; 60 s / 3 laissait l'unité
+    # `failed` après ~15 s. Une erreur persistante finit tout de même `failed`.
+    assert unit.get("StartLimitIntervalSec") == "300"
+    assert unit.get("StartLimitBurst") == "10"
     # Restart=on-failure toutes les 5 s doit tenir dans la fenêtre : sinon le
     # burst ne serait jamais atteint et la boucle de crash continuerait.
-    assert int(sections["Service"]["RestartSec"].rstrip("s")) * 3 < 60
+    restart_sec = int(sections["Service"]["RestartSec"].rstrip("s"))
+    assert restart_sec * 10 < 300
     for misplaced in ("StartLimitIntervalSec", "StartLimitBurst", "StartLimitInterval"):
         assert misplaced not in sections["Service"], misplaced
 

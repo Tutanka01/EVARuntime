@@ -4,12 +4,15 @@ Wants=network-online.target
 After=network-online.target
 # Start-limit EXPLICITE (OPS-032) : sinon il dépend de DefaultStartLimit* de
 # l'hôte. Ces deux directives vivent dans [Unit] (systemd >= 229) ; placées dans
-# [Service], seule l'ancienne forme StartLimitInterval y serait lue. 3 échecs en
-# 60 s (Restart toutes les 5 s) = boucle de crash : l'unité reste `failed` au
-# lieu de relancer indéfiniment. update-agent.sh / install-agent.sh font
-# `systemctl reset-failed` avant chaque start (COR-017).
-StartLimitIntervalSec=60s
-StartLimitBurst=3
+# [Service], seule l'ancienne forme StartLimitInterval y serait lue.
+# Compromis : 10 démarrages en 300 s avec Restart toutes les 5 s, soit ~50 s de
+# tentatives. Une panne transitoire au boot (montage des modèles tardif, GPU pas
+# encore prêt) se rétablit seule ; une erreur persistante (configuration, TLS)
+# finit `failed`, visible, au lieu de relancer indéfiniment. Après correction :
+# `systemctl reset-failed llm-gateway-agent`. update-agent.sh et
+# install-agent.sh le font avant chaque start (COR-017).
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple

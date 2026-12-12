@@ -3638,9 +3638,20 @@ qui se contente de `systemctl start` laisse alors le **nœud à terre**. Chaque
 compris dans le chemin de rollback et après une réinstallation.
 
 Le start-limit de l'unité node-agent est **explicite**, dans `[Unit]` :
-`StartLimitIntervalSec=60s` et `StartLimitBurst=3` (3 échecs en 60 s, avec
-`RestartSec=5s`). Il ne dépend donc plus des `DefaultStartLimit*` de l'hôte : une
-boucle de crash laisse l'unité `failed` au lieu de la relancer indéfiniment.
+`StartLimitIntervalSec=300` et `StartLimitBurst=10`, avec `RestartSec=5s`. Il ne
+dépend donc plus des `DefaultStartLimit*` de l'hôte. Le compromis :
+
+- une panne **transitoire** au démarrage (montage des modèles ou réseau tardif,
+  GPU pas encore prêt) dispose d'environ 50 s de tentatives et se rétablit
+  seule ;
+- une erreur **persistante** (configuration, certificat, binaire) épuise les 10
+  essais et laisse l'unité `failed`, visible dans `systemctl status`, au lieu de
+  la relancer indéfiniment. Un 3 essais en 60 s aurait abandonné au bout de
+  ~15 s, même sur une panne passagère.
+
+Une fois la cause corrigée, l'unité ne redémarre pas seule : il faut
+`sudo systemctl reset-failed llm-gateway-agent` puis
+`sudo systemctl start llm-gateway-agent`.
 
 Codes de sortie de `update-agent.sh` :
 
