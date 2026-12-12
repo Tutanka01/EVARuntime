@@ -1826,6 +1826,22 @@ et déclenche évictions et rechargement à froid. Un `ReadTimeout` (génératio
 plus longue que `read=600s`) ou un `PoolTimeout` (pool de la gateway saturé)
 ne le déclenchent plus.
 
+**Nœud disparu sans RST (CLU-007).** Les sockets du client partagé portent un
+keepalive TCP court (inactivité 15 s, puis 3 sondes à 5 s : `TCP_KEEPIDLE`
+sous Linux, `TCP_KEEPALIVE` sous macOS). Un nœud gelé ou coupé du réseau est
+ainsi détecté en ~30 s : le noyau ferme la socket, httpx lève une `ReadError`,
+signalée comme ci-dessus, au lieu d'une attente de 600 s modèle pinné. Une
+génération longue n'est pas un faux positif : le noyau d'un nœud vivant
+répond aux sondes même quand `llama-server` n'émet rien.
+
+Limite résiduelle : une requête déjà en cours vers un `llama-server` **vivant
+mais bloqué** (socket ouverte, plus aucun token) n'est pas interrompue — son
+noyau répond aux sondes keepalive. La sonde data-plane de l'orchestrateur
+retire la route d'une copie qui ne répond plus à `/health` (voir « Sonde
+data-plane, inactivité et queue d'admission ») et protège les requêtes
+suivantes ; la requête en cours reste bornée par le timeout de lecture
+(600 s), modèle pinné, sans annulation anticipée.
+
 **Points critiques nginx :**
 ```nginx
 proxy_buffering        off;
@@ -1947,6 +1963,11 @@ Les défauts laissent une marge large au-dessus de `MAX_LOADED_MODELS` pour
 absorber le parallélisme par modèle (`parallel` slots × plusieurs modèles).
 Le timeout d'inférence reste distinct (`connect=10s`, `read=600s`, `write=60s`,
 `pool=5s`) pour tolérer les générations longues.
+
+Le client est construit sur un `httpx.AsyncHTTPTransport` explicite, qui porte
+les options socket du keepalive TCP (voir « Échecs du data-plane »). httpx
+n'appliquant pas les `limits` du client à un transport fourni, les bornes
+ci-dessus sont posées sur le transport lui-même ; `trust_env=False` aussi.
 
 Les configurations gateway et node-agent sont validées avant le démarrage :
 valeurs numériques finies, budget VRAM net positif, ports dans `1..65535` sans
