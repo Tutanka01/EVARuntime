@@ -303,14 +303,18 @@ _STREAM_GUARD_SECONDS = 30.0
 
 class _StreamGuard:
     """
-    Pin de garde d'UN handle entre le pré-flight et le démarrage du générateur.
+    Pin de garde d'UN handle, du pré-flight au démarrage du générateur.
 
-    Entre le return de `proxy_request` et le démarrage effectif du générateur
-    par Starlette, le modèle n'est pas encore pinné par le stream et pourrait
-    être évincé par une requête concurrente. Le pin posé ici est relâché dès
-    que le générateur démarre (`release`, passé en `on_start`) — ou par timer
-    si le générateur ne démarre jamais, pour ne pas bloquer l'éviction
-    indéfiniment.
+    Le pin couvre d'abord tout le pré-flight, sans limite de durée :
+    llama-server n'envoie les en-têtes d'un stream qu'avec son premier
+    résultat (attente d'un slot, prefill), et la requête est servie pendant
+    ce temps. Il couvre ensuite l'intervalle entre le return de
+    `proxy_request` et le démarrage effectif du générateur par Starlette, où
+    le modèle n'est pas encore pinné par le stream et pourrait être évincé.
+    Le pin est relâché dès que le générateur démarre (`release`, passé en
+    `on_start`), à l'échec du pré-flight (annulation comprise), ou par le
+    timer que `arm` pose après un pré-flight réussi si le générateur ne
+    démarre jamais, pour ne pas bloquer l'éviction indéfiniment.
 
     Un garde par tentative : une nouvelle tentative sur un autre handle
     (mode cluster) pose le sien après avoir relâché le précédent, si bien que
@@ -320,8 +324,13 @@ class _StreamGuard:
     def __init__(self, manager: ServerManager) -> None:
         self._manager = manager
         self._released = False
+        self._timer: asyncio.TimerHandle | None = None
         self.opened: _OpenedStream | None = None
         manager.pin()
+
+    def arm(self, opened: _OpenedStream) -> None:
+        """Pré-flight réussi : le générateur a `_STREAM_GUARD_SECONDS` pour démarrer."""
+        self.opened = opened
         self._timer = asyncio.get_running_loop().call_later(
             _STREAM_GUARD_SECONDS, self._close_unclaimed
         )
@@ -331,7 +340,8 @@ class _StreamGuard:
         if self._released:
             return
         self._released = True
-        self._timer.cancel()
+        if self._timer is not None:
+            self._timer.cancel()
         self._manager.unpin()
 
     def _close_unclaimed(self) -> None:
@@ -769,11 +779,15 @@ async def proxy_request(
         while True:
             guard = _StreamGuard(manager)
             try:
-                guard.opened = await _open_upstream_stream(
+                opened = await _open_upstream_stream(
                     manager, path, body_with_usage, request_id
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                # Échec ou annulation (client parti, arrêt) : aucun timer
+                # n'est armé, le pin de garde est rendu ici, une fois.
                 guard.release()
+                if not isinstance(exc, Exception):
+                    raise
                 await _report_if_unreachable(manager, exc)
                 if not (retry_allowed and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS)):
                     return _stream_preflight_failure(
@@ -800,7 +814,6 @@ async def proxy_request(
                 return loaded
             manager = loaded
 
-        opened = guard.opened
         upstream_status = opened.response.status_code
         if upstream_status >= 400:
             # Statut d'erreur reçu avant tout octet SSE : on lit le corps pour
@@ -862,6 +875,9 @@ async def proxy_request(
             )
             return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
+        # Aucun await d'ici au return : le timer ne court qu'à partir du
+        # moment où seul le démarrage du générateur reste attendu.
+        guard.arm(opened)
         return StreamingResponse(
             _stream_proxy(
                 user=user,

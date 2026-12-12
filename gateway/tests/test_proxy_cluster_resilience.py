@@ -400,6 +400,132 @@ async def test_stream_retry_guard_released_once_when_generator_never_starts(
     assert _TrackedSSE.closed, "stream orphelin rendu au pool par le timer du garde"
 
 
+# Garde et pré-flight lent : llama-server n'envoie les en-têtes d'un stream
+# qu'avec le premier résultat (attente d'un slot, prefill). Le pré-flight peut
+# donc durer bien plus que le délai du garde ; le pin doit tenir tout du long.
+
+class _TrackedSSE(httpx.AsyncByteStream):
+    """Corps SSE qui note sa fermeture (retour du stream au pool)."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self):
+        yield _SSE_OK
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.anyio
+async def test_stream_slow_headers_keep_the_guard_pin(local_mode, usage, monkeypatch):
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.05)
+    handle = FakeHandle(8001)
+    held_while_waiting: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)  # en-têtes après le délai du garde
+        held_while_waiting.append(handle.pin_calls - handle.unpin_calls)
+        return httpx.Response(200, content=_SSE_OK)
+
+    _inject(handler)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER,
+        SequenceModelManager(handle),
+    )
+    text = await _drain(response)
+    await asyncio.sleep(0.1)
+    await usage.flush()
+
+    assert held_while_waiting == [1], "pin perdu pendant que le backend servait la requête"
+    assert '"content": "ok"' in text
+    assert handle.pins == (2, 2)
+    assert usage.statuses == [200]
+
+
+@pytest.mark.anyio
+async def test_stream_never_started_after_slow_preflight_closes_and_unpins_once(
+    local_mode, usage, monkeypatch,
+):
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.05)
+    handle = FakeHandle(8001)
+    body = _TrackedSSE()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)
+        return httpx.Response(200, stream=body)
+
+    _inject(handler)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER,
+        SequenceModelManager(handle),
+    )
+    assert isinstance(response, StreamingResponse)
+    assert handle.pins == (1, 0), "pin de garde tenu jusqu'au démarrage du générateur"
+
+    await asyncio.sleep(0.2)  # le générateur ne démarre jamais
+    await usage.flush()
+
+    assert handle.pins == (1, 1)
+    assert body.closed, "stream orphelin rendu au pool par le timer du garde"
+
+
+@pytest.mark.anyio
+async def test_stream_cancellation_during_preflight_unpins_once(local_mode, usage, monkeypatch):
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.2)
+    handle = FakeHandle(8001)
+    entered = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.Event().wait()  # en-têtes jamais reçus
+        raise AssertionError("inatteignable")
+
+    _inject(handler)
+    task = asyncio.ensure_future(proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER,
+        SequenceModelManager(handle),
+    ))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert handle.pins == (1, 1), "pin rendu dès l'annulation, sans attendre un timer"
+    await asyncio.sleep(0.3)
+    assert handle.pins == (1, 1), "aucun second unpin plus tard"
+
+
+@pytest.mark.anyio
+async def test_stream_retry_with_slow_headers_keeps_exact_pins(cluster_mode, usage, monkeypatch):
+    monkeypatch.setattr(proxy, "_STREAM_GUARD_SECONDS", 0.05)
+    dead, alive = FakeHandle(8001), FakeHandle(8002)
+    held_while_waiting: list[tuple[int, int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == dead.port:
+            raise httpx.ConnectError("connexion refusée", request=request)
+        await asyncio.sleep(0.2)
+        held_while_waiting.append((
+            dead.pin_calls - dead.unpin_calls, alive.pin_calls - alive.unpin_calls,
+        ))
+        return httpx.Response(200, content=_SSE_OK)
+
+    _inject(handler)
+    response = await proxy.proxy_request(
+        _Request(_body(stream=True)), "/v1/chat/completions", USER,
+        SequenceModelManager(dead, alive),
+    )
+    await _drain(response)
+    await asyncio.sleep(0.1)
+    await usage.flush()
+
+    assert held_while_waiting == [(0, 1)]
+    assert dead.pins == (1, 1)
+    assert alive.pins == (2, 2)
+    assert usage.statuses == [200]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("exc_type", [httpx.ReadTimeout, httpx.PoolTimeout])
 async def test_stream_timeouts_are_never_retried(cluster_mode, usage, exc_type):
