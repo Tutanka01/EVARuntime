@@ -97,9 +97,7 @@ def test_rejects_data_plane_port_range_overflow():
         ("vram_overhead_gb", math.inf),
         ("vram_safety_margin", -0.01),
         ("vram_safety_margin", 1.0),
-        ("idle_timeout_seconds", 0),
         ("model_load_timeout_seconds", 0),
-        ("idle_check_interval_seconds", 0),
     ],
 )
 def test_rejects_out_of_range_scalar_settings(field, value):
@@ -120,11 +118,6 @@ def test_rejects_non_positive_net_vram_budget():
 def test_rejects_overhead_equal_to_total_vram():
     with pytest.raises(ValidationError, match="VRAM_OVERHEAD_GB"):
         make_settings(total_vram_gb=10.0, vram_overhead_gb=10.0, vram_safety_margin=0.0)
-
-
-def test_rejects_idle_poll_interval_longer_than_idle_timeout():
-    with pytest.raises(ValidationError, match="IDLE_CHECK_INTERVAL_SECONDS"):
-        make_settings(idle_timeout_seconds=10, idle_check_interval_seconds=11)
 
 
 def test_rejects_relative_allowed_model_directory():

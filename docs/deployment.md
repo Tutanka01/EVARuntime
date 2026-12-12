@@ -4269,7 +4269,12 @@ par modèle) et `CAPACITY_QUEUE_*`, avec la même sémantique qu'en local : voir
 | `BASE_LLAMA_PORT`, `MAX_LOADED_MODELS` | `8081`, `5` | Premier port et taille du pool. |
 | `TOTAL_VRAM_GB`, `VRAM_OVERHEAD_GB`, `VRAM_SAFETY_MARGIN` | `120.0`, `4.0`, `0.03` | Budget VRAM du nœud. |
 | `MODEL_LOAD_TIMEOUT_SECONDS` | `180` | Attente maximale d'un chargement. |
-| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période de la boucle de surveillance de l'agent. |
 | `CUDA_VISIBLE_DEVICES` | `0` | GPU visibles par `llama-server` (index ou UUID). |
 | `GPU_PROBE_TIMEOUT_SECONDS`, `GPU_PROBE_INTERVAL_SECONDS` | `5.0`, `60.0` | Sonde `nvidia-smi` (`0` désactive le rafraîchissement). |
 | `LOG_DIR` | `/var/log/llm-gateway-agent` | Répertoire des journaux. |
+
+`IDLE_TIMEOUT_SECONDS` et `IDLE_CHECK_INTERVAL_SECONDS` ne sont **pas** des
+réglages de l'agent (CLU-008) : un nœud ne décharge jamais pour inactivité, et un
+crash de `llama-server` est constaté au heartbeat suivant (watchdog interne fixé
+à 10 s). Un EnvironmentFile qui les définit encore démarre normalement ; le
+préflight et le journal de démarrage le signalent en une ligne, retirez-les.

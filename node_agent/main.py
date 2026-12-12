@@ -50,7 +50,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.security.utils import get_authorization_scheme_param
 
 # Chargé APRÈS avoir ajusté sys.path
-from config import settings  # → node_agent/config.py
+from config import retired_settings_in, settings  # → node_agent/config.py
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from integrity import attest_model_artifacts
 import llama_metrics
@@ -1459,6 +1459,13 @@ async def lifespan(app: FastAPI):
     # L'agent et ses llama-server écoutent le réseau : contrairement au mode
     # local, démarrer avec une clé d'exemple créerait une exposition immédiate.
     settings.validate_runtime_security()
+    retired = retired_settings_in(os.environ)
+    if retired:
+        log.warning(
+            "Réglage(s) ignoré(s) : %s (CLU-008, pas d'idle unload sur l'agent) ; "
+            "retirez-les de l'EnvironmentFile.",
+            ", ".join(retired),
+        )
     log.info(
         "Budget VRAM : %.1f GB total → %.1f GB net",
         settings.total_vram_gb, settings.effective_vram_budget_gb(),
