@@ -244,6 +244,8 @@ export interface ModelEntryUpdatePayload {
   mmproj_sha256?: string | null;
   load_timeout_seconds?: number | null;
   idle_timeout_seconds?: number | null;
+  /** Cluster : id d'un nœud, null = placement automatique. Ignoré en local. */
+  pin_to_node?: string | null;
   sha256?: string | null;
 }
 
