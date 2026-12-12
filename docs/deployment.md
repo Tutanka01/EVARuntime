@@ -2526,9 +2526,10 @@ Checkout figé sur un tag (installation `--ref <tag>`) : il n'y a pas de branche
 affiche la commande pour en changer :
 `git -C <checkout> fetch --depth 1 origin tag <tag> && git -C <checkout> checkout <tag>`.
 
-En cluster, cette commande met à jour **l'orchestrateur uniquement**. Exécuter
-ensuite `node_agent/deploy/update-agent.sh` sur chaque nœud GPU; aucun code n'est
-poussé à distance par l'orchestrateur.
+En cluster, cette commande met à jour **l'orchestrateur uniquement**. Mettre
+d'abord à jour chaque nœud GPU avec `node_agent/deploy/update-agent.sh`, puis
+l'orchestrateur ([ordre](#mise-à-jour-orchestrateur-et-agents)) ; aucun code
+n'est poussé à distance par l'orchestrateur.
 
 Le `git pull` explicite avant l'invocation est important quand la release modifie
 `update.sh` lui-même : le processus déjà lancé ne peut pas remplacer son propre
@@ -3457,16 +3458,34 @@ sudoedit /etc/llm-gateway-agent/env
 ```
 
 ```bash
-# 1. Orchestrateur uniquement
-sudo bash gateway/deploy/update.sh --mode cluster
-
-# 2. Sur CHAQUE nœud, séparément
+# 1. Sur CHAQUE nœud, séparément : les agents d'abord
 sudo bash node_agent/deploy/update-agent.sh
 
-# 3. Gate production après retour des nœuds
+# 2. Orchestrateur ensuite
+sudo bash gateway/deploy/update.sh --mode cluster
+
+# 3. Gate production : chaque nœud online ET compatible
+curl -fsS -H "Authorization: Bearer $ADMIN_SECRET" \
+  http://127.0.0.1:8000/admin/cluster \
+  | jq '.nodes[] | {node_id, online, compatible, protocol_version, agent_version}'
 curl -fsS http://127.0.0.1:8000/ready
 sudo bash /opt/llm-gateway/deploy/smoke_test.sh
 ```
+
+**Ordre : agents d'abord, puis gateway.** La gateway exige que chaque agent
+annonce exactement son protocole (`NODE_PROTOCOL_VERSION`, actuellement `2`,
+champ `protocol_version` de `/agent/health`). Un agent qui annonce autre chose —
+un agent antérieur à l'annonce est lu comme `0` — est **incompatible** : il
+reste joignable mais ne reçoit plus ni placement ni requête, ses modèles chargés
+restent en place sans être servis, et `/ready` répond 503 dès qu'aucun nœud
+online et compatible ne reste. Une gateway mise à jour avant ses agents sort
+donc tout le cluster du service. L'inverse est sûr pour le passage du protocole
+1 au 2 : une gateway antérieure ignore le champ et n'envoie jamais
+`cancel_loading`. L'incompatibilité n'est pas comptée comme une panne
+(`consecutive_failures` reste à 0) ; elle est journalisée une fois en erreur
+(`Nœud '<id>' INCOMPATIBLE : l'agent '<version>' annonce le protocole <n>, la
+gateway attend <m>`) et le nœud revient en service au premier heartbeat
+compatible, sans redémarrer la gateway.
 
 La recette du premier token fonctionne à l'identique en mode cluster : le
 chargement explicite du modèle est délégué au node-agent qui l'héberge, et le
@@ -3488,9 +3507,9 @@ fait aucune mise à jour SSH ou distante implicite.
 > `deadline_seconds`). Une version d'orchestrateur ou d'agent qui ignore ces
 > champs rejette la requête : un couple de versions mixtes refuse donc tout
 > chargement (et non plus seulement dégrade des garanties d'idempotence).
-> Enchaînez `update.sh --mode cluster` puis `update-agent.sh` sur **tous** les
-> nœuds dans la même fenêtre de maintenance, et validez par un chargement réel
-> (`smoke_test.sh`) avant de considérer le cluster cohérent.
+> Enchaînez `update-agent.sh` sur **tous** les nœuds puis
+> `update.sh --mode cluster` dans la même fenêtre de maintenance, et validez par
+> un chargement réel (`smoke_test.sh`) avant de considérer le cluster cohérent.
 
 #### Stratégie de venv du node-agent
 

@@ -969,10 +969,20 @@ La sémantique exacte dépend du mode :
 
 En `CLUSTER_MODE=cluster`, `GET /admin/cluster` décrit chaque nœud : `online`,
 `draining`, `active_requests` (requêtes en vol sur l'ensemble de ses copies),
-VRAM annoncée par l'agent, ports libres et `loaded_models[]` (avec l'URL interne
-du `llama-server`, l'identité de génération, `idle_seconds` et
-`active_requests` par copie). En mode local la route répond `200` avec une liste
-vide.
+`agent_version` et `protocol_version` annoncés par l'agent, `compatible`, VRAM
+annoncée par l'agent, ports libres et `loaded_models[]` (avec l'URL interne du
+`llama-server`, l'identité de génération, `idle_seconds` et `active_requests`
+par copie). En mode local la route répond `200` avec une liste vide.
+
+**Nœud incompatible.** `compatible: false` signale un agent joignable qui
+annonce un autre protocole que celui de la gateway (agent pas encore mis à
+jour : `protocol_version: 0`). Il est hors service comme un nœud hors ligne
+(`online: false`, aucun placement, aucune requête, non compté par `/ready`) mais
+`consecutive_failures` reste à `0` : ce n'est pas une panne réseau. Ses modèles
+chargés restent en place, sans être servis ni déchargés. Mettre l'agent à jour
+(les agents avant la gateway, voir
+[deployment.md](deployment.md#mise-à-jour-orchestrateur-et-agents)) : il revient
+en service au premier heartbeat compatible.
 
 **Drain d'un nœud.** Un nœud en drain ne reçoit plus aucun placement et ses
 copies ne sont plus confiées aux nouvelles requêtes : celles-ci sont servies
@@ -1352,12 +1362,18 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 #           force=true pour interrompre explicitement les requêtes actives."}
 ```
 
-En cluster, un `409` signale aussi qu'un chargement du modèle est en cours sur
-un nœud en ligne (l'agent refuse de l'arrêter ; il n'est pas annulé) : réessayer
-une fois le chargement terminé. Ce refus n'est pas une panne de nœud, ne marque
-pas `unload_uncertain` et ne libère aucune VRAM. Il s'applique aussi à la
-désactivation d'un modèle et au changement de paramètres, qui déchargent le
-modèle.
+En cluster, un chargement du modèle **en cours** sur un nœud en ligne est
+**annulé** par ces routes (CLU-009) : l'agent arrête le `llama-server` en
+démarrage et rend port et VRAM, puis l'unload se termine (`200`). La requête
+qui attendait ce chargement reçoit un `503` de chargement ordinaire, sans
+basculer sur un autre nœud ; le modèle reste rechargeable aussitôt (l'annulation
+n'est pas mémorisée comme un échec du modèle). Un `409` subsiste si l'agent
+refuse l'annulation — agent antérieur au protocole 2, ou annulation encore en
+cours de nettoyage (au-delà de 20 s) : réessayer. Ce refus n'est pas une panne
+de nœud, ne marque pas `unload_uncertain` et ne libère aucune VRAM. Une
+annulation que le nœud ne confirme pas (injoignable) répond `503`. Le même
+comportement s'applique à la désactivation, à la suppression et au changement
+de paramètres d'un modèle, qui le déchargent.
 
 Un `503` sur ces routes garde son sens habituel : échec technique du
 déchargement, pas un conflit. En cluster, un agent qui ne confirme pas la

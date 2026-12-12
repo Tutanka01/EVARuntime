@@ -425,7 +425,13 @@ En cluster, des lignes de journal de l'orchestrateur complètent ce tableau :
 `Nœud '<nœud>' en drain : '<modèle>' sans requête active — déchargement`
 (événement `idle_unloaded` avec `reason=drained`). Un modèle épinglé à un nœud
 indisponible journalise `Modèle '<modèle>' épinglé au nœud '<nœud>' …` ; le
-message client, lui, ne nomme pas le nœud.
+message client, lui, ne nomme pas le nœud. Un agent de protocole différent
+journalise une seule fois, en `ERROR`,
+`Nœud '<nœud>' INCOMPATIBLE : l'agent '<version>' annonce le protocole <n>, la gateway attend <m>`,
+puis `Nœud '<nœud>' de nouveau compatible …` à son retour. Un unload admin
+pendant un chargement journalise
+`Chargement de '<modèle>' annulé sur '<nœud>' par un déchargement admin`, sans
+événement `load_failed`.
 
 ### Taux d'erreurs 5xx élevé
 

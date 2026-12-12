@@ -2257,8 +2257,23 @@ Le heartbeat porte aussi l'identité de l'agent : `agent_version` (version
 produit, `gateway/version.py`, au lieu d'un `1.0.0` codé en dur) et
 `protocol_version` (`NODE_PROTOCOL_VERSION` de `cluster/node_protocol.py`,
 actuellement `2`). Un agent antérieur n'envoie pas ce champ : il est lu comme
-`0`, donc reconnaissable. La gateway ne compare pas encore ces versions ; le
-refus d'un agent décalé viendra avec la négociation de capabilities.
+`0`, donc reconnaissable.
+
+**Garde de protocole (lot 2b).** À chaque heartbeat, la gateway exige
+`protocol_version == NODE_PROTOCOL_VERSION` (égalité stricte, pas de plage).
+Sinon le nœud est **incompatible** : joignable, mais traité comme offline pour
+tout le reste — `online` reste faux, aucun placement, aucune copie distribuée,
+`nodes_online` (donc `/ready`) ne le compte pas, son inventaire n'est plus
+réconcilié et ses copies suivies ne sont pas déchargées (ni idle, ni drain, ni
+unload admin : nœud sauté comme un nœud offline). Ce n'est pas une panne réseau :
+`consecutive_failures` reste à 0 et le seuil offline n'avance pas. La transition
+est journalisée une fois en `ERROR` (nœud, `agent_version`, protocole annoncé,
+protocole attendu) ; le premier health compatible remet le nœud en service
+(sans seuil, réconciliation `status()` comme un retour online) et chaque
+transition réveille les attentes de capacité. `GET /admin/cluster` expose
+`agent_version`, `protocol_version` et `compatible` par nœud. Conséquence
+opérationnelle : mettre à jour les agents **avant** la gateway (voir
+`docs/deployment.md`).
 
 Le registre est central mais les artefacts ne le sont pas : `path` et
 `mmproj_path` doivent résoudre vers des fichiers identiques, aux mêmes chemins
@@ -2360,11 +2375,27 @@ drapeau.
 `POST /admin/models/{id}/unload` décharge **toutes** les copies suivies du
 modèle sur les nœuds online (route primaire, doublon revenu d'un nœud offline,
 copie suspecte ou ancienne génération retirée du placement), et refuse en bloc
-(409) si l'une d'elles traite encore une requête **ou si un chargement de ce
-modèle est en cours sur un nœud online** (il aboutirait, serait adopté par
-l'inventaire et le modèle reviendrait après l'annonce de VRAM libérée). Le même
-409 s'applique aux appelants internes de l'unload (désactivation d'un modèle,
-changement de paramètres). L'agent refuse de son côté (409) d'arrêter un modèle
+(409, rien d'annulé ni de déchargé) si l'une d'elles traite encore une requête.
+Un **chargement en cours** de ce modèle sur un nœud online est **annulé**
+(CLU-009, lot 2b) au lieu d'être refusé : sans cela il aboutirait, serait adopté
+par l'inventaire et le modèle reviendrait après l'annonce de VRAM libérée. La
+gateway envoie `unload_model(id, cancel_loading=True)` **avant** d'attendre le
+verrou du modèle, que le chargeur tient pendant tout le chargement (auparavant,
+l'unload attendait donc la fin du chargement qu'il devait interrompre). Le
+chargeur voit l'opération finir `failed` / `cancelled` par son poll habituel :
+la requête qui l'attendait reçoit l'échec de chargement ordinaire (503 côté
+`/v1`), **sans** failover vers un autre nœud, sans cache négatif (le modèle est
+rechargeable aussitôt) et sans événement `load_failed`. Une réservation
+orpheline (demandeur déconnecté) est annulée de la même façon puis purgée.
+Un refus 409 de l'agent (agent antérieur au protocole 2 qui ignore le
+paramètre, ou annulation encore en nettoyage au-delà de 20 s) reste un 409
+admin propre ; une annulation non confirmée (nœud injoignable) répond 503 et
+conserve la réservation. Les appelants internes de l'unload (désactivation d'un
+modèle, changement de paramètres, suppression) passent par le même chemin.
+Une limite demeure : sans quarantaine en mode cluster, une requête déjà en
+attente du verrou du modèle peut relancer un chargement juste après
+l'annulation ; l'unload attend alors ce chargement, puis le décharge ou répond
+409 s'il sert déjà une requête. L'agent refuse de son côté (409) d'arrêter un modèle
 en cours de chargement, sauf si l'appel porte `?cancel_loading=true`
 (protocole 2, CLU-009 ; `NodeClient.unload_model(..., cancel_loading=True)`) :
 il annule alors l'opération par le chemin d'annulation existant (llama-server
@@ -2373,8 +2404,7 @@ arrêté, port et VRAM rendus), attend au plus 20 s qu'elle retombe (au-delà :
 chargement a atteint READY dans la course. L'opération reste consultable via
 `GET /agent/operations/{id}` en `failed` / `error_code: cancelled` /
 `error_status: 409`, et la réponse porte `load_cancelled: true` avec
-`unloaded: true`. L'orchestrateur n'envoie pas encore ce drapeau. Le refus 409
-n'est ni une panne de nœud, ni un
+`unloaded: true`. Le refus 409 n'est ni une panne de nœud, ni un
 `unload_uncertain`, et ne libère aucune VRAM ; avec plusieurs cibles, les
 suivantes sont quand même déchargées et le refus est signalé à la fin. Les nœuds offline sont
 sautés et journalisés ; leur copie est réconciliée comme doublon évictable à
