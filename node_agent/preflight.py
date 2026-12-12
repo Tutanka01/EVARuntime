@@ -7,6 +7,7 @@ import os
 import ssl
 import stat
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -61,6 +62,92 @@ def validate_sensitive_file(path: Path, label: str) -> list[str]:
         return [
             f"permissions trop ouvertes pour {label} ({path}, mode {mode:04o}); "
             "attendu 0600 ou 0640 (jamais group-writable/world-readable)"
+        ]
+    return []
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _der_element(data: bytes, offset: int) -> tuple[int, int, int]:
+    """Retourne (tag, début du contenu, fin du contenu) d'un élément DER."""
+    tag = data[offset]
+    length = data[offset + 1]
+    start = offset + 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(data[start:start + count], "big")
+        start += count
+    if start + length > len(data):
+        raise ValueError("DER tronqué")
+    return tag, start, start + length
+
+
+def certificate_not_after(cert_path: Path) -> datetime | None:
+    """
+    `notAfter` du premier certificat d'un PEM, ou None s'il est illisible
+    (la sonde TLS signale déjà un certificat inutilisable). Lecture DER minimale
+    en stdlib : ni dépendance ni API privée de `ssl`.
+    """
+    try:
+        pem = cert_path.read_text(encoding="ascii")
+        begin = pem.index("-----BEGIN CERTIFICATE-----")
+        end = pem.index("-----END CERTIFICATE-----", begin)
+        der = ssl.PEM_cert_to_DER_cert(pem[begin:end + 25])
+        _, cert_start, _ = _der_element(der, 0)          # Certificate
+        _, tbs_start, tbs_end = _der_element(der, cert_start)  # TBSCertificate
+        offset = tbs_start
+        tag, _, end_of = _der_element(der, offset)
+        if tag == 0xA0:                                  # [0] version
+            offset = end_of
+        for _ in range(3):  # serial, signature, issuer; validity vient ensuite
+            _, _, offset = _der_element(der, offset)
+        tag, validity_start, _ = _der_element(der, offset)
+        if tag != 0x30:
+            return None
+        _, _, offset = _der_element(der, validity_start)  # notBefore
+        tag, start, end_of = _der_element(der, offset)    # notAfter
+        text = der[start:end_of].decode("ascii")
+        if tag == 0x17:    # UTCTime
+            value = datetime.strptime(text, "%y%m%d%H%M%SZ")
+        elif tag == 0x18:  # GeneralizedTime
+            value = datetime.strptime(text, "%Y%m%d%H%M%SZ")
+        else:
+            return None
+        return value.replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, IndexError, UnicodeError):
+        return None
+
+
+CERT_WARNING_DAYS = 30
+
+
+def certificate_warnings(
+    cert_path: Path | None, now: datetime | None = None
+) -> list[str]:
+    """
+    Avertissements d'expiration du certificat TLS. Jamais une erreur : l'unité
+    systemd exécute le préflight en ExecStartPre, et un nœud dont l'orchestrateur
+    n'a pas `tls_verify` fonctionne avec un certificat expiré.
+    """
+    if cert_path is None:
+        return []
+    not_after = certificate_not_after(cert_path)
+    if not_after is None:
+        return []
+    now = now or _utcnow()
+    days = (not_after - now).days
+    if not_after <= now:
+        return [
+            f"certificat TLS expiré depuis le {not_after:%Y-%m-%d} "
+            f"({-days} jour(s)) : régénérez-le avant que l'orchestrateur "
+            "n'impose la vérification TLS"
+        ]
+    if days < CERT_WARNING_DAYS:
+        return [
+            f"certificat TLS expire le {not_after:%Y-%m-%d} "
+            f"(dans {days} jour(s)) : prévoyez son renouvellement"
         ]
     return []
 
@@ -190,6 +277,10 @@ def main() -> int:
     except Exception as exc:
         print(f"[ERREUR] Configuration invalide : {exc}")
         return 1
+
+    # Informatif : n'affecte jamais le code de sortie (cf. certificate_warnings).
+    for warning in certificate_warnings(configured.agent_tls_cert):
+        print(f"[AVERTISSEMENT] {warning}")
 
     if errors:
         for error in errors:

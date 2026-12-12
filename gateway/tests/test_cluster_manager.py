@@ -13,6 +13,7 @@ Couvre :
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,7 @@ class FakeNodeBackend:
         fail_load_status: int | None = 500,
         reserved_vram: float = 0.0,
         preloaded: dict[str, float] | None = None,
+        port_sequence: list[int] | None = None,
     ):
         self._nid = node_id
         self._total = total_vram
@@ -127,6 +129,11 @@ class FakeNodeBackend:
         }
         self._operations: dict[str, dict] = {}
         self._active: dict[str, str] = {}
+        # model_id → port llama-server : un port libéré est réattribué (comme
+        # le pool de ports de l'agent), jamais partagé entre deux modèles.
+        self._ports: dict[str, int] = {}
+        self._free_ports: deque[int] = deque(range(8081, 8081 + max_ports))
+        self._port_sequence: list[int] = list(port_sequence or [])
         self.fail_health = fail_health
         # Si fourni, health() lève cette exception « inattendue » (ni
         # NodeUnreachableError ni NodeProtocolError) — pour tester le catch-all.
@@ -134,6 +141,8 @@ class FakeNodeBackend:
         # Si True, unload_model lève NodeUnreachableError (nœud flaky) sans
         # retirer le modèle de l'inventaire (le llama-server tourne toujours).
         self.fail_unload = fail_unload
+        # Exception explicite de unload_model (ex. 409 « chargement en cours »).
+        self.unload_exc: Exception | None = None
         self.fail_unload_all = fail_unload_all
         self.load_exc = load_exc
         self.fail_load = fail_load
@@ -154,6 +163,21 @@ class FakeNodeBackend:
     @property
     def _used(self) -> float:
         return sum(self._loaded.values())
+
+    def _port_for(self, model_id: str) -> int:
+        if model_id not in self._ports:
+            if self._port_sequence:
+                # Collision forcée par le test (ex. port réattribué).
+                self._ports[model_id] = self._port_sequence.pop(0)
+            else:
+                # Pool FIFO comme l'agent : un port libéré est réutilisé EN
+                # DERNIER, jamais aussitôt.
+                self._ports[model_id] = (
+                    self._free_ports.popleft()
+                    if self._free_ports
+                    else 9000 + len(self._ports)
+                )
+        return self._ports[model_id]
 
     async def health(self) -> NodeHealth:
         if self.health_exc is not None:
@@ -195,7 +219,7 @@ class FakeNodeBackend:
                 ModelStateOnNode(
                     id=mid,
                     state="ready",
-                    port=8081,
+                    port=self._port_for(mid),
                     vram_gb=vram,
                     deployment_digest=digest,
                     generation_id=generation,
@@ -213,14 +237,20 @@ class FakeNodeBackend:
             operation_id=operation_id,
             state="ready",
             progress=1.0,
-            llama_url=f"http://{self._nid}:8081",
+            llama_url=f"http://{self._nid}:{self._port_for(op['model']['id'])}",
             internal_api_key="internal-key",
-            port=8081,
+            port=self._port_for(op["model"]["id"]),
             already_loaded=already,
             deadline_seconds=op["deadline"],
         )
 
     def _snapshot(self, op: dict) -> LoadResponse:
+        if "alias_of" in op:
+            alias_id = next(
+                key for key, value in self._operations.items() if value is op
+            )
+            primary = self._snapshot(self._operations[op["alias_of"]])
+            return primary.model_copy(update={"operation_id": alias_id})
         digest, generation, operation_id = op["identity"]
         mid = op["model"]["id"]
         if op["state"] == "ready":
@@ -293,6 +323,12 @@ class FakeNodeBackend:
             active = self._operations[self._active[mid]]
             if active["identity"][:2] != (deployment_digest, generation_id):
                 raise NodeProtocolError("autre génération active", status_code=409)
+            if operation_id != active["identity"][2]:
+                # Renvoi sous un NOUVEL operation_id pendant qu'une opération
+                # primaire tourne : l'agent répond (et sert le GET) sous
+                # l'alias, tandis que status() publie l'id primaire.
+                self._operations[operation_id] = {"alias_of": self._active[mid]}
+                return self._snapshot(self._operations[operation_id])
             return self._snapshot(active)
         if mid in self._loaded or self.answer_already_loaded:
             identity = self._identity.get(mid)
@@ -356,12 +392,17 @@ class FakeNodeBackend:
 
     def _drop(self, model_id: str) -> float:
         self._loading.discard(model_id)
+        freed = self._ports.pop(model_id, None)
+        if freed is not None and not self._port_sequence:
+            self._free_ports.append(freed)
         self._identity.pop(model_id, None)
         self._instances.pop(model_id, None)
         return self._loaded.pop(model_id, 0.0)
 
     async def unload_model(self, model_id: str) -> UnloadResponse:
         self.unload_calls.append(model_id)
+        if self.unload_exc is not None:
+            raise self.unload_exc
         if self.fail_unload:
             # Nœud flaky : l'appel réseau échoue et le modèle reste chargé.
             raise NodeUnreachableError("simulated unload failure")

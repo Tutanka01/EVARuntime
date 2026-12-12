@@ -113,13 +113,14 @@ def load_nodes_config(path: Path) -> ClusterConfig:
         node = _parse_node_entry(entry, source=path)
         if node.id in seen_ids:
             raise ValueError(f"ID de nœud dupliqué dans {path} : '{node.id}'")
-        if node.base_url in seen_urls:
+        url_key = _url_identity(node.base_url)
+        if url_key in seen_urls:
             raise ValueError(
                 f"base_url dupliquée dans {path} : '{node.base_url}'. "
                 f"Chaque nœud doit avoir une URL unique."
             )
         seen_ids.add(node.id)
-        seen_urls.add(node.base_url)
+        seen_urls.add(url_key)
         nodes.append(node)
 
     _check_tls_verify(tls_verify, nodes, source=path)
@@ -131,9 +132,27 @@ def load_nodes_config(path: Path) -> ClusterConfig:
     return ClusterConfig(nodes=tuple(nodes), tls_verify=tls_verify)
 
 
+# Clés autorisées dans une entrée de nœud : une faute de frappe ne doit pas
+# être ignorée en silence.
+_NODE_KEYS = frozenset({"id", "base_url", "description"})
+
+
+def _url_identity(base_url: str) -> tuple[str, str, int]:
+    """Identité d'un nœud : (schéma, hôte en minuscules, port effectif)."""
+    parsed = urlparse(base_url)
+    default = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, (parsed.hostname or "").lower(), parsed.port or default)
+
+
 def _parse_node_entry(entry: object, *, source: Path) -> NodeConfig:
     if not isinstance(entry, dict):
         raise ValueError(f"Entrée de nœud invalide dans {source} : {entry!r}")
+    unknown = sorted(str(k) for k in entry if k not in _NODE_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Clé(s) inconnue(s) dans l'entrée de nœud de {source} : "
+            f"{', '.join(unknown)}. Autorisé : {', '.join(sorted(_NODE_KEYS))}."
+        )
 
     node_id = str(entry.get("id", "")).strip()
     if not node_id:
@@ -167,6 +186,24 @@ def _validate_base_url(node_id: str, base_url: str) -> None:
         )
     if not parsed.hostname:
         raise ValueError(f"[{node_id}] base_url sans hôte : {base_url!r}")
+    # `.port` est paresseux : on force son évaluation pour refuser tôt un port
+    # invalide (non numérique, hors plage, 0).
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError(
+            f"[{node_id}] port invalide dans base_url (hôte {parsed.hostname})"
+        ) from None
+    if port == 0:
+        raise ValueError(f"[{node_id}] port invalide dans base_url (0)")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(
+            f"[{node_id}] base_url ne doit pas contenir d'identifiants (userinfo)"
+        )
+    if parsed.query or parsed.fragment or "?" in base_url or "#" in base_url:
+        raise ValueError(
+            f"[{node_id}] base_url ne doit pas contenir de query string ni de fragment"
+        )
     if parsed.path not in ("", "/"):
         raise ValueError(
             f"[{node_id}] base_url ne doit pas inclure de chemin : {base_url!r}"

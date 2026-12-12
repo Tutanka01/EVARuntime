@@ -1295,6 +1295,13 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 #           force=true pour interrompre explicitement les requêtes actives."}
 ```
 
+En cluster, un `409` signale aussi qu'un chargement du modèle est en cours sur
+un nœud en ligne (l'agent refuse de l'arrêter ; il n'est pas annulé) : réessayer
+une fois le chargement terminé. Ce refus n'est pas une panne de nœud, ne marque
+pas `unload_uncertain` et ne libère aucune VRAM. Il s'applique aussi à la
+désactivation d'un modèle et au changement de paramètres, qui déchargent le
+modèle.
+
 Un `503` sur ces routes garde son sens habituel : échec technique du
 déchargement, pas un conflit. En cluster, un agent qui ne confirme pas la
 disparition du modèle fait passer celui-ci à l'état `unload_uncertain` (visible

@@ -373,7 +373,11 @@ nœud. Il ne renvoie **jamais** de contenu de prompt.
 L'orchestrateur les agrège automatiquement : `/admin/metrics/llama` (JSON) et
 `/admin/metrics/prometheus` interrogent tous les nœuds `online` et taguent chaque
 échantillon par un label `node` (le `node_id`) pour éviter les collisions de
-`model_id` entre nœuds. Un nœud injoignable est simplement ignoré (best-effort,
+`model_id` entre nœuds. Un modèle présent en double garde sa clé sur le nœud de
+son placement ; l'autre copie est exposée sous `model@node` dans le JSON (le
+label Prometheus `model` reste l'identifiant du modèle). Un échantillon non
+fini ou non numérique renvoyé par un agent est ignoré et journalisé une fois
+par (modèle, métrique). Un nœud injoignable est simplement ignoré (best-effort,
 hors chemin d'inférence) — le heartbeat reste seul responsable de l'état
 online/offline.
 
@@ -436,7 +440,10 @@ en cluster, l'état des nœuds.
 La façon la plus simple : sonder `/ready`. En mode cluster, un `503` avec
 `reason=all_nodes_offline` signale la perte totale des nœuds. Pour un suivi plus
 fin par nœud, scripter une vérification de `/admin/cluster` (champ `online` par
-nœud) et alerter dès qu'un `online` passe à `false`.
+nœud) et alerter dès qu'un `online` passe à `false`. Un nœud n'est `online`
+qu'après son premier health réussi : juste après un démarrage de la gateway, un
+nœud injoignable apparaît directement `offline` et n'est pas compté dans
+`nodes_online`.
 
 ### Latence dégradée
 

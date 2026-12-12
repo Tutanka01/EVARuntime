@@ -799,6 +799,20 @@ async def _non_stream_proxy(
     watcher: asyncio.Task | None = None
     if request is not None and getattr(request, "receive", None) is not None:
         watcher = asyncio.ensure_future(_wait_for_disconnect(request))
+
+    def _log_failure(status_code: int) -> None:
+        # Échec sans réponse exploitable : une ligne d'usage, zéro token.
+        fire_and_forget(db.log_usage(
+            user_id=user["user_id"],
+            key_id=user["key_id"],
+            model=manager.model.id,
+            prompt_tokens=0,
+            completion_tokens=0,
+            duration_ms=int((time.monotonic() - start_time) * 1000),
+            status_code=status_code,
+            request_id=request_id,
+        ), name="log_usage")
+
     try:
         if watcher is not None:
             await asyncio.wait({upstream, watcher}, return_when=asyncio.FIRST_COMPLETED)
@@ -833,10 +847,12 @@ async def _non_stream_proxy(
         response = await upstream
     except httpx.TimeoutException as exc:
         await _report_if_unreachable(manager, exc)
+        _log_failure(504)
         return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
     except httpx.RequestError as exc:
         await _report_if_unreachable(manager, exc)
         log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
+        _log_failure(502)
         return _openai_error(502, "Impossible de joindre le backend d'inférence.", "server_error")
     finally:
         if watcher is not None and not watcher.done():
@@ -858,6 +874,7 @@ async def _non_stream_proxy(
             "Réponse non-JSON de llama-server '%s' (HTTP %d)",
             manager.model.id, response.status_code,
         )
+        _log_failure(502)
         return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
     usage: dict = {}
