@@ -105,7 +105,7 @@ async def check_rate_limit(
     # le dashboard (tokens_30d). 0 = illimité.
     monthly_limit = int(user.get("monthly_token_limit") or 0)
     if monthly_limit > 0:
-        used = await db.tokens_used_last_30_days(user["user_id"])
+        used = await db.tokens_used_for_quota(user["user_id"])
         if used >= monthly_limit:
             raise HTTPException(
                 status_code=429,

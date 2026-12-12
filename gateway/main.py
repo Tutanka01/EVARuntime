@@ -20,6 +20,8 @@ from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.datastructures import URL, Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import database as db
 from admin import router as admin_router
@@ -143,6 +145,29 @@ async def _validate_inference_runtime(enabled_models) -> None:
 
 _RETENTION_INTERVAL_SECONDS = 24 * 3600
 _retention_task: asyncio.Task | None = None
+# Préchargement des modèles de PRELOAD_MODELS (mode local), annulé à l'arrêt.
+_preload_task: asyncio.Task | None = None
+
+
+def _start_preload() -> asyncio.Task | None:
+    """
+    Lance le préchargement en tâche de fond : la gateway sert déjà pendant
+    qu'il tourne, et une requête sur un modèle en cours de chargement attend
+    ce chargement au lieu d'en lancer un second.
+    """
+    wanted = list(settings.preload_models)
+    if not wanted:
+        return None
+    preload = getattr(model_manager, "preload_models", None)
+    if preload is None:
+        log.warning(
+            "PRELOAD_MODELS ignoré en mode %s : les modèles distants sont "
+            "conservés par les nœuds à travers un redémarrage.",
+            settings.cluster_mode,
+        )
+        return None
+    log.info("Préchargement en arrière-plan : %s", ", ".join(wanted))
+    return asyncio.create_task(preload(wanted), name="preload-models")
 
 
 async def _retention_loop() -> None:
@@ -311,7 +336,21 @@ async def lifespan(app: FastAPI):
     # fermé au shutdown. Jamais recréé par requête.
     init_http_client()
 
+    global _preload_task
+    _preload_task = _start_preload()
+
     yield
+
+    if _preload_task is not None:
+        # Avant le déchargement : on n'attend pas la fin d'un préchargement. Le
+        # chargement en cours vit dans la tâche de son ServerManager ;
+        # `model_manager.shutdown()` ci-dessous le décharge comme les autres.
+        _preload_task.cancel()
+        try:
+            await _preload_task
+        except asyncio.CancelledError:
+            pass
+        _preload_task = None
 
     # Un téléchargement Hugging Face en cours tourne dans un thread : il
     # s'arrête au bloc suivant et garde son partiel pour une reprise.
@@ -519,8 +558,7 @@ _DASHBOARD_SECURITY_HEADERS = {
 _ADMIN_UI_ROOT = (Path(__file__).parent / "static" / "admin").resolve()
 
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
+class RequestLogMiddleware:
     """
     Journal d'accès de la gateway et propagation de l'identifiant de requête.
 
@@ -529,29 +567,59 @@ async def log_requests(request: Request, call_next):
     repart systématiquement dans l'en-tête de réponse, y compris sur une
     erreur — c'est précisément le cas où l'utilisateur a besoin de pouvoir
     citer un identifiant.
+
+    Middleware ASGI pur, et non `@app.middleware("http")` : ce dernier
+    (`BaseHTTPMiddleware`) exécute la route dans une tâche séparée et fait
+    transiter CHAQUE chunk d'une réponse par un canal mémoire anyio, soit un
+    changement de tâche par token streamé. Ici, la réponse passe directement ;
+    seul le message `http.response.start` est retouché (en-tête, journal).
+    `receive` est celui d'uvicorn : `proxy._wait_for_disconnect` y lit
+    `http.disconnect` sans intermédiaire.
     """
-    request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
-    set_request_id(request_id)
 
-    start = time.monotonic()
-    response = await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = resolve_request_id(Headers(scope=scope).get(REQUEST_ID_HEADER))
+        set_request_id(request_id)
+        start = time.monotonic()
+
+        async def send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                # Posé avant le départ des en-têtes, y compris pour une
+                # StreamingResponse dont le générateur n'a pas encore démarré.
+                MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+                _log_access(scope, message["status"], start, request_id)
+            await send(message)
+
+        await self.app(scope, receive, send_with_request_id)
+
+
+_SILENT_PATHS = ("/health", "/v1/models")
+
+
+def _log_access(scope: Scope, status_code: int, start: float, request_id: str) -> None:
     duration_ms = int((time.monotonic() - start) * 1000)
-
-    # Posé avant le retour : le corps n'est pas encore parti, y compris pour
-    # une StreamingResponse dont le générateur n'a pas encore démarré.
-    response.headers[REQUEST_ID_HEADER] = request_id
-
-    _silent = ("/health", "/v1/models")
-    if not request.url.path.startswith("/admin/metrics") and request.url.path not in _silent:
+    path = URL(scope=scope).path
+    if not path.startswith("/admin/metrics") and path not in _SILENT_PATHS:
         log.info(
             "%s %s %d %dms rid=%s",
-            request.method,
-            _redact_target(request.url.path),
-            response.status_code,
+            scope["method"],
+            _redact_target(path),
+            status_code,
             duration_ms,
             request_id,
         )
-    return response
+
+
+# Ajouté après CORSMiddleware, donc enveloppe extérieure : même position que
+# l'ancien `@app.middleware("http")`.
+app.add_middleware(RequestLogMiddleware)
 
 
 # ── Routes publiques ──────────────────────────────────────────────────────────

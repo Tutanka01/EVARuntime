@@ -21,6 +21,7 @@ ExecStart=/opt/llm-gateway/venv/bin/uvicorn \
     --workers 1 \
     --loop uvloop \
     --log-level info \
+    --timeout-keep-alive 75 \
     --access-log \
     --no-use-colors
 

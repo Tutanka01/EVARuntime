@@ -1454,7 +1454,7 @@ curl -s -X PATCH "$GW/admin/models/llama-3.3-70b-instruct" \
 | `cache_type_v` | str | `q8_0` | Quantisation du KV cache (V) |
 | `flash_attn` | bool | true | Flash Attention 2 (Ada Lovelace) |
 | `threads` | int | 8 | Threads CPU pour le calcul |
-| `threads_http` | int | 4 | Threads HTTP de llama-server |
+| `threads_http` | int | 4 | Threads HTTP de llama-server ; au moins `parallel + 4` est passé au lancement (plancher, voir `docs/architecture.md`) |
 | `cpu_moe` | bool | false | **MoE uniquement** — déporte les experts FFN sur RAM CPU |
 | `n_cpu_moe` | int \| null | null | **MoE** — experts des N **premières** couches sur CPU (`--n-cpu-moe N`) ; exclusif avec `cpu_moe` |
 | `kv_unified` | bool | false | KV cache partagé entre slots (`--kv-unified`) |

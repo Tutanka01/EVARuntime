@@ -1164,10 +1164,25 @@ subprocess (`asyncio.Lock`), tous les waiters repartent ensemble
 (`asyncio.Event`).
 
 La sonde `/health` du chargement est progressive : première sonde immédiate,
-puis 100 ms, intervalle ×1,5 plafonné à 1 s
+puis 100 ms, intervalle ×1,5 plafonné à 0,5 s
 (`server_manager.HEALTH_POLL_*`). L'ancien intervalle fixe de 2 s ajoutait
-jusqu'à 2 s à chaque démarrage à froid. La détection de crash et les messages
-d'erreur assainis sont inchangés.
+jusqu'à 2 s à chaque démarrage à froid. La sonde est surtout **réveillée** par
+la ligne `model loaded` du journal de llama-server, déjà lue pour le relevé
+mémoire (`load_report.py`) : la sonde suivante part aussitôt, puis toutes les
+100 ms sans croissance, au lieu d'attendre la fin d'une pause allant jusqu'au
+plafond. Le plafond ne sert plus que de filet pour un runtime qui
+n'écrirait pas cette ligne. La détection de crash et les messages d'erreur
+assainis sont inchangés.
+
+**Préchargement (`PRELOAD_MODELS`).** Mode local : au démarrage, une tâche de
+fond charge en séquence les modèles listés, pendant que la gateway sert déjà
+(une requête sur un modèle en cours de chargement attend ce chargement). Un
+préchargement n'évince jamais : un modèle sans place dans le budget VRAM ou
+le pool de ports est sauté, comme un modèle inconnu, désactivé ou en échec, avec
+un avertissement au journal. Il couvre le premier appel après un redémarrage
+ou une mise à jour ; pour qu'un modèle reste ensuite chaud, lui donner
+`idle_timeout_seconds: 0`. En cluster, le réglage est ignoré : les nœuds
+conservent leurs modèles à travers un redémarrage de l'orchestrateur.
 
 ---
 
@@ -1472,7 +1487,16 @@ d'authentification. Les rôles sont séparés parce qu'aiosqlite exécute tout s
 un thread par connexion. Une écriture qui attend le verrou (purge de
 rétention, CLI) ne retarde donc pas l'authentification. Une somme de quota
 (15 ms pour 800 000 lignes sur 30 jours) ne retarde pas non plus les
-authentifications concurrentes, qui passaient sinon de 0,1 ms à 15 ms. La fermeture attend
+authentifications concurrentes, qui passaient sinon de 0,1 ms à 15 ms.
+
+**Total de quota en mémoire.** Cette somme n'est plus refaite à chaque
+requête : `tokens_used_for_quota` la relit au plus toutes les 60 s
+(`QUOTA_CACHE_TTL_SECONDS`) et `log_usage` ajoute chaque ligne écrite au total
+gardé en mémoire. Une ligne écrite pendant une relecture est rajoutée au total
+lu. Le total ne peut donc que surestimer la consommation (lignes sorties de
+la fenêtre ou supprimées depuis la dernière lecture), jamais la sous-estimer :
+le quota n'est jamais assoupli, au pire appliqué un peu tôt pendant 60 s. La
+rétention vide ces totaux après une suppression. La fermeture attend
 les opérations en cours sur chaque connexion (bornée, avec un avertissement
 au-delà) ; une tâche qui survit au flush passe ensuite par une connexion
 dédiée, refermée aussitôt. Tout travail multi-instructions (anonymisation,
@@ -1773,9 +1797,23 @@ ligne vide) est relayé en **un seul** chunk et un seul envoi ASGI : lignes
 jointes par `\n`, terminateur `\n\n`. Le relais ligne à ligne émettait deux
 envois par token (la ligne, puis un `\n` isolé), soit trois sauts de ligne
 côté client, et aurait coupé un événement multi-lignes (`event:` + `data:`).
-Seules les lignes `data:` JSON sont réécrites (`model` public, capture de
+Seules les lignes `data:` JSON sont lues (`model` public, capture de
 `usage` et de `timings`, TTFT) ; un dernier événement sans ligne vide finale est relayé tel
 quel.
+
+**Relais sans décodage.** llama-server est lancé avec `--alias <id public>` :
+ses chunks portent déjà `"model":"<id>"`. Après le premier token (TTFT), une
+ligne qui ne contient ni `"usage"` ni `"timings"`, et dont le seul `"model"`
+est déjà l'identifiant public, repart **sans** `json.loads` ni `json.dumps`.
+Un guillemet non échappé n'existant dans un JSON qu'autour d'une clé ou d'une
+chaîne, ces tests de sous-chaîne ne peuvent pas manquer une clé ; un doute
+(le mot dans le texte généré, un autre format) mène au décodage. Une ligne
+décodée dont rien n'a changé repart elle aussi avec les octets du backend ;
+seul un `model` différent est réécrit puis réencodé. Même règle en non
+streamé : un corps dont `model` vaut déjà l'identifiant public est relayé tel
+quel, à condition que la clé `"model"` n'y figure qu'une fois (le décodeur ne
+garde que la dernière d'une clé en double) et sans `NaN`/`Infinity`, qui
+gardent le chemin réencodé et son refus.
 
 **Échecs du data-plane.** Un timeout renvoie `504`, une autre erreur de
 transport `502`, comme avant. Mais seul un échec qui **prouve** un backend
@@ -1861,13 +1899,29 @@ contre l'arrivée de `http.disconnect` sur le canal `receive` de la requête
 gagne, la requête httpx est annulée — la connexion fermée libère le slot
 llama.cpp —, une ligne d'usage `499` est écrite comme en streaming, et le pin
 est relâché par le `finally` habituel. Vérifié sous un vrai uvicorn (h11 et
-httptools) avec le middleware HTTP de `main.py` (`BaseHTTPMiddleware`), en
-FastAPI 0.136/Starlette 1.2 comme aux versions verrouillées (0.141/1.3) ;
-le mécanisme dépend du relais de `http.disconnect` par ce middleware, couvert
-par `tests/test_non_stream_proxy.py`.
+httptools) avec le middleware HTTP de `main.py`, couvert par
+`tests/test_non_stream_proxy.py`.
+
+**Middleware ASGI pur.** Le journal d'accès et l'en-tête `X-Request-Id` sont
+posés par `main.RequestLogMiddleware`, un middleware ASGI pur, et non par
+`@app.middleware("http")`. Ce dernier (`BaseHTTPMiddleware`) exécutait la
+route dans une tâche séparée et faisait passer chaque chunk streamé par un
+canal mémoire anyio. Le nouveau ne retouche que le message
+`http.response.start` ; `receive` est celui d'uvicorn, qui livre
+`http.disconnect` sans intermédiaire.
+
+**Threads HTTP de llama-server.** Son serveur HTTP occupe un thread par
+connexion ouverte, connexion keep-alive au repos comprise. Avec
+`threads_http` ≤ `parallel`, une sonde de santé ou une connexion au repos du
+pool suffisait à faire attendre une requête avant sa lecture, slot libre ou
+non. `build_llama_cmd` passe donc au moins `parallel + 4`
+(`model_registry.effective_threads_http`) : un plancher, une valeur plus haute
+du registre est conservée.
 
 **Grosses réponses JSON.** Au-delà de 256 Kio (embeddings), le parse, la
-réécriture de `model` et la sérialisation ne se font plus d'un seul tenant.
+réécriture de `model` et la sérialisation ne se font plus d'un seul tenant
+(la sérialisation n'a plus lieu quand `model` vaut déjà l'identifiant public,
+voir « Relais sans décodage »).
 Le premier niveau du document est parcouru à la main, et chaque tableau de
 premier niveau est traité en appels C bornés. Un tableau de petits éléments
 (`/v1/tokenize`) est découpé en fenêtres d'environ 64 Kio. Un tableau de gros

@@ -48,6 +48,14 @@ export function mergeLlamaParams(partial?: Partial<LlamaParams> | null): LlamaPa
 }
 
 /**
+ * Threads HTTP réellement passés à llama-server : plancher `parallel + 4`
+ * (model_registry.effective_threads_http, HTTP_THREADS_HEADROOM).
+ */
+export function effectiveThreadsHttp(p: Pick<LlamaParams, "threads_http" | "parallel">): number {
+  return Math.max(p.threads_http, p.parallel + 4);
+}
+
+/**
  * Reproduit exactement ModelDefinition.build_llama_cmd() (sans secrets :
  * LLAMA_API_KEY est transmis par variable d'environnement, jamais en CLI).
  */
@@ -64,6 +72,8 @@ export function buildLlamaCommandPreview(opts: {
     "llama-server",
     "-m",
     opts.path || "<chemin-modele.gguf>",
+    "--alias",
+    opts.id || "<id>",
     "--host",
     "127.0.0.1",
     "--port",
@@ -85,7 +95,7 @@ export function buildLlamaCommandPreview(opts: {
     "-t",
     String(p.threads),
     "--threads-http",
-    String(p.threads_http),
+    String(effectiveThreadsHttp(p)),
     "--cont-batching",
     "--cache-prompt",
     "--metrics",

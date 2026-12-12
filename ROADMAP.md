@@ -276,7 +276,7 @@ Reste ouvert, constaté pendant ce travail :
 | ID | Priorité | Constat | Conséquence | Acceptation minimale |
 |---|:---:|---|---|---|
 | `OPS-013` | P1 | Toute migration de schéma, même un simple index comme la migration 3, rend fatal le rollback automatique de code d'`update.sh` : l'ancien code refuse une base plus récente que lui | Une recette en échec après mise à jour laisse le service arrêté jusqu'à restauration manuelle de la sauvegarde `.pre-migration` | Rollback qui restaure aussi la base, ou migrations rétro-compatibles déclarées comme telles et tolérées par l'ancien code |
-| `PERF-009` | P2 | Le traitement JSON par tranches ne découpe que les tableaux de premier niveau | Une réponse d'embeddings sans pooling de 5,4 Mo fige encore la boucle 58 ms | Découpage des tableaux imbriqués, ou relais sans réencodage quand rien n'est à réécrire |
+| `PERF-009` | P2 | Le traitement JSON par tranches ne découpe que les tableaux de premier niveau. Le relais sans réencodage est livré (12 décembre 2026) : reste le décodage, toujours nécessaire pour lire `usage` | Une réponse d'embeddings sans pooling de 5,4 Mo fige encore la boucle pendant son décodage (environ la moitié des 58 ms) | Découpage des tableaux imbriqués au décodage, ou lecture de `usage` sans décodage complet |
 | `PERF-010` | P2 | Les gains SQLite sont mesurés sur macOS, sans `fsync` réel | Le gain de `synchronous=NORMAL` sur Linux n'est pas chiffré | Mesure sur le matériel de staging (à joindre à `TST-004`) |
 | `CLU-006` | P2 | Une opération d'agent encore en attestation, donc sans manager, survit à un `unload-all` et peut charger son modèle ensuite | Modèle rechargé après un déchargement global ; l'inventaire le réadopte | `unload-all` annule aussi les opérations sans manager |
 | `GPU-003` | P3 | Un identifiant MIG n'est pas confronté à `nvidia-smi -L` ; `production.py::read_vram` garde sa propre analyse de `nvidia-smi` | Une faute de frappe dans un UUID MIG n'est qu'un avertissement de `doctor` | Vérification des UUID MIG, dernière analyse dupliquée supprimée |
@@ -563,6 +563,45 @@ Reste ouvert :
 La suggestion MTP reprend la limite d'`OPS-029` : la présence d'une tête MTP dans
 le GGUF ne prouve pas que le runtime épinglé sait l'exécuter pour cette
 architecture.
+
+### Latence de la gateway (12 décembre 2026)
+
+Revue du temps ajouté par la gateway elle-même, hors qualité des modèles.
+Comportement décrit dans [`docs/architecture.md`](docs/architecture.md) et
+[`docs/deployment.md`](docs/deployment.md). Livré, chaque point avec ses tests :
+
+- **Démarrage à froid.** La sonde `/health` d'un chargement est réveillée par
+  la ligne `model loaded` de llama-server (jusqu'à 1 s gagnée par chargement) ;
+  plafond de la sonde ramené à 0,5 s. `PRELOAD_MODELS` charge des modèles au
+  démarrage, sans éviction, pour le premier appel après un redémarrage ou une
+  mise à jour.
+- **Threads HTTP de llama-server.** Plancher `parallel + 4` : avec
+  `threads_http` ≤ `parallel` (défaut 4 pour 4 slots, 2 dans les profils de
+  `tuning.py`), une sonde ou une connexion keep-alive au repos faisait
+  attendre une requête avant sa lecture.
+- **Relais sans décodage.** llama-server est lancé avec `--alias` ; un chunk
+  SSE sans `usage` ni `timings` et déjà sous l'identifiant public repart sans
+  `json.loads`/`json.dumps`, et un corps non streamé dans ce cas sans
+  réencodage.
+- **Middleware ASGI pur** pour le journal d'accès et `X-Request-Id`, à la place
+  de `BaseHTTPMiddleware` (une tâche et un canal mémoire par chunk streamé).
+- **Quota en mémoire.** La somme de 30 jours (15 ms pour 800 000 lignes),
+  refaite avant chaque requête d'un compte limité, est relue au plus toutes
+  les 60 s et augmentée par chaque ligne d'usage ; elle ne peut que
+  surestimer.
+- **Déploiement.** uvicorn `--timeout-keep-alive 75` (au-dessus des 60 s de
+  l'upstream nginx). `client_body_buffer_size` reste à 128k : nginx lit le
+  corps avant l'authentification, un tampon plus grand amplifierait un envoi
+  lent anonyme.
+
+Reste ouvert :
+
+| ID | Priorité | Constat | Conséquence | Acceptation minimale |
+|---|:---:|---|---|---|
+| `PERF-011` | P2 | Gains non chiffrés sur GPU : aucune mesure avant/après de ces changements sur le matériel de staging | Ordres de grandeur estimés, pas mesurés | Campagne TTFT et latence bout en bout avant/après (à joindre à `TST-004`), dépend d'`OBS-001` |
+| `PERF-012` | P2 | `kv_unified: false` (défaut) avec `parallel: 4` donne vraisemblablement à chaque slot un quart de `ctx_size` sur le runtime épinglé (non vérifié) | Prompts longs refusés et cache de prompt moins réutilisé | Vérifier `n_ctx_seq` dans le relevé de chargement, puis décider du défaut avec le labo |
+| `PERF-013` | P3 | Une éviction attend jusqu'à 10 s la sortie de llama-server après SIGTERM, sous le verrou de capacité, et les évictions se suivent une à une | Un chargement à froid qui doit libérer plusieurs modèles attend leur arrêt successif | Grâce courte pour un modèle sans requête active, ou attente de sortie hors du verrou en gardant la VRAM comptée |
+| `PERF-014` | P3 | En cluster, l'orchestrateur interroge l'opération de chargement d'un nœud toutes les 0,2 s | Environ 100 ms de plus par chargement à froid distant | Attente longue (long-poll) côté node agent |
 
 ## 5. Vision produit
 

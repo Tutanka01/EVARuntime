@@ -7,8 +7,8 @@ Couvre :
     (slot GPU occupé, modèle pinné). La requête upstream est désormais
     annulée, une ligne d'usage 499 écrite, et le pin relâché ;
   - le même scénario sous un VRAI uvicorn, avec le middleware HTTP de
-    main.py (`BaseHTTPMiddleware`), dont le relais de `http.disconnect` a
-    varié selon les versions de Starlette ;
+    main.py (`RequestLogMiddleware`, ASGI pur ; l'ancien `BaseHTTPMiddleware`
+    relayait `http.disconnect` différemment selon les versions de Starlette) ;
   - les grosses réponses JSON (embeddings) : parse/sérialisation par
     tranches, octets identiques à `JSONResponse`, boucle non gelée.
 """
@@ -297,7 +297,7 @@ async def test_client_disconnect_row_carries_no_shape(restore_http_client, usage
 def _real_app(manager: FakeManager) -> FastAPI:
     """Même forme que main.app : middleware HTTP de main.py + route proxifiée."""
     app = FastAPI()
-    app.middleware("http")(main.log_requests)
+    app.add_middleware(main.RequestLogMiddleware)
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -489,6 +489,49 @@ async def test_large_body_with_nan_fails_like_jsonresponse(restore_http_client, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("inputs", [1, 64], ids=["small", "large"])
+async def test_public_model_body_is_relayed_without_reencoding(
+    restore_http_client, usage_rows, monkeypatch, inputs,
+):
+    """
+    Backend lancé avec `--alias` : `model` vaut déjà l'id public, les octets
+    du backend repartent tels quels et aucun réencodage n'a lieu.
+    """
+    payload = _embeddings_payload(inputs, 1024)
+    payload["model"] = "public-model"
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+
+    async def _no_dumps(*_args, **_kwargs):
+        raise AssertionError("réencodage inattendu")
+
+    monkeypatch.setattr(proxy, "_dumps_cooperative", _no_dumps)
+    response = await _proxy_body(raw)
+    await _settle()
+
+    assert response.body == raw
+    assert response.headers["content-type"] == "application/json"
+    assert int(response.headers["content-length"]) == len(raw)
+    assert usage_rows[0]["prompt_tokens"] == 12
+
+
+@pytest.mark.anyio
+async def test_other_model_name_is_still_rewritten(restore_http_client, usage_rows):
+    """Contrôle négatif : un autre nom de modèle n'est jamais relayé tel quel."""
+    raw = json.dumps(_embeddings_payload(1, 8)).encode()
+    response = await _proxy_body(raw)
+    assert b"/srv/models/embed.gguf" not in response.body
+    assert json.loads(response.body)["model"] == "public-model"
+
+
+@pytest.mark.anyio
+async def test_public_model_body_with_nan_still_fails(restore_http_client, usage_rows):
+    """NaN n'est pas du JSON : même sous l'id public, pas de relais brut."""
+    raw = b'{"model": "public-model", "data": [NaN], "pad": "' + b"x" * 300_000 + b'"}'
+    with pytest.raises(ValueError):
+        await _proxy_body(raw)
+
+
+@pytest.mark.anyio
 async def test_large_body_does_not_freeze_the_event_loop(restore_http_client, usage_rows):
     """
     Pendant le traitement d'une grosse réponse, les autres tâches avancent.
@@ -622,3 +665,15 @@ async def test_windowed_array_codec_matches_plain_json(monkeypatch, window, payl
         assert data == json.loads(raw)
         data["model"] = "public-model"
         assert await proxy._dumps_cooperative(data) == JSONResponse(content=data).body
+
+
+@pytest.mark.anyio
+async def test_duplicate_model_key_is_never_relayed_raw(restore_http_client, usage_rows):
+    """
+    `json.loads` garde la DERNIÈRE clé en double : un corps dont le dernier
+    `model` est public cacherait un premier `model` interne. Pas de relais brut.
+    """
+    raw = b'{"model":"/srv/models/secret.gguf","object":"list","model":"public-model","data":[]}'
+    response = await _proxy_body(raw)
+    assert b"secret.gguf" not in response.body
+    assert json.loads(response.body)["model"] == "public-model"

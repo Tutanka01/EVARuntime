@@ -173,6 +173,12 @@ class Settings(BaseSettings):
     idle_timeout_seconds: int = 300
     model_load_timeout_seconds: int = 180
     idle_check_interval_seconds: int = 30
+    # Modèles chargés en tâche de fond au démarrage (CSV ou tableau JSON, mode
+    # local) : la première requête après un redémarrage ou une mise à jour ne
+    # paie plus le chargement à froid. Vide = aucun préchargement. Pour qu'un
+    # modèle reste ensuite chaud, lui donner `idle_timeout_seconds: 0`.
+    # Même contrainte d'annotation que `allowed_model_dirs`.
+    preload_models: str | list[str] = Field(default_factory=list)
 
     # ── Robustesse cycle de vie (shutdown / réconciliation / orphelins) ───────
     # Drain des requêtes actives au SIGTERM : durée max d'attente que les modèles
@@ -509,6 +515,11 @@ class Settings(BaseSettings):
     @classmethod
     def split_autotune_schedule_models(cls, v: object) -> object:
         return split_list_setting(v, "AUTOTUNE_SCHEDULE_MODELS")
+
+    @field_validator("preload_models", mode="before")
+    @classmethod
+    def split_preload_models(cls, v: object) -> object:
+        return split_list_setting(v, "PRELOAD_MODELS")
 
     @field_validator("autotune_schedule_min_interval_days")
     @classmethod

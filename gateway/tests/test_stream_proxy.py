@@ -978,14 +978,15 @@ async def test_multiline_event_is_kept_whole(restore_http_client):
 async def test_trailing_event_without_blank_line_is_flushed(restore_http_client):
     """Fin de flux sans ligne vide finale : le dernier événement n'est pas perdu."""
     chunks = await _relay(b'data: {"choices":[]}\n\ndata: [DONE]')
-    assert chunks == [b'data: {"choices": []}\n\n', b"data: [DONE]\n\n"]
+    # Rien à réécrire : les octets du backend, tels quels.
+    assert chunks == [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"]
 
 
 @pytest.mark.anyio
 async def test_crlf_and_extra_blank_lines_are_normalised(restore_http_client):
     """CRLF et lignes vides surnuméraires : aucun chunk vide relayé."""
     chunks = await _relay(b'\r\n\r\ndata: {"choices":[]}\r\n\r\n\r\ndata: [DONE]\r\n\r\n')
-    assert chunks == [b'data: {"choices": []}\n\n', b"data: [DONE]\n\n"]
+    assert chunks == [b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"]
 
 
 @pytest.mark.anyio
@@ -1003,6 +1004,96 @@ async def test_usage_and_ttft_still_captured_with_event_framing(
     assert usage_recorder.rows[0]["prompt_tokens"] == 4
     assert usage_recorder.rows[0]["completion_tokens"] == 9
     assert telemetry.TTFT_SECONDS.snapshot().series, "TTFT enregistré"
+
+
+# ── 8 ter. Relais sans décodage quand le backend répond sous l'id public ──────
+
+def _public_stream(tokens: int) -> bytes:
+    """Flux d'un llama-server lancé avec `--alias test-model` (JSON compact)."""
+    events = [
+        'data: {"model":"test-model","choices":[{"delta":{"content":"t%d"}}]}' % i
+        for i in range(tokens)
+    ]
+    events.append(
+        'data: {"model":"test-model","choices":[],'
+        '"usage":{"prompt_tokens":7,"completion_tokens":%d}}' % tokens
+    )
+    return _sse_stream(*events, "data: [DONE]")
+
+
+@pytest.mark.anyio
+async def test_public_model_stream_is_relayed_byte_for_byte(
+    restore_http_client, usage_recorder, monkeypatch,
+):
+    """
+    Backend sous l'identifiant public : chaque événement repart avec les octets
+    du backend, et seuls le premier token (TTFT) et le chunk d'usage sont
+    décodés. Avant : `json.loads` + `json.dumps` sur chaque token.
+    """
+    decoded: list[str] = []
+    real_loads = proxy.json.loads
+
+    def _counting_loads(text, *args, **kwargs):
+        decoded.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    body = _public_stream(50)
+    monkeypatch.setattr(proxy.json, "loads", _counting_loads)
+    chunks = await _relay(body)
+    monkeypatch.setattr(proxy.json, "loads", real_loads)
+    await usage_recorder.flush()
+
+    assert b"".join(chunks) == body
+    assert len(decoded) == 2, decoded
+    assert '"usage"' in decoded[-1]
+    assert usage_recorder.rows[0]["prompt_tokens"] == 7
+    assert usage_recorder.rows[0]["completion_tokens"] == 50
+    assert isinstance(usage_recorder.rows[0]["ttft_ms"], int)
+
+
+@pytest.mark.anyio
+async def test_internal_model_name_never_leaks_after_first_token(restore_http_client):
+    """
+    Contrôle négatif du relais brut : un backend qui répond sous un autre nom
+    voit ce nom réécrit sur CHAQUE événement, y compris après le TTFT, même
+    quand le nom public figure dans le texte ou que `"model"` apparaît deux fois.
+    """
+    events = [
+        'data: {"model":"internal.gguf","choices":[{"delta":{"content":"a"}}]}',
+        'data: {"model":"internal.gguf","choices":[{"delta":{"content":"b"}}]}',
+        'data: {"model":"internal.gguf","choices":[{"delta":{"content":"\\"model\\":\\"test-model\\""}}]}',
+        'data: {"model":"test-model","x":{"model":"internal.gguf"},"choices":[]}',
+        'data: {"model" : "internal.gguf","choices":[]}',
+    ]
+    chunks = await _relay(_sse_stream(*events, "data: [DONE]"))
+    relayed = b"".join(chunks).decode()
+
+    # Seul le `model` de premier niveau est réécrit, comme avant ; l'objet
+    # imbriqué du 4e événement n'en est pas un et repart inchangé.
+    assert relayed.count("internal.gguf") == 1
+    assert '"x":{"model":"internal.gguf"}' in relayed
+    models = [event["model"] for event in _json_events(relayed)]
+    assert models == ["test-model"] * len(events)
+
+
+@pytest.mark.anyio
+async def test_usage_in_a_public_model_chunk_is_never_skipped(
+    restore_http_client, usage_recorder,
+):
+    """`usage` arrive sur un chunk par ailleurs relayable tel quel : il est lu."""
+    body = _sse_stream(
+        'data: {"model":"test-model","choices":[{"delta":{"content":"a"}}]}',
+        'data: {"model":"test-model","choices":[{"delta":{"content":"usage"}}]}',
+        'data: {"model":"test-model","choices":[{"delta":{"content":"b"}}],'
+        '"usage":{"prompt_tokens":3,"completion_tokens":2}}',
+        "data: [DONE]",
+    )
+    chunks = await _relay(body)
+    await usage_recorder.flush()
+
+    assert b"".join(chunks) == body
+    assert usage_recorder.rows[0]["prompt_tokens"] == 3
+    assert usage_recorder.rows[0]["completion_tokens"] == 2
 
 
 # ── 8 bis. Forme de la requête (`timings` de llama-server) dans usage_log ─────
@@ -1050,8 +1141,9 @@ async def test_stream_records_request_shape_from_final_timings(restore_http_clie
     assert isinstance(row["ttft_ms"], int) and 0 <= row["ttft_ms"] < 60_000
     # Les tokens facturés restent ceux de `usage` (qui COMPTE les tokens en cache).
     assert row["prompt_tokens"] == 100 and row["completion_tokens"] == 20
-    # Le client reçoit le chunk final tel quel, timings compris (modèle réécrit à part).
-    assert '"timings": {"cache_n": 80, "prompt_n": 20, "prompt_ms": 120.4' in relayed.decode()
+    # Le client reçoit le chunk final tel quel, timings compris (sans `model`
+    # à réécrire, ce sont les octets mêmes du backend).
+    assert '"timings":{"cache_n":80,"prompt_n":20,"prompt_ms":120.4' in relayed.decode()
 
 
 @pytest.mark.anyio
