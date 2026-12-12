@@ -2253,6 +2253,13 @@ Le heartbeat reste une lecture mémoire sans sous-processus ; son champ optionne
 l'orchestrateur. L'endpoint protégé `GET /agent/gpus` force au besoin une
 actualisation et expose le diagnostic détaillé.
 
+Le heartbeat porte aussi l'identité de l'agent : `agent_version` (version
+produit, `gateway/version.py`, au lieu d'un `1.0.0` codé en dur) et
+`protocol_version` (`NODE_PROTOCOL_VERSION` de `cluster/node_protocol.py`,
+actuellement `2`). Un agent antérieur n'envoie pas ce champ : il est lu comme
+`0`, donc reconnaissable. La gateway ne compare pas encore ces versions ; le
+refus d'un agent décalé viendra avec la négociation de capabilities.
+
 Le registre est central mais les artefacts ne le sont pas : `path` et
 `mmproj_path` doivent résoudre vers des fichiers identiques, aux mêmes chemins
 absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.

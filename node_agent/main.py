@@ -57,7 +57,9 @@ import llama_metrics
 from llama_version import enforce_llama_min_build
 from model_registry import IntegrityError, ModelRegistry
 from server_manager import ModelState, ServerManager, format_url_host
+from version import VERSION as PRODUCT_VERSION  # → gateway/version.py
 from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadRequest,
     LoadResponse,
     ModelStateOnNode,
@@ -1313,7 +1315,10 @@ class _AgentState:
         used = self._used_vram()
         return NodeHealth(
             status="ok",
-            agent_version="1.0.0",
+            # Version produit réelle (plus de "1.0.0" codé en dur) et version
+            # du protocole parlé : la gateway pourra refuser un agent décalé.
+            agent_version=PRODUCT_VERSION,
+            protocol_version=NODE_PROTOCOL_VERSION,
             total_vram_gb=settings.total_vram_gb,
             used_vram_gb=round(used, 2),
             available_vram_gb=round(max(0.0, self._available_vram()), 2),
@@ -1496,7 +1501,7 @@ logging.basicConfig(
 app = FastAPI(
     title="LLM Gateway — Node Agent",
     description="Agent de contrôle d'un nœud GPU. Accès réservé à l'orchestrateur.",
-    version="1.0.0",
+    version=PRODUCT_VERSION,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
