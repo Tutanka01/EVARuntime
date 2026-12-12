@@ -10,11 +10,14 @@
 #   0  mise à jour déployée
 #   1  échec : la version précédente a été restaurée et l'agent tourne à nouveau
 #   3  nœud occupé : générations en cours après --drain-timeout, rien modifié
+#   4  activité de l'agent impossible à établir (secret refusé, certificat
+#      différent, réponse illisible…) : rien modifié, --force pour passer outre
 #   9  INDISPONIBILITÉ : rollback effectué mais l'agent ne redémarre pas
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 EXIT_NODE_BUSY=3
+EXIT_NODE_ACTIVITY_UNKNOWN=4
 EXIT_SERVICE_DOWN=9
 
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
@@ -61,7 +64,9 @@ Usage: sudo bash update-agent.sh [--dry-run] [--no-pull] [--drain-timeout S] [--
   --drain-timeout S  Avant d'arrêter l'agent, attendre au plus S secondes (défaut
                      300) qu'aucun llama-server ne traite de requête. Toujours
                      occupé au-delà : abandon sans rien modifier (code 3) ;
-                     drainez d'abord le nœud depuis la gateway.
+                     drainez d'abord le nœud depuis la gateway. Activité
+                     impossible à établir (secret refusé, certificat
+                     différent…) : abandon aussi (code 4).
   --force            Arrêter l'agent sans attendre : les générations en cours
                      sur ce nœud sont interrompues.
 
@@ -289,6 +294,9 @@ if [[ "$WAS_ACTIVE" == true ]]; then
         discard_staged_venv
         if (( DRAIN_STATUS == AGENT_DRAIN_EXIT_BUSY )); then
             exit "$EXIT_NODE_BUSY"
+        fi
+        if (( DRAIN_STATUS == AGENT_DRAIN_EXIT_UNKNOWN )); then
+            exit "$EXIT_NODE_ACTIVITY_UNKNOWN"
         fi
         exit "$DRAIN_STATUS"
     fi

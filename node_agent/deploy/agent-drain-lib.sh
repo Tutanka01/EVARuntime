@@ -16,14 +16,17 @@
 #     de santé (son SAN ne couvre pas 127.0.0.1 : curl --cacert échouerait) ;
 #   • elle lit /agent/health et /agent/metrics, déjà servis par les agents en
 #     place : la mise à jour DEPUIS une version antérieure est protégée aussi.
-# Agent arrêté ou injoignable : rien à interrompre, la mise à jour continue
-# comme avant ce garde.
+# Seule une connexion REFUSÉE (rien n'écoute : agent arrêté) laisse continuer.
+# Secret refusé, certificat différent, réponse illisible ou délai dépassé :
+# l'agent sert peut-être, on n'arrête rien (code 4), sauf --force.
 
 AGENT_DRAIN_EXIT_BUSY=3
+AGENT_DRAIN_EXIT_UNKNOWN=4
 
 # agent_drain_gate <python> <preflight.py> <env_file> <drain_timeout> <force> [poll_interval]
-# 0 : on peut arrêter l'agent. 3 : toujours occupé après drain_timeout, RIEN n'a
-# été modifié. Autre : la vérification elle-même a échoué (configuration).
+# 0 : on peut arrêter l'agent. 3 : toujours occupé après drain_timeout. 4 :
+# activité impossible à établir. Dans les deux cas RIEN n'a été modifié.
+# Autre : la vérification elle-même a échoué (configuration).
 agent_drain_gate() {
     local python="$1" preflight="$2" env_file="$3" drain_timeout="$4" force="$5"
     local poll_interval="${6:-5}" status=0
@@ -42,8 +45,12 @@ agent_drain_gate() {
     if (( status == AGENT_DRAIN_EXIT_BUSY )); then
         printf '[ERREUR] %s\n' \
             "Mise à jour abandonnée : des générations tournent encore sur ce nœud après ${drain_timeout} s ; rien n'a été modifié." \
-            "  Drainez d'abord le nœud depuis la gateway (plus aucune requête routée vers lui), puis relancez." \
+            "  Drainez d'abord le nœud depuis la gateway (POST /admin/cluster/nodes/<id>/drain, attendre active_requests == 0), puis relancez." \
             "  --drain-timeout <s> attend plus longtemps ; --force arrête l'agent sans attendre (générations interrompues)." >&2
+    elif (( status == AGENT_DRAIN_EXIT_UNKNOWN )); then
+        printf '[ERREUR] %s\n' \
+            "Mise à jour abandonnée : activité de l'agent impossible à établir (voir ci-dessus) ; rien n'a été modifié." \
+            "  Corrigez la cause et relancez, ou --force pour arrêter l'agent quand même (générations interrompues)." >&2
     elif (( status != 0 )); then
         printf '[ERREUR] %s\n' \
             "Vérification de l'activité de l'agent impossible (code $status) ; rien n'a été modifié." >&2
