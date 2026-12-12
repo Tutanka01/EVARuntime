@@ -616,8 +616,8 @@ modifiées), avec leur origine : `admin` (console), `v1` (requête API),
 # Derniers événements, le plus récent d'abord (limit : 1 à 200, défaut 50)
 curl -s "$GW/admin/models/qwen3-32b/events?limit=20" -H "Authorization: Bearer $ADMIN_SECRET"
 # → [{id, created_at, kind, source, detail, data: {returncode, exit, exit_hint,
-#     load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node},
-#     acknowledged_at}]
+#     load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node,
+#     reason}, acknowledged_at}]
 
 # Acquitter : le badge disparaît, les événements restent consultables
 curl -s -X POST "$GW/admin/models/qwen3-32b/events/ack" -H "Authorization: Bearer $ADMIN_SECRET"
@@ -630,7 +630,9 @@ masqués) ; `request_id` permet de retrouver la requête dans les journaux du
 service. Aucun utilisateur, aucune clé, aucun prompt. Rétention : 90 jours, et
 200 événements par modèle au plus. En cluster, seuls les chargements vus par la
 gateway sont journalisés (succès, échec de placement ou du nœud) : les crashs
-sur un nœud restent dans les journaux du node-agent.
+sur un nœud restent dans les journaux du node-agent. Une copie déchargée parce
+que son nœud est en drain est journalisée `idle_unloaded` avec
+`data.reason = "drained"` (et `node`), sans `idle_seconds`.
 
 **Ce que le diagnostic lit, et ce qu'il ne lit pas.** Le trafic vient de
 `usage_log`, limité au modèle : horodatage, durée, tokens, code HTTP et, pour
@@ -962,6 +964,61 @@ La sémantique exacte dépend du mode :
 | Local | Durée réelle du chargement, mesurée par la gateway du lancement du sous-processus à la santé OK — la même valeur figure désormais dans le log « llama-server prêt … en N.N s » |
 | Cluster | Durée de l'opération de chargement sur le node-agent, du `POST` initial à son état terminal (réseau et polling inclus), côté orchestrateur — cohérente avec l'histogramme labellisé par nœud |
 | Cluster, modèle déjà chargé sur le nœud | `null` : le chargement d'origine n'a pas été observé par l'orchestrateur, aucune valeur n'est inventée |
+
+### Cluster : nœuds, drain et maintenance
+
+En `CLUSTER_MODE=cluster`, `GET /admin/cluster` décrit chaque nœud : `online`,
+`draining`, `active_requests` (requêtes en vol sur l'ensemble de ses copies),
+VRAM annoncée par l'agent, ports libres et `loaded_models[]` (avec l'URL interne
+du `llama-server`, l'identité de génération, `idle_seconds` et
+`active_requests` par copie). En mode local la route répond `200` avec une liste
+vide.
+
+**Drain d'un nœud.** Un nœud en drain ne reçoit plus aucun placement et ses
+copies ne sont plus confiées aux nouvelles requêtes : celles-ci sont servies
+par une copie ailleurs, chargée au besoin (la queue de capacité s'applique si
+aucun autre nœud n'a la place). Les requêtes en vol, streams compris, finissent
+normalement ; chaque copie est déchargée dès qu'elle n'a plus de requête active,
+même si son modèle est réglé `idle_timeout_seconds: 0`. Un chargement déjà
+lancé sur le nœud au moment du drain se termine, sert sa requête, puis est
+déchargé de la même façon.
+
+```bash
+# Mettre en drain (idempotent) : renvoie l'entrée du nœud
+curl -s -X POST "$GW/admin/cluster/nodes/dgx-spark-b/drain" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+# → {"node_id": "dgx-spark-b", "online": true, "draining": true,
+#    "active_requests": 3, "loaded_models": [...], ...}
+
+# Sortir du drain (idempotent) : routage normal, rien n'est rechargé d'avance
+curl -s -X DELETE "$GW/admin/cluster/nodes/dgx-spark-b/drain" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+Nœud inconnu : `404`. Mode local : `501`. La bascule par l'API est un état
+runtime, **perdu au redémarrage de la gateway** ; la forme durable est la clé
+`draining: true` du nœud dans `nodes.yaml` (lue au démarrage, voir
+[deployment.md](deployment.md)). Un cluster dont tous les nœuds en ligne sont
+en drain refuse les requêtes par le `503` habituel « aucun placement » (message
+mentionnant le drain), comme un cluster entièrement hors ligne ; un modèle
+`pin_to_node` sur un nœud en drain est refusé de la même façon.
+
+**Procédure de maintenance d'un nœud** (mise à jour du node-agent, du pilote ou
+du `llama-server`) :
+
+1. `POST /admin/cluster/nodes/<id>/drain`.
+2. Attendre que l'entrée du nœud dans `GET /admin/cluster` affiche
+   `active_requests == 0` **et** `loaded_models` vide. La gateway décharge chaque
+   copie à la fin de sa dernière requête ; une copie qu'elle n'a pas pu
+   décharger (nœud occupé, unload non confirmé) est retentée à chaque
+   heartbeat.
+3. Mettre à jour le nœud (agent, runtime), puis vérifier qu'il revient
+   `online: true`.
+4. `DELETE /admin/cluster/nodes/<id>/drain`.
+
+Pour une maintenance qui doit survivre à un redémarrage de la gateway, poser
+`draining: true` dans `nodes.yaml`, redémarrer, puis retirer la clé une fois le
+nœud rétabli.
 
 ### Surveiller la VRAM GPU
 
@@ -1659,11 +1716,18 @@ curl -s -X POST "$GW/admin/models" \
 - `vram_gb` doit être strictement supérieur à 0 et au plus le budget VRAM net
 - les types sont stricts, les champs inconnus sont refusés et `capabilities` ne
   peut contenir que `text_generation`, `streaming`, `tool_calls`, `vision`, `embeddings`
-- `sha256`, `load_timeout_seconds`, `idle_timeout_seconds`, `speculative`,
-  `mmproj_path` et `mmproj_sha256` sont acceptés et persistés comme dans
-  `models.yaml`. `idle_timeout_seconds` : absent ou `null` = `IDLE_TIMEOUT_SECONDS`,
-  `0` = jamais déchargé pour inactivité (l'éviction LRU s'applique toujours),
-  sinon de 1 à 86 400 s ; local uniquement, sans effet en cluster
+- `sha256`, `load_timeout_seconds`, `idle_timeout_seconds`, `pin_to_node`,
+  `speculative`, `mmproj_path` et `mmproj_sha256` sont acceptés et persistés
+  comme dans `models.yaml`. `idle_timeout_seconds` : absent ou `null` =
+  `IDLE_TIMEOUT_SECONDS`, `0` = jamais déchargé pour inactivité (l'éviction LRU
+  s'applique toujours), sinon de 1 à 86 400 s ; mêmes règles en cluster, où la
+  gateway décharge elle-même les copies inactives sur les nœuds
+- `pin_to_node` (cluster) : id d'un nœud de `nodes.yaml`, même grammaire qu'un id
+  de modèle. Le modèle n'est placé et servi que sur ce nœud ; nœud inconnu, hors
+  ligne ou en drain ⇒ refus immédiat (`503`, jamais d'attente de capacité ni de
+  repli ailleurs). Un `PATCH` le change ou le retire (`null`) sans décharger le
+  modèle : une copie restée sur un autre nœud n'est plus servie et redevient
+  évictable. Ignoré, sans erreur, en mode local
 
 **Pour un modèle vision**, fournir le projecteur et son empreinte via l'API ou
 dans `models.yaml` :
@@ -1802,6 +1866,9 @@ curl -s "$GW/admin/models" \
 | Méthode | Route | Description |
 |---------|-------|-------------|
 | `GET` | `/admin/status` | Budget VRAM + état de tous les modèles |
+| `GET` | `/admin/cluster` | Cluster : état de chaque nœud (`draining`, `active_requests`, copies chargées) |
+| `POST` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : mettre un nœud en drain — idempotent, `404` si inconnu, `501` en local ([procédure](#cluster--nœuds-drain-et-maintenance)) |
+| `DELETE` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : sortir un nœud du drain — idempotent |
 | `POST` | `/admin/unload` | Décharger tous les modèles chargés (`409` si une génération est active) |
 
 ### Endpoints d'inférence exposés aux utilisateurs
