@@ -56,7 +56,7 @@ import model_events
 from aio_compat import wait_for
 from capacity_errors import CapacityQueueFull, CapacityQueueTimeout
 from config import settings
-from model_registry import PLACEMENT_ONLY_KEYS, ModelDefinition, ModelRegistry
+from model_registry import GATEWAY_ONLY_KEYS, ModelDefinition, ModelRegistry
 from server_manager import admin_load_error_message
 from telemetry import CAPACITY_QUEUE_SECONDS, MODEL_LOAD_SECONDS
 
@@ -99,18 +99,20 @@ _AGENT_VERSION_MAX = 64
 def _runtime_definition(model: ModelDefinition) -> dict:
     """
     Définition d'EXÉCUTION envoyée à l'agent et hachée dans le digest de
-    déploiement : `to_dict()` sans les clés de placement (`pin_to_node`).
+    déploiement : `to_dict()` sans les clés propres à la gateway
+    (`GATEWAY_ONLY_KEYS` : `pin_to_node`, `idle_timeout_seconds`).
 
-    Changer le pin ne change pas le processus lancé : la copie déjà chargée
-    sur le nœud épinglé reste la même génération (aucun rechargement, aucun
-    409 « génération en service »), et une copie hors pin devient un simple
-    doublon évictable. Un agent non encore mis à jour, qui refuse toute clé
-    inconnue, accepte aussi cette définition (mise à jour nœud par nœud).
+    Changer le pin ou le délai d'inactivité ne change pas le processus lancé :
+    la copie déjà chargée reste la même génération (aucun rechargement, aucun
+    503 « génération en service » pendant un stream), et une copie hors pin
+    devient un simple doublon évictable. Un agent non encore mis à jour, qui
+    refuse toute clé inconnue, accepte aussi cette définition (mise à jour
+    nœud par nœud).
     """
     return {
         key: value
         for key, value in model.to_dict().items()
-        if key not in PLACEMENT_ONLY_KEYS
+        if key not in GATEWAY_ONLY_KEYS
     }
 
 

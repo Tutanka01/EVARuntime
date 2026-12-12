@@ -1335,7 +1335,7 @@ COR-004 pour *toutes* les opérations admin qui déchargent un modèle :
 | `DELETE /admin/models/{id}` | avant la suppression du registre |
 | `PATCH /admin/models/{id}` avec `enabled: false` | oui |
 | `PATCH /admin/models/{id}` avec `llama_params` | oui (hot-reload) |
-| `PATCH /admin/models/{id}` avec `idle_timeout_seconds` seul | non : lu au prochain chargement |
+| `PATCH /admin/models/{id}` avec `idle_timeout_seconds` seul | non : lu au prochain chargement (local) ; en cluster, appliqué au tour d'inactivité suivant, sans recharger la copie |
 | `POST /admin/unload` | tous les modèles chargés |
 
 Déroulé d'une de ces opérations :

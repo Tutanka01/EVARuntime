@@ -251,10 +251,13 @@ _MODEL_ENTRY_KEYS = frozenset({
     "sha256",
 })
 
-# Clés de `to_dict()` qui décrivent le PLACEMENT et non le processus lancé :
-# persistées dans le registre, mais jamais envoyées à un node-agent ni hachées
-# dans le digest de déploiement (cf. `cluster_manager._runtime_definition`).
-PLACEMENT_ONLY_KEYS = frozenset({"pin_to_node"})
+# Clés de `to_dict()` lues par la seule gateway, sans effet sur le processus
+# lancé : le placement (`pin_to_node`) et le délai d'inactivité
+# (`idle_timeout_seconds`, appliqué par la gateway en cluster, CLU-008).
+# Persistées dans le registre, mais jamais envoyées à un node-agent ni hachées
+# dans le digest de déploiement (cf. `cluster_manager._runtime_definition`) :
+# les changer ne recharge pas une copie en service.
+GATEWAY_ONLY_KEYS = frozenset({"pin_to_node", "idle_timeout_seconds"})
 
 # Bornes de `idle_timeout_seconds` (par modèle) : 0 = jamais déchargé pour
 # inactivité, sinon 1 s à 24 h. Le plancher suit celui du réglage global
@@ -766,8 +769,10 @@ class ModelDefinition:
     load_timeout_seconds: int | None = None
     # Inactivité avant déchargement (secondes), propre au modèle. None = réglage
     # global IDLE_TIMEOUT_SECONDS ; 0 = jamais déchargé pour inactivité (l'éviction
-    # LRU, elle, s'applique toujours). Lu au chargement : un changement vaut dès
-    # le prochain chargement. Ignoré sur un nœud (pas de déchargement idle en cluster).
+    # LRU, elle, s'applique toujours). Local : lu au chargement, un changement
+    # vaut dès le prochain chargement. Cluster : appliqué par la gateway, qui
+    # relit le registre à chaque tour (CLU-008) ; jamais envoyé à l'agent ni
+    # haché dans le digest (GATEWAY_ONLY_KEYS).
     idle_timeout_seconds: int | None = None
     # Cluster : id du nœud qui doit héberger le modèle (nodes.yaml). Nœud
     # inconnu, hors ligne ou en drain ⇒ refus immédiat, jamais de repli

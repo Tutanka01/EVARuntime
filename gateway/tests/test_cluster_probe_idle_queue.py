@@ -57,11 +57,20 @@ class ProbeTransport(httpx.AsyncBaseTransport):
 
 
 class IdleModelDef(FakeModelDef):
-    """Définition portant un `idle_timeout_seconds` par modèle."""
+    """
+    Définition portant un `idle_timeout_seconds` par modèle, sérialisé par
+    `to_dict()` comme le fait `ModelDefinition` (persistance du registre).
+    """
 
     def __init__(self, mid: str, vram: float, idle_timeout_seconds: int | None):
         super().__init__(mid, vram)
         self.idle_timeout_seconds = idle_timeout_seconds
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        if self.idle_timeout_seconds is not None:
+            d["idle_timeout_seconds"] = self.idle_timeout_seconds
+        return d
 
 
 @pytest.fixture
@@ -456,6 +465,35 @@ class TestIdleUnload:
             assert backend.unload_calls == ["short"]
             assert set(mgr._nodes["a"].loaded) == {"never", "default"}
             assert [e.model_id for e in events if e.kind == model_events.IDLE_UNLOADED] == ["short"]
+        finally:
+            await mgr.shutdown()
+
+
+    @pytest.mark.anyio
+    async def test_idle_timeout_change_keeps_the_copy_in_service(self):
+        # Réglage propre à la gateway : hors digest et jamais envoyé à l'agent.
+        # Haché, un PATCH de ce seul champ périmait la génération : 503
+        # « génération en service » pendant un stream, puis rechargement.
+        backend = FakeNodeBackend("a")
+        model = IdleModelDef("m1", 20.0, 300)
+        mgr = make_manager([backend], models=[model])
+        await mgr.start_health_monitor()
+        try:
+            stream = await mgr.ensure_model_loaded("m1")
+            stream.pin()
+            assert "idle_timeout_seconds" in model.to_dict()  # contrôle : persisté
+            assert "idle_timeout_seconds" not in backend.load_calls[0]
+            assert stream._info.deployment_digest == deployment_digest(
+                IdleModelDef("m1", 20.0, None).to_dict()
+            )
+
+            model.idle_timeout_seconds = 600
+            handle = await asyncio.wait_for(mgr.ensure_model_loaded("m1"), 1.0)
+            assert handle._info is stream._info
+            assert len(backend.load_calls) == 1
+            assert backend.unload_calls == []
+            assert mgr._idle_timeout_for("m1") == 600
+            stream.unpin()
         finally:
             await mgr.shutdown()
 
