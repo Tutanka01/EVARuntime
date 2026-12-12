@@ -21,6 +21,7 @@ from cluster.cluster_manager import (
     _PendingLoad,
 )
 import cluster.cluster_manager as cm_module
+from config import settings
 from cluster.node_client import LocalNodeAdapter
 from cluster.node_protocol import LoadResponse, NodeHealth, deployment_digest
 from tests.test_cluster_manager import (
@@ -72,7 +73,11 @@ class DigestModelDef(FakeModelDef):
 
 class TestReplacementKeepsPins:
     @pytest.mark.anyio
-    async def test_data_plane_failure_then_replacement_never_evicts_pinned_stream(self):
+    async def test_data_plane_failure_then_replacement_never_evicts_pinned_stream(
+        self, monkeypatch
+    ):
+        # Refus immédiat attendu : queue d'admission désactivée (COR-019).
+        monkeypatch.setattr(settings, "capacity_queue_enabled", False)
         backend = FakeNodeBackend("a", total_vram=48.0)
         mgr = make_manager(
             [backend], models=[FakeModelDef("m1", 20.0), FakeModelDef("big", 40.0)]
@@ -141,7 +146,10 @@ class TestReplacementKeepsPins:
 
 class TestStaleHeartbeat:
     @pytest.mark.anyio
-    async def test_stale_health_does_not_drop_load_finished_during_round_trip(self):
+    async def test_stale_health_does_not_drop_load_finished_during_round_trip(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "capacity_queue_enabled", False)
         backend = SlowHealthBackend("a", total_vram=48.0)
         mgr = make_manager(
             [backend], models=[FakeModelDef("m1", 20.0), FakeModelDef("big", 40.0)]

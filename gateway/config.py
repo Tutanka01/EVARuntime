@@ -348,6 +348,14 @@ class Settings(BaseSettings):
     cluster_health_interval: int = 10
     # Échecs consécutifs avant de marquer un nœud offline
     cluster_health_failures_to_offline: int = 3
+    # Sonde du plan de données (CLU-007) : à chaque heartbeat, GET /health
+    # direct vers chaque llama-server routable. Seules une erreur de transport
+    # ou l'absence de réponse dans ce délai (s) comptent comme un échec ; tout
+    # statut HTTP prouve que le processus répond.
+    cluster_data_plane_probe_timeout: float = 5.0
+    # Échecs consécutifs de la sonde avant d'invalider la route de la copie,
+    # comme un échec vu par le proxy. 0 = sonde désactivée.
+    cluster_data_plane_failures: int = 3
 
     @field_validator(
         "llama_server_min_build",
@@ -383,6 +391,8 @@ class Settings(BaseSettings):
         "cluster_unload_timeout",
         "cluster_health_interval",
         "cluster_health_failures_to_offline",
+        "cluster_data_plane_probe_timeout",
+        "cluster_data_plane_failures",
         "autotune_schedule_min_interval_days",
         "autotune_schedule_quiet_minutes",
         mode="before",
@@ -546,8 +556,20 @@ class Settings(BaseSettings):
             raise ValueError(f"Valeur cluster doit être ≥ 1, reçu : {v}")
         return v
 
+    @field_validator("cluster_data_plane_failures")
+    @classmethod
+    def validate_data_plane_failures(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(
+                f"cluster_data_plane_failures doit être ≥ 0 (0 = sonde désactivée), reçu : {v}"
+            )
+        return v
+
     @field_validator(
-        "cluster_request_timeout", "cluster_load_timeout", "cluster_unload_timeout"
+        "cluster_request_timeout",
+        "cluster_load_timeout",
+        "cluster_unload_timeout",
+        "cluster_data_plane_probe_timeout",
     )
     @classmethod
     def validate_cluster_timeout_positive(cls, v: float) -> float:
