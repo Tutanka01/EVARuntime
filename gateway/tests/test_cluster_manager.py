@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import telemetry
+from config import settings
 
 from cluster.cluster_manager import (
     ClusterManager,
@@ -508,12 +510,19 @@ def make_adapter(backend: FakeNodeBackend) -> LocalNodeAdapter:
     return LocalNodeAdapter(backend._nid, backend)
 
 
+def alive_data_plane() -> httpx.MockTransport:
+    """llama-server simulé toujours joignable : la sonde data-plane (CLU-007)
+    ne touche jamais le réseau réel pendant les tests."""
+    return httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
+
+
 def make_manager(
     backends: list[FakeNodeBackend],
     models: list[FakeModelDef] | None = None,
     *,
     health_interval: int = 1,
     failures_threshold: int = 3,
+    data_plane_transport: httpx.AsyncBaseTransport | None = None,
 ) -> ClusterManager:
     if models is None:
         models = [FakeModelDef("m1", 20.0), FakeModelDef("m2", 40.0)]
@@ -524,6 +533,7 @@ def make_manager(
         nodes=adapters,
         health_interval=health_interval,
         health_failures_to_offline=failures_threshold,
+        data_plane_transport=data_plane_transport or alive_data_plane(),
     )
 
 
@@ -1489,7 +1499,9 @@ class TestHeartbeatProtocolFailures:
 
 class TestActiveRequestSafety:
     @pytest.mark.anyio
-    async def test_cluster_never_evicts_pinned_model(self):
+    async def test_cluster_never_evicts_pinned_model(self, monkeypatch):
+        # Refus immédiat attendu : queue d'admission désactivée (COR-019).
+        monkeypatch.setattr(settings, "capacity_queue_enabled", False)
         backend = FakeNodeBackend("a", total_vram=48.0)
         models = [FakeModelDef("old", 40.0), FakeModelDef("new", 40.0)]
         mgr = make_manager([backend], models=models)

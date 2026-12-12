@@ -45,6 +45,10 @@ def make_settings(**overrides: object) -> Settings:
         ("cluster_load_timeout", 0),
         ("cluster_health_interval", 0),
         ("cluster_health_failures_to_offline", 0),
+        ("cluster_data_plane_probe_timeout", 0),
+        ("cluster_data_plane_probe_timeout", math.inf),
+        ("cluster_data_plane_failures", -1),
+        ("cluster_data_plane_failures", True),
         ("autotune_schedule_min_interval_days", 0),
         ("autotune_schedule_min_interval_days", 366),
         ("autotune_schedule_quiet_minutes", 4),
@@ -55,6 +59,11 @@ def make_settings(**overrides: object) -> Settings:
 def test_rejects_out_of_range_scalar_settings(field: str, value: object) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
+
+
+def test_data_plane_probe_can_be_disabled() -> None:
+    # 0 désactive la sonde data-plane (CLU-007) : valeur admise, pas une erreur.
+    assert make_settings(cluster_data_plane_failures=0).cluster_data_plane_failures == 0
 
 
 def test_rejects_boolean_disguised_as_numeric_setting() -> None:

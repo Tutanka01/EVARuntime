@@ -77,6 +77,14 @@ class NoPlacementError(RuntimeError):
     """Aucun placement n'est possible — message explicatif côté `args`."""
 
 
+class CapacityUnavailableError(NoPlacementError):
+    """
+    Aucun placement MAINTENANT, mais un nœud candidat pourrait accueillir le
+    modèle une fois ses copies pinnées ou en chargement libérées : l'appelant
+    peut attendre (queue d'admission, COR-019) au lieu d'échouer.
+    """
+
+
 # ── Calculs utilitaires ───────────────────────────────────────────────────────
 
 def max_potential_vram(node: NodeSnapshot) -> float:
@@ -87,6 +95,19 @@ def max_potential_vram(node: NodeSnapshot) -> float:
     """
     evictable_vram = sum(m.vram_gb for m in node.loaded_models if m.is_evictable)
     return node.available_vram_gb + evictable_vram
+
+
+def could_fit_once_released(node: NodeSnapshot, vram_needed: float) -> bool:
+    """
+    Le nœud accueillerait-il le modèle si TOUTES ses copies suivies (pinnées et
+    chargements en cours compris) étaient parties ? Distingue une saturation
+    temporaire d'un modèle trop gros pour ce nœud. La VRAM d'un processus que
+    l'orchestrateur ne suit pas n'est jamais comptée comme libérable.
+    """
+    tracked_vram = sum(m.vram_gb for m in node.loaded_models)
+    if node.available_vram_gb + tracked_vram < vram_needed:
+        return False
+    return node.free_ports + len(node.loaded_models) >= 1
 
 
 def build_eviction_plan(
@@ -161,7 +182,8 @@ def pick_node(model: ModelToPlace, nodes: list[NodeSnapshot]) -> tuple[NodeSnaps
          (minimise le résidu, optimise le packing).
       2. Sinon : nœuds qui peuvent l'accueillir APRÈS éviction LRU → on choisit
          celui qui doit évincer le MOINS de VRAM.
-      3. Sinon : NoPlacementError.
+      3. Sinon : CapacityUnavailableError si un candidat l'accueillerait une
+         fois ses copies pinnées libérées, NoPlacementError sinon.
 
     Retourne (nœud_choisi, plan_d_eviction). Le plan est vide si capacité immédiate.
 
@@ -219,7 +241,13 @@ def pick_node(model: ModelToPlace, nodes: list[NodeSnapshot]) -> tuple[NodeSnaps
         eviction_candidates.append((node, plan))
 
     if not eviction_candidates:
-        raise NoPlacementError(
+        # Même message dans les deux cas ; seul le type dit si attendre a un sens.
+        error = (
+            CapacityUnavailableError
+            if any(could_fit_once_released(n, model.vram_gb) for n in candidates)
+            else NoPlacementError
+        )
+        raise error(
             f"Aucun nœud ne peut accueillir '{model.id}' (besoin {model.vram_gb:.1f} GB). "
             f"Tous les nœuds candidats sont saturés et leurs modèles pinnés. "
             f"Réessayer plus tard ou décharger manuellement un modèle via "
