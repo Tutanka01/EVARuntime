@@ -1,7 +1,7 @@
 # EVARuntime — feuille de route et plan de référence
 
 > Document public de direction et de priorisation.
-> Dernière mise à jour : 8 décembre 2026.
+> Dernière mise à jour : 12 décembre 2026.
 >
 > Ce document rassemble la vision produit, les résultats de l’audit du dépôt,
 > les limites connues, l’architecture cible et le plan de travail. Il ne
@@ -171,7 +171,7 @@ comme une nouvelle forêt d’issues :
 | `COR-010` | Révocation par préfixe sans interprétation wildcard SQL | Reliability |
 | `COR-012` | Réservation atomique des quotas | Reliability |
 | `COR-018` | Ne pas annoncer READY pour un modèle d’un nœud offline/stale — `status()`, `health` et `is_model_loaded()` partagent désormais le même filtre (nœud online, modèle non suspect) et un nœud n'est `online` qu'après son premier health réussi. Reste la fenêtre avant le seuil offline (`CLUSTER_HEALTH_FAILURES_TO_OFFLINE` × `CLUSTER_HEALTH_INTERVAL`), atténuée par les signalements d'échec backend | Cluster |
-| `COR-019` | Queue d’admission cohérente en mode cluster — reste ouvert ; un 503 « aucun placement » n'envoie toujours pas `Retry-After`, contrairement au mode local | Cluster |
+| `COR-019` ✅ | Queue d’admission cohérente en mode cluster — livrée le 12 décembre 2026 : un placement refusé pour la seule capacité attend comme en local (mêmes réglages `CAPACITY_QUEUE_*`, mêmes exceptions, 503 + `Retry-After`) ; un échec de chargement sur tous les nœuds reste un échec franc, sans `Retry-After` | Cluster |
 | `PERF-002` | Corriger la sémantique des Counters 24 h | Observabilité |
 | `PERF-003` | Benchmarker les performances SQLite WAL et la rétention | Observabilité |
 | `PERF-004` | Contrat tools/reasoning/streaming entre client et backend | Runtime abstraction |
@@ -207,16 +207,21 @@ changer sans que le diff du contrat apparaisse dans la revue.
 Le cluster doit aussi rendre opérables les capacités actuellement seulement
 présentes dans les modèles de données ou dans les tests :
 
-- `draining` pour préparer la maintenance d’un nœud ;
+- ✅ `draining` pour préparer la maintenance d’un nœud (`nodes.yaml`, routes
+  `/admin/cluster/nodes/{id}/drain`, console) ;
 - drain d’un modèle cohérent avec le mode local ;
 - distinction entre panne de nœud, artefact absent, incompatibilité et manque
   de capacité ;
 - inventaire des artefacts présents par digest avant placement ;
 - plusieurs réplicas et routage selon charge, queue et cache ;
 - epoch/lease/fencing contre le split-brain ;
-- négociation de version et de capabilities du protocole agent : l'agent annonce un `agent_version="1.0.0"` codé en dur que l'orchestrateur ne compare jamais, donc un décalage de version est silencieux ;
+- ✅ négociation de version du protocole agent : `NODE_PROTOCOL_VERSION`
+  annoncé par l'agent, égalité stricte ; un agent d'un autre protocole est mis
+  hors service sans être compté offline. Pas de liste de capabilities (inutile
+  tant que gateway et agents se déploient ensemble, agents d'abord) ;
 - agrégation des métriques par `(node, deployment, model)` sans écrasement ;
-- câblage réel de `pin_to_node` ou retrait de cette promesse documentaire.
+- ✅ câblage réel de `pin_to_node` (champ du registre, hors digest de
+  déploiement).
 
 ### Audit performance et qualité du 23 novembre 2026
 
@@ -315,17 +320,77 @@ Corrigé :
   rattaché au chargement actif, crash détecté sans attendre le watchdog,
   avertissement d'expiration du certificat dans le préflight.
 
-Reste ouvert, constaté pendant ce travail (`COR-018`, `COR-019`, `SEC-006` et
-`SEC-018` sont précisés dans leurs lignes plus haut) :
+Constaté pendant ce travail, puis corrigé le même jour (section suivante).
+`COR-018`, `SEC-006` et `SEC-018` restent ouverts (lignes plus haut) :
 
 | ID | Priorité | Constat | Conséquence | Acceptation minimale |
 |---|:---:|---|---|---|
-| `CLU-007` | P1 | Un nœud qui disparaît sans RST laisse les requêtes pendues jusqu'au timeout de lecture de 600 s, modèle pinné ; un `llama-server` vivant mais bloqué n'est jamais détecté (le heartbeat ne sonde que le plan de contrôle) ; aucune nouvelle tentative sur une autre copie avant le premier octet | Clients bloqués dix minutes, modèle non évinçable pendant ce temps, panne partielle invisible | Sonde de santé du data-plane ou comptage des timeouts de lecture consécutifs, et une nouvelle tentative sur une autre copie tant qu'aucun octet n'a été envoyé |
-| `SEC-022` | P2 | `ClusterLoadUncertainError` place l'identifiant du nœud et de l'opération dans le corps du 503 renvoyé aux clients `/v1` | Topologie interne visible d'un utilisateur ordinaire | Message client générique, détail au journal |
-| `CLU-008` | P2 | L'idle unload n'existe pas en mode cluster : l'agent force `idle_unload_enabled=False` et `IDLE_TIMEOUT_SECONDS` de l'agent est une configuration morte | VRAM de modèles inactifs jamais libérée, réglage par modèle sans effet | Idle unload piloté par la gateway et respectueux des réglages par modèle ; configuration morte retirée |
-| `SEC-023` | P2 | Aucun chemin de rotation d'`AGENT_SECRET` : secret unique et partagé, donc rotation = panne simultanée | Un secret divulgué ne peut être changé sans coupure | L'agent accepte le secret courant et le suivant, procédure documentée ; secrets par nœud ensuite |
-| `OPS-032` | P2 | L'unité de l'agent a `OOMPolicy=stop` : un `llama-server` tué par le noyau arrête tous les modèles du nœud ; un préflight `ExecStartPre` en échec relance l'unité sans fin (`RestartSec=5s` sans `StartLimit` explicite ne rejoint jamais la limite par défaut) ; `update-agent.sh` arrête tous les modèles sans drain ni contrôle des requêtes actives | Une OOM isolée coupe tout le nœud, une erreur de configuration boucle en silence, une mise à jour interrompt des générations | Politique OOM par modèle ou justifiée, `StartLimit*` explicites, drain ou refus de mise à jour tant que des requêtes sont actives |
-| `CLU-009` | P2 | Un unload pendant un chargement est refusé (409) au lieu d'annuler le chargement | L'opérateur doit réessayer après plusieurs minutes pour désactiver ou modifier un modèle en cours de chargement | Annulation propre d'un chargement, ou unload mis en file derrière lui |
+| `CLU-007` ✅ | P1 | Un nœud qui disparaît sans RST laisse les requêtes pendues jusqu'au timeout de lecture de 600 s, modèle pinné ; un `llama-server` vivant mais bloqué n'est jamais détecté (le heartbeat ne sonde que le plan de contrôle) ; aucune nouvelle tentative sur une autre copie avant le premier octet | Clients bloqués dix minutes, modèle non évinçable pendant ce temps, panne partielle invisible | Sonde de santé du data-plane ou comptage des timeouts de lecture consécutifs, et une nouvelle tentative sur une autre copie tant qu'aucun octet n'a été envoyé. **Livré** : keepalive TCP (≈ 30 s), sonde `/health` du data-plane, une nouvelle tentative avant le premier octet |
+| `SEC-022` ✅ | P2 | `ClusterLoadUncertainError` place l'identifiant du nœud et de l'opération dans le corps du 503 renvoyé aux clients `/v1` | Topologie interne visible d'un utilisateur ordinaire | Message client générique, détail au journal. **Livré** pour tous les 503 de chargement en cluster |
+| `CLU-008` ✅ | P2 | L'idle unload n'existe pas en mode cluster : l'agent force `idle_unload_enabled=False` et `IDLE_TIMEOUT_SECONDS` de l'agent est une configuration morte | VRAM de modèles inactifs jamais libérée, réglage par modèle sans effet | Idle unload piloté par la gateway et respectueux des réglages par modèle ; configuration morte retirée. **Livré** |
+| `SEC-023` ✅ | P2 | Aucun chemin de rotation d'`AGENT_SECRET` : secret unique et partagé, donc rotation = panne simultanée | Un secret divulgué ne peut être changé sans coupure | L'agent accepte le secret courant et le suivant, procédure documentée ; secrets par nœud ensuite. **Livré** : `AGENT_SECRET_NEXT` et preuve `preflight.py --check-health --use-next-secret` ; les secrets par nœud restent à faire |
+| `OPS-032` ✅ | P2 | L'unité de l'agent a `OOMPolicy=stop` : un `llama-server` tué par le noyau arrête tous les modèles du nœud ; un préflight `ExecStartPre` en échec relance l'unité sans fin (`RestartSec=5s` sans `StartLimit` explicite ne rejoint jamais la limite par défaut) ; `update-agent.sh` arrête tous les modèles sans drain ni contrôle des requêtes actives | Une OOM isolée coupe tout le nœud, une erreur de configuration boucle en silence, une mise à jour interrompt des générations | Politique OOM par modèle ou justifiée, `StartLimit*` explicites, drain ou refus de mise à jour tant que des requêtes sont actives. **Livré** : `OOMPolicy=continue` justifié, `StartLimitIntervalSec=300`/`StartLimitBurst=10`, `update-agent.sh` attend la fin des générations (`--drain-timeout`, `--force`), non vérifié sur un hôte systemd réel |
+| `CLU-009` ✅ | P2 | Un unload pendant un chargement est refusé (409) au lieu d'annuler le chargement | L'opérateur doit réessayer après plusieurs minutes pour désactiver ou modifier un modèle en cours de chargement | Annulation propre d'un chargement, ou unload mis en file derrière lui. **Livré** : `cancel_loading` côté agent, utilisé par l'unload admin |
+
+### Durcissement cluster du 12 décembre 2026
+
+Correctifs des constats ci-dessus et des compléments cluster, chacun avec ses
+tests de régression ; comportement décrit dans
+[`docs/architecture.md`](docs/architecture.md), [`docs/admin.md`](docs/admin.md)
+et [`docs/deployment.md`](docs/deployment.md).
+
+- **Data-plane.** Keepalive TCP sur le client d'inférence, sonde `/health` de
+  chaque copie dans le heartbeat (`CLUSTER_DATA_PLANE_PROBE_TIMEOUT`,
+  `CLUSTER_DATA_PLANE_FAILURES`), une nouvelle tentative sur un autre placement
+  avant le premier octet, messages client génériques en cluster.
+- **Cycle de vie.** Idle unload piloté par la gateway, queue d'admission
+  cluster, drain opérable, `pin_to_node`, annulation d'un chargement par
+  l'unload admin, garde de protocole (`NODE_PROTOCOL_VERSION = 2`).
+- **Node-agent et déploiement.** Rotation d'`AGENT_SECRET`, unité durcie,
+  mise à jour qui attend la fin des générations et échoue fermée si l'activité
+  est inconnue, réglages idle morts retirés.
+- **Console.** Drain/reprise d'un nœud, protocole incompatible signalé,
+  `pin_to_node` éditable, file d'admission cluster affichée.
+
+Trouvé et corrigé pendant la revue indépendante :
+
+- **Python 3.11 (préexistant, CI de `dev` rouge depuis `85865fb`).**
+  `asyncio.wait_for` y rend le résultat au lieu de lever `CancelledError`
+  quand l'appelant est annulé au tour où l'attente se termine (corrigé en
+  3.12). Debian 12 est concernée. Effets : polling de chargement cluster qui
+  ignore l'annulation en gardant ses locks, attente de capacité (locale et
+  cluster) qui évince et charge pour un client parti, annulation CLU-009
+  perdue côté agent. Tout le code produit passe par `gateway/aio_compat.wait_for` ;
+  un garde AST interdit `asyncio.wait_for` ailleurs.
+- **Pin de garde du stream (préexistant).** Le délai de 30 s du pin de garde
+  courait pendant le pré-flight : des en-têtes amont lents (file de slots,
+  prefill) faisaient tomber le pin d'une copie en plein travail.
+- **Digest de déploiement.** `idle_timeout_seconds`, lu par la seule gateway,
+  sort du digest comme `pin_to_node` : le modifier ne recharge plus la copie.
+- **Node-agent.** Un nettoyage de chargement n'est plus jamais réinterrompu
+  (un `llama-server` qui ignore SIGTERM restait vivant, port rendu) ; la garde
+  de mise à jour ne passe plus sur un 401 ou une erreur TLS.
+
+Notes de mise à jour :
+
+- mettre à jour les node-agents **avant** la gateway : une gateway à jour met
+  hors service un agent qui annonce un autre protocole ;
+- une copie dont le modèle définit `idle_timeout_seconds` est vue une fois
+  comme une ancienne génération et rechargée après la mise à jour ;
+- la première mise à jour d'un agent vers cette version exécute l'ancien
+  `update-agent.sh` : faire `git pull` d'abord pour bénéficier de la garde.
+
+Reste ouvert :
+
+| ID | Priorité | Constat | Conséquence | Acceptation minimale |
+|---|:---:|---|---|---|
+| `CLU-010` | P2 | Le node-agent ne compte plus la VRAM d'un manager en cours d'arrêt (`UNLOADING`) | Pendant les 10 à 25 s d'un arrêt, un autre modèle peut être admis alors que l'ancien processus tient encore sa VRAM | Compter la VRAM d'un manager jusqu'à la récolte de son processus |
+| `CLU-011` | P3 | Une requête déjà en cours sur un `llama-server` vivant mais bloqué n'est pas interrompue : la sonde ne fait que retirer la route | Le client attend jusqu'au timeout de lecture (600 s), copie pinnée | Interrompre les requêtes d'une copie déclarée morte, ou délai d'inactivité de stream |
+| `CLU-012` | P3 | Pas de quarantaine après l'annulation admin d'un chargement | Une requête qui attendait déjà le verrou du modèle peut relancer le chargement juste après ; l'unload l'attend puis décharge | Quarantaine courte du modèle, ou annulation des attentes |
+
+La politique systemd (`StartLimit*`, `OOMPolicy=continue`) et
+`update-agent.sh` de bout en bout restent à vérifier sur un hôte Linux réel
+(`TST-004`, `TST-005`).
 
 ### Installation en une commande (8 décembre 2026)
 
@@ -1008,13 +1073,14 @@ Exécuter TST-004/TST-005 ; la première tranche de mesure matérielle par UUID
 « Installation en une commande »). Pour le data-plane,
 autoriser le développement sur LAN privé filtré avec un avertissement clair,
 mais rendre le chiffrement obligatoire et fail-closed dans le profil de
-production. Versionner le protocole et séparer les erreurs de capacité,
-artefact et santé.
+production. Versionner le protocole (fait en décembre 2026 :
+`NODE_PROTOCOL_VERSION = 2`) et séparer les erreurs d'artefact et de santé.
 
 ### R2 — qualité de service
 
-Ajouter queue cluster, préfetch, drain opérable, réplicas, routage conscient de
-la charge et métriques de goodput.
+Ajouter préfetch, réplicas, routage conscient de la charge et métriques de
+goodput. Livrés en décembre 2026 : queue d'admission cluster, drain opérable
+et `pin_to_node`.
 
 ### R3 — abstraction runtime
 
