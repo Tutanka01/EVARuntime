@@ -23,18 +23,33 @@ if str(_AGENT_DIR) not in sys.path:
 if str(_GATEWAY_DIR) not in sys.path:
     sys.path.insert(1, str(_GATEWAY_DIR))
 
-from config import AgentSettings
+from config import AgentSettings, retired_settings_in
 from llama_version import enforce_llama_min_build
+
+
+def _read_env_file(env_file: Path) -> dict:
+    """Valeurs brutes de l'EnvironmentFile, clés inconnues comprises."""
+    return DotEnvSettingsSource(
+        AgentSettings,
+        env_file=env_file,
+        env_file_encoding="utf-8",
+    )()
+
+
+def retired_settings_warning(env_file: Path) -> str | None:
+    """Une ligne si l'EnvironmentFile définit encore des réglages retirés (CLU-008)."""
+    retired = retired_settings_in(_read_env_file(env_file))
+    if not retired:
+        return None
+    return (
+        f"réglage(s) ignoré(s) par le node-agent : {', '.join(retired)} "
+        f"(CLU-008, pas d'idle unload sur l'agent) ; retirez-les de {env_file}"
+    )
 
 
 def load_settings_file(env_file: Path) -> AgentSettings:
     """Charge exactement EnvironmentFile, sans override accidentel du shell appelant."""
-    source = DotEnvSettingsSource(
-        AgentSettings,
-        env_file=env_file,
-        env_file_encoding="utf-8",
-    )
-    raw = source()
+    raw = _read_env_file(env_file)
     missing = [
         name for name, field in AgentSettings.model_fields.items()
         if field.is_required() and name not in raw
@@ -278,7 +293,10 @@ def main() -> int:
         print(f"[ERREUR] Configuration invalide : {exc}")
         return 1
 
-    # Informatif : n'affecte jamais le code de sortie (cf. certificate_warnings).
+    # Informatifs : n'affectent jamais le code de sortie (cf. certificate_warnings).
+    retired = retired_settings_warning(args.env)
+    if retired is not None:
+        print(f"[AVERTISSEMENT] {retired}")
     for warning in certificate_warnings(configured.agent_tls_cert):
         print(f"[AVERTISSEMENT] {warning}")
 
