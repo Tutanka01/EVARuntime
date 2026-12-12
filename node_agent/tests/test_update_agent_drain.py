@@ -21,6 +21,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -50,10 +51,25 @@ class _Agent(BaseHTTPRequestHandler):
     loaded: list[str] = ["m1"]
     metrics: list[dict] = [IDLE]
     seen: list[tuple[str, str | None]] = []
+    # Pannes scénarisées pour /agent/metrics : statut HTTP, corps brut, délai.
+    metrics_status: int = 200
+    metrics_raw: bytes | None = None
+    delay: float = 0.0
 
     def do_GET(self) -> None:  # noqa: N802 — nom imposé par http.server
         cls = type(self)
         cls.seen.append((self.path, self.headers.get("Authorization")))
+        if cls.delay:
+            time.sleep(cls.delay)
+        if self.path == "/agent/metrics" and (
+            cls.metrics_status != 200 or cls.metrics_raw is not None
+        ):
+            payload = cls.metrics_raw or b""
+            self.send_response(cls.metrics_status)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self.path == "/agent/health":
             body = {"status": "ok", "loaded_model_ids": cls.loaded}
         elif self.path == "/agent/metrics":
@@ -87,6 +103,9 @@ def agent(tmp_path):
     _Agent.loaded = ["m1"]
     _Agent.metrics = [IDLE]
     _Agent.seen = []
+    _Agent.metrics_status = 200
+    _Agent.metrics_raw = None
+    _Agent.delay = 0.0
 
     env_file = tmp_path / "agent.env"
     env_file.write_text(
@@ -109,11 +128,11 @@ def _metrics_requests() -> int:
     return sum(1 for path, _ in _Agent.seen if path == "/agent/metrics")
 
 
-def _wait(env_file: Path, drain_timeout: float = 5.0) -> int:
+def _wait(env_file: Path, drain_timeout: float = 5.0, timeout: float = 5.0) -> int:
     configured = preflight.load_settings_file(env_file)
     return asyncio.run(
         preflight.wait_until_idle(
-            configured, drain_timeout=drain_timeout, poll_interval=0.05, timeout=5.0
+            configured, drain_timeout=drain_timeout, poll_interval=0.05, timeout=timeout
         )
     )
 
@@ -172,6 +191,51 @@ class TestWaitUntilIdle:
         assert "[AVERTISSEMENT]" in out
         assert SECRET not in out
 
+    # ── Revue : seul « rien n'écoute » autorise à continuer ─────────────────
+    # Avant, TOUTE erreur valait « agent injoignable, aucune attente » : un 401
+    # (secret du fichier différent de celui de l'agent en service), un
+    # certificat renouvelé sur disque ou une réponse illisible laissaient la
+    # mise à jour couper des générations en cours.
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_rejected_secret_aborts(self, agent, capsys, status):
+        _Agent.metrics_status = status
+        assert _wait(agent, drain_timeout=0.2) == preflight.EXIT_ACTIVITY_UNKNOWN == 4
+        out = capsys.readouterr().out
+        assert "AGENT_SECRET" in out and "--force" in out
+        assert SECRET not in out
+
+    def test_other_http_error_aborts(self, agent, capsys):
+        _Agent.metrics_status = 500
+        assert _wait(agent, drain_timeout=0.2) == preflight.EXIT_ACTIVITY_UNKNOWN
+        assert "500" in capsys.readouterr().out
+
+    def test_unreadable_answer_aborts(self, agent):
+        _Agent.metrics_raw = b"<html>pas du JSON</html>"
+        assert _wait(agent, drain_timeout=0.2) == preflight.EXIT_ACTIVITY_UNKNOWN
+
+    def test_silent_agent_aborts(self, agent):
+        _Agent.delay = 1.0
+        assert _wait(agent, drain_timeout=0.2, timeout=0.3) == preflight.EXIT_ACTIVITY_UNKNOWN
+
+    def test_certificate_mismatch_aborts_without_sending_the_secret(
+        self, tmp_path, agent, capsys
+    ):
+        """Certificat renouvelé sur disque, agent pas encore redémarré."""
+        renewed_dir = tmp_path / "renewed"
+        renewed_dir.mkdir()
+        renewed, _ = _self_signed(renewed_dir, "agent")
+        text = agent.read_text(encoding="utf-8")
+        current = next(
+            line.split("=", 1)[1]
+            for line in text.splitlines()
+            if line.startswith("AGENT_TLS_CERT=")
+        )
+        agent.write_text(text.replace(current, str(renewed)), encoding="utf-8")
+        assert _wait(agent, drain_timeout=0.2) == preflight.EXIT_ACTIVITY_UNKNOWN
+        assert _Agent.seen == []
+        assert "certificat" in capsys.readouterr().out.lower()
+
     def test_cli_exit_codes(self, agent):
         _Agent.metrics = [BUSY]
         busy = subprocess.run(
@@ -222,6 +286,15 @@ def _gate(tmp_path: Path, env_file: Path, *, drain_timeout: str, force: str):
 
 
 class TestDrainGate:
+    def test_unknown_activity_aborts_with_guidance(self, tmp_path, agent):
+        _Agent.metrics_status = 401
+        result, argv = _gate(tmp_path, agent, drain_timeout="0", force="false")
+        assert result.returncode == 4
+        message = result.stdout + result.stderr
+        assert "rien n'a été modifié" in message
+        assert "--force" in message
+        assert SECRET not in argv + message
+
     def test_busy_then_idle_proceeds(self, tmp_path, agent):
         _Agent.metrics = [BUSY, IDLE]
         result, argv = _gate(tmp_path, agent, drain_timeout="5", force="false")
@@ -302,3 +375,4 @@ class TestUpdateScript:
         assert 'source "$SCRIPT_DIR/agent-drain-lib.sh"' in text
         assert 'bash -n "$SOURCE_AGENT/deploy/agent-drain-lib.sh"' in text
         assert "EXIT_NODE_BUSY=3" in text
+        assert "EXIT_NODE_ACTIVITY_UNKNOWN=4" in text

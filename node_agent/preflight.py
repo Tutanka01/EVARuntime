@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import os
 import ssl
 import stat
@@ -274,6 +275,65 @@ async def check_local_health(configured: AgentSettings, timeout: float) -> None:
 # Code de sortie de `--wait-idle` quand des générations tournent encore au
 # terme de --drain-timeout (update-agent.sh le reprend tel quel).
 EXIT_BUSY = 3
+# Activité de l'agent impossible à établir alors qu'il écoute (secret refusé,
+# certificat différent, réponse illisible, délai dépassé) : ne pas l'arrêter.
+EXIT_ACTIVITY_UNKNOWN = 4
+
+
+def _exception_chain(exc: BaseException):
+    """Exceptions liées (cause, contexte, groupes), sans boucle."""
+    seen: set[int] = set()
+    stack = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        stack.extend((current.__cause__, current.__context__))
+        stack.extend(getattr(current, "exceptions", ()) or ())
+
+
+def _nothing_listening(exc: BaseException) -> bool:
+    """
+    Vrai SEULEMENT pour un refus de connexion : aucun agent n'écoute, donc
+    aucune génération à interrompre. Une erreur TLS est aussi un ConnectError
+    pour httpx : elle ne compte pas.
+    """
+    if not isinstance(exc, httpx.ConnectError):
+        return False
+    chain = list(_exception_chain(exc))
+    if any(isinstance(item, ssl.SSLError) for item in chain):
+        return False
+    return any(
+        isinstance(item, ConnectionRefusedError)
+        or getattr(item, "errno", None) == errno.ECONNREFUSED
+        for item in chain
+    )
+
+
+def _unknown_activity_reason(exc: BaseException, configured: AgentSettings) -> str:
+    """Cause lisible, sans jamais citer le secret ni le corps de la réponse."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (401, 403):
+            return (
+                f"l'agent refuse l'AGENT_SECRET de l'EnvironmentFile (HTTP {code}) : "
+                "fichier modifié sans redémarrer l'agent (rotation en cours ?)"
+            )
+        return f"réponse HTTP {code} de l'agent"
+    chain = list(_exception_chain(exc))
+    if any(isinstance(item, ssl.SSLError) for item in chain):
+        return (
+            "le certificat présenté par l'agent n'est pas AGENT_TLS_CERT "
+            f"({configured.agent_tls_cert}) : certificat renouvelé sans redémarrer "
+            "l'agent, ou autre processus sur le port"
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return "l'agent ne répond pas dans le délai imparti"
+    if isinstance(exc, ValueError):
+        return "réponse illisible de l'agent"
+    return f"erreur {type(exc).__name__}"
 
 
 def _busy_models(loaded: list, metrics: object) -> list[str]:
@@ -314,8 +374,11 @@ async def wait_until_idle(
     une version antérieure est protégée elle aussi. Le secret est lu dans
     l'EnvironmentFile par ce processus : jamais en ligne de commande.
 
-    0 : inactif, ou agent injoignable (rien à interrompre : comportement
-    historique) ; EXIT_BUSY : toujours occupé au terme de `drain_timeout`.
+    0 : inactif, ou connexion refusée (rien n'écoute, donc rien à
+    interrompre) ; EXIT_BUSY : toujours occupé au terme de `drain_timeout` ;
+    EXIT_ACTIVITY_UNKNOWN : toute autre erreur (secret refusé, certificat
+    différent, réponse illisible, délai) — on n'arrête pas un agent qui sert
+    peut-être.
     """
     health_url = local_health_url(configured)
     metrics_url = health_url.rsplit("/", 1)[0] + "/metrics"
@@ -333,14 +396,23 @@ async def wait_until_idle(
                     response.raise_for_status()
                     busy = _busy_models(loaded, response.json())
             except Exception as exc:
-                # Type seul : un message d'exception httpx peut citer l'URL,
-                # jamais le secret, mais rien de plus n'est utile ici.
+                if _nothing_listening(exc):
+                    # Rien n'écoute : agent arrêté ou pas encore démarré, aucune
+                    # génération à interrompre (comportement historique).
+                    print(
+                        "[AVERTISSEMENT] Agent local injoignable (connexion "
+                        "refusée) : aucune génération à attendre."
+                    )
+                    return 0
+                # L'agent écoute peut-être et sert peut-être : ne pas conclure
+                # « inactif » sur une réponse qu'on ne sait pas lire.
                 print(
-                    "[AVERTISSEMENT] Activité de l'agent local inconnue "
-                    f"({type(exc).__name__}) : agent arrêté ou injoignable, "
-                    "aucune attente."
+                    "[ERREUR] Activité de l'agent local inconnue : "
+                    f"{_unknown_activity_reason(exc, configured)}. Rien n'a été "
+                    "modifié ; corrigez la cause, ou --force pour arrêter l'agent "
+                    "quand même (générations interrompues)."
                 )
-                return 0
+                return EXIT_ACTIVITY_UNKNOWN
             if not busy:
                 print("[OK] Aucune génération en cours sur l'agent local.")
                 return 0
@@ -380,7 +452,8 @@ def main() -> int:
         action="store_true",
         help=(
             "attend qu'aucune génération ne tourne sur l'agent local, puis sort "
-            f"(0 ; {EXIT_BUSY} si toujours occupé après --drain-timeout)"
+            f"(0 ; {EXIT_BUSY} si toujours occupé après --drain-timeout ; "
+            f"{EXIT_ACTIVITY_UNKNOWN} si l'activité ne peut pas être établie)"
         ),
     )
     parser.add_argument("--drain-timeout", type=float, default=300.0)

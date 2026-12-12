@@ -3578,9 +3578,16 @@ sudo bash node_agent/deploy/update-agent.sh --dry-run --no-pull   # annonce la p
 #### Ne pas couper les générations en cours (`--drain-timeout`, `--force`)
 
 Arrêter l'agent arrête tous ses `llama-server`, donc tous les streams en cours
-sur le nœud. Avant cet arrêt, et seulement si le service tournait,
-`update-agent.sh` demande à l'agent local si un `llama-server` traite encore une
-requête (`requests_processing` ou `requests_deferred` non nuls, lus via
+sur le nœud. **Drainez d'abord le nœud depuis la gateway** :
+`POST /admin/cluster/nodes/<id>/drain`, puis attendre `active_requests == 0` et
+`loaded_models` vide dans `GET /admin/cluster`
+([procédure](admin.md#cluster--nœuds-drain-et-maintenance)). Le garde ci-dessous
+ne remplace pas ce drain : il attend que le trafic du nœud s'arrête, il ne
+l'arrête pas.
+
+Avant l'arrêt, et seulement si le service tournait, `update-agent.sh` demande à
+l'agent local si un `llama-server` traite encore une requête
+(`requests_processing` ou `requests_deferred` non nuls, lus via
 `/agent/metrics`, ou un modèle chargé dont l'activité est inconnue — chargement
 en cours, `llama-server` muet). Il réessaie toutes les 5 s pendant au plus
 `--drain-timeout` secondes (défaut `300`), puis :
@@ -3588,22 +3595,33 @@ en cours, `llama-server` muet). Il réessaie toutes les 5 s pendant au plus
 - nœud inactif → la mise à jour continue ;
 - toujours occupé → **abandon, code `3`**, avant toute sauvegarde ou tout arrêt :
   le nœud est laissé tel quel ;
-- agent arrêté ou injoignable → rien à interrompre, la mise à jour continue
-  comme avant (avertissement) ;
+- connexion refusée (rien n'écoute : agent arrêté ou pas encore démarré) → rien
+  à interrompre, la mise à jour continue (avertissement) ;
+- **toute autre erreur** → **abandon, code `4`**, rien n'est modifié : secret
+  refusé (`401`/`403`, typiquement un `AGENT_SECRET` modifié dans le fichier
+  sans redémarrer l'agent), certificat présenté différent d'`AGENT_TLS_CERT`
+  (certificat renouvelé sans redémarrage), réponse illisible ou délai dépassé.
+  L'agent sert peut-être : on ne l'arrête pas à l'aveugle ;
 - `--force` → aucune attente ni requête : les générations en cours sont
   interrompues.
 
 La vérification est faite par `preflight.py --wait-idle` (root) : il lit
 `AGENT_SECRET` dans l'EnvironmentFile et ne le passe jamais en argument, et
-épingle le certificat de l'agent comme la sonde de santé. Elle utilise des routes
-que servent déjà les agents en place : la mise à jour **depuis** une version
-antérieure est protégée elle aussi.
+épingle le certificat de l'agent comme la sonde de santé. Elle n'interroge que
+des routes que servent déjà les agents en place.
 
-L'orchestrateur n'a pas encore de commande de drain par nœud : le garde attend
-que le trafic du nœud s'arrête, il ne l'arrête pas, et de nouvelles requêtes
-peuvent y arriver pendant l'attente. Sur un nœud qui sert en continu, planifiez
-la mise à jour dans une fenêtre calme puis relancez, ou acceptez explicitement la
-coupure avec `--force`.
+> **Première mise à jour vers cette version.** Le garde vit dans le script de
+> mise à jour lui-même. Lancé sans `--no-pull`, `update-agent.sh` fait son
+> `git pull` mais c'est l'**ancien** script, déjà chargé, qui continue de
+> s'exécuter : cette première fois, aucun garde. Tirez d'abord le dépôt, puis
+> lancez le nouveau script :
+>
+> ```bash
+> git -C /chemin/du/checkout pull --ff-only
+> sudo bash /chemin/du/checkout/node_agent/deploy/update-agent.sh --no-pull
+> ```
+>
+> Les mises à jour suivantes sont protégées quelle que soit la forme utilisée.
 
 ```bash
 sudo bash node_agent/deploy/update-agent.sh --drain-timeout 900   # attendre jusqu'à 15 min
@@ -3631,6 +3649,7 @@ Codes de sortie de `update-agent.sh` :
 | `0` | Mise à jour déployée et health-check passé | aucune |
 | `1` | Échec : version précédente restaurée, agent **en service** | investiguer avant de réessayer |
 | `3` | **Nœud occupé** : générations toujours en cours après `--drain-timeout` ; **rien n'a été modifié** | drainer le nœud puis relancer, ou `--force` |
+| `4` | **Activité inconnue** : l'agent répond mais sa réponse ne prouve pas qu'il est inactif (secret refusé, certificat différent, réponse illisible, délai) ; **rien n'a été modifié** | lire le message, corriger (redémarrer l'agent après un changement de secret ou de certificat), ou `--force` |
 | `9` | **INDISPONIBILITÉ** : rollback effectué mais l'agent ne redémarre pas | intervention immédiate |
 
 Un `9` n'est jamais un simple avertissement : le nœud ne sert plus aucune
