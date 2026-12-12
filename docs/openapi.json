@@ -6611,6 +6611,104 @@
         ]
       }
     },
+    "/admin/cluster/nodes/{node_id}/drain": {
+      "delete": {
+        "description": "Sort un nœud du drain : il redevient candidat au placement et au routage.\nRien n'est rechargé de façon proactive. Idempotent.",
+        "operationId": "undrain_cluster_node_admin_cluster_nodes__node_id__drain_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Undrain Cluster Node Admin Cluster Nodes  Node Id  Drain Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Undrain Cluster Node",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "Met un nœud en drain (maintenance) : plus aucun placement ni nouvelle\nrequête sur ses copies ; les requêtes en vol finissent normalement et\nchaque copie est déchargée dès sa dernière requête. Idempotent. Retourne\nl'entrée du nœud (`draining`, `active_requests`, `loaded_models`) : le nœud\nest vide quand `active_requests == 0` et `loaded_models` est vide.\n\nÉtat runtime, perdu au redémarrage de la gateway : la clé `draining: true`\nde nodes.yaml en est la forme durable.",
+        "operationId": "drain_cluster_node_admin_cluster_nodes__node_id__drain_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Drain Cluster Node Admin Cluster Nodes  Node Id  Drain Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Drain Cluster Node",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/admin/experiments/{experiment_id}": {
       "get": {
         "description": "État courant, essais et recommandation d'une expérience.",

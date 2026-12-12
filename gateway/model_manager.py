@@ -1549,6 +1549,7 @@ def _build_manager():
         nodes=clients,
         health_interval=settings.cluster_health_interval,
         health_failures_to_offline=settings.cluster_health_failures_to_offline,
+        draining_nodes=[node.id for node in cluster_cfg.nodes if node.draining],
     )
 
 

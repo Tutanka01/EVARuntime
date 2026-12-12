@@ -1646,6 +1646,47 @@ async def cluster_status(_: None = Depends(require_admin)) -> dict:
     }
 
 
+async def _set_node_draining(node_id: str, draining: bool) -> dict:
+    """Bascule le drain d'un nœud ; 501 hors cluster, 404 si nœud inconnu."""
+    setter = getattr(model_manager, "set_node_draining", None)
+    if settings.cluster_mode != "cluster" or setter is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Le drain d'un nœud n'existe qu'en mode cluster (CLUSTER_MODE=cluster).",
+        )
+    try:
+        return await setter(node_id, draining)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Nœud '{node_id}' inconnu. Consultez GET /admin/cluster.",
+        ) from None
+
+
+@router.post("/cluster/nodes/{node_id}/drain")
+async def drain_cluster_node(node_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Met un nœud en drain (maintenance) : plus aucun placement ni nouvelle
+    requête sur ses copies ; les requêtes en vol finissent normalement et
+    chaque copie est déchargée dès sa dernière requête. Idempotent. Retourne
+    l'entrée du nœud (`draining`, `active_requests`, `loaded_models`) : le nœud
+    est vide quand `active_requests == 0` et `loaded_models` est vide.
+
+    État runtime, perdu au redémarrage de la gateway : la clé `draining: true`
+    de nodes.yaml en est la forme durable.
+    """
+    return await _set_node_draining(node_id, True)
+
+
+@router.delete("/cluster/nodes/{node_id}/drain")
+async def undrain_cluster_node(node_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Sort un nœud du drain : il redevient candidat au placement et au routage.
+    Rien n'est rechargé de façon proactive. Idempotent.
+    """
+    return await _set_node_draining(node_id, False)
+
+
 # ── Gestion utilisateurs ──────────────────────────────────────────────────────
 
 @router.post("/users", response_model=UserResponse, status_code=201)

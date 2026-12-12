@@ -497,3 +497,35 @@ nodes:
     description: ok
 """)
         assert load_nodes_config(path).nodes[0].description == "ok"
+
+
+# ── Drain de boot (clé `draining`) ──────────────────────────────────────────
+
+class TestDraining:
+    def test_draining_is_optional_and_defaults_to_false(self, tmp_path):
+        path = _write(tmp_path, """
+nodes:
+  - id: n1
+    base_url: https://a.local:9443
+  - id: n2
+    base_url: https://b.local:9443
+    draining: true
+  - id: n3
+    base_url: https://c.local:9443
+    draining: false
+""")
+        cfg = load_nodes_config(path)
+        assert [(n.id, n.draining) for n in cfg.nodes] == [
+            ("n1", False), ("n2", True), ("n3", False),
+        ]
+
+    @pytest.mark.parametrize("value", ['"true"', "yes-please", "1", "0", "null", "[]"])
+    def test_draining_must_be_a_real_boolean(self, tmp_path, value):
+        path = _write(tmp_path, f"""
+nodes:
+  - id: n1
+    base_url: https://a.local:9443
+    draining: {value}
+""")
+        with pytest.raises(ValueError, match="draining"):
+            load_nodes_config(path)
