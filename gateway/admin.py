@@ -501,15 +501,17 @@ async def get_status(_: None = Depends(require_admin)) -> dict:
 
 def _overlay_idle_timeout(entries: list[dict]) -> list[dict]:
     """
-    Aligne `idle_timeout_seconds` du statut sur le registre (comme `vram_gb`) :
-    le manager chargé garde la définition capturée au chargement, et une
-    entrée déchargée n'en porte pas. Un PATCH y est donc visible aussitôt.
+    Aligne `idle_timeout_seconds` et `pin_to_node` du statut sur le registre
+    (comme `vram_gb`) : le manager chargé garde la définition capturée au
+    chargement, et une entrée déchargée n'en porte pas. Un PATCH y est donc
+    visible aussitôt.
     """
     for entry in entries:
         model = model_manager.registry.get(entry["id"])
         entry["idle_timeout_seconds"] = (
             getattr(model, "idle_timeout_seconds", None) if model else None
         )
+        entry["pin_to_node"] = getattr(model, "pin_to_node", None) if model else None
     return entries
 
 
@@ -1341,6 +1343,8 @@ async def _register_model_entry(body: ModelEntryCreate) -> dict:
             entry_dict["load_timeout_seconds"] = body.load_timeout_seconds
         if body.idle_timeout_seconds is not None:
             entry_dict["idle_timeout_seconds"] = body.idle_timeout_seconds
+        if body.pin_to_node is not None:
+            entry_dict["pin_to_node"] = body.pin_to_node
         if body.speculative is not None:
             entry_dict["speculative"] = body.speculative.model_dump()
         if body.sha256 is not None:
@@ -1368,6 +1372,7 @@ async def _register_model_entry(body: ModelEntryCreate) -> dict:
         "mmproj_path": str(model.mmproj_path) if model.mmproj_path else None,
         "load_timeout_seconds": model.load_timeout_seconds,
         "idle_timeout_seconds": model.idle_timeout_seconds,
+        "pin_to_node": model.pin_to_node,
         "sha256_configured": bool(model.sha256),
     }
 
@@ -1405,6 +1410,7 @@ async def update_model(
         "mmproj_sha256",
         "load_timeout_seconds",
         "idle_timeout_seconds",
+        "pin_to_node",
         "sha256",
     }
     updates = body.model_dump(exclude_unset=True)
