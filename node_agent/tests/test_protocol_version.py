@@ -1,6 +1,5 @@
 """
-Annonce de version de l'agent (négociation de protocole, ROADMAP « Compléments
-cluster à ne pas perdre »).
+Annonce de version de l'agent (négociation de protocole).
 
 Avant : l'agent annonçait un `agent_version="1.0.0"` codé en dur que personne
 ne comparait, donc un décalage de version orchestrateur/agent était silencieux.

@@ -2909,7 +2909,7 @@ l'ancienne version refuse de démarrer sur une base plus récente qu'elle
 automatique restaure donc un code qui ne démarre pas, et la gateway reste à
 l'arrêt jusqu'à la restauration manuelle de `gateway-pre-update-*.db` (ou de la
 sauvegarde `*.pre-migration.*.bak`). C'est le cas de la migration 3, qui ne
-fait pourtant que remplacer un index (suivi `OPS-013` dans `ROADMAP.md`).
+fait pourtant que remplacer un index.
 Prévoyez la mise à jour sur une fenêtre où cette restauration est possible.
 
 ### Mettre à jour la configuration nginx

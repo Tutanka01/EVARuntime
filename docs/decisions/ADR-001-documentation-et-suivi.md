@@ -1,6 +1,6 @@
 # ADR-001 — Documentation et suivi du projet
 
-- **Statut :** accepté
+- **Statut :** accepté, amendé le 2026-12-13
 - **Date :** 2026-09-03
 
 ## Contexte
@@ -29,3 +29,11 @@ contradictions et rend le dépôt difficile à reprendre.
 Les changements de comportement doivent mettre à jour la documentation
 technique et le jalon de roadmap concernés. Un agent qui reprend le projet lit
 `ROADMAP.md` avant le code.
+
+## Amendement du 2026-12-13
+
+`ROADMAP.md` est supprimé : il n’était plus à jour et ne reflétait plus la
+direction du projet. Le travail prévu, les défauts connus et les epics vivent
+dans GitHub Issues ; `docs/vision.md` porte la direction produit, et les
+documents techniques décrivent le comportement livré. L’ancien contenu reste
+consultable dans l’historique Git (`git log -- ROADMAP.md`).

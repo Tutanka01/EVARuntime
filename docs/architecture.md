@@ -1,8 +1,8 @@
 # Architecture technique — EVARuntime Inference Gateway
 
-> Ce document décrit l’architecture actuellement livrée. Pour les limites
-> connues, l’intégration multi-runtime, les modèles multi-GPU et les jalons à
-> venir, consulter la [roadmap](../ROADMAP.md) et la [vision produit](vision.md).
+> Ce document décrit l’architecture actuellement livrée. Pour la direction
+> produit, consulter la [vision](vision.md) ; le travail prévu est suivi dans les
+> [issues GitHub](https://github.com/Tutanka01/EVARuntime/issues).
 
 Ce document explique les décisions de conception, les flux de données et
 les invariants de sécurité du gateway. Il s'adresse aux développeurs et
@@ -1357,8 +1357,8 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 **Limite : même utilisateur système.** `llama-server` tourne sous le même UID que
 la gateway. L'allowlist retire les secrets de son propre environnement, mais un
 processus compromis peut encore lire `/proc/<gateway>/environ` et l'EnvironmentFile
-(640 `root:llmservice`), donc `ADMIN_SECRET` et `AGENT_SECRET`. La fermeture de ce
-chemin est suivie dans la [roadmap](../ROADMAP.md) (`SEC-018`).
+(640 `root:llmservice`), donc `ADMIN_SECRET` et `AGENT_SECRET`. Ce chemin n'est
+pas encore fermé.
 
 ### Durcissement de llama.cpp (supply-chain)
 
