@@ -220,26 +220,39 @@ async def lifespan(app: FastAPI):
             len(settings.admin_secret),
             SECRET_MIN_LENGTH,
         )
-    if settings.cluster_mode == "local" and settings.internal_api_key_is_placeholder():
-        # Clé absente ou laissée à l'exemple : plutôt que d'avertir et de
-        # démarrer quand même avec une constante publiée dans le code source, on
-        # en tire une aléatoire pour ce processus. Les llama-server du pool
-        # reçoivent la valeur tirée (`build_child_env`) et la gateway la présente
-        # (`auth_headers`), donc le canal gateway ↔ backend reste fermé.
+    if settings.cluster_mode == "local" and settings.internal_api_key_is_weak():
+        # Clé absente, laissée à l'exemple ou trop courte (< SECRET_MIN_LENGTH,
+        # SEC-019) : plutôt que de démarrer avec une constante publiée dans le
+        # code source ou une clé devinable, on en tire une aléatoire pour ce
+        # processus. Les llama-server du pool reçoivent la valeur tirée
+        # (`build_child_env`) et la gateway la présente (`auth_headers`), donc
+        # le canal gateway ↔ backend reste fermé.
         #
         # Fail-closed serait plus strict, mais casserait les déploiements
         # manuels documentés (`uvicorn main:app`) pour un risque qui n'existe
-        # qu'en loopback : la clé aléatoire supprime le risque sans bloquer.
+        # qu'en loopback : la clé aléatoire supprime le risque sans bloquer. Le
+        # mode local n'adopte jamais un llama-server d'une instance précédente,
+        # remplacer la clé ne coupe donc rien de ce que ce processus sert.
         # En mode cluster, la clé doit rester partagée avec les node-agents :
         # elle n'est jamais générée ici, et `_build_manager` refuse un
         # AGENT_SECRET faible côté nœuds.
+        if settings.internal_api_key_is_placeholder():
+            raison = "non configurée (vide ou CHANGE_ME_*)"
+        else:
+            # La longueur est loguée, jamais la valeur.
+            raison = (
+                f"trop courte ({len(settings.internal_api_key)} caractères ; "
+                f"{SECRET_MIN_LENGTH} minimum)"
+            )
         settings.internal_api_key = secrets.token_urlsafe(32)
         log.warning(
-            "INTERNAL_API_KEY non configurée (vide ou CHANGE_ME_*) — une clé "
-            "aléatoire a été générée pour ce processus. Les llama-server déjà "
-            "lancés par une instance précédente ne sont plus joignables : "
-            "définissez INTERNAL_API_KEY dans l'environnement pour un "
-            "déploiement durable."
+            "INTERNAL_API_KEY %s — une clé aléatoire a été générée pour ce "
+            "processus. Les llama-server déjà lancés par une instance "
+            "précédente ne sont plus joignables : définissez dans "
+            "l'environnement une INTERNAL_API_KEY d'au moins %d caractères "
+            "pour un déploiement durable.",
+            raison,
+            SECRET_MIN_LENGTH,
         )
 
     # Afficher le registre des modèles et le budget VRAM

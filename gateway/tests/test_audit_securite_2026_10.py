@@ -179,6 +179,42 @@ def test_la_cle_interne_placeholder_est_remplacee_au_demarrage(monkeypatch):
         assert build_child_env()["LLAMA_API_KEY"] == settings.internal_api_key
 
 
+# ── SEC-019 : clé interne courte acceptée en mode local ──────────────────────
+
+def test_une_cle_interne_trop_courte_est_remplacee_au_demarrage(monkeypatch, caplog):
+    """
+    Défaut corrigé : seule la valeur `CHANGE_ME_*` était remplacée ; une clé
+    courte mais distincte (« llama », « 1234 ») restait la clé du canal
+    gateway ↔ llama-server, devinable sur le loopback. Même traitement
+    désormais que le placeholder : une clé aléatoire pour ce processus.
+    """
+    courte = "cle-interne-courte-" + "z" * 12  # 31 caractères
+    monkeypatch.setattr(settings, "internal_api_key", courte)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        with TestClient(main.app):
+            assert settings.internal_api_key != courte
+            assert not settings.internal_api_key_is_weak()
+            # Contrôle positif : la clé tirée est bien celle transmise au backend.
+            assert build_child_env()["LLAMA_API_KEY"] == settings.internal_api_key
+
+    journal = "\n".join(r.getMessage() for r in caplog.records)
+    assert "INTERNAL_API_KEY trop courte (31 caractères ; 32 minimum)" in journal
+    assert courte not in journal
+
+
+def test_une_cle_interne_de_32_caracteres_est_conservee(monkeypatch):
+    """Contrôle positif du seuil : une clé de 32 caractères n'est pas remplacée."""
+    suffisante = "k" * 32
+    monkeypatch.setattr(settings, "internal_api_key", suffisante)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+
+    with TestClient(main.app):
+        assert settings.internal_api_key == suffisante
+        assert build_child_env()["LLAMA_API_KEY"] == suffisante
+
+
 # ── DP-002 : le data-plane suivait les proxies d'environnement ───────────────
 
 def test_le_client_d_inference_ignore_les_proxies_d_environnement():
