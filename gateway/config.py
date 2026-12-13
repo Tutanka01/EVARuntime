@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -706,6 +706,22 @@ class Settings(BaseSettings):
 
     def internal_api_key_is_placeholder(self) -> bool:
         return secret_is_placeholder(self.internal_api_key)
+
+    def internal_api_key_is_weak(self) -> bool:
+        """Placeholder OU trop courte → remplacée au démarrage en mode local (SEC-019)."""
+        return secret_is_weak(self.internal_api_key)
+
+    # Vrai quand `main.lifespan` a remplacé une clé faible : la valeur en
+    # mémoire est alors forte et `/ready` ne verrait plus rien à signaler,
+    # alors que l'EnvironmentFile reste à corriger. Attribut privé : jamais lu
+    # depuis l'environnement, jamais sérialisé.
+    _internal_api_key_generated: bool = PrivateAttr(default=False)
+
+    def mark_internal_api_key_generated(self) -> None:
+        self._internal_api_key_generated = True
+
+    def internal_api_key_was_generated(self) -> bool:
+        return self._internal_api_key_generated
 
     def agent_secret_is_placeholder(self) -> bool:
         return secret_is_placeholder(self.agent_secret)

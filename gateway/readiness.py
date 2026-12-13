@@ -493,8 +493,9 @@ def _check_secrets(config: Any) -> CheckResult:
 
     Un `ADMIN_SECRET` faible (placeholder ou trop court, même critère que
     `auth.require_admin`) désactive déjà les routes `/admin` (fail-closed côté
-    route) et un `INTERNAL_API_KEY` placeholder rend la clé
-    gateway ↔ llama-server prévisible : deux défauts réels, mais qui n'empêchent
+    route) et un `INTERNAL_API_KEY` placeholder ou trop court rend la clé
+    gateway ↔ llama-server devinable (la gateway la remplace au démarrage, mais
+    l'EnvironmentFile reste à corriger) : deux défauts réels, mais qui n'empêchent
     pas de servir. Les rendre bloquants transformerait `/ready` en boucle de
     rollback sur les déploiements existants — on avertit donc sans bloquer.
     """
@@ -502,7 +503,14 @@ def _check_secrets(config: Any) -> CheckResult:
     if secret_is_weak(str(getattr(config, "admin_secret", ""))):
         problems.append("ADMIN_SECRET")
     if str(getattr(config, "cluster_mode", "local")) == "local":
-        if secret_is_placeholder(str(getattr(config, "internal_api_key", ""))):
+        # Même critère que le remplacement au démarrage (`main.lifespan`) :
+        # placeholder OU plus courte que SECRET_MIN_LENGTH (SEC-019). Dans la
+        # gateway en marche, la clé faible est déjà remplacée en mémoire : le
+        # marqueur posé par le lifespan garde le défaut visible sur `/ready`.
+        generated = getattr(config, "internal_api_key_was_generated", None)
+        if secret_is_weak(str(getattr(config, "internal_api_key", ""))) or (
+            callable(generated) and generated()
+        ):
             problems.append("INTERNAL_API_KEY")
     elif secret_is_placeholder(str(getattr(config, "agent_secret", ""))):
         problems.append("AGENT_SECRET")
