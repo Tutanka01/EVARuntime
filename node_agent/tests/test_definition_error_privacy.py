@@ -208,7 +208,7 @@ def test_detail_masks_known_paths_even_outside_model_path_error():
     )
     model_dict = {"id": "x", "path": OUTSIDE_GGUF}
 
-    detail = main._definition_error_detail(exc, model_dict, [OUTSIDE_DIR])
+    detail = main._definition_error_detail(exc, model_dict, [OUTSIDE_DIR, allowed])
 
     assert detail.startswith("refus inattendu : ")  # contrôle positif
     assert OUTSIDE_DIR not in detail
@@ -216,6 +216,34 @@ def test_detail_masks_known_paths_even_outside_model_path_error():
     # Le plus long d'abord : le fichier n'est pas réduit à « <chemin>/modele… ».
     assert "modele-secret" not in detail
     assert detail.count("<chemin>") == 3
+
+
+def test_non_path_value_is_not_masked():
+    """`path: "path"` est refusé, mais le nom du champ doit rester lisible."""
+    exc = ValueError("[p] path doit être un chemin absolu")
+    detail = main._definition_error_detail(exc, {"path": "path"}, [])
+    assert detail == "[p] path doit être un chemin absolu"
+
+
+def test_caller_text_cannot_forge_a_log_line(caplog):
+    """Une clé inconnue portant un saut de ligne reste sur une seule ligne de journal."""
+    state = main._AgentState()
+    forged = "x\n2026-12-13 00:00:00 [INFO] main: FORGED"
+    model_dict = {
+        "id": "sec020-log",
+        "path": "/models/ok.gguf",
+        "vram_gb": 1.0,
+        "llama_params": {forged: 1},
+    }
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        with pytest.raises(HTTPException):
+            state._parse_model(model_dict)
+
+    refused = [r.getMessage() for r in caplog.records if "refusée" in r.getMessage()]
+    assert refused, "contrôle positif : le refus est bien journalisé"
+    assert all("\n" not in line for line in refused)
+    assert "FORGED" in refused[0]  # échappé, pas supprimé
 
 
 def test_single_character_candidate_does_not_shred_message():

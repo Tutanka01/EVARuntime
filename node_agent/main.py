@@ -301,18 +301,20 @@ def _definition_error_detail(
     else:
         message = str(exc)
 
+    # `allowed_dirs` : ceux du validateur, déjà résolus — exactement les chaînes
+    # que cite le registre, sans nouvel appel au système de fichiers.
     candidates: set[str] = {str(d) for d in allowed_dirs}
-    candidates.update(settings.allowed_model_dirs_list())
     if isinstance(model_dict, dict):
         raw_values = [model_dict.get("path"), model_dict.get("mmproj_path")]
         spec = model_dict.get("speculative")
         if isinstance(spec, dict):
             raw_values.append(spec.get("draft_path"))
         candidates.update(v for v in raw_values if isinstance(v, str))
-    # Plus long d'abord : `/models/a` doit partir avant `/models`. Une entrée
-    # d'un seul caractère (« / ») hacherait tout le texte sans rien protéger.
+    # Plus long d'abord : `/models/a` doit partir avant `/models`. Seules les
+    # valeurs qui ressemblent à un chemin sont masquées : `path: "path"` ne doit
+    # pas effacer le nom du champ, et « / » seul hacherait tout le texte.
     for raw in sorted(candidates, key=len, reverse=True):
-        if len(raw) > 1:
+        if len(raw) > 1 and "/" in raw:
             message = message.replace(raw, "<chemin>")
     return message
 
@@ -604,7 +606,10 @@ class _AgentState:
         try:
             model = self._validator._parse_entry(model_dict)
         except (ValueError, KeyError) as exc:
-            log.warning("Définition de modèle refusée : %s", exc)
+            # %r : le message peut reprendre du texte de l'appelant (clé
+            # inconnue…) ; échappé, un saut de ligne ne forge pas une fausse
+            # ligne de journal.
+            log.warning("Définition de modèle refusée : %r", str(exc))
             raise HTTPException(
                 status_code=422,
                 detail=(
