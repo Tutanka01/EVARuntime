@@ -248,10 +248,9 @@ async def lifespan(app: FastAPI):
         settings.mark_internal_api_key_generated()
         log.warning(
             "INTERNAL_API_KEY %s — une clé aléatoire a été générée pour ce "
-            "processus. Les llama-server déjà lancés par une instance "
-            "précédente ne sont plus joignables : définissez dans "
+            "processus ; elle change à chaque démarrage. Définissez dans "
             "l'environnement une INTERNAL_API_KEY d'au moins %d caractères "
-            "pour un déploiement durable.",
+            "pour une configuration durable.",
             raison,
             SECRET_MIN_LENGTH,
         )
