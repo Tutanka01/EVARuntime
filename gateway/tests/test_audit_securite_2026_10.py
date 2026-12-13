@@ -171,6 +171,8 @@ def test_la_cle_interne_placeholder_est_remplacee_au_demarrage(monkeypatch):
     """
     monkeypatch.setattr(settings, "internal_api_key", "CHANGE_ME_INTERNAL_KEY")
     monkeypatch.setattr(settings, "cluster_mode", "local")
+    # Le lifespan pose ce marqueur sur le `settings` global : restauré au teardown.
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
 
     with TestClient(main.app):
         assert not settings.internal_api_key_is_placeholder()
@@ -191,11 +193,13 @@ def test_une_cle_interne_trop_courte_est_remplacee_au_demarrage(monkeypatch, cap
     courte = "cle-interne-courte-" + "z" * 12  # 31 caractères
     monkeypatch.setattr(settings, "internal_api_key", courte)
     monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
 
     with caplog.at_level(logging.WARNING, logger=main.log.name):
         with TestClient(main.app):
             assert settings.internal_api_key != courte
             assert not settings.internal_api_key_is_weak()
+            assert settings.internal_api_key_was_generated()
             # Contrôle positif : la clé tirée est bien celle transmise au backend.
             assert build_child_env()["LLAMA_API_KEY"] == settings.internal_api_key
 
@@ -209,10 +213,36 @@ def test_une_cle_interne_de_32_caracteres_est_conservee(monkeypatch):
     suffisante = "k" * 32
     monkeypatch.setattr(settings, "internal_api_key", suffisante)
     monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
 
     with TestClient(main.app):
         assert settings.internal_api_key == suffisante
+        assert not settings.internal_api_key_was_generated()
         assert build_child_env()["LLAMA_API_KEY"] == suffisante
+
+
+@pytest.mark.parametrize(
+    ("cle", "attendu"),
+    [("cle-interne-courte-" + "z" * 12, "warn"), ("k" * 32, "pass")],
+)
+def test_ready_signale_une_cle_interne_remplacee_au_demarrage(monkeypatch, cle, attendu):
+    """
+    La clé faible est remplacée en mémoire avant le premier `/ready` : sans le
+    marqueur posé par le lifespan, le contrôle `secrets` verrait une clé forte
+    et annoncerait « pass » alors que l'EnvironmentFile reste à corriger.
+    La clé de 32 caractères est le contrôle positif (rien à signaler).
+    """
+    monkeypatch.setattr(settings, "internal_api_key", cle)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
+
+    with TestClient(main.app) as client:
+        resp = client.get(
+            "/ready", headers={"Authorization": f"Bearer {settings.admin_secret}"}
+        )
+
+    assert resp.json()["checks"]["secrets"] == attendu, resp.text
+    assert cle not in resp.text
 
 
 # ── DP-002 : le data-plane suivait les proxies d'environnement ───────────────
