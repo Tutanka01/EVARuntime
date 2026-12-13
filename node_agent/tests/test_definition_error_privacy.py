@@ -47,6 +47,9 @@ def _assert_no_node_path(detail: str) -> None:
 
 def _post_load(monkeypatch, model_dict: dict, operation_id: str):
     monkeypatch.setattr(main, "ServerManager", FakeServerManager)
+    # Liste de classe partagée avec les autres fichiers : repartir de zéro pour
+    # que « aucun llama-server créé » ne dépende pas de l'ordre des tests.
+    monkeypatch.setattr(FakeServerManager, "INSTANCES", [])
     monkeypatch.setattr(main.settings, "agent_secret", SECRET)
     monkeypatch.setattr(main.settings, "internal_api_key", "b" * 32)
     req = LoadRequest(
