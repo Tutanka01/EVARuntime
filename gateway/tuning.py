@@ -249,24 +249,29 @@ def build_tuning_presets(
     else:
         bal_parallel = 2 if hw.budget_net_gb >= 64.0 else 1
 
+    def ctx_and_vram(desired_ctx: int, cache_type: str) -> tuple[int, float]:
+        """Plus grand contexte qui tient au budget, et l'estimation VRAM associée."""
+        ctx = _pick_ctx_size(
+            header,
+            budget_gb=hw.budget_net_gb,
+            desired_ctx=desired_ctx,
+            cache_type_k=cache_type,
+            cache_type_v=cache_type,
+            cpu_moe=cpu_moe,
+            n_cpu_moe=n_cpu_moe,
+        )
+        vram = _estimate_vram_gb(
+            header,
+            ctx_size=ctx,
+            cache_type_k=cache_type,
+            cache_type_v=cache_type,
+            cpu_moe=cpu_moe,
+            n_cpu_moe=n_cpu_moe,
+        )
+        return ctx, vram
+
     # ── Preset 1 : Équilibré (recommandé par défaut) ──────────────────────────
-    bal_ctx = _pick_ctx_size(
-        header,
-        budget_gb=hw.budget_net_gb,
-        desired_ctx=65536 if hw.budget_net_gb >= 64.0 else 32768,
-        cache_type_k="q8_0",
-        cache_type_v="q8_0",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
-    bal_vram = _estimate_vram_gb(
-        header,
-        ctx_size=bal_ctx,
-        cache_type_k="q8_0",
-        cache_type_v="q8_0",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
+    bal_ctx, bal_vram = ctx_and_vram(65536 if hw.budget_net_gb >= 64.0 else 32768, "q8_0")
     bal_spec = {"type": "mtp", "draft_max": 12, "draft_min": 0, "draft_p_min": 0.0} if header.has_mtp else None
     bal_warnings = list(moe_warnings)
     if bal_vram > hw.budget_net_gb:
@@ -313,23 +318,7 @@ def build_tuning_presets(
     }
 
     # ── Preset 2 : Vitesse Max / Agents ───────────────────────────────────────
-    spd_ctx = _pick_ctx_size(
-        header,
-        budget_gb=hw.budget_net_gb,
-        desired_ctx=32768,
-        cache_type_k="q8_0",
-        cache_type_v="q8_0",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
-    spd_vram = _estimate_vram_gb(
-        header,
-        ctx_size=spd_ctx,
-        cache_type_k="q8_0",
-        cache_type_v="q8_0",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
+    spd_ctx, spd_vram = ctx_and_vram(32768, "q8_0")
     if header.has_mtp:
         spd_spec: dict[str, Any] | None = {
             "type": "mtp",
@@ -392,23 +381,7 @@ def build_tuning_presets(
     }
 
     # ── Preset 3 : Qualité & Long Contexte ────────────────────────────────────
-    qual_ctx = _pick_ctx_size(
-        header,
-        budget_gb=hw.budget_net_gb,
-        desired_ctx=131072 if hw.budget_net_gb >= 80.0 else 65536,
-        cache_type_k="f16",
-        cache_type_v="f16",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
-    qual_vram = _estimate_vram_gb(
-        header,
-        ctx_size=qual_ctx,
-        cache_type_k="f16",
-        cache_type_v="f16",
-        cpu_moe=cpu_moe,
-        n_cpu_moe=n_cpu_moe,
-    )
+    qual_ctx, qual_vram = ctx_and_vram(131072 if hw.budget_net_gb >= 80.0 else 65536, "f16")
     qual_warnings = list(moe_warnings)
     if qual_vram > hw.budget_net_gb:
         qual_warnings.append(

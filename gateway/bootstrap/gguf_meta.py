@@ -257,6 +257,15 @@ class _Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.take(8))[0]
 
+    def _string_length(self) -> int:
+        length = self.u64()
+        if length > MAX_STRING_BYTES:
+            raise GgufError(
+                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
+                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
+            )
+        return length
+
     def string(self) -> str:
         """
         Chaîne GGUF : longueur sur 64 bits puis octets UTF-8.
@@ -264,31 +273,16 @@ class _Reader:
         La longueur est confrontée à deux bornes indépendantes — le plafond fixe
         et la fenêtre restante — avant toute allocation.
         """
-        length = self.u64()
-        if length > MAX_STRING_BYTES:
-            raise GgufError(
-                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
-                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
-            )
+        length = self._string_length()
         return self.take(length).decode("utf-8", errors="replace")
 
     def raw_string(self) -> bytes:
         """Octets bruts d'une chaîne GGUF, mêmes bornes que `string`."""
-        length = self.u64()
-        if length > MAX_STRING_BYTES:
-            raise GgufError(
-                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
-                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
-            )
+        length = self._string_length()
         return self.take(length)
 
     def skip_string(self) -> None:
-        length = self.u64()
-        if length > MAX_STRING_BYTES:
-            raise GgufError(
-                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
-                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
-            )
+        length = self._string_length()
         self.skip(length)
 
 
@@ -897,13 +891,8 @@ def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
     return meta
 
 
-def _read_token_digests(reader: _Reader) -> tuple[ArraySummary, dict[int, str]]:
-    """
-    Franchit le vocabulaire en calculant les empreintes de `TokenizerFacts`.
-
-    Mêmes plafonds que `_read_array_summary` ; chaque token est haché préfixé de
-    sa longueur, ce qui rend la concaténation non ambiguë.
-    """
+def _array_header(reader: _Reader) -> tuple[int, int]:
+    """Type d'élément et longueur d'un tableau, longueur bornée avant toute allocation."""
     element_type = reader.u32()
     length = reader.u64()
     if length > MAX_ARRAY_LEN:
@@ -911,6 +900,17 @@ def _read_token_digests(reader: _Reader) -> tuple[ArraySummary, dict[int, str]]:
             f"tableau de {length} éléments à l'offset {reader.pos} : au-delà du plafond "
             f"de {MAX_ARRAY_LEN} — en-tête refusé sans allocation"
         )
+    return element_type, length
+
+
+def _read_token_digests(reader: _Reader) -> tuple[ArraySummary, dict[int, str]]:
+    """
+    Franchit le vocabulaire en calculant les empreintes de `TokenizerFacts`.
+
+    Mêmes plafonds que `_read_array_summary` ; chaque token est haché préfixé de
+    sa longueur, ce qui rend la concaténation non ambiguë.
+    """
+    element_type, length = _array_header(reader)
     summary = ArraySummary(element_type=element_type, length=length)
     if element_type != _T_STRING:
         _skip_array_body(reader, element_type, length)
@@ -932,13 +932,7 @@ def _read_token_digests(reader: _Reader) -> tuple[ArraySummary, dict[int, str]]:
 
 def _read_flag_count(reader: _Reader) -> int | None:
     """Nombre d'éléments vrais d'un tableau de booléens/entiers (motif SWA par couche)."""
-    element_type = reader.u32()
-    length = reader.u64()
-    if length > MAX_ARRAY_LEN:
-        raise GgufError(
-            f"tableau de {length} éléments à l'offset {reader.pos} : au-delà du plafond "
-            f"de {MAX_ARRAY_LEN} — en-tête refusé sans allocation"
-        )
+    element_type, length = _array_header(reader)
     if element_type not in (_T_BOOL, _T_UINT8, _T_INT8, _T_UINT32, _T_INT32):
         _skip_array_body(reader, element_type, length)
         return None
@@ -972,13 +966,7 @@ def _read_array_summary(reader: _Reader) -> ArraySummary:
     la fenêtre, donc la boucle ne peut pas dépasser `fenêtre / 8` tours avant
     que `skip_string` ne bute sur la borne et lève.
     """
-    element_type = reader.u32()
-    length = reader.u64()
-    if length > MAX_ARRAY_LEN:
-        raise GgufError(
-            f"tableau de {length} éléments à l'offset {reader.pos} : au-delà du plafond "
-            f"de {MAX_ARRAY_LEN} — en-tête refusé sans allocation"
-        )
+    element_type, length = _array_header(reader)
 
     _skip_array_body(reader, element_type, length)
     return ArraySummary(element_type=element_type, length=length)

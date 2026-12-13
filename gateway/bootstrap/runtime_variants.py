@@ -374,7 +374,6 @@ def _parse_variant(node: Any, label: str) -> rr.ArtifactVariant:
             container_digest, f"{label}.container_digest",
             f"la source « {source} » désigne une archive, pas une image",
         )
-        container_digest = None
         # Obligatoire, et pas par pédanterie : §0.14 relève que le volume annoncé
         # par le plan ignore entièrement le téléchargement du runtime, faute
         # d'`approx_bytes` dans la matrice livrée. Un opérateur qui tient
@@ -388,7 +387,6 @@ def _parse_variant(node: Any, label: str) -> rr.ArtifactVariant:
             artifact_sha256, f"{label}.artifact_sha256",
             "une image s'épingle par digest, jamais par somme d'archive",
         )
-        artifact_sha256 = None
         approx_bytes = (
             None if approx_bytes is None
             else _require_positive_int(approx_bytes, f"{label}.approx_bytes")

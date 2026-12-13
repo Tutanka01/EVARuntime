@@ -20,7 +20,6 @@ from collections import OrderedDict
 
 from fastapi import HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.responses import JSONResponse
 
 import database as db
 from background import fire_and_forget
@@ -28,23 +27,6 @@ from background import fire_and_forget
 log = logging.getLogger(__name__)
 
 _bearer = HTTPBearer(auto_error=False)
-
-
-def openai_error(status_code: int, message: str, error_type: str) -> JSONResponse:
-    """
-    Retourne une erreur au format exact OpenAI pour compatibilité
-    avec les clients standards (openai-python, LiteLLM, etc.).
-    """
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "error": {
-                "message": message,
-                "type": error_type,
-                "code": str(status_code),
-            }
-        },
-    )
 
 
 async def get_current_user(

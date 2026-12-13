@@ -30,11 +30,11 @@ import os
 import re
 import logging
 import stat
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping
+from typing import Any, Mapping
 
 import yaml
 
@@ -235,10 +235,6 @@ def speculative_limits_error(spec_type: str, values: Mapping[str, Any]) -> str |
                 f"(--spec-ngram-mod-n-max), reçu : {draft_max}"
             )
     return None
-
-# Sentinelle interne pour distinguer « champ absent » de « champ explicitement None »
-# dans ModelRegistry.update().
-_UNSET = object()
 
 # Capacités exposées par le registre public. Une valeur inconnue est presque
 # toujours une faute de frappe qui désactive silencieusement un garde-fou

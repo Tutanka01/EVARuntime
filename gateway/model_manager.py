@@ -1402,7 +1402,6 @@ class LocalModelManager:
 
     async def start_health_monitor(self) -> None:
         """No-op en mode local — pas de heartbeat réseau nécessaire."""
-        pass
 
     # ── Statut ────────────────────────────────────────────────────────────────
 

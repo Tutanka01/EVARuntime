@@ -769,6 +769,13 @@ def test_un_rapport_qui_n_est_pas_un_objet_est_refuse():
     assert ex.validate_execution_document([1, 2]) != ()
 
 
+def test_un_niveau_de_constat_non_hachable_est_une_erreur_pas_un_plantage():
+    document = _rendu()
+    document["results"][0]["findings"] = [{"code": "c", "level": ["warn"], "message": "m"}]
+    erreurs = ex.validate_execution_document(document)
+    assert any("findings[0].level invalide : ['warn']" in e for e in erreurs)
+
+
 def test_un_verdict_falsifie_est_rejete():
     document = _rendu()
     document["verdict"] = ex.VERDICT_OK

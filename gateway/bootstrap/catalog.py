@@ -585,10 +585,7 @@ class Catalog:
         return tuple(e for e in self.entries if e.plannable)
 
     def findings(self) -> tuple[schema.Finding, ...]:
-        out: list[schema.Finding] = []
-        for entry in self.entries:
-            out.extend(entry.findings)
-        return tuple(out)
+        return tuple(f for entry in self.entries for f in entry.findings)
 
 
 # ── Chargement et validation stricte ──────────────────────────────────────────
@@ -955,9 +952,7 @@ def to_plan_section(
     plannable = [e for e in entries if e.plannable]
     blocked = [e for e in entries if not e.plannable]
 
-    findings: list[schema.Finding] = []
-    for entry in entries:
-        findings.extend(entry.findings)
+    findings = [f for entry in entries for f in entry.findings]
 
     if blocked:
         status: schema.SectionStatus = "fail"

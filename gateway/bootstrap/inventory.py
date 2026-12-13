@@ -1206,7 +1206,6 @@ def load_hardware_profile(
         for gpu in document["gpus"]
     ]
     gpus, findings = _apply_visibility(declared_gpus, env if env is not None else {})
-    findings = list(findings)
     findings.append(schema.Finding(
         code="hardware_profile_declared",
         level="warn",
@@ -1227,7 +1226,7 @@ def load_hardware_profile(
         ram_total_bytes=document["ram_total_bytes"],
         ram_available_bytes=document["ram_available_bytes"],
         disk_available_bytes=document["disk_available_bytes"],
-        disk_path=str(document.get("disk_path") or str(DEFAULT_MODELS_DIR)),
+        disk_path=str(document.get("disk_path") or DEFAULT_MODELS_DIR),
         gpus=gpus,
         backend_candidates=tuple(document["backend_candidates"]),
         source=SOURCE_DECLARED,

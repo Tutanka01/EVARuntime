@@ -10,9 +10,10 @@ import json
 import math
 import os
 from pathlib import Path
+from collections.abc import Callable
 from typing import Literal
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -108,6 +109,103 @@ def _settings_env_file() -> Path | str | None:
         return ".env"
     return declared if os.access(declared, os.R_OK) else None
 
+
+# Bornes numériques des réglages : champ -> (valeur valide ?, message d'erreur).
+# `{v}` est remplacé par la valeur reçue. Les flottants vérifient `isfinite`.
+_BOUNDS: dict[str, tuple[Callable[[float], bool], str]] = {
+    "vram_safety_margin": (
+        lambda v: math.isfinite(v) and 0.0 <= v < 1.0,
+        "vram_safety_margin doit être dans [0, 1), reçu : {v}",
+    ),
+    "total_vram_gb": (
+        lambda v: math.isfinite(v) and v > 0,
+        "total_vram_gb doit être un nombre fini > 0, reçu : {v}",
+    ),
+    "vram_overhead_gb": (
+        lambda v: math.isfinite(v) and v >= 0,
+        "vram_overhead_gb doit être un nombre fini ≥ 0, reçu : {v}",
+    ),
+    "llama_server_min_build": (
+        lambda v: v >= 0,
+        "llama_server_min_build doit être ≥ 0, reçu : {v}",
+    ),
+    "max_loaded_models": (
+        lambda v: v >= 1,
+        "max_loaded_models doit être ≥ 1, reçu : {v}",
+    ),
+    "usage_retention_days": (
+        lambda v: v >= 0,
+        "usage_retention_days doit être ≥ 0 (0 = désactivé), reçu : {v}",
+    ),
+    "migration_backups_to_keep": (
+        lambda v: v >= 1,
+        "migration_backups_to_keep doit être ≥ 1, reçu : {v}",
+    ),
+    "default_rpm_limit": (
+        lambda v: 1 <= v <= MAX_DEFAULT_RPM,
+        f"default_rpm_limit doit être compris entre 1 et {MAX_DEFAULT_RPM}, reçu : {{v}}",
+    ),
+    "default_monthly_token_limit": (
+        lambda v: 0 <= v <= MAX_SQLITE_INTEGER,
+        "default_monthly_token_limit doit être compris entre 0 et "
+        f"{MAX_SQLITE_INTEGER}, reçu : {{v}}",
+    ),
+    "autotune_schedule_min_interval_days": (
+        lambda v: 1 <= v <= 365,
+        "autotune_schedule_min_interval_days doit être compris entre 1 et 365, reçu : {v}",
+    ),
+    "autotune_schedule_quiet_minutes": (
+        lambda v: 5 <= v <= 1440,
+        "autotune_schedule_quiet_minutes doit être compris entre 5 et 1440, reçu : {v}",
+    ),
+    "cluster_data_plane_failures": (
+        lambda v: v >= 0,
+        "cluster_data_plane_failures doit être ≥ 0 (0 = sonde désactivée), reçu : {v}",
+    ),
+    # 0 = illimité (sémantique httpx.Limits : None). Négatif interdit.
+    "httpx_max_connections": (lambda v: v >= 0, "Valeur httpx pool doit être ≥ 0, reçu : {v}"),
+    "httpx_max_keepalive": (lambda v: v >= 0, "Valeur httpx pool doit être ≥ 0, reçu : {v}"),
+    "httpx_keepalive_expiry": (
+        lambda v: math.isfinite(v) and v >= 0,
+        "httpx_keepalive_expiry doit être ≥ 0, reçu : {v}",
+    ),
+    "shutdown_drain_poll_seconds": (
+        lambda v: math.isfinite(v) and v > 0,
+        "shutdown_drain_poll_seconds doit être > 0, reçu : {v}",
+    ),
+    "vram_reconcile_probe_timeout_seconds": (
+        lambda v: math.isfinite(v) and v > 0,
+        "vram_reconcile_probe_timeout_seconds doit être > 0, reçu : {v}",
+    ),
+    **dict.fromkeys(("base_llama_port", "gateway_port"), (
+        lambda v: 1 <= v <= MAX_PORT,
+        f"port doit être compris entre 1 et {MAX_PORT}, reçu : {{v}}",
+    )),
+    **dict.fromkeys(
+        ("idle_timeout_seconds", "model_load_timeout_seconds", "idle_check_interval_seconds"),
+        (lambda v: v >= 1, "Timeout lifecycle doit être ≥ 1, reçu : {v}"),
+    ),
+    **dict.fromkeys(
+        ("capacity_queue_timeout_seconds", "capacity_queue_max_waiters", "capacity_queue_retry_after_seconds"),
+        (lambda v: v >= 1, "Valeur capacity_queue doit être ≥ 1, reçu : {v}"),
+    ),
+    **dict.fromkeys(
+        ("cluster_health_interval", "cluster_health_failures_to_offline"),
+        (lambda v: v >= 1, "Valeur cluster doit être ≥ 1, reçu : {v}"),
+    ),
+    **dict.fromkeys(
+        ("cluster_request_timeout", "cluster_load_timeout", "cluster_unload_timeout",
+         "cluster_data_plane_probe_timeout"),
+        (lambda v: math.isfinite(v) and v > 0, "Timeout cluster doit être > 0, reçu : {v}"),
+    ),
+    # 0 est autorisé (désactivation). Négatif interdit.
+    **dict.fromkeys(
+        ("shutdown_drain_timeout_seconds", "admin_unload_drain_timeout_seconds",
+         "shutdown_background_flush_seconds", "vram_reconcile_interval_seconds",
+         "vram_reconcile_drift_threshold", "readiness_cache_ttl_seconds"),
+        (lambda v: math.isfinite(v) and v >= 0, "Valeur robustesse doit être ≥ 0, reçu : {v}"),
+    ),
+}
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -271,7 +369,7 @@ class Settings(BaseSettings):
     # "*" (défaut) convient en dev ; en production, restreindre aux domaines
     # clients connus : CORS_ALLOW_ORIGINS=https://app.univ-pau.fr
     # Même contrainte d'annotation que `allowed_model_dirs` ci-dessus : sans
-    # elle, le validateur `split_cors_origins` ne s'exécutait jamais, l'échec
+    # elle, le validateur `split_list_settings` ne s'exécutait jamais, l'échec
     # ayant lieu dans la source d'environnement.
     cors_allow_origins: str | list[str] = Field(default_factory=lambda: ["*"])
 
@@ -404,223 +502,30 @@ class Settings(BaseSettings):
             raise ValueError("une valeur booléenne n'est pas un nombre de configuration")
         return v
 
-    @field_validator("models_config_path", "llama_server_bin", mode="before")
+    @field_validator(
+        "models_config_path", "llama_server_bin", "cluster_nodes_path", mode="before"
+    )
     @classmethod
     def coerce_path(cls, v: object) -> Path:
         return Path(str(v))
 
-    @field_validator("vram_safety_margin")
-    @classmethod
-    def validate_safety_margin(cls, v: float) -> float:
-        if not math.isfinite(v) or not 0.0 <= v < 1.0:
-            raise ValueError(f"vram_safety_margin doit être dans [0, 1), reçu : {v}")
-        return v
-
-    @field_validator("total_vram_gb")
-    @classmethod
-    def validate_total_vram(cls, v: float) -> float:
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError(f"total_vram_gb doit être un nombre fini > 0, reçu : {v}")
-        return v
-
-    @field_validator("vram_overhead_gb")
-    @classmethod
-    def validate_vram_overhead(cls, v: float) -> float:
-        if not math.isfinite(v) or v < 0:
-            raise ValueError(f"vram_overhead_gb doit être un nombre fini ≥ 0, reçu : {v}")
-        return v
-
-    @field_validator("llama_server_min_build")
-    @classmethod
-    def validate_min_build(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError(f"llama_server_min_build doit être ≥ 0, reçu : {v}")
-        return v
-
-    @field_validator("base_llama_port", "gateway_port")
-    @classmethod
-    def validate_port(cls, v: int) -> int:
-        if not 1 <= v <= MAX_PORT:
-            raise ValueError(f"port doit être compris entre 1 et {MAX_PORT}, reçu : {v}")
-        return v
-
-    @field_validator("max_loaded_models")
-    @classmethod
-    def validate_max_models(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"max_loaded_models doit être ≥ 1, reçu : {v}")
-        return v
-
     @field_validator(
-        "idle_timeout_seconds",
-        "model_load_timeout_seconds",
-        "idle_check_interval_seconds",
+        "cors_allow_origins",
+        "allowed_model_dirs",
+        "autotune_schedule_models",
+        "preload_models",
+        mode="before",
     )
     @classmethod
-    def validate_lifecycle_positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"Timeout lifecycle doit être ≥ 1, reçu : {v}")
-        return v
+    def split_list_settings(cls, v: object, info: ValidationInfo) -> object:
+        return split_list_setting(v, info.field_name.upper())
 
-    @field_validator("usage_retention_days")
+    @field_validator(*_BOUNDS)
     @classmethod
-    def validate_usage_retention(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError(f"usage_retention_days doit être ≥ 0 (0 = désactivé), reçu : {v}")
-        return v
-
-    @field_validator("migration_backups_to_keep")
-    @classmethod
-    def validate_migration_backups_to_keep(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"migration_backups_to_keep doit être ≥ 1, reçu : {v}")
-        return v
-
-    @field_validator(
-        "capacity_queue_timeout_seconds",
-        "capacity_queue_max_waiters",
-        "capacity_queue_retry_after_seconds",
-    )
-    @classmethod
-    def validate_capacity_queue_positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"Valeur capacity_queue doit être ≥ 1, reçu : {v}")
-        return v
-
-    @field_validator("default_rpm_limit")
-    @classmethod
-    def validate_default_rpm(cls, v: int) -> int:
-        if not 1 <= v <= MAX_DEFAULT_RPM:
-            raise ValueError(
-                f"default_rpm_limit doit être compris entre 1 et {MAX_DEFAULT_RPM}, reçu : {v}"
-            )
-        return v
-
-    @field_validator("default_monthly_token_limit")
-    @classmethod
-    def validate_default_monthly_tokens(cls, v: int) -> int:
-        if not 0 <= v <= MAX_SQLITE_INTEGER:
-            raise ValueError(
-                "default_monthly_token_limit doit être compris entre 0 et "
-                f"{MAX_SQLITE_INTEGER}, reçu : {v}"
-            )
-        return v
-
-    @field_validator("cluster_nodes_path", mode="before")
-    @classmethod
-    def coerce_cluster_path(cls, v: object) -> Path:
-        return Path(str(v))
-
-    @field_validator("cors_allow_origins", mode="before")
-    @classmethod
-    def split_cors_origins(cls, v: object) -> object:
-        return split_list_setting(v, "CORS_ALLOW_ORIGINS")
-
-    @field_validator("allowed_model_dirs", mode="before")
-    @classmethod
-    def split_allowed_model_dirs(cls, v: object) -> object:
-        return split_list_setting(v, "ALLOWED_MODEL_DIRS")
-
-    @field_validator("autotune_schedule_models", mode="before")
-    @classmethod
-    def split_autotune_schedule_models(cls, v: object) -> object:
-        return split_list_setting(v, "AUTOTUNE_SCHEDULE_MODELS")
-
-    @field_validator("preload_models", mode="before")
-    @classmethod
-    def split_preload_models(cls, v: object) -> object:
-        return split_list_setting(v, "PRELOAD_MODELS")
-
-    @field_validator("autotune_schedule_min_interval_days")
-    @classmethod
-    def validate_autotune_interval(cls, v: int) -> int:
-        if not 1 <= v <= 365:
-            raise ValueError(
-                f"autotune_schedule_min_interval_days doit être compris entre 1 et 365, reçu : {v}"
-            )
-        return v
-
-    @field_validator("autotune_schedule_quiet_minutes")
-    @classmethod
-    def validate_autotune_quiet(cls, v: int) -> int:
-        if not 5 <= v <= 1440:
-            raise ValueError(
-                f"autotune_schedule_quiet_minutes doit être compris entre 5 et 1440, reçu : {v}"
-            )
-        return v
-
-    @field_validator("cluster_health_interval", "cluster_health_failures_to_offline")
-    @classmethod
-    def validate_cluster_positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"Valeur cluster doit être ≥ 1, reçu : {v}")
-        return v
-
-    @field_validator("cluster_data_plane_failures")
-    @classmethod
-    def validate_data_plane_failures(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError(
-                f"cluster_data_plane_failures doit être ≥ 0 (0 = sonde désactivée), reçu : {v}"
-            )
-        return v
-
-    @field_validator(
-        "cluster_request_timeout",
-        "cluster_load_timeout",
-        "cluster_unload_timeout",
-        "cluster_data_plane_probe_timeout",
-    )
-    @classmethod
-    def validate_cluster_timeout_positive(cls, v: float) -> float:
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError(f"Timeout cluster doit être > 0, reçu : {v}")
-        return v
-
-    @field_validator("httpx_max_connections", "httpx_max_keepalive")
-    @classmethod
-    def validate_httpx_pool_non_negative(cls, v: int) -> int:
-        # 0 = illimité (sémantique httpx.Limits : None). Négatif interdit.
-        if v < 0:
-            raise ValueError(f"Valeur httpx pool doit être ≥ 0, reçu : {v}")
-        return v
-
-    @field_validator("httpx_keepalive_expiry")
-    @classmethod
-    def validate_httpx_keepalive_expiry(cls, v: float) -> float:
-        if not math.isfinite(v) or v < 0:
-            raise ValueError(f"httpx_keepalive_expiry doit être ≥ 0, reçu : {v}")
-        return v
-
-    @field_validator("shutdown_drain_poll_seconds")
-    @classmethod
-    def validate_shutdown_poll_positive(cls, v: float) -> float:
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError(f"shutdown_drain_poll_seconds doit être > 0, reçu : {v}")
-        return v
-
-    @field_validator("vram_reconcile_probe_timeout_seconds")
-    @classmethod
-    def validate_vram_probe_timeout_positive(cls, v: float) -> float:
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError(
-                f"vram_reconcile_probe_timeout_seconds doit être > 0, reçu : {v}"
-            )
-        return v
-
-    @field_validator(
-        "shutdown_drain_timeout_seconds",
-        "admin_unload_drain_timeout_seconds",
-        "shutdown_background_flush_seconds",
-        "vram_reconcile_interval_seconds",
-        "vram_reconcile_drift_threshold",
-        "readiness_cache_ttl_seconds",
-    )
-    @classmethod
-    def validate_robustness_non_negative(cls, v: float) -> float:
-        # 0 est autorisé (désactivation). Négatif interdit.
-        if not math.isfinite(v) or v < 0:
-            raise ValueError(f"Valeur robustesse doit être ≥ 0, reçu : {v}")
+    def validate_bounds(cls, v: float, info: ValidationInfo) -> float:
+        is_valid, message = _BOUNDS[info.field_name]
+        if not is_valid(v):
+            raise ValueError(message.format(v=v))
         return v
 
     @model_validator(mode="after")

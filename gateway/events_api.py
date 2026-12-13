@@ -148,7 +148,7 @@ def _timeline(rows: list[dict]) -> list[dict]:
 
 def summarize(rows: list[dict], *, window_hours: int) -> dict:
     """Résumé pur d'une liste d'événements (le plus récent d'abord)."""
-    counts = {kind: 0 for kind in model_events.KINDS}
+    counts = dict.fromkeys(model_events.KINDS, 0)
     for row in rows:
         if row.get("kind") in counts:
             counts[row["kind"]] += 1

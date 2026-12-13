@@ -478,7 +478,7 @@ _ABSENT = object()
 _COUNT_KEYS = ("ok", "warn", "fail", "skip", "steps", "decisions")
 
 
-def _validate_counts(counts: dict) -> list[str]:
+def _validate_counts(counts: dict, keys: tuple[str, ...] = _COUNT_KEYS) -> list[str]:
     """
     Valide le sous-contrat `counts`, clé par clé et sans coercition numérique.
 
@@ -489,7 +489,7 @@ def _validate_counts(counts: dict) -> list[str]:
     seulement « numériquement équivalentes ».
     """
     errors: list[str] = []
-    for key in _COUNT_KEYS:
+    for key in keys:
         value = counts.get(key, _ABSENT)
         if value is _ABSENT:
             errors.append(f"counts.{key} est obligatoire")
@@ -499,8 +499,22 @@ def _validate_counts(counts: dict) -> list[str]:
             )
 
     for key in counts:
-        if key not in _COUNT_KEYS:
+        if key not in keys:
             errors.append(f"counts contient une clé inconnue : {key!r}")
+    return errors
+
+
+def _validate_field_types(document: dict, specs: tuple) -> list[str]:
+    """Présence et type exacts de chaque champ `(nom, type, libellé)` ; un booléen n'est pas un entier."""
+    errors: list[str] = []
+    for champ, attendu, libelle in specs:
+        valeur = document.get(champ, _ABSENT)
+        if valeur is _ABSENT:
+            errors.append(f"{champ} est obligatoire")
+        elif not isinstance(valeur, attendu) or (attendu is int and isinstance(valeur, bool)):
+            # `strict: "false"` était converti en vrai par `bool(...)` : une chaîne
+            # non vide est toujours vraie. Le type est donc exigé, pas déduit.
+            errors.append(f"{champ} doit être {libelle}, reçu {type(valeur).__name__}")
     return errors
 
 
@@ -547,7 +561,7 @@ def _validate_verdict(document: dict) -> list[str]:
 
     # Types d'abord. Sans cela, `warnings: 7` faisait lever un TypeError au lieu
     # de produire un diagnostic — un validateur qui plante n'est pas un validateur.
-    for champ, attendu, libelle in (
+    errors.extend(_validate_field_types(document, (
         ("applicable", bool, "un booléen"),
         ("strict", bool, "un booléen"),
         ("exit_code", int, "un entier"),
@@ -555,14 +569,7 @@ def _validate_verdict(document: dict) -> list[str]:
         ("counts", dict, "un objet"),
         ("blockers", list, "une liste"),
         ("warnings", list, "une liste"),
-    ):
-        valeur = document.get(champ, _ABSENT)
-        if valeur is _ABSENT:
-            errors.append(f"{champ} est obligatoire")
-        elif not isinstance(valeur, attendu) or (attendu is int and isinstance(valeur, bool)):
-            # `strict: "false"` était converti en vrai par `bool(...)` : une chaîne
-            # non vide est toujours vraie. Le type est donc exigé, pas déduit.
-            errors.append(f"{champ} doit être {libelle}, reçu {type(valeur).__name__}")
+    )))
     if isinstance(document.get("counts"), dict):
         errors.extend(_validate_counts(document["counts"]))
     if errors:
@@ -690,7 +697,9 @@ def _validate_sections(sections: Any) -> list[str]:
     return errors
 
 
-def _validate_findings(findings: Any, path: str) -> list[str]:
+def _validate_findings(
+    findings: Any, path: str, levels: frozenset[str] | tuple[str, ...] = _LEVELS
+) -> list[str]:
     errors: list[str] = []
     if not isinstance(findings, list):
         return [f"{path}.findings doit être une liste"]
@@ -701,7 +710,7 @@ def _validate_findings(findings: Any, path: str) -> list[str]:
             continue
         if not isinstance(finding.get("code"), str) or not finding.get("code"):
             errors.append(f"{sub}.code doit être une chaîne non vide")
-        if finding.get("level") not in _LEVELS:
+        if finding.get("level") not in levels:
             errors.append(f"{sub}.level invalide : {finding.get('level')!r}")
         if not isinstance(finding.get("message"), str) or not finding.get("message"):
             errors.append(f"{sub}.message doit être une chaîne non vide")

@@ -379,12 +379,10 @@ def _tail(text: str, lines: int = 6) -> str:
 
 def find_devices(output: str, kind: str) -> list[str]:
     """Lignes `<kind><n>: …` de `llama-server --list-devices` (« MTL0: Apple M5 Pro (…) »)."""
-    found = []
-    for line in output.splitlines():
-        match = _DEVICE_LINE.match(line)
-        if match and re.fullmatch(rf"{re.escape(kind)}\d+", match.group(1)):
-            found.append(line.strip())
-    return found
+    return [
+        line.strip() for line in output.splitlines()
+        if (match := _DEVICE_LINE.match(line)) and re.fullmatch(rf"{re.escape(kind)}\d+", match.group(1))
+    ]
 
 
 def check_devices(binary: Path, probe: Probe, backend: str) -> str:
@@ -498,9 +496,7 @@ def _prepare_runtime_root(root: Path) -> Path:
 
 
 def _points_to(link: Path, target: Path) -> bool:
-    if not link.is_symlink():
-        return False
-    return (link.parent / os.readlink(link)).resolve() == target.resolve()
+    return link.is_symlink() and (link.parent / os.readlink(link)).resolve() == target.resolve()
 
 
 def switch_current(root: Path, target: Path) -> bool:
@@ -1545,9 +1541,7 @@ def ensure_first_user(client: AdminClient, username: str, *, issue_key: bool) ->
     if client.user_exists(username):
         return FirstUser(created=False)
     client.create_user(username)
-    if not issue_key:
-        return FirstUser(created=True)
-    return FirstUser(created=True, api_key=client.create_key(username))
+    return FirstUser(created=True, api_key=client.create_key(username) if issue_key else None)
 
 
 __all__ = [
