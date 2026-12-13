@@ -1350,7 +1350,7 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 | Mesure | Mise en œuvre |
 |--------|---------------|
 | Environnement minimal | `child_env.CHILD_ENV_ALLOWLIST`, plus `CUDA_VISIBLE_DEVICES` et `LLAMA_API_KEY`. Aucun secret de la gateway n'est transmis, y compris pendant la calibration du bootstrap. |
-| Clé interne jamais prévisible | En mode local, un `INTERNAL_API_KEY` vide ou `CHANGE_ME_*` est remplacé au démarrage par une clé aléatoire, valable pour ce processus. |
+| Clé interne jamais prévisible | En mode local, un `INTERNAL_API_KEY` vide, `CHANGE_ME_*` ou de moins de 32 caractères (`SECRET_MIN_LENGTH`, SEC-019) est remplacé au démarrage par une clé aléatoire, valable pour ce processus ; le journal donne la raison et, pour une clé courte, sa longueur, jamais sa valeur. Le contrôle `secrets` de `/ready` et `doctor` applique le même seuil ; dans la gateway en marche, la clé remplacée reste signalée (`warn`) grâce au marqueur posé par le démarrage, la valeur en mémoire étant alors forte. |
 | Appels internes hors proxy | `trust_env=False` sur les clients d'inférence, de sonde, de métriques et de plan de contrôle : un `HTTP_PROXY` ne voit passer ni prompt ni secret. |
 | Sortie toujours drainée | `_drain_stream` lit par blocs et tronque les lignes démesurées : un pipe plein gèlerait le backend. |
 

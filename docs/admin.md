@@ -2080,7 +2080,7 @@ Contrôles structurels, partagés avec `GET /ready` (module `readiness.py`) :
 |---|---|---|
 | `models_config` | `models.yaml` présent et lisible | contrôlé |
 | `enabled_models` | au moins un modèle activé | contrôlé |
-| `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
+| `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` comme `INTERNAL_API_KEY` (mode local) d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
 | `llama_server_binary` | binaire présent et exécutable | `skip` (vit sur les nœuds) |
 | `model_files` | GGUF et projecteurs présents et lisibles | `skip` (vivent sur les nœuds) |
 | `database` | répertoire et fichier SQLite inscriptibles | contrôlé |

@@ -1095,8 +1095,8 @@ def test_nginx_install_site_nettoie_un_site_neuf_si_nginx_t_echoue(tmp_path: Pat
     assert not reference.exists()
 
 
-def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: Path) -> None:
-    """Clés absentes sous `set -euo pipefail`, `EVARUNTIME_HOME`/`ENV_FILE`, `GATEWAY_PORT`, sans sudo."""
+def _run_doctor_macos(tmp_path: Path, env_text: str) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    """Exécute `doctor-macos.sh` sur une installation factice, outils macOS simulés."""
     home = tmp_path / "home"
     custom_base = tmp_path / "custom"
     install = custom_base / "gateway"
@@ -1110,8 +1110,7 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
     (custom_base / "logs" / "gateway.log").write_text("ok\n", encoding="utf-8")
     (custom_base / "logs" / "gateway-error.log").write_text("", encoding="utf-8")
     env_file = tmp_path / "custom.env"
-    # Volontairement SANS ADMIN_SECRET, INTERNAL_API_KEY ni CLUSTER_MODE
-    env_file.write_text("GATEWAY_PORT=9123\n", encoding="utf-8")
+    env_file.write_text(env_text, encoding="utf-8")
     plist = tmp_path / "com.evaruntime.gateway.plist"
     plist.write_text("<plist/>\n", encoding="utf-8")
 
@@ -1145,6 +1144,13 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
             "EVARUNE_PLIST_PATH": str(plist),
         },
     )
+    return proc, sudo_log, curl_log
+
+
+def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: Path) -> None:
+    """Clés absentes sous `set -euo pipefail`, `EVARUNTIME_HOME`/`ENV_FILE`, `GATEWAY_PORT`, sans sudo."""
+    # Volontairement SANS ADMIN_SECRET, INTERNAL_API_KEY ni CLUSTER_MODE
+    proc, sudo_log, curl_log = _run_doctor_macos(tmp_path, "GATEWAY_PORT=9123\n")
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "ADMIN_SECRET non configuré" in proc.stdout
     assert "INTERNAL_API_KEY non configuré" in proc.stdout
@@ -1152,6 +1158,27 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
     curl_calls = curl_log.read_text(encoding="utf-8")
     assert "http://127.0.0.1:9123/health" in curl_calls
     assert "http://127.0.0.1:9123/ready" in curl_calls
+
+
+def test_doctor_macos_signale_une_internal_api_key_trop_courte(tmp_path: Path) -> None:
+    """SEC-019 : une clé non-placeholder de moins de 32 caractères est un échec, sans écho de la valeur."""
+    courte = "cle-courte-" + "x" * 20  # 31 caractères
+    proc, _, _ = _run_doctor_macos(
+        tmp_path, f"GATEWAY_PORT=9123\nINTERNAL_API_KEY={courte}\n"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "INTERNAL_API_KEY trop courte (31 caractères ; 32 minimum)" in proc.stdout
+    assert courte not in proc.stdout + proc.stderr
+
+
+def test_doctor_macos_accepte_une_internal_api_key_de_32_caracteres(tmp_path: Path) -> None:
+    """Contrôle positif du seuil : 32 caractères exactement passent."""
+    proc, _, _ = _run_doctor_macos(
+        tmp_path, f"GATEWAY_PORT=9123\nINTERNAL_API_KEY={'k' * 32}\n"
+    )
+    assert "INTERNAL_API_KEY configuré (non par défaut, 32 caractères ou plus)" in proc.stdout
+    assert "INTERNAL_API_KEY trop courte" not in proc.stdout
+    assert "INTERNAL_API_KEY non configuré" not in proc.stdout
 
 
 def test_macos_install_dry_run_execute_le_preflight(tmp_path: Path) -> None:
