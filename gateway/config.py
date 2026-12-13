@@ -707,6 +707,10 @@ class Settings(BaseSettings):
     def internal_api_key_is_placeholder(self) -> bool:
         return secret_is_placeholder(self.internal_api_key)
 
+    def internal_api_key_is_weak(self) -> bool:
+        """Placeholder OU trop courte → remplacée au démarrage en mode local (SEC-019)."""
+        return secret_is_weak(self.internal_api_key)
+
     def agent_secret_is_placeholder(self) -> bool:
         return secret_is_placeholder(self.agent_secret)
 
