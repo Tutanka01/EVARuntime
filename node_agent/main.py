@@ -23,6 +23,7 @@ import secrets
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +57,7 @@ from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from integrity import attest_model_artifacts
 import llama_metrics
 from llama_version import enforce_llama_min_build
-from model_registry import IntegrityError, ModelRegistry
+from model_registry import IntegrityError, ModelPathError, ModelRegistry
 from server_manager import ModelState, ServerManager, format_url_host
 from version import VERSION as PRODUCT_VERSION  # → gateway/version.py
 from cluster.node_protocol import (
@@ -275,6 +276,47 @@ def _validate_model_files(model) -> None:
                 status_code=422,
                 detail=f"Fichier {label} non lisible par le node-agent.",
             )
+
+
+def _definition_error_detail(
+    exc: Exception,
+    model_dict: object,
+    allowed_dirs: Iterable[object] = (),
+) -> str:
+    """Message HTTP d'une définition de modèle refusée, sans chemin (SEC-020).
+
+    Le registre partagé cite, pour un chemin refusé, le chemin demandé et la
+    liste des répertoires autorisés : utile à l'opérateur de la gateway, mais
+    renvoyé tel quel par l'agent il exposait l'arborescence du nœud jusqu'aux
+    routes admin de l'orchestrateur. Le diagnostic complet reste dans le
+    journal de l'agent (voir `_parse_model`).
+
+    Deux barrières : un `ModelPathError` fournit sa forme publique, sans chemin ;
+    tout message passe ensuite par le masquage des chemins connus (répertoires
+    autorisés du nœud, chemins reçus), au cas où un message futur du registre
+    citerait un chemin hors de `ModelPathError`.
+    """
+    if isinstance(exc, ModelPathError):
+        message = exc.public_message
+    else:
+        message = str(exc)
+
+    # `allowed_dirs` : ceux du validateur, déjà résolus — exactement les chaînes
+    # que cite le registre, sans nouvel appel au système de fichiers.
+    candidates: set[str] = {str(d) for d in allowed_dirs}
+    if isinstance(model_dict, dict):
+        raw_values = [model_dict.get("path"), model_dict.get("mmproj_path")]
+        spec = model_dict.get("speculative")
+        if isinstance(spec, dict):
+            raw_values.append(spec.get("draft_path"))
+        candidates.update(v for v in raw_values if isinstance(v, str))
+    # Plus long d'abord : `/models/a` doit partir avant `/models`. Seules les
+    # valeurs qui ressemblent à un chemin sont masquées : `path: "path"` ne doit
+    # pas effacer le nom du champ, et « / » seul hacherait tout le texte.
+    for raw in sorted(candidates, key=len, reverse=True):
+        if len(raw) > 1 and "/" in raw:
+            message = message.replace(raw, "<chemin>")
+    return message
 
 
 def _sanitize_integrity_error(model, exc: IntegrityError) -> str:
@@ -556,13 +598,28 @@ class _AgentState:
         return min(_LOAD_DEADLINE_MAX_SECONDS, max(1.0, float(timeout) + 10.0))
 
     def _parse_model(self, model_dict: dict):
-        """Parse sans I/O la définition avant d'enregistrer l'opération."""
+        """Parse sans I/O la définition avant d'enregistrer l'opération.
+
+        Le refus détaillé (chemin demandé, répertoires autorisés) est journalisé
+        ici ; la réponse HTTP n'en garde que la règle violée (SEC-020).
+        """
         try:
             model = self._validator._parse_entry(model_dict)
         except (ValueError, KeyError) as exc:
+            # %r : le message peut reprendre du texte de l'appelant (clé
+            # inconnue…) ; échappé, un saut de ligne ne forge pas une fausse
+            # ligne de journal.
+            log.warning("Définition de modèle refusée : %r", str(exc))
             raise HTTPException(
                 status_code=422,
-                detail=f"Définition de modèle invalide : {exc}",
+                detail=(
+                    "Définition de modèle invalide : "
+                    + _definition_error_detail(
+                        exc,
+                        model_dict,
+                        getattr(self._validator, "_allowed_dirs", ()),
+                    )
+                ),
             ) from exc
 
         return model

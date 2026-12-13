@@ -231,6 +231,12 @@ Chaque node doit exécuter la même version de llama-server que le pin.
 8. `vram_gb > 0` et `ubatch_size ≤ batch_size`
 9. `vision` exige `mmproj_path` et son `mmproj_sha256` valide
 
+Un chemin refusé (`path`, `mmproj_path`, `speculative.draft_path`) lève
+`ModelPathError`, une `ValueError` à deux faces : `str(exc)` cite le chemin
+demandé et les répertoires autorisés (journaux, réponses admin de la gateway
+sur son propre registre), `public_message` ne nomme que le modèle, le champ et
+la règle violée. Seule la seconde sort d'un node-agent (SEC-020, ci-dessous).
+
 ---
 
 ## Planificateur d'amorçage (`bootstrap`)
@@ -2607,6 +2613,14 @@ libérée ».
   load suivant est un vrai rechargement.
 - **Préflight.** `[AVERTISSEMENT]` si le certificat TLS est expiré ou expire
   sous 30 jours ; le code de sortie ne change pas.
+- **Définition refusée sans arborescence (SEC-020).** Le 422 `Définition de
+  modèle invalide : …` de `POST /agent/models/load` ne cite plus ni le chemin
+  demandé ni `ALLOWED_MODEL_DIRS` : par exemple `[m] path refusé : hors des
+  répertoires autorisés (ALLOWED_MODEL_DIRS)`. Le diagnostic complet est
+  journalisé par l'agent (`Définition de modèle refusée : …`). Les chemins
+  connus (répertoires autorisés, chemins reçus) sont en outre masqués en
+  `<chemin>` dans tout message de refus de définition ; les refus sans chemin
+  (`ctx_size`, `capabilities`…) restent intacts.
 
 ### Protocole de chargement identifié (CLU-003, CLU-005)
 
