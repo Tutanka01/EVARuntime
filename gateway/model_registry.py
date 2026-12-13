@@ -93,6 +93,26 @@ class RegistryWriteRefused(ValueError):
     modification sûre » — et doit lui parvenir, pas se perdre dans une 500 muette.
     """
 
+
+class ModelPathError(ValueError):
+    """
+    Un chemin d'artefact (`path`, `mmproj_path`, `speculative.draft_path`) est
+    refusé par la validation du registre.
+
+    `str(exc)` garde le diagnostic complet — chemin demandé, répertoires
+    autorisés — destiné au journal et à l'opérateur de la machine qui valide.
+    `public_message` dit la même règle sans aucun chemin : c'est lui que le
+    node-agent renvoie en HTTP, pour que son arborescence ne remonte pas
+    jusqu'aux routes admin de l'orchestrateur (SEC-020).
+
+    Hérite de `ValueError` : tous les appelants qui traduisent déjà les
+    `ValueError` du registre (admin, chargement YAML) restent inchangés.
+    """
+
+    def __init__(self, message: str, *, public_message: str) -> None:
+        super().__init__(message)
+        self.public_message = public_message
+
 # Types valides pour la quantisation du KV cache
 _CACHE_TYPES = {"f16", "bf16", "q8_0", "q5_0", "q4_0"}
 
@@ -1146,10 +1166,11 @@ class ModelRegistry:
 
         raw_path = entry.get("path", "")
         if not isinstance(raw_path, str):
-            raise ValueError(
-                f"[{model_id}] path doit être une chaîne, reçu : {raw_path!r}"
+            raise ModelPathError(
+                f"[{model_id}] path doit être une chaîne, reçu : {raw_path!r}",
+                public_message=f"[{model_id}] path doit être une chaîne",
             )
-        path = self._validate_model_path(raw_path)
+        path = self._validate_model_path(raw_path, field_name="path", model_id=model_id)
 
         raw_vram = entry.get("vram_gb", 0)
         if (
@@ -1201,13 +1222,18 @@ class ModelRegistry:
         mmproj_path: Path | None = None
         if raw_mmproj is not None:
             if not isinstance(raw_mmproj, str):
-                raise ValueError(
+                raise ModelPathError(
                     f"[{model_id}] mmproj_path doit être une chaîne ou null, "
-                    f"reçu : {raw_mmproj!r}"
+                    f"reçu : {raw_mmproj!r}",
+                    public_message=(
+                        f"[{model_id}] mmproj_path doit être une chaîne ou null"
+                    ),
                 )
             if not raw_mmproj:
                 raise ValueError(f"[{model_id}] mmproj_path ne peut pas être vide")
-            mmproj_path = self._validate_model_path(raw_mmproj)
+            mmproj_path = self._validate_model_path(
+                raw_mmproj, field_name="mmproj_path", model_id=model_id
+            )
 
         mmproj_sha256 = _strict_sha256(
             model_id, "mmproj_sha256", entry.get("mmproj_sha256")
@@ -1305,11 +1331,16 @@ class ModelRegistry:
         if spec_data.get("draft_path") is not None:
             raw_draft = spec_data["draft_path"]
             if not isinstance(raw_draft, str):
-                raise ValueError(
+                raise ModelPathError(
                     f"[{model_id}] speculative.draft_path doit être une chaîne, "
-                    f"reçu : {raw_draft!r}"
+                    f"reçu : {raw_draft!r}",
+                    public_message=(
+                        f"[{model_id}] speculative.draft_path doit être une chaîne"
+                    ),
                 )
-            spec_data["draft_path"] = self._validate_model_path(raw_draft)
+            spec_data["draft_path"] = self._validate_model_path(
+                raw_draft, field_name="speculative.draft_path", model_id=model_id
+            )
         if spec_data.get("draft_sha256") is not None:
             spec_data["draft_sha256"] = _strict_sha256(
                 model_id, "speculative.draft_sha256", spec_data["draft_sha256"]
@@ -1329,41 +1360,66 @@ class ModelRegistry:
                 f"Doit commencer par une lettre ou un chiffre. Max 63 caractères."
             )
 
-    def _validate_model_path(self, raw_path: str) -> Path:
+    def _validate_model_path(
+        self,
+        raw_path: str,
+        *,
+        field_name: str = "path",
+        model_id: str | None = None,
+    ) -> Path:
+        """
+        Valide un chemin d'artefact GGUF et le renvoie en `Path`.
+
+        Lève `ModelPathError` : le message complet cite le chemin et les
+        répertoires autorisés, `public_message` (préfixé de `[model_id] champ`)
+        n'en cite aucun — c'est la seule partie qu'un node-agent renvoie.
+        """
+        subject = f"[{model_id}] {field_name}" if model_id else field_name
         if not raw_path:
-            raise ValueError("Le chemin du modèle ne peut pas être vide")
+            raise ModelPathError(
+                "Le chemin du modèle ne peut pas être vide",
+                public_message=f"{subject} ne peut pas être vide",
+            )
 
         path = Path(raw_path)
 
         if not path.is_absolute():
-            raise ValueError(
-                f"Le chemin du modèle doit être absolu : {raw_path!r}"
+            raise ModelPathError(
+                f"Le chemin du modèle doit être absolu : {raw_path!r}",
+                public_message=f"{subject} doit être un chemin absolu",
             )
         if path.suffix.lower() != ".gguf":
-            raise ValueError(
-                f"Le chemin du modèle doit pointer vers un fichier .gguf : {raw_path!r}"
+            raise ModelPathError(
+                f"Le chemin du modèle doit pointer vers un fichier .gguf : {raw_path!r}",
+                public_message=f"{subject} doit pointer vers un fichier .gguf",
             )
 
         # Vérification des répertoires autorisés (si configuré)
         if self._allowed_dirs:
             allowed_str = ", ".join(str(d) for d in self._allowed_dirs)
+            refused_public = (
+                f"{subject} refusé : hors des répertoires autorisés "
+                "(ALLOWED_MODEL_DIRS)"
+            )
             # Fail-closed : un chemin non résolvable (octet NUL, boucle de liens…)
             # est refusé. Retomber sur le chemin brut laissait passer
             # `<autorisé>/../hors\x00.gguf`, `..` n'étant alors jamais résolu.
             try:
                 resolved = path.resolve()
             except Exception:
-                raise ValueError(
+                raise ModelPathError(
                     f"Chemin refusé : {raw_path!r} n'est pas sous un répertoire autorisé. "
-                    f"Répertoires autorisés : {allowed_str}"
+                    f"Répertoires autorisés : {allowed_str}",
+                    public_message=refused_public,
                 ) from None
             if not any(
                 resolved == allowed or resolved.is_relative_to(allowed)
                 for allowed in self._allowed_dirs
             ):
-                raise ValueError(
+                raise ModelPathError(
                     f"Chemin refusé : {raw_path!r} n'est pas sous un répertoire autorisé. "
-                    f"Répertoires autorisés : {allowed_str}"
+                    f"Répertoires autorisés : {allowed_str}",
+                    public_message=refused_public,
                 )
 
         return path
@@ -1492,7 +1548,9 @@ class ModelRegistry:
             else:
                 if not isinstance(raw_mmproj, str) or not raw_mmproj:
                     raise ValueError(f"[{model_id}] mmproj_path invalide : {raw_mmproj!r}")
-                new_mmproj_path = self._validate_model_path(raw_mmproj)
+                new_mmproj_path = self._validate_model_path(
+                    raw_mmproj, field_name="mmproj_path", model_id=model_id
+                )
 
         new_mmproj_sha256 = model.mmproj_sha256
         if "mmproj_sha256" in kwargs:
