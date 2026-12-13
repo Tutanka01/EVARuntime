@@ -504,8 +504,13 @@ def _check_secrets(config: Any) -> CheckResult:
         problems.append("ADMIN_SECRET")
     if str(getattr(config, "cluster_mode", "local")) == "local":
         # Même critère que le remplacement au démarrage (`main.lifespan`) :
-        # placeholder OU plus courte que SECRET_MIN_LENGTH (SEC-019).
-        if secret_is_weak(str(getattr(config, "internal_api_key", ""))):
+        # placeholder OU plus courte que SECRET_MIN_LENGTH (SEC-019). Dans la
+        # gateway en marche, la clé faible est déjà remplacée en mémoire : le
+        # marqueur posé par le lifespan garde le défaut visible sur `/ready`.
+        generated = getattr(config, "internal_api_key_was_generated", None)
+        if secret_is_weak(str(getattr(config, "internal_api_key", ""))) or (
+            callable(generated) and generated()
+        ):
             problems.append("INTERNAL_API_KEY")
     elif secret_is_placeholder(str(getattr(config, "agent_secret", ""))):
         problems.append("AGENT_SECRET")

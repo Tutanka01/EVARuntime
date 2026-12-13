@@ -245,6 +245,7 @@ async def lifespan(app: FastAPI):
                 f"{SECRET_MIN_LENGTH} minimum)"
             )
         settings.internal_api_key = secrets.token_urlsafe(32)
+        settings.mark_internal_api_key_generated()
         log.warning(
             "INTERNAL_API_KEY %s — une clé aléatoire a été générée pour ce "
             "processus. Les llama-server déjà lancés par une instance "
