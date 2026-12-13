@@ -150,11 +150,6 @@ _ABSENT = object()
 # l'`evidence` de cette étape. Trois chantiers de la vague 6 ont buté sur ce
 # défaut indépendamment ; il est corrigé à sa source, dans `schema`, et les
 # alias ont disparu avec lui. `debit_unite` reste, il lève une ambiguïté réelle.
-SECTION9_DEBIT_KEYS: tuple[str, ...] = (
-    "prompt_tokens_per_second",
-    "generation_tokens_per_second",
-)
-
 DEBIT_UNITE = "jetons par seconde"
 
 
@@ -613,14 +608,6 @@ class PeakSampler:
     @property
     def vram_total_bytes(self) -> int | None:
         return self._vram_total
-
-    @property
-    def vram_samples(self) -> int:
-        return self._vram_samples
-
-    @property
-    def ram_samples(self) -> int:
-        return self._ram_samples
 
     @property
     def rounds(self) -> int:

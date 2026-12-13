@@ -15,13 +15,7 @@ select = ["E", "F"]
 
 [tool.ruff.lint.per-file-ignores]
 # Ligne de tableau CLI légèrement au-dessus de 120 colonnes (rich console.print).
-"cli.py" = ["E501", "F401"]
-# Import FastAPI non utilisé, préexistant.
-"admin.py" = ["F401"]
-# Import de fallback d'éviction non utilisé, préexistant.
-"cluster/cluster_manager.py" = ["F401"]
-# `field` (dataclasses) et `Literal` importés mais non utilisés, préexistants.
-"model_registry.py" = ["F401"]
+"cli.py" = ["E501"]
 # Imports de test non utilisés, préexistants — ne pas modifier les tests.
 "tests/test_cluster_manager.py" = ["F401"]
 "tests/test_model_registry_mtp.py" = ["F401"]

@@ -113,7 +113,7 @@ def certificate_not_after(cert_path: Path) -> datetime | None:
         end = pem.index("-----END CERTIFICATE-----", begin)
         der = ssl.PEM_cert_to_DER_cert(pem[begin:end + 25])
         _, cert_start, _ = _der_element(der, 0)          # Certificate
-        _, tbs_start, tbs_end = _der_element(der, cert_start)  # TBSCertificate
+        _, tbs_start, _ = _der_element(der, cert_start)  # TBSCertificate
         offset = tbs_start
         tag, _, end_of = _der_element(der, offset)
         if tag == 0xA0:                                  # [0] version

@@ -23,7 +23,6 @@ from typing import Any
 PROMPT_TOKENS_TOTAL = "llamacpp:prompt_tokens_total"
 PROMPT_TOKENS_CACHED_TOTAL = "llamacpp:prompt_tokens_cached_total"
 TOKENS_PREDICTED_TOTAL = "llamacpp:tokens_predicted_total"
-N_DECODE_TOTAL = "llamacpp:n_decode_total"
 N_TOKENS_MAX = "llamacpp:n_tokens_max"
 SPEC_DRAFT_TOKENS_TOTAL = "llamacpp:spec_decode_num_draft_tokens_total"
 SPEC_ACCEPTED_TOKENS_TOTAL = "llamacpp:spec_decode_num_accepted_tokens_total"

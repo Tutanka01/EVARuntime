@@ -208,10 +208,6 @@ VERDICT_PARTIAL = "partial"
 VERDICT_INCOMPLETE = "incomplete"
 VERDICT_FAILED = "failed"
 
-VERDICTS: frozenset[str] = frozenset({
-    VERDICT_OK, VERDICT_PARTIAL, VERDICT_INCOMPLETE, VERDICT_FAILED,
-})
-
 _VERDICT_EXIT: dict[str, int] = {
     VERDICT_OK: EXIT_OK,
     VERDICT_PARTIAL: EXIT_PARTIAL,
@@ -1230,49 +1226,10 @@ def _validate_results(results: Any) -> list[str]:
                 f"{result.get('status')!r} : seul un échec porte une erreur"
             )
 
-        errors.extend(_validate_result_findings(result.get("findings"), path))
+        # Tuple, pas le frozenset du plan : un niveau non hachable (liste JSON)
+        # doit produire une erreur de validation, pas un TypeError.
+        errors.extend(schema._validate_findings(result.get("findings"), path, ("info", "warn", "fail")))
 
-    return errors
-
-
-def _validate_result_findings(findings: Any, path: str) -> list[str]:
-    errors: list[str] = []
-    if not isinstance(findings, list):
-        return [f"{path}.findings doit être une liste"]
-    for index, finding in enumerate(findings):
-        sub = f"{path}.findings[{index}]"
-        if not isinstance(finding, dict):
-            errors.append(f"{sub} doit être un objet")
-            continue
-        if not isinstance(finding.get("code"), str) or not finding.get("code"):
-            errors.append(f"{sub}.code doit être une chaîne non vide")
-        if finding.get("level") not in ("info", "warn", "fail"):
-            errors.append(f"{sub}.level invalide : {finding.get('level')!r}")
-        if not isinstance(finding.get("message"), str) or not finding.get("message"):
-            errors.append(f"{sub}.message doit être une chaîne non vide")
-    return errors
-
-
-def _validate_execution_counts(counts: dict) -> list[str]:
-    """
-    Valide `counts` clé par clé, sans coercition numérique.
-
-    Repris littéralement de `schema._validate_counts`, pour la même raison :
-    `True == 1`, `False == 0` et `1.0 == 1`. Un rapport entièrement booléen
-    passerait l'égalité de dictionnaires tout en violant le contrat.
-    """
-    errors: list[str] = []
-    for key in _COUNT_KEYS:
-        value = counts.get(key, _ABSENT)
-        if value is _ABSENT:
-            errors.append(f"counts.{key} est obligatoire")
-        elif not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            errors.append(
-                f"counts.{key} doit être un entier >= 0, reçu {type(value).__name__}"
-            )
-    for key in counts:
-        if key not in _COUNT_KEYS:
-            errors.append(f"counts contient une clé inconnue : {key!r}")
     return errors
 
 
@@ -1280,19 +1237,14 @@ def _validate_execution_verdict(document: dict) -> list[str]:
     """Recalcule verdict, code de sortie, compteurs et échecs depuis `results`."""
     errors: list[str] = []
 
-    for champ, attendu, libelle in (
+    errors.extend(schema._validate_field_types(document, (
         ("verdict", str, "une chaîne"),
         ("exit_code", int, "un entier"),
         ("counts", dict, "un objet"),
         ("failures", list, "une liste"),
-    ):
-        valeur = document.get(champ, _ABSENT)
-        if valeur is _ABSENT:
-            errors.append(f"{champ} est obligatoire")
-        elif not isinstance(valeur, attendu) or (attendu is int and isinstance(valeur, bool)):
-            errors.append(f"{champ} doit être {libelle}, reçu {type(valeur).__name__}")
+    )))
     if isinstance(document.get("counts"), dict):
-        errors.extend(_validate_execution_counts(document["counts"]))
+        errors.extend(schema._validate_counts(document["counts"], _COUNT_KEYS))
     if errors:
         return errors
 

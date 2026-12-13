@@ -594,88 +594,58 @@ def run_llmfit(
         return _from_manual_profile(config)
 
     if not config.enabled:
-        return LLMfitResult(
-            status="skip",
-            summary="conseil consultatif — LLMfit désactivé par configuration",
-            source="none",
-            timeout_seconds=float(config.timeout_seconds),
-            findings=(schema.Finding(
-                code="llmfit_disabled",
-                level="info",
-                message="LLMfit est désactivé. Le plan se construit sans recommandation ; "
-                        "fournissez un profil manuel pour en obtenir une.",
-            ),),
+        return _advisory(
+            config, "skip", "conseil consultatif — LLMfit désactivé par configuration",
+            "llmfit_disabled", "info",
+            "LLMfit est désactivé. Le plan se construit sans recommandation ; "
+            "fournissez un profil manuel pour en obtenir une.",
         )
 
     binary = _locate_binary(config, which)
     if binary is None:
         target = str(config.binary_path) if config.binary_path else DEFAULT_BINARY_NAME
-        return LLMfitResult(
-            status="skip",
-            summary="conseil consultatif — LLMfit absent, aucune recommandation",
-            source="none",
-            timeout_seconds=float(config.timeout_seconds),
-            findings=(schema.Finding(
-                code="llmfit_absent",
-                level="info",
-                message=f"Binaire LLMfit introuvable ou non exécutable ({target}). "
-                        "Ce n'est pas une erreur : LLMfit est un conseiller optionnel. "
-                        "Installez-le et épinglez sa version et son SHA-256, ou fournissez "
-                        "un profil manuel.",
-            ),),
+        return _advisory(
+            config, "skip", "conseil consultatif — LLMfit absent, aucune recommandation",
+            "llmfit_absent", "info",
+            f"Binaire LLMfit introuvable ou non exécutable ({target}). "
+            "Ce n'est pas une erreur : LLMfit est un conseiller optionnel. "
+            "Installez-le et épinglez sa version et son SHA-256, ou fournissez "
+            "un profil manuel.",
         )
 
     if config.pin is None:
-        return LLMfitResult(
-            status="skip",
-            summary="conseil consultatif — LLMfit présent mais non épinglé, non exécuté",
-            source="none",
+        return _advisory(
+            config, "skip", "conseil consultatif — LLMfit présent mais non épinglé, non exécuté",
+            "llmfit_pin_absent", "warn",
+            f"{binary} n'est pas épinglé (version + SHA-256 attendus) et n'a "
+            "donc pas été exécuté. Figez-les dans le manifeste de bootstrap : "
+            "un binaire tiers non vérifié ne s'exécute pas dans un chemin de "
+            "production.",
             binary_path=str(binary),
-            timeout_seconds=float(config.timeout_seconds),
-            findings=(schema.Finding(
-                code="llmfit_pin_absent",
-                level="warn",
-                message=f"{binary} n'est pas épinglé (version + SHA-256 attendus) et n'a "
-                        "donc pas été exécuté. Figez-les dans le manifeste de bootstrap : "
-                        "un binaire tiers non vérifié ne s'exécute pas dans un chemin de "
-                        "production.",
-            ),),
         )
 
     try:
         digest = file_sha256(binary)
     except (LLMfitError, OSError) as exc:
-        return LLMfitResult(
-            status="fail",
-            summary="conseil consultatif — empreinte du binaire LLMfit illisible",
-            source="none",
+        return _advisory(
+            config, "fail", "conseil consultatif — empreinte du binaire LLMfit illisible",
+            "llmfit_digest_unreadable", "fail",
+            f"Impossible de calculer l'empreinte de {binary} : {exc}",
             binary_path=str(binary),
             pinned_version=config.pin.version,
-            timeout_seconds=float(config.timeout_seconds),
-            findings=(schema.Finding(
-                code="llmfit_digest_unreadable",
-                level="fail",
-                message=f"Impossible de calculer l'empreinte de {binary} : {exc}",
-            ),),
         )
 
     if digest != config.pin.sha256:
-        return LLMfitResult(
-            status="fail",
-            summary="conseil consultatif — SHA-256 de LLMfit différent de l'épinglage, non exécuté",
-            source="none",
+        return _advisory(
+            config, "fail", "conseil consultatif — SHA-256 de LLMfit différent de l'épinglage, non exécuté",
+            "llmfit_sha256_mismatch", "fail",
+            f"{binary} a l'empreinte {digest}, l'épinglage attend "
+            f"{config.pin.sha256}. Le binaire n'a PAS été exécuté. Soit il a été "
+            "mis à jour sans mettre à jour le manifeste, soit il a été remplacé : "
+            "tranchez avant de continuer.",
             binary_path=str(binary),
             binary_sha256=digest,
             pinned_version=config.pin.version,
-            timeout_seconds=float(config.timeout_seconds),
-            findings=(schema.Finding(
-                code="llmfit_sha256_mismatch",
-                level="fail",
-                message=f"{binary} a l'empreinte {digest}, l'épinglage attend "
-                        f"{config.pin.sha256}. Le binaire n'a PAS été exécuté. Soit il a été "
-                        "mis à jour sans mettre à jour le manifeste, soit il a été remplacé : "
-                        "tranchez avant de continuer.",
-            ),),
         )
 
     argv = (str(binary), *LLMFIT_ARGV)
@@ -796,11 +766,11 @@ def _from_manual_profile(config: LLMfitConfig) -> LLMfitResult:
 def _locate_binary(config: LLMfitConfig, which: Callable[[str], str | None]) -> Path | None:
     if config.binary_path is not None:
         path = Path(config.binary_path)
-        return path if _is_executable_file(path) else None
-    found = which(DEFAULT_BINARY_NAME)
-    if not found:
-        return None
-    path = Path(found)
+    else:
+        found = which(DEFAULT_BINARY_NAME)
+        if not found:
+            return None
+        path = Path(found)
     return path if _is_executable_file(path) else None
 
 
@@ -840,6 +810,21 @@ def _summary(recommendation: LLMfitRecommendation, *, source: str = "LLMfit") ->
     return (
         f"conseil consultatif — {source} propose {count} candidat(s), "
         f"en tête « {first.candidate} »{quant} ; n'active aucun modèle par lui-même"
+    )
+
+
+def _advisory(
+    config: LLMfitConfig, status: schema.SectionStatus, summary: str,
+    code: str, level: str, message: str, **fields: Any,
+) -> LLMfitResult:
+    """Résultat sans recommandation : un statut, un constat, `source="none"`."""
+    return LLMfitResult(
+        status=status,
+        summary=summary,
+        source="none",
+        timeout_seconds=float(config.timeout_seconds),
+        findings=(schema.Finding(code=code, level=level, message=message),),
+        **fields,
     )
 
 

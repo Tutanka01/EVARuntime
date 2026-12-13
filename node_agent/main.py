@@ -420,6 +420,22 @@ class _LoadOperation:
     cancel_detail: str = "Opération interrompue pendant l'arrêt de l'agent."
 
 
+def _failure_response(operation: _LoadOperation, error_code: str) -> LoadResponse:
+    """Réponse terminale d'une opération en échec (état et statut déjà posés)."""
+    return LoadResponse(
+        model_id=operation.model_id,
+        deployment_digest=operation.deployment_digest,
+        generation_id=operation.generation_id,
+        operation_id=operation.operation_id,
+        state=operation.state,
+        progress=operation.progress,
+        deadline_seconds=operation.deadline_seconds,
+        error_code=error_code,
+        error_status=operation.error_status,
+        message=operation.error_detail,
+    )
+
+
 def _build_llama_metrics_client() -> httpx.AsyncClient:
     """
     Client de collecte des métriques llama-server du nœud.
@@ -978,18 +994,7 @@ class _AgentState:
         operation.completed_at = time.monotonic()
         operation.error_status = operation.cancel_status
         operation.error_detail = operation.cancel_detail
-        operation.response = LoadResponse(
-            model_id=operation.model_id,
-            deployment_digest=operation.deployment_digest,
-            generation_id=operation.generation_id,
-            operation_id=operation.operation_id,
-            state="failed",
-            progress=operation.progress,
-            deadline_seconds=operation.deadline_seconds,
-            error_code="cancelled",
-            error_status=operation.error_status,
-            message=operation.error_detail,
-        )
+        operation.response = _failure_response(operation, "cancelled")
 
     async def _cancel_active_load(
         self, model_id: str
@@ -1145,21 +1150,10 @@ class _AgentState:
                 operation.progress = 1.0 if operation.state == "deadline_exceeded" else operation.progress
                 operation.error_status = exc.status_code
                 operation.error_detail = str(exc.detail)
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state=operation.state,
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code=operation.state,
-                    # 422 artefact/définition, 503 capacité du nœud, 504
-                    # échéance… : l'orchestrateur distingue ainsi un échec du
-                    # modèle d'une capacité transitoire.
-                    error_status=exc.status_code,
-                    message=operation.error_detail,
-                )
+                # error_status : 422 artefact/définition, 503 capacité du nœud,
+                # 504 échéance… : l'orchestrateur distingue ainsi un échec du
+                # modèle d'une capacité transitoire.
+                operation.response = _failure_response(operation, operation.state)
                 if self._active_operations.get(operation.model_id) == operation.operation_id:
                     self._active_operations.pop(operation.model_id, None)
         except Exception as exc:
@@ -1171,18 +1165,7 @@ class _AgentState:
                 operation.error_detail = (
                     f"Échec du chargement du modèle '{operation.model_id}' sur le nœud."
                 )
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state="failed",
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code="load_failed",
-                    error_status=operation.error_status,
-                    message=operation.error_detail,
-                )
+                operation.response = _failure_response(operation, "load_failed")
                 if self._active_operations.get(operation.model_id) == operation.operation_id:
                     self._active_operations.pop(operation.model_id, None)
 

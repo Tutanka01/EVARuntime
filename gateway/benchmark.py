@@ -214,11 +214,6 @@ class BenchmarkRunner:
     def is_running(self) -> bool:
         return self._active_task is not None and not self._active_task.done()
 
-    @property
-    def active_model_id(self) -> str | None:
-        job = self._jobs.get(self._active_job_id or "")
-        return job.model_id if job is not None and self.is_running else None
-
     async def shutdown(self, timeout: float = 5.0) -> None:
         """Arrêt de la gateway : annule le run en cours et attend sa fin (borné)."""
         task = self._active_task

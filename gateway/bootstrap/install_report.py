@@ -1081,30 +1081,6 @@ def validate_install_document(document: Any) -> tuple[str, ...]:
     return tuple(errors)
 
 
-def _validate_counts(counts: dict) -> list[str]:
-    """
-    Valide `counts` clé par clé, sans coercition numérique.
-
-    Repris de `schema._validate_counts` et de `execution._validate_execution_counts`
-    pour la même raison qu'eux : `True == 1`, `False == 0` et `1.0 == 1`. Un
-    rapport entièrement booléen passerait l'égalité de dictionnaires tout en
-    violant le contrat.
-    """
-    errors: list[str] = []
-    for key in _COUNT_KEYS:
-        value = counts.get(key, _ABSENT)
-        if value is _ABSENT:
-            errors.append(f"counts.{key} est obligatoire")
-        elif not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            errors.append(
-                f"counts.{key} doit être un entier >= 0, reçu {type(value).__name__}"
-            )
-    for key in counts:
-        if key not in _COUNT_KEYS:
-            errors.append(f"counts contient une clé inconnue : {key!r}")
-    return errors
-
-
 def _validate_install_summary(
     document: dict,
     plan: dict,
@@ -1113,7 +1089,7 @@ def _validate_install_summary(
     """Recalcule TOUT le récapitulatif depuis les documents embarqués."""
     errors: list[str] = []
 
-    for champ, attendu, libelle in (
+    errors.extend(schema._validate_field_types(document, (
         ("verdict", str, "une chaîne"),
         ("exit_code", int, "un entier"),
         ("applied", bool, "un booléen"),
@@ -1125,14 +1101,9 @@ def _validate_install_summary(
         ("versions", list, "une liste"),
         ("fingerprints", list, "une liste"),
         ("performance", dict, "un objet"),
-    ):
-        valeur = document.get(champ, _ABSENT)
-        if valeur is _ABSENT:
-            errors.append(f"{champ} est obligatoire")
-        elif not isinstance(valeur, attendu) or (attendu is int and isinstance(valeur, bool)):
-            errors.append(f"{champ} doit être {libelle}, reçu {type(valeur).__name__}")
+    )))
     if isinstance(document.get("counts"), dict):
-        errors.extend(_validate_counts(document["counts"]))
+        errors.extend(schema._validate_counts(document["counts"], _COUNT_KEYS))
     if errors:
         return errors
 

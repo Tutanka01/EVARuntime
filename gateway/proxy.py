@@ -396,10 +396,10 @@ def _schedule_usage_log(
     user: dict,
     model_id: str,
     request_id: str,
-    prompt_tokens: int,
-    completion_tokens: int,
     status_code: int,
     start_time: float,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
     shape: dict[str, int | None] | None = None,
 ) -> asyncio.Task:
     """
@@ -665,8 +665,6 @@ def _stream_preflight_failure(
         user=user,
         model_id=manager.model.id,
         request_id=request_id,
-        prompt_tokens=0,
-        completion_tokens=0,
         status_code=response.status_code,
         start_time=start_time,
     )
@@ -806,8 +804,6 @@ async def proxy_request(
                     user=user,
                     model_id=manager.model.id,
                     request_id=request_id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
                     status_code=loaded.status_code,
                     start_time=request_start_time,
                 )
@@ -854,8 +850,6 @@ async def proxy_request(
                     user=user,
                     model_id=manager.model.id,
                     request_id=request_id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
                     status_code=upstream_status,
                     start_time=request_start_time,
                 )
@@ -868,8 +862,6 @@ async def proxy_request(
                 user=user,
                 model_id=manager.model.id,
                 request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
                 status_code=502,
                 start_time=request_start_time,
             )
@@ -921,8 +913,6 @@ async def proxy_request(
                     user=user,
                     model_id=manager.model.id,
                     request_id=request_id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
                     status_code=loaded.status_code,
                     start_time=start_time,
                 )
@@ -1045,16 +1035,7 @@ async def _non_stream_proxy(
                     "upstream annulée (rid=%s).",
                     manager.model.id, request_id,
                 )
-                fire_and_forget(db.log_usage(
-                    user_id=user["user_id"],
-                    key_id=user["key_id"],
-                    model=manager.model.id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                    status_code=_CLIENT_CLOSED_STATUS,
-                    request_id=request_id,
-                ), name="log_usage")
+                _log_failure(_CLIENT_CLOSED_STATUS)
                 # Personne ne lira cette réponse ; elle ne sert qu'au journal
                 # d'accès du middleware.
                 return _openai_error(

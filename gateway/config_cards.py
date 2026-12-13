@@ -84,11 +84,11 @@ def _memory(raw: Any) -> ConfigCardMemory | None:
 
 
 def _prefill(workload: Mapping[str, Any]) -> list[ConfigCardPrefill]:
-    points = []
-    for point in workload.get("prefill") or []:
-        if isinstance(point, Mapping) and isinstance(point.get("tokens"), int):
-            points.append(ConfigCardPrefill(tokens=point["tokens"], tps=_stat(point.get("tps"))))
-    return points
+    return [
+        ConfigCardPrefill(tokens=point["tokens"], tps=_stat(point.get("tps")))
+        for point in workload.get("prefill") or []
+        if isinstance(point, Mapping) and isinstance(point.get("tokens"), int)
+    ]
 
 
 def _same_config(run: Mapping[str, Any], model: Mapping[str, Any]) -> bool:

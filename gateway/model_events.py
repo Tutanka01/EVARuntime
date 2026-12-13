@@ -31,8 +31,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -118,16 +117,6 @@ _load_source: ContextVar[str] = ContextVar("eva_load_source", default="unknown")
 def set_load_source(source: str) -> None:
     """Fixe l'origine des chargements du contexte courant (requête, tâche)."""
     _load_source.set(source if source in SOURCES else "unknown")
-
-
-@contextmanager
-def load_source(source: str) -> Iterator[None]:
-    """Variante bornée de `set_load_source`, rétablie en sortie."""
-    token = _load_source.set(source if source in SOURCES else "unknown")
-    try:
-        yield
-    finally:
-        _load_source.reset(token)
 
 
 def current_source() -> str:

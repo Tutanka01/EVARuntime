@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -31,7 +31,7 @@ from . import compat
 from .drafts import MAX_USEFUL_RATIO, AdvancedOption, DraftCandidate, families_for
 from .memory import GIB, MemoryPlan, max_ctx_for
 from .speedup import expected_speedup
-from .usage import MIN_REQUESTS, ConfigEffect, UsageProfile
+from .usage import MIN_REQUESTS, ConfigEffect, UsageProfile, _parse_ts
 
 log = logging.getLogger(__name__)
 
@@ -1303,16 +1303,6 @@ _IDLE_RETURN_MAX_SECONDS = 3600
 _IDLE_GAP_QUANTILE = 0.9
 
 
-def _at(raw: Any) -> datetime | None:
-    if not isinstance(raw, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace(" ", "T"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -1340,7 +1330,7 @@ def _idle_returns(ctx: Context) -> list[tuple[float, float | None, float | None]
     unloaded_at: datetime | None = None
     idle_at_unload: float | None = None
     for item in (ctx.events or {}).get("timeline") or []:
-        kind, at = item.get("kind"), _at(item.get("created_at"))
+        kind, at = item.get("kind"), _parse_ts(item.get("created_at"))
         if at is None:
             continue
         if kind == "idle_unloaded":
