@@ -830,14 +830,29 @@ class Objective:
             if result.concurrency:
                 return result.concurrency.get("aggregate_tps")
             return decode
+        parts = self._latency_parts(result)
+        seconds = sum(parts) if parts else 0.0
+        return 1.0 / seconds if seconds > 0 else None
+
+    def prompt_share(self, result: WorkloadResult) -> float | None:
+        """Part du traitement du prompt dans la requête type (0..1) ; None hors latence/prefill."""
+        if self.key == "prefill":
+            return 1.0
+        parts = self._latency_parts(result) if self.key == "latency" else None
+        if not parts or sum(parts) <= 0:
+            return None
+        return parts[0] / sum(parts)
+
+    def _latency_parts(self, result: WorkloadResult) -> tuple[float, float] | None:
+        """Secondes de prompt et de génération de la requête type ; None si non mesurées."""
+        decode = result.decode_tps.median if result.decode_tps else None
         prefill = result.prefill_tps_at(self.prompt_tokens)
         if not decode or not prefill:
             return None
         # Seule la part du prompt hors cache est traitée ; au débit de prefill
         # mesuré à la taille du prompt entier (le contexte déjà en cache pèse
         # sur l'attention des tokens traités).
-        seconds = self.processed_prompt_tokens / prefill + self.completion_tokens / decode
-        return 1.0 / seconds if seconds > 0 else None
+        return self.processed_prompt_tokens / prefill, self.completion_tokens / decode
 
     def to_dict(self) -> dict[str, Any]:
         return {

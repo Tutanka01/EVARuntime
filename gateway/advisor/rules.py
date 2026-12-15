@@ -68,7 +68,7 @@ _DRAFTING_TYPES = ("draft", "mtp", "eagle3", "dflash")
 # Point de départ pour un draft séparé : assez pour profiter d'une bonne
 # acceptation, borné pour ne pas gaspiller la cible quand elle chute.
 _DRAFT_MAX_START = 8
-_MTP_DRAFT_MAX = 3            # défaut llama.cpp (--spec-draft-n-max)
+MTP_DRAFT_MAX = 3             # défaut llama.cpp (--spec-draft-n-max)
 _NGRAM_MOD = {"type": "ngram-mod", "ngram_n": 24, "draft_min": 48, "draft_max": 64}
 
 DOCS_SPECULATIVE = "https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md"
@@ -1010,7 +1010,7 @@ def _mtp_finding(header: GgufHeader) -> Finding:
         "tokens suivants sans second modèle ni téléchargement ; seul un petit cache KV "
         "s'ajoute.",
         "computed",
-        patch={"speculative": {"type": "mtp", "draft_max": _MTP_DRAFT_MAX}},
+        patch={"speculative": {"type": "mtp", "draft_max": MTP_DRAFT_MAX}},
         docs=DOCS_SPECULATIVE,
         action=dict(_AB_TEST),
     )
