@@ -396,15 +396,19 @@ def plan(
                 per_layer * header.nextn_predict_layers * ctx / GIB, 0.0, "estimated",
             ))
 
-    # Buffers de calcul
+    # Buffers de calcul. llama.cpp dimensionne le graphe sur n_ubatch tokens :
+    # à contexte et slots égaux, la mesure se transpose au prorata du ubatch.
+    # L'estimation grossière ignore l'attention sur n_ctx et le second contexte
+    # MTP : sur un gros contexte elle sous-chiffre de plusieurs Go (OOM en essai).
     if m_target and m_target.get("compute_device_mib") is not None and _same(
-        m_params, params, ("ubatch_size", "batch_size", "parallel", "ctx_size")
+        m_params, params, ("parallel", "ctx_size")
     ):
+        scale = ubatch / int(m_params.get("ubatch_size", 512))
         components.append(Component(
             "compute", "Buffers de calcul",
-            m_target.get("compute_device_mib", 0.0) * MIB / GIB,
-            m_target.get("compute_host_mib", 0.0) * MIB / GIB,
-            "measured",
+            m_target.get("compute_device_mib", 0.0) * scale * MIB / GIB,
+            m_target.get("compute_host_mib", 0.0) * scale * MIB / GIB,
+            "measured" if scale == 1 else "estimated",
         ))
     else:
         components.append(Component(
