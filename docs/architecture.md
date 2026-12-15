@@ -178,7 +178,7 @@ au GGUF), `draft` (modèle draft séparé), ou `ngram-mod` / `ngram-simple` /
     capabilities: [text_generation, streaming]
     speculative:
       type: mtp
-      draft_max: 16    # --spec-draft-n-max : nb de tokens draftés
+      draft_max: 3     # --spec-draft-n-max : nb de tokens draftés (défaut du champ : 16)
 ```
 
 `build_llama_cmd` délègue à `_speculative_args()`, qui traduit chaque type vers ses
@@ -830,7 +830,17 @@ ordonnées par gain attendu (speculative, experts MoE, cache KV, Flash
 Attention, batch, threads, slots), options venues des constats du conseiller
 qui tiennent en mémoire et des alternatives connues de llama.cpp. L'auto-tune
 procède par coordonnées dans un budget d'essais : coût linéaire en options,
-chaque essai étant un rechargement.
+chaque essai étant un rechargement. Une fois la configuration actuelle mesurée,
+le batch passe en tête si le traitement du prompt pèse au moins la moitié de la
+requête type (objectif `latency`, même calcul que le score ; toujours pour
+`prefill`), et `plan` suit l'ordre réellement exploré. Dans la dimension
+speculative : options du conseiller, puis longueur de draft par montée
+(`draft_step` : doublement ou division par deux, entre 2 et 16, types `draft`,
+`mtp`, `eagle3`, `dflash`) depuis la meilleure configuration du moment, y
+compris celle qu'une option du conseiller vient de faire adopter : on monte
+tant que le pas gagne, on descend si le premier pas vers le haut perd, on
+s'arrête au premier pas qui ne gagne pas (chaque pas tenté s'ajoute au `plan`).
+La désactivation vient en dernier, jugée contre la meilleure longueur.
 
 **Verdicts serrés.** Le bruit est la demi-étendue de 3 passes de génération
 (2 de prompt). Quand l'écart d'un essai à sa référence tombe entre la moitié et

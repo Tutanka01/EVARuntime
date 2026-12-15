@@ -100,6 +100,10 @@ def test_score_latence_combine_prefill_et_generation() -> None:
     # 1000/1000 + 100/50 = 3 s par requête type.
     assert objective.score(result) == pytest.approx(1 / 3)
     assert perf_workload.Objective("decode").score(result) == 50.0
+    # Part du prompt : 1 s sur 3 ; le prefill n'est que prompt, le décodage n'en a pas.
+    assert objective.prompt_share(result) == pytest.approx(1 / 3)
+    assert perf_workload.Objective("prefill").prompt_share(result) == 1.0
+    assert perf_workload.Objective("decode").prompt_share(result) is None
 
 
 def _profile(**extra: Any) -> SimpleNamespace:
@@ -279,9 +283,36 @@ def test_speculative_longueurs_de_draft_et_desactivation() -> None:
     spec = {"type": "draft", "draft_path": "/m/d.gguf", "draft_max": 16, "draft_min": 0}
     dims = _dims(speculative=spec)
     assert list(dims)[0] == "speculative"
+    # Les longueurs de draft ne sont plus une liste fixe : le labo les monte (`draft_step`).
     labels = [o.label for o in dims["speculative"].options]
-    assert labels == ["draft_max 4", "draft_max 8", "speculative désactivé"]
+    assert labels == ["speculative désactivé"]
     assert "speculative" not in _dims(speculative=spec, objective="prefill")
+
+
+def test_longueur_de_draft_voisine_sur_l_echelle() -> None:
+    def step(spec: Any, up: bool, objective: str = "latency") -> Any:
+        option = search.draft_step(spec, objective, up=up)
+        return option and option.patch["speculative"]
+
+    mtp = {"type": "mtp", "draft_max": 3}
+    # Doublement ou division par deux, bornés à 2 et 16.
+    assert step(mtp, True) == {"type": "mtp", "draft_max": 6, "draft_min": 0}
+    assert step(mtp, False)["draft_max"] == 2
+    assert step({"type": "mtp", "draft_max": 12}, True)["draft_max"] == 16
+    # Pas qui ne bouge pas dans le sens demandé ; draft_max absent vaut 16 (défaut llama.cpp).
+    assert step({"type": "mtp", "draft_max": 16}, True) is None
+    assert step({"type": "mtp", "draft_max": 20}, True) is None
+    assert step({"type": "mtp", "draft_max": 2}, False) is None
+    assert step({"type": "mtp"}, False)["draft_max"] == 8
+    # draft_min suit vers le bas pour rester ≤ draft_max.
+    assert step({"type": "draft", "draft_path": "/m/d.gguf", "draft_max": 8, "draft_min": 6}, False) == {
+        "type": "draft", "draft_path": "/m/d.gguf", "draft_max": 4, "draft_min": 4,
+    }
+    assert step({"type": "eagle3", "draft_path": "/m/e.gguf", "draft_max": 8}, True)["draft_max"] == 16
+    # Sans objet : n-grammes, pas de speculative, objectif prefill.
+    assert step({"type": "ngram-mod", "draft_max": 64}, True) is None
+    assert step(None, True) is None
+    assert step(mtp, True, "prefill") is None
 
 
 def test_threads_seulement_si_le_cpu_calcule() -> None:
@@ -990,3 +1021,270 @@ async def test_concurrence_du_labo_sans_trafic_significatif_inchangee(registry) 
     await _finish(lab)
     spec = exp.to_dict()["workload_spec"]
     assert (spec["concurrency"], spec["concurrency_source"]) == (2, "slots")
+
+
+# ── Auto-tune : longueur de draft par montée, ordre des dimensions ───────────
+
+_MTP_FINDING = {
+    "id": "acceleration.mtp_available", "title": "MTP intégré", "fits_after": True,
+    "patch": {"speculative": {"type": "mtp", "draft_max": 3}},
+}
+
+
+def _with_mtp(tmp_path: Path, draft_max: int) -> ModelRegistry:
+    """Le registre de la fixture, avec un speculative MTP configuré."""
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8")
+        + f"    speculative:\n      type: mtp\n      draft_max: {draft_max}\n",
+        encoding="utf-8",
+    )
+    return ModelRegistry(config_path=cfg, allowed_model_dirs=[str(tmp_path / "models")])
+
+
+def _spec_inputs(registry: ModelRegistry) -> report.Inputs:
+    inputs = _inputs(registry)
+    spec = registry.get(MODEL).speculative
+    inputs.speculative = {k: v for k, v in asdict(spec).items() if v is not None} if spec else None
+    return inputs
+
+
+def _draft_lab(
+    manager: LabManager, decode: dict[int | None, float], **rates: Any,
+) -> tuple[perf_lab.PerfLab, FakeLlama]:
+    """Débit de génération selon la longueur de draft chargée (None : sans speculative)."""
+    def rates_for(_request: Any) -> Rates:
+        spec = manager.current.speculative
+        n = spec.draft_max if spec else None
+        return Rates(decode_tps=decode[n], **{k: v(n) for k, v in rates.items()})
+    llama = FakeLlama(rates_for=rates_for)
+    return perf_lab.PerfLab(client_factory=llama.client), llama
+
+
+def _spec_trials(exp: perf_lab.Experiment) -> list[str]:
+    return [t.label.split(" : ", 1)[1] for t in exp.trials if t.dimension == "speculative"]
+
+
+@pytest.mark.anyio
+async def test_autotune_monte_la_longueur_apres_une_option_du_conseiller(
+    registry, monkeypatch,
+) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": [_MTP_FINDING]})
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {None: 60.0, 3: 80.0, 6: 90.0, 12: 100.0, 16: 95.0})
+    exp = await lab.start(
+        manager, MODEL, _inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # MTP adopté à 3, puis montée tant que le pas gagne ; arrêt au premier pas
+    # perdu (16), sans redescendre puisque la montée a gagné.
+    assert _spec_trials(exp) == ["MTP intégré", "draft_max 6", "draft_max 12", "draft_max 16"]
+    spec_plan = next(d for d in exp.plan if d["key"] == "speculative")
+    assert [o["label"] for o in spec_plan["options"]] == _spec_trials(exp)
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"] == {"type": "mtp", "draft_max": 12, "draft_min": 0}
+    # Le libellé nomme les options retenues, pas les pas intermédiaires dépassés.
+    assert rec["label"] == "MTP intégré + draft_max 12"
+    by_label = {t.label.split(" : ", 1)[-1]: t for t in exp.trials}
+    assert by_label["draft_max 12"].reference == by_label["draft_max 6"].trial_id
+
+
+@pytest.mark.anyio
+async def test_autotune_descend_quand_monter_perd_et_desactive_en_dernier(
+    registry, tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 8)
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {8: 80.0, 16: 70.0, 4: 90.0, 2: 85.0, None: 86.0})
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # 16 perd : on descend ; 4 gagne, 2 perd : arrêt. La désactivation vient
+    # en dernier, jugée contre la meilleure longueur (4), pas contre t0.
+    assert _spec_trials(exp) == ["draft_max 16", "draft_max 4", "draft_max 2", "speculative désactivé"]
+    trials = {t.label.split(" : ", 1)[-1]: t for t in exp.trials}
+    off = trials["speculative désactivé"]
+    assert off.reference == trials["draft_max 4"].trial_id and off.verdict != "faster"
+    # Positif : contre t0 seul, la désactivation aurait gagné (86 contre 80).
+    assert off.delta_pct == 7.5
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"]["draft_max"] == 4 and rec["label"] == "draft_max 4"
+
+
+@pytest.mark.anyio
+async def test_autotune_depuis_mtp_3_atteint_une_longueur_bien_plus_rapide(
+    registry, tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 3)
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {3: 80.0, 6: 100.0, 12: 115.0, 16: 120.0, 2: 70.0, None: 50.0})
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert _spec_trials(exp) == ["draft_max 6", "draft_max 12", "draft_max 16", "speculative désactivé"]
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"]["draft_max"] == 16 and rec["label"] == "draft_max 16"
+
+
+@pytest.mark.anyio
+async def test_autotune_montee_ne_remesure_pas_une_configuration_deja_mesuree(
+    registry, tmp_path, monkeypatch,
+) -> None:
+    registry = _with_mtp(tmp_path, 16)
+    inputs = _spec_inputs(registry)
+    # Comme le conseiller : la configuration du registre, draft_max divisé par deux.
+    low = {
+        "id": "acceleration.low_acceptance", "title": "Acceptation basse", "fits_after": True,
+        "patch": {"speculative": {**inputs.speculative, "draft_max": 8, "draft_min": 0}},
+    }
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": [low]})
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {16: 80.0, 8: 90.0, 4: 100.0, 2: 95.0, None: 50.0})
+    exp = await lab.start(manager, MODEL, inputs, kind="autotune", objective="decode", max_trials=8)
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # Monter de 8 revient à 16, la configuration de t0 : tenté (dans le plan), pas
+    # remesuré, compté comme perdu ; la descente vers 4 a lieu.
+    assert _spec_trials(exp) == [
+        "Acceptation basse", "draft_max 4", "draft_max 2", "speculative désactivé",
+    ]
+    spec_plan = next(d for d in exp.plan if d["key"] == "speculative")
+    assert "draft_max 16" in [o["label"] for o in spec_plan["options"]]
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"]["draft_max"] == 4
+
+
+@pytest.mark.anyio
+async def test_autotune_echec_de_chargement_pendant_la_montee(registry, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 2)
+    manager = LabManager(registry)
+
+    async def fail_third(n: int) -> None:
+        if n == 3:  # t0, draft_max 4, puis draft_max 8
+            raise RuntimeError("llama-server a quitté au chargement")
+    manager.load_hook = fail_third
+    lab, _ = _draft_lab(manager, {2: 80.0, 4: 90.0, 8: 120.0, 16: 130.0, None: 50.0})
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert _spec_trials(exp) == ["draft_max 4", "draft_max 8", "speculative désactivé"]
+    failed = next(t for t in exp.trials if t.label.endswith("draft_max 8"))
+    assert failed.status == "failed" and failed.verdict == "failed"
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"]["draft_max"] == 4
+
+
+@pytest.mark.anyio
+async def test_autotune_desactivation_gagnante_seule_nommee(registry, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 8)
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {8: 80.0, 16: 70.0, 4: 90.0, 2: 85.0, None: 120.0})
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # Positif : la longueur 4 a d'abord été retenue, puis la désactivation l'a battue.
+    assert _spec_trials(exp) == ["draft_max 16", "draft_max 4", "draft_max 2", "speculative désactivé"]
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"] is None and rec["label"] == "speculative désactivé"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flaw", ["alters_output", "breaks_cache"])
+async def test_autotune_pas_de_montee_ecarte_termine_la_montee(
+    registry, tmp_path, monkeypatch, flaw,
+) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 2)
+    manager = LabManager(registry)
+    decode = {2: 80.0, 4: 90.0, 8: 110.0, 16: 130.0, None: 50.0}
+    if flaw == "breaks_cache":
+        lab, _ = _draft_lab(manager, decode, prompt_cache=lambda n: n != 8)
+    else:
+        lab, llama = _draft_lab(manager, decode)
+
+        def output(prompt: str, n: int) -> list[int]:
+            tokens = [(len(prompt) + i) % 997 for i in range(n)]
+            spec = manager.current.speculative
+            if spec is not None and spec.draft_max == 8:
+                tokens[4:] = [0] * (n - 4)
+            return tokens
+        llama.output_for = output
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # 8 est plus rapide mais écarté : la montée s'arrête là, 16 n'est pas mesuré.
+    assert _spec_trials(exp) == ["draft_max 4", "draft_max 8", "speculative désactivé"]
+    eight = next(t for t in exp.trials if t.label.endswith("draft_max 8"))
+    assert eight.verdict == "faster"
+    assert any(eight.label in n and "option écartée" in n for n in exp.notes)
+    rec = exp.recommendation
+    assert rec is not None, exp.notes
+    assert rec["patch"]["speculative"]["draft_max"] == 4
+
+
+@pytest.mark.anyio
+async def test_autotune_budget_respecte_pendant_la_montee(registry, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    registry = _with_mtp(tmp_path, 2)
+    manager = LabManager(registry)
+    lab, _ = _draft_lab(manager, {2: 60.0, 4: 70.0, 8: 80.0, 16: 90.0, None: 50.0})
+    exp = await lab.start(
+        manager, MODEL, _spec_inputs(registry), kind="autotune", objective="decode", max_trials=3,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    assert sum(t.status == "completed" and t.source != "control" for t in exp.trials) == 3
+    assert _spec_trials(exp) == ["draft_max 4", "draft_max 8"]
+    assert any("Budget de 3 essais" in n for n in exp.notes)
+    assert exp.recommendation is not None
+    assert exp.recommendation["patch"]["speculative"]["draft_max"] == 8
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("prefill_tps", "first"), [(100.0, "batch"), (1500.0, "kv_cache")])
+async def test_autotune_batch_en_tete_quand_le_prompt_domine(
+    registry, monkeypatch, prefill_tps, first,
+) -> None:
+    monkeypatch.setattr(report, "build", lambda _inputs: {"findings": []})
+    manager = LabManager(registry)
+    lab, _ = _lab(manager, lambda p: Rates(decode_tps=80.0, prefill_tps=prefill_tps))
+    exp = await lab.start(
+        manager, MODEL, _inputs(registry), kind="autotune", objective="latency", max_trials=8,
+    )
+    await _finish(lab)
+
+    assert exp.status == "completed", exp.error
+    # Requête type : 1024 tokens de prompt, 256 générés à 80 t/s (3,2 s). À 100 t/s
+    # de prefill, le prompt pèse ~76 % ; à 1500 t/s, ~18 % : ordre inchangé.
+    assert exp.prompt_share == pytest.approx(10.24 / 13.44 if first == "batch" else (1024 / 1500) / (1024 / 1500 + 3.2))
+    assert [d["key"] for d in exp.plan] == [first, *({"batch", "kv_cache"} - {first})]
+    assert next(t for t in exp.trials if t.dimension).dimension == first

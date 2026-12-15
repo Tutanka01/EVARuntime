@@ -33,7 +33,7 @@
 #                 « llama-server --help | grep spec »). Exemple :
 #                   speculative:
 #                     type: mtp
-#                     draft_max: 16
+#                     draft_max: 3   # défaut llama.cpp ; le laboratoire mesure plus long
 #
 # IMPORTANT — estimation vram_gb :
 #   Inclure : poids du modèle + KV cache à concurrence nominale (parallel × ctx_size)
