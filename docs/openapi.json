@@ -5409,6 +5409,49 @@
         "title": "TuningPresetResponse",
         "type": "object"
       },
+      "UsageDailyEntry": {
+        "properties": {
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "day": {
+            "title": "Day",
+            "type": "string"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "model",
+          "request_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "error_count"
+        ],
+        "title": "UsageDailyEntry",
+        "type": "object"
+      },
       "UsageEntry": {
         "properties": {
           "completion_tokens": {
@@ -8497,6 +8540,103 @@
           }
         ],
         "summary": "Get Usage",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/usage/daily": {
+      "get": {
+        "description": "Agrégat par jour (UTC) et par modèle, pour les graphiques de la console.",
+        "operationId": "get_usage_daily_admin_usage_daily_get",
+        "parameters": [
+          {
+            "description": "Filtrer par utilisateur",
+            "in": "query",
+            "name": "username",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filtrer par utilisateur",
+              "title": "Username"
+            }
+          },
+          {
+            "description": "Date de début ISO 8601",
+            "in": "query",
+            "name": "from_date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Date de début ISO 8601",
+              "title": "From Date"
+            }
+          },
+          {
+            "description": "Date de fin ISO 8601",
+            "in": "query",
+            "name": "to_date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Date de fin ISO 8601",
+              "title": "To Date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UsageDailyEntry"
+                  },
+                  "title": "Response Get Usage Daily Admin Usage Daily Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Usage Daily",
         "tags": [
           "admin"
         ]
