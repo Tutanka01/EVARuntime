@@ -137,6 +137,7 @@ FONCTIONS_PARTAGEES: dict[str, tuple[str, ...]] = {
         "_deploy_code_safe_roots",
         "deploy_sync_gateway_code",
         "deploy_sync_gateway_operational_files",
+        "deploy_sync_static_files",
     ),
     "env-template-lib.sh": (
         "deploy_model_dirs_from_registry",
@@ -156,9 +157,10 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "et les libs de son désinstalleur (cli-shim-lib.sh, uninstall-lib.sh) ; les "
         "libs macOS restent sourcées depuis le repo. Les deux listes "
         "couvrent SOURCES_UNIQUES et leurs libs : invariant testé. Les fonctions "
-        "exclusives (snapshot/restore Linux vs permissions/static macOS) reflètent "
-        "le modèle systemd vs utilisateur courant. Les trois fonctions communes "
-        "de copie restent gardées par FONCTIONS_PARTAGEES. macOS installe en plus "
+        "exclusives (snapshot/restore Linux vs permissions macOS) reflètent "
+        "le modèle systemd vs utilisateur courant. Les quatre fonctions communes "
+        "de copie (code, artefacts d'exploitation, statiques) restent gardées par "
+        "FONCTIONS_PARTAGEES. macOS installe en plus "
         "SA copie d'uninstall.sh (deploy_sync_macos_uninstaller), que la copie "
         "commune depuis deploy/ ne peut pas livrer."
     ),
@@ -177,10 +179,13 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "répertoires de modèles et les trois clés de durcissement restent gardées."
     ),
     "gpu-preflight-lib.sh": (
-        "Verdicts incompatibles par nature : Linux sonde nvidia-smi et peut refuser "
-        "(waiver explicite), macOS retourne toujours metal-detected. Le contrat "
-        "transverse (clé de waiver, grammaire deploy_gpu_waiver_declared, absence "
-        "de résidu de chemin Linux) reste gardé."
+        "Verdicts incompatibles par nature : Linux sonde nvidia-smi (y compris "
+        "budget VRAM discret via deploy_gpu_vram_budget ou mémoire unifiée "
+        "/proc/meminfo via deploy_gpu_unified_vram_budget) et peut refuser "
+        "(waiver explicite), macOS retourne toujours metal-detected (le budget "
+        "mémoire unifiée Apple Silicon est calculé via sysctl dans "
+        "env-template-lib.sh). Le contrat transverse (clé de waiver, grammaire "
+        "deploy_gpu_waiver_declared, absence de résidu de chemin Linux) reste gardé."
     ),
     "install.sh": (
         "Modèles d'exécution opposés : root + systemd + useradd + llmservice + "
@@ -507,6 +512,21 @@ def test_les_cles_de_durcissement_sec002_sont_posees_par_les_deux_env_template()
                 f"ne respecte plus la valeur attendue (motif : {motif}). Un "
                 f"resserrement de défaut doit être porté des DEUX côtés."
             )
+
+
+def test_l_auto_tune_planifie_est_pose_desactive_et_identique_des_deux_cotes() -> None:
+    """Les clés AUTOTUNE_SCHEDULE_* : mêmes lignes, désactivé par défaut, des deux côtés."""
+    lignes = {}
+    for arbre in (ARBRE_LINUX, ARBRE_MACOS):
+        texte = (arbre / "env-template-lib.sh").read_text(encoding="utf-8")
+        lignes[arbre.name] = re.findall(r"^AUTOTUNE_SCHEDULE_[A-Z_]+=.*$", texte, re.M)
+    assert lignes[ARBRE_LINUX.name] == [
+        "AUTOTUNE_SCHEDULE_ENABLED=false",
+        "AUTOTUNE_SCHEDULE_MODELS=",
+        "AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS=7",
+        "AUTOTUNE_SCHEDULE_QUIET_MINUTES=30",
+    ]
+    assert lignes[ARBRE_MACOS.name] == lignes[ARBRE_LINUX.name]
 
 
 def test_la_cle_waiver_gpu_est_identique_des_deux_cotes() -> None:
@@ -1075,8 +1095,8 @@ def test_nginx_install_site_nettoie_un_site_neuf_si_nginx_t_echoue(tmp_path: Pat
     assert not reference.exists()
 
 
-def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: Path) -> None:
-    """Clés absentes sous `set -euo pipefail`, `EVARUNTIME_HOME`/`ENV_FILE`, `GATEWAY_PORT`, sans sudo."""
+def _run_doctor_macos(tmp_path: Path, env_text: str) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    """Exécute `doctor-macos.sh` sur une installation factice, outils macOS simulés."""
     home = tmp_path / "home"
     custom_base = tmp_path / "custom"
     install = custom_base / "gateway"
@@ -1090,8 +1110,7 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
     (custom_base / "logs" / "gateway.log").write_text("ok\n", encoding="utf-8")
     (custom_base / "logs" / "gateway-error.log").write_text("", encoding="utf-8")
     env_file = tmp_path / "custom.env"
-    # Volontairement SANS ADMIN_SECRET, INTERNAL_API_KEY ni CLUSTER_MODE
-    env_file.write_text("GATEWAY_PORT=9123\n", encoding="utf-8")
+    env_file.write_text(env_text, encoding="utf-8")
     plist = tmp_path / "com.evaruntime.gateway.plist"
     plist.write_text("<plist/>\n", encoding="utf-8")
 
@@ -1125,6 +1144,13 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
             "EVARUNE_PLIST_PATH": str(plist),
         },
     )
+    return proc, sudo_log, curl_log
+
+
+def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: Path) -> None:
+    """Clés absentes sous `set -euo pipefail`, `EVARUNTIME_HOME`/`ENV_FILE`, `GATEWAY_PORT`, sans sudo."""
+    # Volontairement SANS ADMIN_SECRET, INTERNAL_API_KEY ni CLUSTER_MODE
+    proc, sudo_log, curl_log = _run_doctor_macos(tmp_path, "GATEWAY_PORT=9123\n")
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "ADMIN_SECRET non configuré" in proc.stdout
     assert "INTERNAL_API_KEY non configuré" in proc.stdout
@@ -1132,6 +1158,27 @@ def test_doctor_macos_ne_plante_pas_sans_secrets_et_lit_gateway_port(tmp_path: P
     curl_calls = curl_log.read_text(encoding="utf-8")
     assert "http://127.0.0.1:9123/health" in curl_calls
     assert "http://127.0.0.1:9123/ready" in curl_calls
+
+
+def test_doctor_macos_signale_une_internal_api_key_trop_courte(tmp_path: Path) -> None:
+    """SEC-019 : une clé non-placeholder de moins de 32 caractères est un échec, sans écho de la valeur."""
+    courte = "cle-courte-" + "x" * 20  # 31 caractères
+    proc, _, _ = _run_doctor_macos(
+        tmp_path, f"GATEWAY_PORT=9123\nINTERNAL_API_KEY={courte}\n"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "INTERNAL_API_KEY trop courte (31 caractères ; 32 minimum)" in proc.stdout
+    assert courte not in proc.stdout + proc.stderr
+
+
+def test_doctor_macos_accepte_une_internal_api_key_de_32_caracteres(tmp_path: Path) -> None:
+    """Contrôle positif du seuil : 32 caractères exactement passent."""
+    proc, _, _ = _run_doctor_macos(
+        tmp_path, f"GATEWAY_PORT=9123\nINTERNAL_API_KEY={'k' * 32}\n"
+    )
+    assert "INTERNAL_API_KEY configuré (non par défaut, 32 caractères ou plus)" in proc.stdout
+    assert "INTERNAL_API_KEY trop courte" not in proc.stdout
+    assert "INTERNAL_API_KEY non configuré" not in proc.stdout
 
 
 def test_macos_install_dry_run_execute_le_preflight(tmp_path: Path) -> None:
@@ -1172,9 +1219,11 @@ def test_macos_update_rollback_sur_echec_pip_et_sort_non_nul(tmp_path: Path) -> 
     install = base / "gateway"
     (install / "cluster").mkdir(parents=True)
     (install / "bootstrap").mkdir(parents=True)
+    (install / "advisor").mkdir(parents=True)
     (install / "static").mkdir(parents=True)
     (install / "venv" / "bin").mkdir(parents=True)
     (install / "main.py").write_text("# version-originale\n", encoding="utf-8")
+    (install / "advisor" / "report.py").write_text("# advisor-original\n", encoding="utf-8")
     (install / "requirements.txt").write_text("old\n", encoding="utf-8")
     (install / "requirements.lock").write_text("old\n", encoding="utf-8")
     (install / "static" / "dashboard.html").write_text("old-ui\n", encoding="utf-8")
@@ -1215,6 +1264,7 @@ def test_macos_update_rollback_sur_echec_pip_et_sort_non_nul(tmp_path: Path) -> 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "ROLLBACK transactionnel" in proc.stdout
     assert (install / "main.py").read_text(encoding="utf-8") == "# version-originale\n"
+    assert (install / "advisor" / "report.py").read_text(encoding="utf-8") == "# advisor-original\n"
     assert (install / "static" / "dashboard.html").read_text(encoding="utf-8") == "old-ui\n"
     assert (install / "venv" / "marker.txt").read_text(encoding="utf-8") == "old-venv\n"
 

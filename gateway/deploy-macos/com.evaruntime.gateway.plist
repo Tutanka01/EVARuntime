@@ -19,6 +19,8 @@
         <string>uvloop</string>
         <string>--log-level</string>
         <string>info</string>
+        <string>--timeout-keep-alive</string>
+        <string>75</string>
         <string>--access-log</string>
     </array>
 

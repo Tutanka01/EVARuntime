@@ -1,6 +1,711 @@
 {
   "components": {
     "schemas": {
+      "AdvancedDraftOptionResponse": {
+        "properties": {
+          "convert_command": {
+            "title": "Convert Command",
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "eagle3",
+              "dflash"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "repo_id": {
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "spec_type": {
+            "title": "Spec Type",
+            "type": "string"
+          },
+          "target_hint": {
+            "title": "Target Hint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "repo_id",
+          "target_hint",
+          "spec_type",
+          "convert_command"
+        ],
+        "title": "AdvancedDraftOptionResponse",
+        "type": "object"
+      },
+      "AdviceDraftsResponse": {
+        "properties": {
+          "advanced": {
+            "items": {
+              "$ref": "#/components/schemas/AdvancedDraftOptionResponse"
+            },
+            "title": "Advanced",
+            "type": "array"
+          },
+          "hub_families": {
+            "items": {
+              "$ref": "#/components/schemas/DraftFamilyResponse"
+            },
+            "title": "Hub Families",
+            "type": "array"
+          },
+          "local": {
+            "items": {
+              "$ref": "#/components/schemas/DraftCandidateResponse"
+            },
+            "title": "Local",
+            "type": "array"
+          }
+        },
+        "required": [
+          "local",
+          "advanced",
+          "hub_families"
+        ],
+        "title": "AdviceDraftsResponse",
+        "type": "object"
+      },
+      "AdviceFinding": {
+        "description": "Un constat chiffré, avec sa correction prête à appliquer.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "benchmark | baseline | ab_test | search_hub_drafts | convert",
+            "title": "Action"
+          },
+          "category": {
+            "enum": [
+              "memory",
+              "context",
+              "throughput",
+              "acceleration",
+              "quality",
+              "measurement",
+              "stability"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "measured : relevé de llama-server ; computed : déduit de l'en-tête ; heuristic : bonne pratique à confirmer par une mesure",
+            "enum": [
+              "measured",
+              "computed",
+              "heuristic"
+            ],
+            "title": "Confidence",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "docs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Docs"
+          },
+          "evidence": {
+            "additionalProperties": true,
+            "title": "Evidence",
+            "type": "object"
+          },
+          "fits_after": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fits After"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "memory_delta_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Variation de l'empreinte si le patch est appliqué",
+            "title": "Memory Delta Gb"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Changement du registre : llama_params (fusionné dans la config courante), speculative (remplacé, null le désactive), vram_gb",
+            "title": "Patch"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "warning",
+              "opportunity",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "category",
+          "severity",
+          "title",
+          "detail",
+          "confidence"
+        ],
+        "title": "AdviceFinding",
+        "type": "object"
+      },
+      "AdviceSummaryResponse": {
+        "properties": {
+          "blocker": {
+            "title": "Blocker",
+            "type": "integer"
+          },
+          "info": {
+            "title": "Info",
+            "type": "integer"
+          },
+          "opportunity": {
+            "title": "Opportunity",
+            "type": "integer"
+          },
+          "warning": {
+            "title": "Warning",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blocker",
+          "warning",
+          "opportunity",
+          "info"
+        ],
+        "title": "AdviceSummaryResponse",
+        "type": "object"
+      },
+      "AutotuneScheduleModelResponse": {
+        "description": "Dernier auto-tune connu d'un modèle candidat de l'ordonnanceur.",
+        "properties": {
+          "config_changed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Changed"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
+          "last_autotune_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Autotune At"
+          },
+          "last_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Experiment Id"
+          },
+          "last_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "manual",
+                  "scheduled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Origin"
+          },
+          "last_scheduled_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Experiment Id"
+          },
+          "last_scheduled_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scheduled Status"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id"
+        ],
+        "title": "AutotuneScheduleModelResponse",
+        "type": "object"
+      },
+      "AutotuneScheduleResponse": {
+        "description": "État de l'auto-tune planifié (GET /admin/autotune/schedule), lecture seule.",
+        "properties": {
+          "backoff_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backoff Until"
+          },
+          "current_experiment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Experiment Id"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "last_decision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Decision"
+          },
+          "last_decision_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Decision At"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/AutotuneScheduleModelResponse"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "next_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Model"
+          },
+          "quiet_hours_utc": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quiet Hours Utc"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "running": {
+            "title": "Running",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "running"
+        ],
+        "title": "AutotuneScheduleResponse",
+        "type": "object"
+      },
+      "BenchmarkJobResponse": {
+        "properties": {
+          "aggregate_tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aggregate Tokens Per Second"
+          },
+          "cold_start_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cold Start Seconds"
+          },
+          "completion_tokens_measured": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completion Tokens Measured"
+          },
+          "concurrency_streams": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency Streams"
+          },
+          "decode_spread_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Spread Pct"
+          },
+          "decode_tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tokens Per Second"
+          },
+          "delta_decode_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delta Decode Pct"
+          },
+          "delta_ttft_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delta Ttft Pct"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "foreign_requests": {
+            "default": 0,
+            "title": "Foreign Requests",
+            "type": "integer"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "llama_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Params"
+          },
+          "long_ttft_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Long Ttft Ms"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasuredMemoryResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "prefill_tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tokens Per Second"
+          },
+          "prompt_tokens_measured": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Tokens Measured"
+          },
+          "recommended_vram_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended Vram Gb"
+          },
+          "short_ttft_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Short Ttft Ms"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speculative"
+          },
+          "speculative_acceptance_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speculative Acceptance Ratio"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "vram_peak_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vram Peak Gb"
+          },
+          "workload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadResultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "model_id",
+          "status",
+          "phase",
+          "started_at"
+        ],
+        "title": "BenchmarkJobResponse",
+        "type": "object"
+      },
       "BootstrapModelSync": {
         "additionalProperties": false,
         "description": "Transition live étroite du bootstrap, sans aucune écriture YAML.",
@@ -114,6 +819,1709 @@
         "title": "CapacityQueueStatusResponse",
         "type": "object"
       },
+      "ConfigCard": {
+        "additionalProperties": false,
+        "description": "Fiche de configuration : une configuration, ce qu'elle a mesuré, sans rien d'identifiant.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ConfigCardConfig"
+          },
+          "created_at": {
+            "maxLength": 40,
+            "title": "Created At",
+            "type": "string"
+          },
+          "hardware": {
+            "$ref": "#/components/schemas/ConfigCardHardware"
+          },
+          "measurements": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigCardMeasurement"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "title": "Measurements",
+            "type": "array"
+          },
+          "model": {
+            "$ref": "#/components/schemas/ConfigCardModel"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ConfigCardRuntime"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "created_at",
+          "runtime",
+          "hardware",
+          "model",
+          "config",
+          "measurements"
+        ],
+        "title": "ConfigCard",
+        "type": "object"
+      },
+      "ConfigCardConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "draft": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardDraft"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llama_params": {
+            "additionalProperties": true,
+            "title": "Llama Params",
+            "type": "object"
+          },
+          "requires_draft": {
+            "default": false,
+            "description": "Le speculative de la fiche s'appuie sur un fichier draft non transféré",
+            "title": "Requires Draft",
+            "type": "boolean"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardSpeculative"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vram_gb": {
+            "exclusiveMinimum": 0.0,
+            "maximum": 100000.0,
+            "title": "Vram Gb",
+            "type": "number"
+          }
+        },
+        "required": [
+          "vram_gb"
+        ],
+        "title": "ConfigCardConfig",
+        "type": "object"
+      },
+      "ConfigCardDraft": {
+        "additionalProperties": false,
+        "description": "Identité d'un draft d'après son en-tête : jamais son chemin ni son empreinte.",
+        "properties": {
+          "architecture": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Architecture"
+          },
+          "file_size_bytes": {
+            "anyOf": [
+              {
+                "maximum": 9.223372036854776e+18,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Size Bytes"
+          },
+          "general_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Name"
+          },
+          "quantization": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Quantization",
+            "type": "array"
+          },
+          "size_label": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Label"
+          }
+        },
+        "title": "ConfigCardDraft",
+        "type": "object"
+      },
+      "ConfigCardHardware": {
+        "additionalProperties": false,
+        "properties": {
+          "cpu_cores": {
+            "maximum": 100000.0,
+            "minimum": 1.0,
+            "title": "Cpu Cores",
+            "type": "integer"
+          },
+          "gpu_names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Gpu Names",
+            "type": "array"
+          },
+          "os_family": {
+            "default": "",
+            "maxLength": 32,
+            "title": "Os Family",
+            "type": "string"
+          },
+          "total_vram_gb": {
+            "maximum": 100000.0,
+            "minimum": 0.0,
+            "title": "Total Vram Gb",
+            "type": "number"
+          },
+          "unified_memory": {
+            "title": "Unified Memory",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total_vram_gb",
+          "unified_memory",
+          "cpu_cores"
+        ],
+        "title": "ConfigCardHardware",
+        "type": "object"
+      },
+      "ConfigCardMeasurement": {
+        "additionalProperties": false,
+        "description": "Fait mesuré sur la machine d'origine : indicatif, jamais repris comme vérité locale.",
+        "properties": {
+          "aggregate_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aggregate Tps"
+          },
+          "concurrency_streams": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concurrency Streams"
+          },
+          "decode_tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardStat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disturbed": {
+            "default": false,
+            "title": "Disturbed",
+            "type": "boolean"
+          },
+          "drift_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drift Pct"
+          },
+          "fidelity_floor_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Floor Pct"
+          },
+          "measured_at": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured At"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardObjective"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prefill": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigCardPrefill"
+            },
+            "maxItems": 16,
+            "title": "Prefill",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "benchmark",
+              "experiment"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "ConfigCardMeasurement",
+        "type": "object"
+      },
+      "ConfigCardMemory": {
+        "additionalProperties": false,
+        "properties": {
+          "device_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Total Mib"
+          },
+          "host_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Total Mib"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "layers_offloaded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Offloaded"
+          },
+          "layers_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Total"
+          }
+        },
+        "title": "ConfigCardMemory",
+        "type": "object"
+      },
+      "ConfigCardModel": {
+        "additionalProperties": false,
+        "properties": {
+          "architecture": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Architecture",
+            "type": "string"
+          },
+          "basename": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basename"
+          },
+          "file_size_bytes": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "File Size Bytes",
+            "type": "integer"
+          },
+          "general_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Name"
+          },
+          "quantization": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Quantization",
+            "type": "array"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Empreinte attestée au registre, jamais calculée",
+            "title": "Sha256"
+          },
+          "size_label": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Label"
+          }
+        },
+        "required": [
+          "architecture",
+          "file_size_bytes"
+        ],
+        "title": "ConfigCardModel",
+        "type": "object"
+      },
+      "ConfigCardObjective": {
+        "additionalProperties": false,
+        "properties": {
+          "cache_ratio": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Ratio"
+          },
+          "completion_tokens": {
+            "anyOf": [
+              {
+                "maximum": 10000000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completion Tokens"
+          },
+          "key": {
+            "enum": [
+              "latency",
+              "decode",
+              "prefill",
+              "throughput"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "anyOf": [
+              {
+                "maximum": 10000000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Tokens"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ConfigCardObjective",
+        "type": "object"
+      },
+      "ConfigCardPrefill": {
+        "additionalProperties": false,
+        "properties": {
+          "tokens": {
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigCardStat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tokens"
+        ],
+        "title": "ConfigCardPrefill",
+        "type": "object"
+      },
+      "ConfigCardRuntime": {
+        "additionalProperties": false,
+        "properties": {
+          "llama_cpp_release": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Cpp Release"
+          }
+        },
+        "title": "ConfigCardRuntime",
+        "type": "object"
+      },
+      "ConfigCardSpeculative": {
+        "additionalProperties": false,
+        "description": "Type et réglages du speculative decoding, sans fichier draft.",
+        "properties": {
+          "draft_cache_type_k": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type K"
+          },
+          "draft_cache_type_v": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type V"
+          },
+          "draft_gpu_layers": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Gpu Layers"
+          },
+          "draft_max": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Max"
+          },
+          "draft_min": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Min"
+          },
+          "draft_p_min": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft P Min"
+          },
+          "ngram_m": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram M"
+          },
+          "ngram_n": {
+            "anyOf": [
+              {
+                "maximum": 1024.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram N"
+          },
+          "type": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "ConfigCardSpeculative",
+        "type": "object"
+      },
+      "ConfigCardStat": {
+        "additionalProperties": false,
+        "properties": {
+          "max": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max"
+          },
+          "median": {
+            "title": "Median",
+            "type": "number"
+          },
+          "min": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min"
+          },
+          "n": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "N"
+          },
+          "spread_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spread Pct"
+          }
+        },
+        "required": [
+          "median"
+        ],
+        "title": "ConfigCardStat",
+        "type": "object"
+      },
+      "DraftCandidateResponse": {
+        "properties": {
+          "compat": {
+            "$ref": "#/components/schemas/DraftCompatResponse"
+          },
+          "family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Family"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "license": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License"
+          },
+          "origin": {
+            "enum": [
+              "local",
+              "hub"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "enum": [
+                  "curated",
+                  "operator",
+                  "discovered"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Candidat Hugging Face : table revue (curated), dépôt saisi (operator) ou recherche par éditeur et famille (discovered). Null sur disque.",
+            "title": "Provenance"
+          },
+          "quant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quant"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference"
+          },
+          "repo_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "size_gb": {
+            "title": "Size Gb",
+            "type": "number"
+          },
+          "size_ratio": {
+            "title": "Size Ratio",
+            "type": "number"
+          },
+          "useful": {
+            "title": "Useful",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "origin",
+          "label",
+          "size_bytes",
+          "size_gb",
+          "size_ratio",
+          "useful",
+          "compat"
+        ],
+        "title": "DraftCandidateResponse",
+        "type": "object"
+      },
+      "DraftCompatResponse": {
+        "properties": {
+          "confidence": {
+            "enum": [
+              "verified",
+              "partial",
+              "none"
+            ],
+            "title": "Confidence",
+            "type": "string"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "compatible",
+              "incompatible",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "confidence"
+        ],
+        "title": "DraftCompatResponse",
+        "type": "object"
+      },
+      "DraftFamilyResponse": {
+        "properties": {
+          "bases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Bases",
+            "type": "array"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "bases"
+        ],
+        "title": "DraftFamilyResponse",
+        "type": "object"
+      },
+      "DraftSearchRequest": {
+        "additionalProperties": false,
+        "description": "Corps de POST /admin/models/{id}/drafts/search.",
+        "properties": {
+          "reference": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dépôt supplémentaire à essayer (org/nom), en plus des familles connues",
+            "title": "Reference"
+          }
+        },
+        "title": "DraftSearchRequest",
+        "type": "object"
+      },
+      "DraftSearchResponse": {
+        "properties": {
+          "alternatives": {
+            "description": "Accélérations sans draft à télécharger (MTP, EAGLE-3/DFlash, ngram-mod), rendues quand aucun candidat n'est utilisable",
+            "items": {
+              "$ref": "#/components/schemas/AdviceFinding"
+            },
+            "title": "Alternatives",
+            "type": "array"
+          },
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/DraftCandidateResponse"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "explanation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pourquoi aucun candidat n'est utilisable ; null s'il y en a un",
+            "title": "Explanation"
+          },
+          "problems": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Problems",
+            "type": "array"
+          },
+          "searched": {
+            "description": "Recherches Hub faites au-delà de la table (« éditeur · famille »)",
+            "items": {
+              "type": "string"
+            },
+            "title": "Searched",
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidates",
+          "problems"
+        ],
+        "title": "DraftSearchResponse",
+        "type": "object"
+      },
+      "ExperimentObjectiveResponse": {
+        "properties": {
+          "cache_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "« latency » : part du prompt servie par le cache dans le trafic observé (0..1)",
+            "title": "Cache Ratio"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "key": {
+            "enum": [
+              "latency",
+              "decode",
+              "prefill",
+              "throughput"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "prompt_tokens",
+          "completion_tokens",
+          "description"
+        ],
+        "title": "ExperimentObjectiveResponse",
+        "type": "object"
+      },
+      "ExperimentPatchRequest": {
+        "additionalProperties": false,
+        "description": "Patch d'une variante : même forme que le patch d'un constat du conseiller.",
+        "properties": {
+          "llama_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Paramètres fusionnés dans la configuration courante",
+            "title": "Llama Params"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Bloc speculative complet ; null explicite le désactive",
+            "title": "Speculative"
+          },
+          "vram_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Ignoré pendant la mesure (le labo calcule la réservation de chaque essai) ; repris tel quel dans la recommandation",
+            "title": "Vram Gb"
+          }
+        },
+        "title": "ExperimentPatchRequest",
+        "type": "object"
+      },
+      "ExperimentRecommendationResponse": {
+        "properties": {
+          "alters_output": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alters Output"
+          },
+          "fidelity_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fidelity Pct"
+          },
+          "gain_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gain Pct"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "patch": {
+            "additionalProperties": true,
+            "title": "Patch",
+            "type": "object"
+          },
+          "trial_id": {
+            "title": "Trial Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trial_id",
+          "label",
+          "patch"
+        ],
+        "title": "ExperimentRecommendationResponse",
+        "type": "object"
+      },
+      "ExperimentRequest": {
+        "additionalProperties": false,
+        "description": "Corps de POST /admin/models/{id}/experiments.",
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "Réserver le modèle même si des requêtes restent actives après le drain",
+            "title": "Force",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "baseline",
+              "ab",
+              "autotune"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_trials": {
+            "default": 6,
+            "description": "Budget d'essais de l'auto-tune",
+            "maximum": 12.0,
+            "minimum": 2.0,
+            "title": "Max Trials",
+            "type": "integer"
+          },
+          "objective": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "latency",
+              "decode",
+              "prefill",
+              "throughput"
+            ],
+            "title": "Objective",
+            "type": "string"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/ExperimentVariantRequest"
+            },
+            "maxItems": 4,
+            "title": "Variants",
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ExperimentRequest",
+        "type": "object"
+      },
+      "ExperimentResponse": {
+        "properties": {
+          "drift_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Écart (%) entre la première mesure de la référence et le contrôle final",
+            "title": "Drift Pct"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "experiment_id": {
+            "title": "Experiment Id",
+            "type": "string"
+          },
+          "fidelity_floor_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Accord (%) de deux passes de fidélité de la référence",
+            "title": "Fidelity Floor Pct"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "kind": {
+            "enum": [
+              "baseline",
+              "ab",
+              "autotune"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "llama_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Params"
+          },
+          "max_trials": {
+            "title": "Max Trials",
+            "type": "integer"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "objective": {
+            "$ref": "#/components/schemas/ExperimentObjectiveResponse"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "manual",
+                  "scheduled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Lancée depuis la console (manual) ou par l'ordonnanceur (scheduled) ; absente des runs persistés avant son introduction",
+            "title": "Origin"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "plan": {
+            "items": {
+              "$ref": "#/components/schemas/SearchDimensionResponse"
+            },
+            "title": "Plan",
+            "type": "array"
+          },
+          "recommendation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExperimentRecommendationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restored": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restored"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speculative"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "trials": {
+            "items": {
+              "$ref": "#/components/schemas/ExperimentTrialResponse"
+            },
+            "title": "Trials",
+            "type": "array"
+          },
+          "was_loaded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Was Loaded"
+          },
+          "workload_spec": {
+            "$ref": "#/components/schemas/WorkloadSpecResponse"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "model_id",
+          "kind",
+          "objective",
+          "workload_spec",
+          "max_trials",
+          "status",
+          "phase",
+          "started_at",
+          "trials"
+        ],
+        "title": "ExperimentResponse",
+        "type": "object"
+      },
+      "ExperimentTrialResponse": {
+        "properties": {
+          "alters_output": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fidélité sous le plancher de plus de 5 points",
+            "title": "Alters Output"
+          },
+          "cold_start_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cold Start Seconds"
+          },
+          "delta_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delta Pct"
+          },
+          "dimension": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dimension"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "estimated_vram_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Vram Gb"
+          },
+          "fidelity_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Accord des réponses gloutonnes avec celles de t0 (%)",
+            "title": "Fidelity Pct"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasuredMemoryResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noise_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Noise Pct"
+          },
+          "patch": {
+            "additionalProperties": true,
+            "title": "Patch",
+            "type": "object"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference"
+          },
+          "resampled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconde passe prise parce que le verdict était serré",
+            "title": "Resampled"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "trial_id": {
+            "title": "Trial Id",
+            "type": "string"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "enum": [
+                  "baseline",
+                  "control",
+                  "faster",
+                  "slower",
+                  "same",
+                  "failed",
+                  "skipped"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict"
+          },
+          "warm_cached_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens resservis par le cache sur les tours chauds (0..1)",
+            "title": "Warm Cached Share"
+          },
+          "workload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadResultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "trial_id",
+          "label",
+          "patch",
+          "source",
+          "status"
+        ],
+        "title": "ExperimentTrialResponse",
+        "type": "object"
+      },
+      "ExperimentVariantRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "patch": {
+            "$ref": "#/components/schemas/ExperimentPatchRequest"
+          }
+        },
+        "required": [
+          "label",
+          "patch"
+        ],
+        "title": "ExperimentVariantRequest",
+        "type": "object"
+      },
       "GatewayStatus": {
         "description": "Statut complet de la gateway — retourné par GET /admin/status.",
         "properties": {
@@ -155,6 +2563,118 @@
           "models"
         ],
         "title": "GatewayStatus",
+        "type": "object"
+      },
+      "GgufSummaryResponse": {
+        "properties": {
+          "architecture": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Architecture"
+          },
+          "block_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block Count"
+          },
+          "context_length": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Length"
+          },
+          "expert_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expert Count"
+          },
+          "expert_used_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expert Used Count"
+          },
+          "file_size_gb": {
+            "title": "File Size Gb",
+            "type": "number"
+          },
+          "has_mtp": {
+            "default": false,
+            "title": "Has Mtp",
+            "type": "boolean"
+          },
+          "is_moe": {
+            "default": false,
+            "title": "Is Moe",
+            "type": "boolean"
+          },
+          "model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Name"
+          },
+          "nextn_predict_layers": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nextn Predict Layers"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "quantization_types": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Quantization Types",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "file_size_gb"
+        ],
+        "title": "GgufSummaryResponse",
         "type": "object"
       },
       "GpuVramMeasurementResponse": {
@@ -356,6 +2876,766 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HardwareProfileResponse": {
+        "properties": {
+          "budget_net_gb": {
+            "title": "Budget Net Gb",
+            "type": "number"
+          },
+          "cpu_cores": {
+            "title": "Cpu Cores",
+            "type": "integer"
+          },
+          "gpu_name": {
+            "default": "",
+            "title": "Gpu Name",
+            "type": "string"
+          },
+          "platform_system": {
+            "default": "",
+            "title": "Platform System",
+            "type": "string"
+          },
+          "ram_total_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ram Total Gb"
+          },
+          "total_vram_gb": {
+            "title": "Total Vram Gb",
+            "type": "number"
+          },
+          "unified_memory": {
+            "title": "Unified Memory",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "budget_net_gb",
+          "total_vram_gb",
+          "unified_memory",
+          "cpu_cores"
+        ],
+        "title": "HardwareProfileResponse",
+        "type": "object"
+      },
+      "HubLicenseRefResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "permissive": {
+            "title": "Permissive",
+            "type": "boolean"
+          },
+          "repo_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Id"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "id",
+          "permissive"
+        ],
+        "title": "HubLicenseRefResponse",
+        "type": "object"
+      },
+      "HubLicenseResponse": {
+        "properties": {
+          "acceptance_required": {
+            "title": "Acceptance Required",
+            "type": "boolean"
+          },
+          "base_model": {
+            "$ref": "#/components/schemas/HubLicenseRefResponse"
+          },
+          "fine_tune": {
+            "$ref": "#/components/schemas/HubLicenseRefResponse"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "permissive": {
+            "title": "Permissive",
+            "type": "boolean"
+          },
+          "usage_terms": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usage Terms"
+          }
+        },
+        "required": [
+          "base_model",
+          "fine_tune",
+          "permissive",
+          "acceptance_required"
+        ],
+        "title": "HubLicenseResponse",
+        "type": "object"
+      },
+      "HubProjectorResponse": {
+        "properties": {
+          "compat": {
+            "description": "Lu sur les en-têtes distants : la dimension produite par le projecteur doit être celle du modèle texte (règle de llama.cpp). unknown : vérifiée seulement au chargement",
+            "enum": [
+              "compatible",
+              "incompatible",
+              "unknown"
+            ],
+            "title": "Compat",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "file_name": {
+            "description": "Nom du fichier dans le dépôt",
+            "title": "File Name",
+            "type": "string"
+          },
+          "has_audio": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Le projecteur encode aussi l'audio (non exposé)",
+            "title": "Has Audio"
+          },
+          "label": {
+            "description": "Format du projecteur (F16, BF16, Q8_0…), ou son nom de fichier",
+            "title": "Label",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "label",
+          "file_name",
+          "size_bytes",
+          "compat",
+          "detail"
+        ],
+        "title": "HubProjectorResponse",
+        "type": "object"
+      },
+      "HubPullJobResponse": {
+        "properties": {
+          "artifact_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fichier téléchargé (premier shard), une fois le job terminé",
+            "title": "Artifact Path"
+          },
+          "cancel_requested": {
+            "title": "Cancel Requested",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "download_dir": {
+            "title": "Download Dir",
+            "type": "string"
+          },
+          "downloaded_bytes": {
+            "title": "Downloaded Bytes",
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "estimated_gb": {
+            "title": "Estimated Gb",
+            "type": "number"
+          },
+          "estimation_basis": {
+            "title": "Estimation Basis",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "phase": {
+            "enum": [
+              "queued",
+              "license",
+              "downloading",
+              "registering",
+              "done"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "projector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Projector"
+          },
+          "purpose": {
+            "default": "model",
+            "enum": [
+              "model",
+              "draft"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "repo_id": {
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "total_bytes": {
+            "title": "Total Bytes",
+            "type": "integer"
+          },
+          "variant": {
+            "title": "Variant",
+            "type": "string"
+          },
+          "vision": {
+            "default": false,
+            "description": "Le projecteur multimodal est téléchargé avec les poids",
+            "title": "Vision",
+            "type": "boolean"
+          },
+          "vram_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vram Gb"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "phase",
+          "reference",
+          "repo_id",
+          "revision",
+          "variant",
+          "model_id",
+          "ctx_size",
+          "total_bytes",
+          "downloaded_bytes",
+          "estimated_gb",
+          "estimation_basis",
+          "download_dir",
+          "cancel_requested",
+          "started_at"
+        ],
+        "title": "HubPullJobResponse",
+        "type": "object"
+      },
+      "HubPullRequest": {
+        "additionalProperties": false,
+        "description": "Corps de requête pour POST /admin/hub/pulls.",
+        "properties": {
+          "accept_license": {
+            "default": false,
+            "description": "Acceptation explicite de la licence affichée",
+            "title": "Accept License",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "maximum": 1048576.0,
+            "minimum": 512.0,
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "projector": {
+            "anyOf": [
+              {
+                "maxLength": 205,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Projecteur choisi (libellé ou nom de fichier rendu par l'estimation) ; défaut : celui que l'estimation recommande",
+            "title": "Projector"
+          },
+          "purpose": {
+            "default": "model",
+            "description": "draft : le fichier est téléchargé sans être inscrit au registre, pour servir de modèle draft à un autre",
+            "enum": [
+              "model",
+              "draft"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "reference": {
+            "description": "org/nom:quantisation, tel que rendu par l'estimation",
+            "maxLength": 300,
+            "minLength": 3,
+            "title": "Reference",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Révision lue par l'estimation : un dépôt modifié depuis est refusé",
+            "pattern": "^[0-9a-f]{40}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "vision": {
+            "default": false,
+            "description": "Télécharge aussi le projecteur multimodal (mmproj) du dépôt et inscrit la capability vision ; refusé pour un draft",
+            "title": "Vision",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reference",
+          "revision",
+          "ctx_size"
+        ],
+        "title": "HubPullRequest",
+        "type": "object"
+      },
+      "HubResolveRequest": {
+        "additionalProperties": false,
+        "description": "Corps de requête pour POST /admin/hub/resolve.",
+        "properties": {
+          "ctx_size": {
+            "anyOf": [
+              {
+                "maximum": 1048576.0,
+                "minimum": 512.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Contexte servi pour l'estimation (défaut : 8 192, borné par celui du modèle)",
+            "title": "Ctx Size"
+          },
+          "reference": {
+            "description": "Dépôt Hugging Face : org/nom, org/nom:quantisation ou l'URL de sa page",
+            "maxLength": 300,
+            "minLength": 3,
+            "title": "Reference",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "title": "HubResolveRequest",
+        "type": "object"
+      },
+      "HubResolveResponse": {
+        "properties": {
+          "architecture": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Architecture"
+          },
+          "budget_gb": {
+            "title": "Budget Gb",
+            "type": "number"
+          },
+          "context_length": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Length"
+          },
+          "converted": {
+            "title": "Converted",
+            "type": "boolean"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "default_variant": {
+            "title": "Default Variant",
+            "type": "string"
+          },
+          "download_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Dir"
+          },
+          "download_problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Problem"
+          },
+          "estimation_basis": {
+            "enum": [
+              "gguf_header",
+              "file_size"
+            ],
+            "title": "Estimation Basis",
+            "type": "string"
+          },
+          "is_moe": {
+            "title": "Is Moe",
+            "type": "boolean"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "license": {
+            "$ref": "#/components/schemas/HubLicenseResponse"
+          },
+          "outbound_proxy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proxy HTTP par lequel la gateway joint Hugging Face (DOWNLOAD_PROXY, sinon https_proxy du service) ; null : connexion directe",
+            "title": "Outbound Proxy"
+          },
+          "recommended": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "La quantisation la plus fidèle qui tient ; null : aucune",
+            "title": "Recommended"
+          },
+          "repo_id": {
+            "description": "Dépôt GGUF retenu (une conversion si le dépôt demandé n'en a pas)",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "repo_url": {
+            "description": "Page du dépôt retenu sur Hugging Face",
+            "title": "Repo Url",
+            "type": "string"
+          },
+          "requested_repo_id": {
+            "title": "Requested Repo Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "runtime_overhead_bytes": {
+            "title": "Runtime Overhead Bytes",
+            "type": "integer"
+          },
+          "safety_margin": {
+            "title": "Safety Margin",
+            "type": "number"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/HubVariantResponse"
+            },
+            "title": "Variants",
+            "type": "array"
+          },
+          "vision": {
+            "$ref": "#/components/schemas/HubVisionResponse",
+            "description": "Projecteurs multimodaux (mmproj) du dépôt : la vision proposée à l'opérateur"
+          }
+        },
+        "required": [
+          "requested_repo_id",
+          "repo_id",
+          "repo_url",
+          "revision",
+          "converted",
+          "is_moe",
+          "estimation_basis",
+          "runtime_overhead_bytes",
+          "safety_margin",
+          "budget_gb",
+          "ctx_size",
+          "default_variant",
+          "variants",
+          "license",
+          "vision"
+        ],
+        "title": "HubResolveResponse",
+        "type": "object"
+      },
+      "HubVariantResponse": {
+        "properties": {
+          "catalogued": {
+            "description": "Entrée revue du catalogue EVARuntime",
+            "title": "Catalogued",
+            "type": "boolean"
+          },
+          "degraded": {
+            "description": "Moins de ~3 bits par poids : qualité nettement dégradée",
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "estimated_gb": {
+            "description": "Mémoire estimée au contexte demandé (poids + KV + surcoût, ×1,2)",
+            "title": "Estimated Gb",
+            "type": "number"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "fits": {
+            "description": "L'estimation tient dans le budget d'un hôte d'inférence",
+            "title": "Fits",
+            "type": "boolean"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "max_ctx_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plus grand contexte qui tient (0 : aucun) ; null si le coût KV est inconnu",
+            "title": "Max Ctx Size"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "registered": {
+            "title": "Registered",
+            "type": "boolean"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "unquantized": {
+            "title": "Unquantized",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label",
+          "file_count",
+          "size_bytes",
+          "estimated_gb",
+          "fits",
+          "degraded",
+          "unquantized",
+          "catalogued",
+          "model_id",
+          "registered"
+        ],
+        "title": "HubVariantResponse",
+        "type": "object"
+      },
+      "HubVisionResponse": {
+        "properties": {
+          "available": {
+            "description": "Un projecteur utilisable est publié, et l'entrée n'est pas fixée par le catalogue",
+            "title": "Available",
+            "type": "boolean"
+          },
+          "default_enabled": {
+            "description": "La console coche la vision d'office",
+            "title": "Default Enabled",
+            "type": "boolean"
+          },
+          "projectors": {
+            "items": {
+              "$ref": "#/components/schemas/HubProjectorResponse"
+            },
+            "title": "Projectors",
+            "type": "array"
+          },
+          "recommended": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Projecteur retenu sans choix explicite",
+            "title": "Recommended"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tâche déclarée par Hugging Face (ex. image-text-to-text)",
+            "title": "Task"
+          }
+        },
+        "required": [
+          "available",
+          "default_enabled",
+          "projectors"
+        ],
+        "title": "HubVisionResponse",
+        "type": "object"
+      },
       "KeyCreate": {
         "properties": {
           "expires_at": {
@@ -509,6 +3789,19 @@
             "title": "Batch Size",
             "type": "integer"
           },
+          "cache_ram_mib": {
+            "anyOf": [
+              {
+                "maximum": 1048576.0,
+                "minimum": -1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Ram Mib"
+          },
           "cache_type_k": {
             "default": "q8_0",
             "enum": [
@@ -549,17 +3842,111 @@
             "title": "Flash Attn",
             "type": "boolean"
           },
+          "jinja": {
+            "default": false,
+            "title": "Jinja",
+            "type": "boolean"
+          },
+          "kv_unified": {
+            "default": false,
+            "title": "Kv Unified",
+            "type": "boolean"
+          },
+          "min_p": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min P"
+          },
+          "n_cpu_moe": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "N Cpu Moe"
+          },
           "n_gpu_layers": {
             "default": 999,
             "minimum": 0.0,
             "title": "N Gpu Layers",
             "type": "integer"
           },
+          "no_mmap": {
+            "default": false,
+            "title": "No Mmap",
+            "type": "boolean"
+          },
           "parallel": {
             "default": 4,
             "minimum": 1.0,
             "title": "Parallel",
             "type": "integer"
+          },
+          "presence_penalty": {
+            "anyOf": [
+              {
+                "maximum": 2.0,
+                "minimum": -2.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Presence Penalty"
+          },
+          "reasoning_format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "deepseek",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Format"
+          },
+          "slot_prompt_similarity": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Prompt Similarity"
+          },
+          "temp": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temp"
           },
           "threads": {
             "default": 8,
@@ -573,6 +3960,31 @@
             "title": "Threads Http",
             "type": "integer"
           },
+          "top_k": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top K"
+          },
+          "top_p": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 1.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top P"
+          },
           "ubatch_size": {
             "default": 512,
             "minimum": 1.0,
@@ -581,6 +3993,405 @@
           }
         },
         "title": "LlamaParamsSchema",
+        "type": "object"
+      },
+      "MeasuredMemoryResponse": {
+        "description": "Relevé mémoire du chargement (journal de llama-server), en Mio.",
+        "properties": {
+          "device_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Total Mib"
+          },
+          "host_total_mib": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Total Mib"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "layers_offloaded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Offloaded"
+          },
+          "layers_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers Total"
+          },
+          "measured_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured At"
+          }
+        },
+        "title": "MeasuredMemoryResponse",
+        "type": "object"
+      },
+      "MemoryComponentResponse": {
+        "properties": {
+          "device_gb": {
+            "title": "Device Gb",
+            "type": "number"
+          },
+          "host_gb": {
+            "title": "Host Gb",
+            "type": "number"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "source": {
+            "enum": [
+              "measured",
+              "computed",
+              "estimated"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "device_gb",
+          "host_gb",
+          "source"
+        ],
+        "title": "MemoryComponentResponse",
+        "type": "object"
+      },
+      "MemoryPlanResponse": {
+        "properties": {
+          "budget_gb": {
+            "title": "Budget Gb",
+            "type": "number"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryComponentResponse"
+            },
+            "title": "Components",
+            "type": "array"
+          },
+          "ctx_size": {
+            "title": "Ctx Size",
+            "type": "integer"
+          },
+          "device_gb": {
+            "title": "Device Gb",
+            "type": "number"
+          },
+          "draft_kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Kv Bytes Per Token"
+          },
+          "fits": {
+            "title": "Fits",
+            "type": "boolean"
+          },
+          "footprint_gb": {
+            "title": "Footprint Gb",
+            "type": "number"
+          },
+          "headroom_gb": {
+            "title": "Headroom Gb",
+            "type": "number"
+          },
+          "host_gb": {
+            "title": "Host Gb",
+            "type": "number"
+          },
+          "kv_bytes_per_token": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Bytes Per Token"
+          },
+          "kv_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "measured",
+                  "computed",
+                  "estimated"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Source"
+          },
+          "measured_share": {
+            "title": "Measured Share",
+            "type": "number"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "prompt_cache_configured": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Cache Configured"
+          },
+          "prompt_cache_mib": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Cache Mib"
+          },
+          "ram_total_gb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ram Total Gb"
+          },
+          "recommended_vram_gb": {
+            "title": "Recommended Vram Gb",
+            "type": "number"
+          },
+          "unified": {
+            "title": "Unified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "components",
+          "device_gb",
+          "host_gb",
+          "footprint_gb",
+          "budget_gb",
+          "headroom_gb",
+          "fits",
+          "unified",
+          "recommended_vram_gb",
+          "measured_share",
+          "ctx_size"
+        ],
+        "title": "MemoryPlanResponse",
+        "type": "object"
+      },
+      "ModelAdviceResponse": {
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "draft_gguf": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Gguf"
+          },
+          "drafts": {
+            "$ref": "#/components/schemas/AdviceDraftsResponse"
+          },
+          "events": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Journal des 24 dernières heures : comptes par type, dernier crash, dernier échec de chargement",
+            "title": "Events"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/AdviceFinding"
+            },
+            "title": "Findings",
+            "type": "array"
+          },
+          "generated_at": {
+            "title": "Generated At",
+            "type": "string"
+          },
+          "gguf": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gguf"
+          },
+          "hardware": {
+            "additionalProperties": true,
+            "title": "Hardware",
+            "type": "object"
+          },
+          "header_readable": {
+            "title": "Header Readable",
+            "type": "boolean"
+          },
+          "live": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live"
+          },
+          "measured": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relevé du dernier chargement (buffers par appareil, caches KV)",
+            "title": "Measured"
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryPlanResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/AdviceSummaryResponse"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageProfileResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "generated_at",
+          "header_readable",
+          "hardware",
+          "config",
+          "drafts",
+          "findings",
+          "summary"
+        ],
+        "title": "ModelAdviceResponse",
         "type": "object"
       },
       "ModelEntryCreate": {
@@ -611,6 +4422,19 @@
             "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
             "title": "Id",
             "type": "string"
+          },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
           },
           "llama_params": {
             "$ref": "#/components/schemas/LlamaParamsSchema"
@@ -654,6 +4478,19 @@
             "title": "Path",
             "type": "string"
           },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. Ignoré en mode local.",
+            "title": "Pin To Node"
+          },
           "sha256": {
             "anyOf": [
               {
@@ -692,8 +4529,23 @@
       },
       "ModelEntryUpdate": {
         "additionalProperties": false,
-        "description": "Corps de requête pour PATCH /admin/models/{model_id}.\n\nllama_params — remplacement complet du bloc (pas de merge partiel).\nSi fourni, le modèle est déchargé et rechargé à la prochaine requête\npour prendre en compte les nouveaux paramètres de lancement.",
+        "description": "Corps de requête pour PATCH /admin/models/{model_id}.\n\nllama_params / speculative — remplacement complet du bloc.\nEnvoyer explicitement ``speculative: null`` désactive le speculative decoding.\nSi un paramètre de lancement change (llama_params, speculative, mmproj_path),\nle modèle chargé est déchargé et rechargé à la prochaine requête.",
         "properties": {
+          "capabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capabilities"
+          },
           "description": {
             "anyOf": [
               {
@@ -717,10 +4569,91 @@
             ],
             "title": "Enabled"
           },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
+          },
           "llama_params": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/LlamaParamsSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "load_timeout_seconds": {
+            "anyOf": [
+              {
+                "minimum": 30.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Timeout Seconds"
+          },
+          "mmproj_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mmproj Path"
+          },
+          "mmproj_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mmproj Sha256"
+          },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cluster : id du nœud (nodes.yaml) qui doit héberger le modèle. Ignoré en mode local.",
+            "title": "Pin To Node"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpeculativeParamsSchema"
               },
               {
                 "type": "null"
@@ -741,6 +4674,208 @@
           }
         },
         "title": "ModelEntryUpdate",
+        "type": "object"
+      },
+      "ModelEventResponse": {
+        "description": "Un événement du cycle de vie d'un modèle (GET /admin/models/{id}/events).",
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "data": {
+            "additionalProperties": true,
+            "description": "returncode, exit, exit_hint, load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node",
+            "title": "Data",
+            "type": "object"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Diagnostic assaini (ni chemin, ni URL, ni contenu de requête)",
+            "title": "Detail"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "load_ok",
+              "load_failed",
+              "crashed",
+              "evicted",
+              "idle_unloaded",
+              "config_changed"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "source": {
+            "description": "admin | v1 | benchmark | lab | watchdog | unknown",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "model_id",
+          "kind",
+          "source"
+        ],
+        "title": "ModelEventResponse",
+        "type": "object"
+      },
+      "ModelEventsAckResponse": {
+        "properties": {
+          "acknowledged": {
+            "title": "Acknowledged",
+            "type": "integer"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id",
+          "acknowledged"
+        ],
+        "title": "ModelEventsAckResponse",
+        "type": "object"
+      },
+      "ModelFileEntry": {
+        "properties": {
+          "is_mmproj": {
+            "default": false,
+            "title": "Is Mmproj",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_gb": {
+            "title": "Size Gb",
+            "type": "number"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "size_gb"
+        ],
+        "title": "ModelFileEntry",
+        "type": "object"
+      },
+      "ModelFilesResponse": {
+        "properties": {
+          "allowed_dirs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Dirs",
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ModelFileEntry"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "title": "ModelFilesResponse",
+        "type": "object"
+      },
+      "ModelIncidentSummary": {
+        "description": "Dernier incident non acquitté d'un modèle (échec de chargement, crash).",
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "load_failed",
+              "crashed"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "created_at"
+        ],
+        "title": "ModelIncidentSummary",
+        "type": "object"
+      },
+      "ModelInspectRequest": {
+        "additionalProperties": false,
+        "description": "Corps de requête pour POST /admin/models/inspect.",
+        "properties": {
+          "path": {
+            "description": "Chemin absolu vers un fichier .gguf autorisé",
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "ModelInspectRequest",
+        "type": "object"
+      },
+      "ModelInspectResponse": {
+        "properties": {
+          "gguf": {
+            "$ref": "#/components/schemas/GgufSummaryResponse"
+          },
+          "hardware": {
+            "$ref": "#/components/schemas/HardwareProfileResponse"
+          },
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/TuningPresetResponse"
+            },
+            "title": "Presets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "gguf",
+          "hardware",
+          "presets"
+        ],
+        "title": "ModelInspectResponse",
         "type": "object"
       },
       "ModelStatusResponse": {
@@ -787,6 +4922,27 @@
             ],
             "title": "Idle Seconds"
           },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
+          },
+          "last_incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelIncidentSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_load_seconds": {
             "anyOf": [
               {
@@ -809,6 +4965,28 @@
               }
             ],
             "title": "Llama Params"
+          },
+          "load_timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Timeout Seconds"
+          },
+          "mmproj_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mmproj Path"
           },
           "node": {
             "anyOf": [
@@ -836,6 +5014,17 @@
             ],
             "title": "Pid"
           },
+          "pin_to_node": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pin To Node"
+          },
           "port": {
             "anyOf": [
               {
@@ -847,9 +5036,54 @@
             ],
             "title": "Port"
           },
+          "reserved_by_lab": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reserved By Lab"
+          },
+          "sha256_configured": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256 Configured"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speculative"
+          },
           "state": {
             "title": "State",
             "type": "string"
+          },
+          "unacked_incidents": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unacked Incidents"
           },
           "uptime_seconds": {
             "anyOf": [
@@ -884,10 +5118,108 @@
         "title": "ModelStatusResponse",
         "type": "object"
       },
+      "SearchDimensionResponse": {
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/SearchOptionResponse"
+            },
+            "title": "Options",
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "options"
+        ],
+        "title": "SearchDimensionResponse",
+        "type": "object"
+      },
+      "SearchOptionResponse": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "patch": {
+            "additionalProperties": true,
+            "title": "Patch",
+            "type": "object"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "patch",
+          "source"
+        ],
+        "title": "SearchOptionResponse",
+        "type": "object"
+      },
       "SpeculativeParamsSchema": {
         "additionalProperties": false,
-        "description": "Bloc MTP optionnel, avec les mêmes bornes que le registre YAML.",
+        "description": "Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash, ou n-gram).",
         "properties": {
+          "draft_cache_type_k": {
+            "anyOf": [
+              {
+                "enum": [
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q5_0",
+                  "q4_0"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type K"
+          },
+          "draft_cache_type_v": {
+            "anyOf": [
+              {
+                "enum": [
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q5_0",
+                  "q4_0"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Cache Type V"
+          },
+          "draft_gpu_layers": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Gpu Layers"
+          },
           "draft_max": {
             "default": 16,
             "minimum": 1.0,
@@ -907,14 +5239,174 @@
             "title": "Draft P Min",
             "type": "number"
           },
+          "draft_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Path"
+          },
+          "draft_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Sha256"
+          },
+          "ngram_m": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram M"
+          },
+          "ngram_n": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngram N"
+          },
           "type": {
-            "const": "mtp",
             "default": "mtp",
+            "enum": [
+              "mtp",
+              "draft",
+              "eagle3",
+              "dflash",
+              "ngram-simple",
+              "ngram-cache",
+              "ngram-mod"
+            ],
             "title": "Type",
             "type": "string"
           }
         },
         "title": "SpeculativeParamsSchema",
+        "type": "object"
+      },
+      "SystemHardwareResponse": {
+        "properties": {
+          "cluster_mode": {
+            "title": "Cluster Mode",
+            "type": "string"
+          },
+          "hardware": {
+            "$ref": "#/components/schemas/HardwareProfileResponse"
+          },
+          "llama_build": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Build"
+          },
+          "llama_version_raw": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llama Version Raw"
+          },
+          "vram_budget": {
+            "$ref": "#/components/schemas/VramBudgetResponse"
+          }
+        },
+        "required": [
+          "hardware",
+          "cluster_mode",
+          "vram_budget"
+        ],
+        "title": "SystemHardwareResponse",
+        "type": "object"
+      },
+      "TuningPresetResponse": {
+        "properties": {
+          "estimated_vram_gb": {
+            "title": "Estimated Vram Gb",
+            "type": "number"
+          },
+          "fits_budget": {
+            "title": "Fits Budget",
+            "type": "boolean"
+          },
+          "id": {
+            "enum": [
+              "balanced",
+              "max_speed",
+              "max_quality"
+            ],
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "llama_params": {
+            "additionalProperties": true,
+            "title": "Llama Params",
+            "type": "object"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speculative"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "summary",
+          "estimated_vram_gb",
+          "fits_budget",
+          "llama_params"
+        ],
+        "title": "TuningPresetResponse",
         "type": "object"
       },
       "UsageEntry": {
@@ -994,6 +5486,127 @@
           "request_id"
         ],
         "title": "UsageEntry",
+        "type": "object"
+      },
+      "UsageProfileResponse": {
+        "properties": {
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens de prompt servie par le cache de prompt (0 à 1)",
+            "title": "Cache Hit Ratio"
+          },
+          "concurrency_from_timings": {
+            "default": false,
+            "description": "La concurrence reconstruite vient surtout de lignes chronométrées",
+            "title": "Concurrency From Timings",
+            "type": "boolean"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "generation_share": {
+            "title": "Generation Share",
+            "type": "number"
+          },
+          "max_total_tokens": {
+            "title": "Max Total Tokens",
+            "type": "integer"
+          },
+          "p50_prompt_tokens": {
+            "title": "P50 Prompt Tokens",
+            "type": "integer"
+          },
+          "p50_wait_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Attente médiane : durée - traitement du prompt - génération",
+            "title": "P50 Wait Ms"
+          },
+          "p95_completion_tokens": {
+            "title": "P95 Completion Tokens",
+            "type": "integer"
+          },
+          "p95_concurrency": {
+            "title": "P95 Concurrency",
+            "type": "number"
+          },
+          "p95_prompt_tokens": {
+            "title": "P95 Prompt Tokens",
+            "type": "integer"
+          },
+          "p95_wait_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95 Wait Ms"
+          },
+          "peak_concurrency": {
+            "title": "Peak Concurrency",
+            "type": "integer"
+          },
+          "prefill_time_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part du temps de calcul passée à traiter le prompt (0 à 1)",
+            "title": "Prefill Time Share"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "significant": {
+            "title": "Significant",
+            "type": "boolean"
+          },
+          "timed_requests": {
+            "default": 0,
+            "title": "Timed Requests",
+            "type": "integer"
+          },
+          "window_hours": {
+            "title": "Window Hours",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_hours",
+          "requests",
+          "errors",
+          "significant",
+          "peak_concurrency",
+          "p95_concurrency",
+          "p50_prompt_tokens",
+          "p95_prompt_tokens",
+          "p95_completion_tokens",
+          "max_total_tokens",
+          "generation_share"
+        ],
+        "title": "UsageProfileResponse",
         "type": "object"
       },
       "UsageSummaryEntry": {
@@ -1486,6 +6099,398 @@
         ],
         "title": "VramBudgetResponse",
         "type": "object"
+      },
+      "WorkloadConcurrencyResponse": {
+        "properties": {
+          "aggregate_tps": {
+            "title": "Aggregate Tps",
+            "type": "number"
+          },
+          "per_stream_tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "streams": {
+            "title": "Streams",
+            "type": "integer"
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wall_s": {
+            "title": "Wall S",
+            "type": "number"
+          }
+        },
+        "required": [
+          "streams",
+          "aggregate_tps",
+          "wall_s"
+        ],
+        "title": "WorkloadConcurrencyResponse",
+        "type": "object"
+      },
+      "WorkloadConversationResponse": {
+        "description": "Conversation synthétique à cache de prompt actif (labo seulement).",
+        "properties": {
+          "turns": {
+            "title": "Turns",
+            "type": "integer"
+          },
+          "warm_cached_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part des tokens de prompt resservis par le cache, tours chauds (0..1)",
+            "title": "Warm Cached Share"
+          },
+          "warm_cached_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warm Cached Tokens"
+          },
+          "warm_processed_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warm Processed Tokens"
+          },
+          "warm_ttft_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "turns"
+        ],
+        "title": "WorkloadConversationResponse",
+        "type": "object"
+      },
+      "WorkloadPrefillPointResponse": {
+        "properties": {
+          "exact": {
+            "title": "Exact",
+            "type": "boolean"
+          },
+          "requested_tokens": {
+            "title": "Requested Tokens",
+            "type": "integer"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "tokens",
+          "requested_tokens",
+          "exact"
+        ],
+        "title": "WorkloadPrefillPointResponse",
+        "type": "object"
+      },
+      "WorkloadResultResponse": {
+        "description": "Charge déterministe exécutée contre llama-server (`perf_workload.py`).",
+        "properties": {
+          "completion_tokens": {
+            "default": 0,
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "concurrency": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadConcurrencyResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conversation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadConversationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decode_tps": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disturbed": {
+            "default": false,
+            "title": "Disturbed",
+            "type": "boolean"
+          },
+          "foreign_requests": {
+            "default": 0,
+            "title": "Foreign Requests",
+            "type": "integer"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "prefill": {
+            "items": {
+              "$ref": "#/components/schemas/WorkloadPrefillPointResponse"
+            },
+            "title": "Prefill",
+            "type": "array"
+          },
+          "prompt_tokens": {
+            "default": 0,
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/WorkloadSpecResponse"
+          },
+          "speculative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadSpeculativeResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadStatResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "WorkloadResultResponse",
+        "type": "object"
+      },
+      "WorkloadSpecResponse": {
+        "properties": {
+          "concurrency": {
+            "title": "Concurrency",
+            "type": "integer"
+          },
+          "concurrency_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "traffic",
+                  "slots"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Niveau de concurrence tiré du trafic observé (p95) ou de tous les slots",
+            "title": "Concurrency Source"
+          },
+          "concurrency_tokens": {
+            "title": "Concurrency Tokens",
+            "type": "integer"
+          },
+          "conversation_turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tours du scénario de conversation (0 : non exécuté)",
+            "title": "Conversation Turns"
+          },
+          "conversation_words": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Words"
+          },
+          "decode_repeats": {
+            "title": "Decode Repeats",
+            "type": "integer"
+          },
+          "decode_tokens": {
+            "title": "Decode Tokens",
+            "type": "integer"
+          },
+          "prefill_repeats": {
+            "title": "Prefill Repeats",
+            "type": "integer"
+          },
+          "prefill_sizes": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Prefill Sizes",
+            "type": "array"
+          },
+          "warmup": {
+            "title": "Warmup",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "decode_tokens",
+          "decode_repeats",
+          "prefill_sizes",
+          "prefill_repeats",
+          "concurrency",
+          "concurrency_tokens",
+          "warmup"
+        ],
+        "title": "WorkloadSpecResponse",
+        "type": "object"
+      },
+      "WorkloadSpeculativeResponse": {
+        "properties": {
+          "acceptance": {
+            "title": "Acceptance",
+            "type": "number"
+          },
+          "accepted": {
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "drafted": {
+            "title": "Drafted",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "timings",
+              "metrics"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "drafted",
+          "accepted",
+          "acceptance",
+          "source"
+        ],
+        "title": "WorkloadSpeculativeResponse",
+        "type": "object"
+      },
+      "WorkloadStatResponse": {
+        "description": "Répétitions d'une mesure : médiane, étendue et dispersion relative (%).",
+        "properties": {
+          "max": {
+            "title": "Max",
+            "type": "number"
+          },
+          "median": {
+            "title": "Median",
+            "type": "number"
+          },
+          "min": {
+            "title": "Min",
+            "type": "number"
+          },
+          "n": {
+            "title": "N",
+            "type": "integer"
+          },
+          "spread_pct": {
+            "title": "Spread Pct",
+            "type": "number"
+          }
+        },
+        "required": [
+          "median",
+          "min",
+          "max",
+          "n",
+          "spread_pct"
+        ],
+        "title": "WorkloadStatResponse",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -1502,6 +6507,81 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/admin/autotune/schedule": {
+      "get": {
+        "description": "État de l'auto-tune planifié (lecture seule) : activé ou non, dernière\ndécision et sa raison, prochain modèle éligible, dernière mesure par modèle,\ntels que vus au dernier tick de l'ordonnanceur. Aucune action possible ici :\nla configuration passe par l'environnement (`AUTOTUNE_SCHEDULE_*`).",
+        "operationId": "get_autotune_schedule_admin_autotune_schedule_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutotuneScheduleResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Autotune Schedule",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/benchmarks/{job_id}": {
+      "get": {
+        "description": "État courant et résultats d'un benchmark.",
+        "operationId": "get_benchmark_job_admin_benchmarks__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Benchmark Job",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
     "/admin/cluster": {
       "get": {
         "description": "État de chaque nœud du cluster (uniquement en CLUSTER_MODE=cluster).\nRetourne 200 avec cluster_mode=local et une liste vide en mode mono-nœud.",
@@ -1526,6 +6606,410 @@
           }
         ],
         "summary": "Cluster Status",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/cluster/nodes/{node_id}/drain": {
+      "delete": {
+        "description": "Sort un nœud du drain : il redevient candidat au placement et au routage.\nRien n'est rechargé de façon proactive. Idempotent.",
+        "operationId": "undrain_cluster_node_admin_cluster_nodes__node_id__drain_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Undrain Cluster Node Admin Cluster Nodes  Node Id  Drain Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Undrain Cluster Node",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "Met un nœud en drain (maintenance) : plus aucun placement ni nouvelle\nrequête sur ses copies ; les requêtes en vol finissent normalement et\nchaque copie est déchargée dès sa dernière requête. Idempotent. Retourne\nl'entrée du nœud (`draining`, `active_requests`, `loaded_models`) : le nœud\nest vide quand `active_requests == 0` et `loaded_models` est vide.\n\nÉtat runtime, perdu au redémarrage de la gateway : la clé `draining: true`\nde nodes.yaml en est la forme durable.",
+        "operationId": "drain_cluster_node_admin_cluster_nodes__node_id__drain_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Drain Cluster Node Admin Cluster Nodes  Node Id  Drain Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Drain Cluster Node",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/experiments/{experiment_id}": {
+      "get": {
+        "description": "État courant, essais et recommandation d'une expérience.",
+        "operationId": "get_experiment_admin_experiments__experiment_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "title": "Experiment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Experiment",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/experiments/{experiment_id}/cancel": {
+      "post": {
+        "description": "Annule l'expérience en cours. Le modèle est libéré aussitôt (sans\nrechargement) : la prochaine requête le relance avec la configuration du\nregistre.",
+        "operationId": "cancel_experiment_admin_experiments__experiment_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "title": "Experiment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Experiment",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/hub/pulls": {
+      "get": {
+        "description": "Téléchargements récents, du plus récent au plus ancien (historique borné, en mémoire).",
+        "operationId": "list_hub_pulls_admin_hub_pulls_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HubPullJobResponse"
+                  },
+                  "title": "Response List Hub Pulls Admin Hub Pulls Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Hub Pulls",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "Télécharge une quantisation estimée par /admin/hub/resolve, puis l'enregistre désactivée.\n\nTout est vérifié AVANT le départ du job : même révision qu'à l'estimation,\ncontexte admis par le modèle, estimation dans le budget, identifiant libre,\nlicence acceptée. Le job (un seul à la fois) impose ensuite révision et\nSHA-256, reprend un partiel, et enregistre le modèle `enabled: false` par la\nvalidation de POST /admin/models. Aucune recette du premier token : activez\nle modèle depuis la console, puis mesurez-le par le benchmark.",
+        "operationId": "start_hub_pull_admin_hub_pulls_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPullRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Start Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/hub/pulls/{job_id}": {
+      "delete": {
+        "description": "Annule un téléchargement en cours : il s'arrête au bloc suivant. Le partiel\nest conservé ; relancé, le téléchargement le reprend.",
+        "operationId": "cancel_hub_pull_admin_hub_pulls__job_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Cancel Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "description": "État et avancement (octets sur disque) d'un téléchargement.",
+        "operationId": "get_hub_pull_admin_hub_pulls__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPullJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Hub Pull",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/hub/resolve": {
+      "post": {
+        "description": "Estime un dépôt Hugging Face AVANT tout téléchargement.\n\nLe dépôt GGUF est choisi comme par `evaruntime models pull` (éditeur, puis\nggml-org ; jamais un tiers d'office) et sa révision épinglée. L'en-tête GGUF\nest lu à distance sur ses premiers mégaoctets : il donne le coût du cache KV\npar token, donc la mémoire de chaque quantisation au contexte demandé, le\nplus grand contexte qui tient, et la quantisation conseillée — la plus\nfidèle qui tient dans le budget. Rien n'est écrit sur disque.",
+        "operationId": "resolve_hub_model_admin_hub_resolve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubResolveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Référence refusée ; sans GGUF de confiance, `candidates` liste les conversions de tiers"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Resolve Hub Model",
         "tags": [
           "admin"
         ]
@@ -1583,7 +7067,7 @@
     },
     "/admin/metrics/llama": {
       "get": {
-        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nMétriques clés exposées par modèle :\n  llamacpp:kv_cache_usage_ratio   — occupation du cache KV (0–1)\n  llamacpp:requests_processing    — requêtes en cours d'inférence\n  llamacpp:requests_deferred      — requêtes en attente de slot\n  llamacpp:tokens_per_second      — vitesse de génération (tokens/s)\n  llamacpp:prompt_tokens_total    — tokens prompt traités depuis démarrage\n  llamacpp:tokens_predicted_total — tokens générés depuis démarrage",
+        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nClés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).\n`kv_cache_usage_ratio` n'est plus publié par llama-server b13079 : il vaut\nNone ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le\nremplacent pour dimensionner slots et contexte.",
         "operationId": "metrics_llama_admin_metrics_llama_get",
         "responses": {
           "200": {
@@ -1919,6 +7403,80 @@
         ]
       }
     },
+    "/admin/models/files": {
+      "get": {
+        "description": "Liste les fichiers .gguf découvrables dans ``ALLOWED_MODEL_DIRS``.\nEn mode cluster ou sans allowlist configurée, renvoie une liste vide.",
+        "operationId": "list_model_files_admin_models_files_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelFilesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Model Files",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/models/inspect": {
+      "post": {
+        "description": "Inspecte l'en-tête d'un fichier GGUF autorisé et génère 3 profils de tuning\nadaptés au matériel courant (Équilibré, Vitesse Max & Agents, Qualité).",
+        "operationId": "inspect_model_file_admin_models_inspect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelInspectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Inspect Model File",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/admin/models/{model_id}": {
       "delete": {
         "description": "Supprime un modèle du registre.\nLe modèle doit être déchargé au préalable (ou sera déchargé automatiquement).\n\nRefusé en 409 si le modèle traite encore des requêtes après le drain : dans\nce cas le modèle reste dans le registre et continue de servir.",
@@ -2049,6 +7607,154 @@
         ]
       }
     },
+    "/admin/models/{model_id}/advice": {
+      "get": {
+        "description": "Rapport du conseiller pour un modèle du registre.\n\nMémoire poste par poste (mesurée au dernier chargement quand la\nconfiguration n'a pas changé, sinon calculée depuis l'en-tête GGUF), profil\nde trafic des 7 derniers jours, métriques live si le modèle est chargé,\ndrafts compatibles sur disque et constats triés du plus grave au moins grave.\nChaque constat porte, s'il y a lieu, le patch du registre qui le corrige et\nson effet sur l'empreinte mémoire.",
+        "operationId": "model_advice_admin_models__model_id__advice_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelAdviceResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Model Advice",
+        "tags": [
+          "advisor"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/benchmark": {
+      "post": {
+        "description": "Mesure la configuration servie d'un modèle (asynchrone, 202).\n\nCharge le modèle s'il ne l'est pas (démarrage à froid mesuré), puis exécute\nune charge déterministe : échauffement, génération répétée (médiane et\ndispersion), prefill à taille exacte (512 tokens et la médiane des prompts\ndu trafic réel), puis concurrence sur tous les slots. Le modèle continue de\nservir ses clients ; les requêtes servies pendant la mesure sont comptées\net le résultat est alors signalé comme perturbé.",
+        "operationId": "start_model_benchmark_admin_models__model_id__benchmark_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkJobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Start Model Benchmark",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/benchmarks": {
+      "get": {
+        "description": "Benchmarks d'un modèle, le plus récent d'abord (mémoire et historique persistant).",
+        "operationId": "list_model_benchmarks_admin_models__model_id__benchmarks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BenchmarkJobResponse"
+                  },
+                  "title": "Response List Model Benchmarks Admin Models  Model Id  Benchmarks Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Model Benchmarks",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
     "/admin/models/{model_id}/bootstrap-sync": {
       "post": {
         "description": "Synchronise l'activation live provisoire du bootstrap, sans écrire le YAML.\n\nCette machine d'état est strictement mono-worker : l'activation provisoire,\nson lock et sa lease vivent dans la mémoire du processus. Les unités systemd\nofficielles lancent donc uvicorn avec ``--workers 1``. Un crash gateway reste\nfail-closed, car le disque conserve ``enabled: false`` jusqu'à ``confirm``.",
@@ -2106,6 +7812,389 @@
         "summary": "Bootstrap Sync Model",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/config-card": {
+      "get": {
+        "description": "Fiche de configuration du modèle : identité du GGUF d'après son en-tête,\nconfiguration courante et mesures de CETTE configuration (benchmark et\nexpérience les plus récents).\n\nElle ne contient ni chemin, ni identifiant de modèle, ni trafic, ni\nidentifiant de machine. Le SHA-256 n'y figure que s'il est attesté au\nregistre (jamais calculé ici). 409 si la configuration actuelle n'a pas été\nmesurée.",
+        "operationId": "export_config_card_admin_models__model_id__config_card_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigCard"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export Config Card",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/config-card/trial": {
+      "post": {
+        "description": "Essaie la configuration d'une fiche importée comme variante d'une expérience A/B.\n\nL'identité est vérifiée d'abord (409) : deux SHA-256 attestés égaux, ou, faute\nde preuve par hash, même architecture et même taille de fichier. Une fiche\ndont le speculative suppose un fichier draft est essayée sans cette partie ; la\nnote de l'expérience dit ce qui a été appliqué et ignoré. Les chiffres de la\nfiche ne sont jamais repris : l'expérience mesure ici, avec la validation, le\ncontrôle mémoire et la réservation d'une expérience A/B ordinaire.",
+        "operationId": "trial_config_card_admin_models__model_id__config_card_trial_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Trial Config Card",
+        "tags": [
+          "performance"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/drafts/search": {
+      "post": {
+        "description": "Petits modèles de la même famille sur Hugging Face, vérifiés avant téléchargement.\n\nSources : le dépôt saisi, la table revue des familles, puis une recherche\nbornée par éditeur et famille d'après l'en-tête GGUF (`advisor/discovery.py`).\nChaque candidat est résolu comme `evaruntime models pull` (éditeur, puis\nggml-org ; jamais une conversion tierce d'office), puis son en-tête GGUF\nest lu à distance : le vocabulaire est comparé à celui de la cible selon la\nrègle de llama.cpp. Les échecs sont rendus, un par ligne, sans interrompre\nla recherche. Rien n'est téléchargé : `POST /admin/hub/pulls` avec\n`purpose: \"draft\"` s'en charge ensuite. Si aucun candidat n'est utilisable,\nla réponse dit pourquoi et liste les accélérations sans téléchargement.",
+        "operationId": "search_hub_drafts_admin_models__model_id__drafts_search_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DraftSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Search Hub Drafts",
+        "tags": [
+          "advisor"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/events": {
+      "get": {
+        "description": "Journal du modèle, le plus récent d'abord : la cause d'un échec ou d'un\ncrash reste consultable après coup. Rétention : 90 jours, 200 événements\npar modèle au plus.",
+        "operationId": "list_model_events_admin_models__model_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ModelEventResponse"
+                  },
+                  "title": "Response List Model Events Admin Models  Model Id  Events Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Model Events",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/events/ack": {
+      "post": {
+        "description": "Acquitte tous les événements du modèle : plus d'incident en attente.",
+        "operationId": "acknowledge_model_events_admin_models__model_id__events_ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelEventsAckResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Acknowledge Model Events",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/admin/models/{model_id}/experiments": {
+      "get": {
+        "description": "Expériences d'un modèle, la plus récente d'abord (mémoire et historique persistant).",
+        "operationId": "list_experiments_admin_models__model_id__experiments_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ExperimentResponse"
+                  },
+                  "title": "Response List Experiments Admin Models  Model Id  Experiments Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Experiments",
+        "tags": [
+          "performance"
+        ]
+      },
+      "post": {
+        "description": "Lance une expérience du labo de performance (asynchrone, 202).\n\n- `baseline` : recharge et mesure la configuration du registre (relevé\n  mémoire exact du journal de llama-server compris) ;\n- `ab` : configuration actuelle contre 1 à 4 variantes (patchs du registre,\n  typiquement ceux des constats du conseiller) ;\n- `autotune` : recherche par coordonnées sur le speculative, l'offload MoE,\n  le cache KV, flash-attention, les batchs, les threads et les slots, dans\n  un budget de `max_trials` essais.\n\nLe modèle est réservé pendant l'expérience : ses clients reçoivent 503 et\n`Retry-After`, après drain des requêtes en cours (409 si elles ne se\nterminent pas, sauf `force`). Il est rechargé avec la configuration du\nregistre à la fin s'il servait avant. Rien n'est écrit au registre : la\nrecommandation est un patch à appliquer par `PATCH /admin/models/{id}`.",
+        "operationId": "start_experiment_admin_models__model_id__experiments_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExperimentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Start Experiment",
+        "tags": [
+          "performance"
         ]
       }
     },
@@ -2243,6 +8332,33 @@
           }
         ],
         "summary": "Get Status",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/system/hardware": {
+      "get": {
+        "description": "Profil matériel et build llama-server détectés sur l'hôte.",
+        "operationId": "get_system_hardware_admin_system_hardware_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemHardwareResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get System Hardware",
         "tags": [
           "admin"
         ]

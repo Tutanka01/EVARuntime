@@ -15,6 +15,7 @@ Endpoints :
 from __future__ import annotations
 
 import logging
+import math
 from typing import Literal
 
 import httpx
@@ -22,6 +23,8 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import PlainTextResponse
 
 import database as db
+import llama_metrics
+import model_events
 from auth import require_admin
 from model_manager import model_manager
 from server_manager import ModelState
@@ -40,27 +43,7 @@ def _percentile(values: list[int], p: float) -> float | None:
     return float(values[max(0, int(p * len(values)) - 1)])
 
 
-def _parse_prometheus(text: str) -> dict[str, float]:
-    """
-    Parse minimaliste du format texte Prometheus.
-    Extrait les métriques scalaires (gauge/counter) de llama-server.
-    Ignore les histogrammes (_bucket, _sum, _count avec labels).
-    """
-    result: dict[str, float] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        # Sauter les lignes avec labels complexes ({...})
-        if "{" in line:
-            continue
-        parts = line.split()
-        if len(parts) == 2:
-            try:
-                result[parts[0]] = float(parts[1])
-            except ValueError:
-                pass
-    return result
+_parse_prometheus = llama_metrics.parse_prometheus
 
 
 # ── Génération format d'exposition Prometheus (à la main, sans dépendance) ─────
@@ -87,6 +70,30 @@ def _fmt_value(value: float | int) -> str:
     if f.is_integer():
         return str(int(f))
     return repr(f)
+
+
+def _is_finite_number(value: object) -> bool:
+    """Vrai pour un int/float fini (bool exclu) ; faux pour str, dict, inf, nan."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+_bad_llama_samples_seen: set[tuple[str, str]] = set()
+
+
+def _warn_bad_llama_sample(model_id: str, key: str) -> None:
+    """Journalise une fois par (modèle, métrique) — pas de spam à chaque scrape."""
+    pair = (str(model_id), key)
+    if pair in _bad_llama_samples_seen or len(_bad_llama_samples_seen) >= 256:
+        return
+    _bad_llama_samples_seen.add(pair)
+    log.warning(
+        "Métrique llama '%s' non numérique/non finie ignorée pour le modèle '%s'.",
+        key, model_id,
+    )
 
 
 class _PromWriter:
@@ -280,17 +287,28 @@ async def metrics_status_codes(
     return await db.get_status_code_stats(period_hours=hours)
 
 
-def _shape_llama_metrics(raw: dict[str, float]) -> dict:
-    """Projette les métriques Prometheus brutes llama-server sur nos clés JSON."""
-    return {
-        "kv_cache_usage_ratio": raw.get("llamacpp:kv_cache_usage_ratio"),
-        "kv_cache_tokens": raw.get("llamacpp:kv_cache_tokens"),
-        "requests_processing": raw.get("llamacpp:requests_processing"),
-        "requests_deferred": raw.get("llamacpp:requests_deferred"),
-        "tokens_per_second": raw.get("llamacpp:tokens_per_second"),
-        "prompt_tokens_total": raw.get("llamacpp:prompt_tokens_total"),
-        "tokens_predicted_total": raw.get("llamacpp:tokens_predicted_total"),
-    }
+_shape_llama_metrics = llama_metrics.shape
+
+# Jauges par modèle : (nom exposé, clé de `llama_metrics.shape`, aide).
+# `kv_cache_usage_ratio` reste déclarée pour les tableaux de bord existants,
+# mais le llama-server épinglé ne la publie plus : sans échantillon, elle est
+# vide. Les trois suivantes la remplacent pour dimensionner slots et contexte.
+_LLAMA_GAUGES: tuple[tuple[str, str, str], ...] = (
+    ("eva_llama_kv_cache_usage_ratio", "kv_cache_usage_ratio",
+     "Occupation du cache KV llama-server (0–1) ; vide avec le runtime épinglé."),
+    ("eva_llama_tokens_per_second", "tokens_per_second",
+     "Vitesse de génération llama-server (tokens/s)."),
+    ("eva_llama_requests_processing", "requests_processing",
+     "Requêtes en cours d'inférence sur llama-server."),
+    ("eva_llama_requests_deferred", "requests_deferred",
+     "Requêtes en attente de slot sur llama-server."),
+    ("eva_llama_busy_slots_per_decode", "busy_slots_per_decode",
+     "Slots occupés en moyenne par passe de décodage (concurrence réellement servie)."),
+    ("eva_llama_prompt_cache_hit_ratio", "prompt_cache_hit_ratio",
+     "Part des tokens de prompt servis par le cache de prompt (0–1)."),
+    ("eva_llama_speculative_acceptance_ratio", "speculative_acceptance_ratio",
+     "Part des tokens draftés acceptés par la cible (0–1)."),
+)
 
 
 async def _collect_llama_metrics_local() -> dict[str, dict]:
@@ -370,18 +388,24 @@ async def metrics_llama(
     En mode cluster, l'agrégation est déléguée au ClusterManager et les entrées
     portent un champ "node" (node_id) — {} si l'agrégation n'est pas disponible.
 
-    Métriques clés exposées par modèle :
-      llamacpp:kv_cache_usage_ratio   — occupation du cache KV (0–1)
-      llamacpp:requests_processing    — requêtes en cours d'inférence
-      llamacpp:requests_deferred      — requêtes en attente de slot
-      llamacpp:tokens_per_second      — vitesse de génération (tokens/s)
-      llamacpp:prompt_tokens_total    — tokens prompt traités depuis démarrage
-      llamacpp:tokens_predicted_total — tokens générés depuis démarrage
+    Clés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).
+    `kv_cache_usage_ratio` n'est plus publié par llama-server b13079 : il vaut
+    None ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le
+    remplacent pour dimensionner slots et contexte.
     """
     return await _collect_llama_metrics()
 
 
 # ── Exposition Prometheus texte ────────────────────────────────────────────────
+
+_EVENT_COUNTERS: tuple[tuple[str, str, str], ...] = (
+    ("eva_model_load_failures_total", model_events.LOAD_FAILED,
+     "Chargements de llama-server en échec, par modèle (depuis le démarrage)."),
+    ("eva_model_crashes_total", model_events.CRASHED,
+     "Arrêts inattendus de llama-server en service, par modèle (depuis le démarrage)."),
+    ("eva_model_evictions_total", model_events.EVICTED,
+     "Évictions LRU pour faire place à un autre modèle (depuis le démarrage)."),
+)
 
 @router.get("/prometheus", response_class=PlainTextResponse)
 async def metrics_prometheus(
@@ -532,50 +556,43 @@ async def metrics_prometheus(
     w.declare("eva_models_loaded", "gauge", "Nombre de modèles à l'état ready.")
     w.sample("eva_models_loaded", ready)
 
+    # ── Événements de cycle de vie (model_events.py, depuis le démarrage) ─────
+    # Une série par modèle du registre, à 0 tant que rien n'est arrivé : une
+    # alerte `increase(...)` voit ainsi le premier incident. Cardinalité
+    # bornée par le registre.
+    for name, kind, help_text in _EVENT_COUNTERS:
+        w.declare(name, "counter", help_text)
+        for entry in models:
+            model_id = entry.get("id")
+            if model_id:
+                w.sample(name, model_events.counter(kind, model_id), {"model": str(model_id)})
+
     # ── TTFT, chargement modèle et attente de capacité ────────────────────────
     _write_runtime_histograms(w)
 
     # ── Métriques llama.cpp par modèle (local ou cluster) ─────────────────────
     llama = await _collect_llama_metrics()
     if llama:
-        w.declare(
-            "eva_llama_kv_cache_usage_ratio", "gauge",
-            "Occupation du cache KV llama-server (0–1).",
-        )
-        w.declare(
-            "eva_llama_tokens_per_second", "gauge",
-            "Vitesse de génération llama-server (tokens/s).",
-        )
-        w.declare(
-            "eva_llama_requests_processing", "gauge",
-            "Requêtes en cours d'inférence sur llama-server.",
-        )
-        w.declare(
-            "eva_llama_requests_deferred", "gauge",
-            "Requêtes en attente de slot sur llama-server.",
-        )
+        for name, _key, help_text in _LLAMA_GAUGES:
+            w.declare(name, "gauge", help_text)
         for model_id, m in llama.items():
             if not isinstance(m, dict):
                 continue
-            labels = {"model": model_id}
+            # Un doublon cluster est clé `model@node` : le label reste le modèle.
+            labels = {"model": str(m.get("model") or model_id)}
             # Le collecteur cluster peut ajouter un node_id — le propager en label.
             node = m.get("node")
             if node:
                 labels["node"] = str(node)
-            w.sample(
-                "eva_llama_kv_cache_usage_ratio",
-                m.get("kv_cache_usage_ratio"), labels,
-            )
-            w.sample(
-                "eva_llama_tokens_per_second", m.get("tokens_per_second"), labels
-            )
-            w.sample(
-                "eva_llama_requests_processing",
-                m.get("requests_processing"), labels,
-            )
-            w.sample(
-                "eva_llama_requests_deferred", m.get("requests_deferred"), labels
-            )
+            for name, key, _help in _LLAMA_GAUGES:
+                raw = m.get(key)
+                if raw is None:
+                    continue
+                if not _is_finite_number(raw):
+                    # Agent en décalage de version : on ignore l'échantillon.
+                    _warn_bad_llama_sample(model_id, key)
+                    continue
+                w.sample(name, raw, labels)
 
     return PlainTextResponse(
         content=w.render(),

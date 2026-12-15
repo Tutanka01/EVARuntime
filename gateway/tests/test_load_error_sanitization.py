@@ -31,7 +31,12 @@ import telemetry
 import integrity
 from cluster.cluster_manager import ClusterManager
 from cluster.node_client import LocalNodeAdapter, NodeProtocolError
-from cluster.node_protocol import NodeHealth, NodeStatus, UnloadResponse
+from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
+    NodeHealth,
+    NodeStatus,
+    UnloadResponse,
+)
 from model_manager import LocalModelManager
 from proxy import proxy_request
 from server_manager import LOAD_CAPACITY_MARKERS, ServerManager
@@ -229,6 +234,7 @@ class _BackendQuiRefuse:
     async def health(self) -> NodeHealth:
         return NodeHealth(
             status="ok",
+            protocol_version=NODE_PROTOCOL_VERSION,
             total_vram_gb=80.0,
             used_vram_gb=0.0,
             available_vram_gb=80.0,
@@ -440,3 +446,108 @@ async def test_refus_integrite_sans_chemin_dans_la_reponse_proxy(monkeypatch, ca
     assert body["error"]["code"] == "503"
     assert str(gguf) not in response.body.decode()
     assert "/models/" not in response.body.decode()
+
+
+# ── Causes classées et diagnostic admin (build_load_failure) ─────────────────
+
+# Tail réel d'un hôte NVIDIA dont le modèle ne porte pas de tête MTP : l'init
+# CUDA est toujours là, sans aucune saturation mémoire.
+STDERR_MTP_SUR_CUDA = [
+    "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 122570 MiB):",
+    f"0.00.071.188 I srv    load_model: loading model '{CHEMIN_SECRET}'",
+    "0.00.282.969 E srv    load_model: failed to create MTP context",
+    "0.00.283.082 E srv  server_run_i: exiting due to model loading error",
+]
+
+
+def test_echec_mtp_sur_hote_cuda_n_est_pas_une_saturation():
+    """L'init CUDA seule ne doit plus passer pour un OOM (éviction inutile)."""
+    from server_manager import build_load_failure
+
+    exc = build_load_failure("glm", 1, STDERR_MTP_SUR_CUDA)
+    message = str(exc)
+    assert "speculative MTP non pris en charge" in message
+    assert "out of memory" not in message
+    assert LocalModelManager._is_load_capacity_error(exc) is False
+    # Contrôle positif : un vrai OOM CUDA reste classé capacité (retry).
+    oom = build_load_failure("glm", 1, STDERR_CRASH)
+    assert LocalModelManager._is_load_capacity_error(oom) is True
+
+
+def test_option_refusee_classee_sans_fuite_client():
+    from server_manager import build_load_failure
+
+    tail = [
+        'error while handling argument "--spec-ngram-size-n": the argument '
+        "has been removed. use the respective --spec-ngram-*-size-n",
+    ]
+    exc = build_load_failure("m", 1, tail)
+    assert "option de lancement refusée" in str(exc)
+    assert "--spec-ngram-size-n" not in str(exc)  # stderr brut absent du client
+    assert "--spec-ngram-size-n" in exc.diagnostic  # contrôle positif : admin
+
+
+def test_diagnostic_admin_masque_chemins_et_url():
+    from server_manager import admin_load_error_message, build_load_failure
+
+    tail = [
+        f"0.00.010.000 E srv    load_model: failed to load model '{CHEMIN_SECRET}'",
+        "0.00.011.000 E srv    error: could not reach http://10.0.0.5:9443/health",
+    ]
+    exc = build_load_failure("m", 1, tail)
+    admin_text = admin_load_error_message(exc)
+    assert "failed to load model" in admin_text  # contrôle positif
+    assert CHEMIN_SECRET not in admin_text
+    assert "10.0.0.5" not in admin_text
+    assert "<chemin>" in admin_text and "<url>" in admin_text
+    # Client : jamais le diagnostic.
+    assert "failed to load model" not in str(exc)
+
+
+def test_aucune_cause_reconnue_garde_le_message_generique():
+    from server_manager import admin_load_error_message, build_load_failure
+
+    exc = build_load_failure("m", 139, ["segmentation fault"])
+    assert str(exc).endswith("(code 139).")
+    assert exc.diagnostic is None
+    assert admin_load_error_message(exc) == str(exc)
+
+
+# ── Arrêt par signal : nommé pour tous, cause probable pour l'admin seul ─────
+
+
+def test_code_negatif_nomme_le_signal():
+    """asyncio rend -N pour le signal N ; le numéro dépend de l'OS (SIGSYS : 31
+    sous Linux, 12 sous macOS), d'où des attentes dérivées de `signal`."""
+    import signal
+
+    from server_manager import describe_exit
+
+    sigsys = -int(signal.SIGSYS)
+    assert describe_exit(sigsys) == f"code {sigsys}, signal SIGSYS"
+    assert describe_exit(-int(signal.SIGABRT)).endswith("signal SIGABRT")
+    # Sortie normale, inconnue ou numéro hors table : code brut, sans signal.
+    assert describe_exit(1) == "code 1"
+    assert describe_exit(None) == "code None"
+    assert describe_exit(-99_999) == "code -99999"
+
+
+def test_sigsys_cause_probable_reservee_a_l_admin():
+    """
+    SIGSYS = filtre seccomp de systemd (SystemCallFilter). Le dire aide
+    l'opérateur ; le relayer à un client /v1 révélerait l'infrastructure.
+    """
+    import signal
+
+    from server_manager import build_load_failure, exit_signal_hint
+
+    sigsys = -int(signal.SIGSYS)
+    hint = exit_signal_hint(sigsys)
+    assert hint is not None and "SystemCallFilter" in hint  # contrôle positif
+    assert exit_signal_hint(-int(signal.SIGABRT)) is None
+    assert exit_signal_hint(1) is None
+
+    exc = build_load_failure("m", sigsys, ["0.00.010.000 I srv    load_model: loading"])
+    assert "signal SIGSYS" in str(exc)
+    assert "SystemCallFilter" not in str(exc)
+    assert "systemd" not in str(exc)

@@ -412,6 +412,144 @@ def test_update_model_valid_vram_gb_is_applied(
     assert temp_registry.get("test-model").vram_gb == 12.5
 
 
+# ── idle_timeout_seconds par modèle : création, PATCH, statut ────────────────
+
+def test_register_model_persists_idle_timeout_and_shows_it_in_the_status(
+    client, admin_headers, temp_registry, tmp_path,
+):
+    entry = _gguf_entry(tmp_path, idle_timeout_seconds=900)
+    response = client.post("/admin/models", json=entry, headers=admin_headers)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["idle_timeout_seconds"] == 900
+    assert temp_registry.get("test-model").idle_timeout_seconds == 900
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["test-model"]["idle_timeout_seconds"] == 900
+    # Positif : un modèle sans réglage dit « global » (null), il n'hérite de rien.
+    other = _gguf_entry(tmp_path, id="other-model")
+    assert client.post("/admin/models", json=other, headers=admin_headers).status_code == 201
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["other-model"]["idle_timeout_seconds"] is None
+
+
+def test_update_model_idle_timeout_alone_does_not_unload_the_model(
+    client, admin_headers, temp_registry, tmp_path, monkeypatch,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    unloads: list[str] = []
+
+    async def fake_unload(model_id, force=False):
+        unloads.append(model_id)
+
+    monkeypatch.setattr(admin, "_unload_for_admin", fake_unload)
+
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": 0}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["idle_timeout_seconds"] == 0
+    assert temp_registry.get("test-model").idle_timeout_seconds == 0
+    assert unloads == [], "pas de relance : le réglage est lu au prochain chargement"
+
+    # Contrôle positif : un changement de paramètres de lancement, lui, décharge.
+    response = client.patch(
+        "/admin/models/test-model", json={"llama_params": {"ctx_size": 8192}}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert unloads == ["test-model"]
+
+    # `null` remet le réglage au global.
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": None}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert temp_registry.get("test-model").idle_timeout_seconds is None
+    assert response.json()["idle_timeout_seconds"] is None
+
+
+@pytest.mark.parametrize("value", [-1, 86_401, "300", 1.5, True])
+def test_update_model_refuses_invalid_idle_timeout(
+    client, admin_headers, temp_registry, tmp_path, value,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    response = client.patch(
+        "/admin/models/test-model", json={"idle_timeout_seconds": value}, headers=admin_headers,
+    )
+    assert response.status_code == 422
+    assert temp_registry.get("test-model").idle_timeout_seconds is None
+
+
+# ── pin_to_node par modèle : création, PATCH, persistance ────────────────────
+
+def test_register_model_persists_pin_to_node_and_shows_it_in_the_status(
+    client, admin_headers, temp_registry, tmp_path,
+):
+    entry = _gguf_entry(tmp_path, pin_to_node="dgx-spark-b")
+    response = client.post("/admin/models", json=entry, headers=admin_headers)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["pin_to_node"] == "dgx-spark-b"
+    assert temp_registry.get("test-model").pin_to_node == "dgx-spark-b"
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["test-model"]["pin_to_node"] == "dgx-spark-b"
+    # Relu depuis le disque : la valeur est réellement persistée.
+    reloaded = ModelRegistry(config_path=temp_registry._path)
+    assert reloaded.get("test-model").pin_to_node == "dgx-spark-b"
+    # Positif : un modèle sans pin dit null.
+    other = _gguf_entry(tmp_path, id="other-model")
+    assert client.post("/admin/models", json=other, headers=admin_headers).status_code == 201
+    listed = {m["id"]: m for m in client.get("/admin/models", headers=admin_headers).json()}
+    assert listed["other-model"]["pin_to_node"] is None
+
+
+def test_update_model_pin_to_node_persists_without_unloading(
+    client, admin_headers, temp_registry, tmp_path, monkeypatch,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    unloads: list[str] = []
+
+    async def fake_unload(model_id, force=False):
+        unloads.append(model_id)
+
+    monkeypatch.setattr(admin, "_unload_for_admin", fake_unload)
+
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": "node-a"}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["pin_to_node"] == "node-a"
+    assert ModelRegistry(config_path=temp_registry._path).get("test-model").pin_to_node == "node-a"
+    # Métadonnée de placement : aucune relance du processus.
+    assert unloads == []
+
+    # `null` retire le pin (écrit `pin_to_node: null` : même sens qu'absent,
+    # comme les autres scalaires remis à null par PATCH).
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": None}, headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["pin_to_node"] is None
+    assert ModelRegistry(config_path=temp_registry._path).get("test-model").pin_to_node is None
+    assert unloads == []
+
+    # Contrôle : l'enable/disable préserve le pin (reconstruction complète).
+    client.patch("/admin/models/test-model", json={"pin_to_node": "node-b"}, headers=admin_headers)
+    temp_registry.set_enabled("test-model", False)
+    assert temp_registry.get("test-model").pin_to_node == "node-b"
+
+
+@pytest.mark.parametrize("value", ["Node-A", "", "a b", 42])
+def test_update_model_refuses_invalid_pin_to_node(
+    client, admin_headers, temp_registry, tmp_path, value,
+):
+    temp_registry.add(_gguf_entry(tmp_path))
+    response = client.patch(
+        "/admin/models/test-model", json={"pin_to_node": value}, headers=admin_headers,
+    )
+    assert response.status_code == 422
+    assert temp_registry.get("test-model").pin_to_node is None
+
+
 # ── 5. delete_model / delete_user / revoke_key sur ID inconnu ────────────────
 
 def test_delete_model_unknown_id_returns_404(client, admin_headers, temp_registry):
@@ -546,3 +684,29 @@ def test_revoke_key_known_prefix_succeeds_and_key_becomes_inactive(
         f"/admin/keys/{key_row['key_prefix']}", headers=admin_headers,
     )
     assert second_response.status_code == 404
+
+
+# ── PATCH /admin/users : effacement de email et notes ─────────────────────────
+
+def test_patch_user_clears_email_and_notes(client, admin_headers, temp_db):
+    """null ou chaîne vide efface email/notes ; un champ omis reste inchangé."""
+    import asyncio
+
+    import database as db
+
+    asyncio.run(db.init_db())
+    asyncio.run(db.create_user(username="alice", email="alice@example.org", notes="note"))
+
+    response = client.patch(
+        "/admin/users/alice", json={"email": None, "notes": "  "}, headers=admin_headers
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["email"] is None
+    assert body["notes"] is None
+    # Contrôle positif : les champs non envoyés sont conservés.
+    assert body["rpm_limit"] > 0 and body["is_active"] is True
+
+    # is_active=null n'efface rien (colonne non nullable) : requête vide → 422.
+    response = client.patch("/admin/users/alice", json={"is_active": None}, headers=admin_headers)
+    assert response.status_code == 422

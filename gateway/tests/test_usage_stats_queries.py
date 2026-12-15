@@ -123,3 +123,37 @@ async def test_overview_stats_do_not_scan_the_whole_table(populated_db) -> None:
         conn.close()
     assert "SEARCH usage_log USING" in plan and "idx_usage_timestamp" in plan, plan
     assert "SCAN usage_log" not in plan, plan
+
+
+@pytest.mark.anyio
+async def test_traffic_samples_carry_request_shape_and_no_identity(populated_db) -> None:
+    """Les échantillons du conseiller : fenêtre et modèle respectés, forme incluse, aucune identité."""
+    await db.init_db()
+    _populate(populated_db)
+    conn = sqlite3.connect(populated_db)
+    try:
+        conn.execute(
+            "UPDATE usage_log SET cached_tokens = 4, prompt_ms = 30, predicted_ms = 60, ttft_ms = 45 "
+            "WHERE prompt_tokens = 10"
+        )
+        conn.execute(
+            "INSERT INTO usage_log (user_id, timestamp, model, prompt_tokens, completion_tokens, "
+            "total_tokens, duration_ms, status_code, cached_tokens) "
+            "VALUES (1, datetime('now', '-1 hours'), 'autre', 1, 1, 2, 1, 200, 99)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    rows = await db.get_model_traffic_samples("m", 168)
+
+    assert len(rows) == 7                                    # -169 h, -30 j, -400 j exclues ; autre modèle exclu
+    timed = [r for r in rows if r["prompt_ms"] is not None]
+    assert [(r["cached_tokens"], r["prompt_ms"], r["predicted_ms"], r["ttft_ms"]) for r in timed] == [
+        (4, 30, 60, 45),
+    ]
+    assert all(r["cached_tokens"] is None for r in rows if r not in timed)   # NULL, jamais 0
+    assert all(set(r) == {
+        "timestamp", "duration_ms", "prompt_tokens", "completion_tokens", "status_code",
+        "cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms",
+    } for r in rows)

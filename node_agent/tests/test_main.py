@@ -378,7 +378,9 @@ class TestAgentStateLoadUnload:
         first, second = asyncio.run(scenario())
 
         assert first.already_loaded is False
-        assert second.already_loaded is True
+        # Le second appel s'accroche au chargement actif sans attendre le
+        # verrou du modèle : il suit la même opération, pas un « déjà chargé ».
+        assert second.already_loaded is False
         assert first.port == second.port
         assert FakeServerManager.ENSURE_CALLS[model_id] == 1
         assert len(FakeServerManager.INSTANCES) == 1
@@ -413,7 +415,9 @@ class TestAgentStateLoadUnload:
 
         assert unloaded.unloaded is True
         assert reloaded.already_loaded is False
-        assert reloaded.port == first.port
+        # Pool FIFO à plusieurs ports : le port libéré passe en dernier.
+        assert reloaded.port != first.port
+        assert first.port in fake_state._port_pool
         assert fake_state._managers[model_id] is not old_manager
         assert len(FakeServerManager.INSTANCES) == 2
         assert len(fake_state._allocated_ports) == 1

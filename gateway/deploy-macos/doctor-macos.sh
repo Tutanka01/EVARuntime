@@ -268,10 +268,14 @@ if [[ -f "$CONFIG_FILE" ]]; then
     fi
 
     INTERNAL_KEY="$(deploy_env_value "$CONFIG_FILE" INTERNAL_API_KEY 2>/dev/null || true)"
-    if [[ -n "$INTERNAL_KEY" && ! "$INTERNAL_KEY" == "CHANGE_ME"* ]]; then
-        PASS "INTERNAL_API_KEY configuré (non par défaut)"
-    else
+    if [[ -z "$INTERNAL_KEY" || "$INTERNAL_KEY" == "CHANGE_ME"* ]]; then
         FAIL "INTERNAL_API_KEY non configuré ou à la valeur par défaut"
+    elif (( ${#INTERNAL_KEY} < 32 )); then
+        # Même seuil que SECRET_MIN_LENGTH (SEC-019) : la gateway remplace une
+        # clé aussi courte à chaque démarrage. La longueur est affichée, jamais la valeur.
+        FAIL "INTERNAL_API_KEY trop courte (${#INTERNAL_KEY} caractères ; 32 minimum)"
+    else
+        PASS "INTERNAL_API_KEY configuré (non par défaut, 32 caractères ou plus)"
     fi
 
     # Mode actuel

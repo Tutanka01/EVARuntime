@@ -12,19 +12,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
+import re
 import secrets
 import stat
 import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AsyncGenerator, Awaitable, Callable, Sequence
 
 import aiosqlite
 
+from aio_compat import wait_for
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -350,6 +354,7 @@ async def open_shared_db() -> None:
     """Ouvre les connexions partagées (lifespan, après `init_db`)."""
     global _closed_loop
     _closed_loop = None
+    reset_quota_cache()
     for role in _SHARED_ROLES:
         await _shared_db(role)
 
@@ -379,7 +384,7 @@ async def close_shared_db(timeout: float = _SHARED_CLOSE_TIMEOUT_SECONDS) -> Non
         if entry.users:
             entry.idle = asyncio.Event()
             try:
-                await asyncio.wait_for(entry.idle.wait(), timeout)
+                await wait_for(entry.idle.wait(), timeout)
             except asyncio.TimeoutError:
                 logger.warning(
                     "Fermeture de la connexion SQLite partagée '%s' : %d "
@@ -532,6 +537,26 @@ async def _ensure_anonymized_at(db: aiosqlite.Connection) -> None:
     await db.execute("ALTER TABLE users ADD COLUMN anonymized_at TEXT")
 
 
+_USAGE_SHAPE_COLUMNS = ("cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms")
+
+
+async def _ensure_usage_shape_columns(db: aiosqlite.Connection) -> None:
+    """
+    Garantit les colonnes de forme de requête de `usage_log` (nombres seulement).
+
+    `PRAGMA table_info` plutôt qu'un `ALTER` aveugle : SQLite rejette un
+    « duplicate column name », et une base partiellement migrée à la main ne
+    doit pas bloquer le démarrage. Colonnes nullables, sans valeur par défaut :
+    les lignes existantes (et celles que le runtime ne chronomètre pas) restent
+    NULL, jamais un zéro qui passerait pour une mesure.
+    """
+    rows = await (await db.execute("PRAGMA table_info(usage_log)")).fetchall()
+    present = {row["name"] for row in rows}
+    for column in _USAGE_SHAPE_COLUMNS:
+        if column not in present:
+            await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} INTEGER")
+
+
 # Liste ordonnée des migrations. Ajouter une entrée en fin de tuple, jamais
 # réécrire une entrée déjà livrée (une base en production l'a déjà appliquée).
 MIGRATIONS: tuple[Migration, ...] = (
@@ -562,6 +587,65 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ON usage_log(user_id, timestamp, total_tokens)",
             "DROP INDEX IF EXISTS idx_usage_user_time",
         ),
+    ),
+    Migration(
+        version=4,
+        description="Tables perf_runs et load_reports (mesures de performance persistées)",
+        # Mesures du benchmark et du labo, et dernier relevé mémoire de
+        # llama-server par modèle (ADV-002). Ni utilisateur ni prompt : des
+        # identifiants de modèle, des paramètres de lancement et des nombres.
+        statements=(
+            "CREATE TABLE IF NOT EXISTS perf_runs ("
+            " id          TEXT PRIMARY KEY,"
+            " kind        TEXT NOT NULL CHECK (kind IN ('benchmark', 'experiment')),"
+            " model_id    TEXT NOT NULL,"
+            " status      TEXT NOT NULL,"
+            " started_at  TEXT NOT NULL,"
+            " finished_at TEXT,"
+            " payload     TEXT NOT NULL"
+            ")",
+            "CREATE INDEX IF NOT EXISTS idx_perf_runs_model "
+            "ON perf_runs(model_id, kind, started_at)",
+            "CREATE TABLE IF NOT EXISTS load_reports ("
+            " model_id    TEXT PRIMARY KEY,"
+            " measured_at TEXT NOT NULL,"
+            " payload     TEXT NOT NULL"
+            ")",
+        ),
+    ),
+    Migration(
+        version=5,
+        description="Table model_events (journal des événements de cycle de vie des modèles)",
+        # Chargements, échecs, crashs, évictions, déchargements d'inactivité et
+        # changements de configuration, par modèle (`model_events.py`). Ni
+        # utilisateur ni prompt : identifiant de modèle, identifiant technique
+        # de requête, diagnostic déjà assaini et faits techniques (JSON).
+        statements=(
+            "CREATE TABLE IF NOT EXISTS model_events ("
+            " id              INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " created_at      TEXT NOT NULL,"
+            " model_id        TEXT NOT NULL,"
+            " kind            TEXT NOT NULL,"
+            " source          TEXT NOT NULL DEFAULT 'unknown',"
+            " detail          TEXT,"
+            " data            TEXT NOT NULL DEFAULT '{}',"
+            " acknowledged_at TEXT"
+            ")",
+            "CREATE INDEX IF NOT EXISTS idx_model_events_model "
+            "ON model_events(model_id, id)",
+            "CREATE INDEX IF NOT EXISTS idx_model_events_created "
+            "ON model_events(created_at)",
+        ),
+    ),
+    Migration(
+        version=6,
+        description="Colonnes usage_log.cached_tokens/prompt_ms/predicted_ms/ttft_ms (forme de requête)",
+        # Quatre nombres par requête, rapportés par llama-server : tokens du
+        # prompt servis par le cache, durée de traitement du prompt, durée de
+        # génération, délai avant le premier token. Ni prompt, ni réponse, ni
+        # texte libre ; NULL quand le runtime ne les a pas fournis. Elles
+        # servent au profil de trafic du conseiller (`advisor/usage.py`).
+        apply=_ensure_usage_shape_columns,
     ),
 )
 
@@ -1141,6 +1225,72 @@ async def tokens_used_last_30_days(user_id: int) -> int:
     return int(rows[0]["total"] or 0)
 
 
+# ── Total de quota en mémoire ─────────────────────────────────────────────────
+#
+# Le contrôle de quota interrogeait SQLite à CHAQUE requête d'un compte limité,
+# AVANT l'appel au modèle : une somme sur 30 jours, 14 ms pour 800 000 lignes
+# même couverte par l'index. Le total est désormais tenu en mémoire : relu
+# depuis SQLite au plus toutes les QUOTA_CACHE_TTL_SECONDS, et augmenté par
+# `log_usage` de chaque ligne écrite entre-temps. Il ne peut donc que
+# surestimer (lignes sorties de la fenêtre de 30 jours ou supprimées par la
+# rétention depuis la dernière lecture), jamais sous-estimer la consommation
+# de ce processus : le quota n'est jamais assoupli, au pire appliqué un peu
+# tôt pendant au plus un TTL.
+QUOTA_CACHE_TTL_SECONDS = 60.0
+# user_id → [total, instant de lecture (horloge monotone)]
+_quota_totals: dict[int, list] = {}
+# user_id → tokens écrits par `log_usage` depuis le démarrage (compteur
+# croissant), pour rattraper les écritures concurrentes d'une relecture.
+_quota_logged: dict[int, int] = {}
+
+
+def reset_quota_cache() -> None:
+    """Oublie les totaux en mémoire et le compteur d'écritures (nouvelle base, tests)."""
+    _quota_totals.clear()
+    _quota_logged.clear()
+
+
+def forget_quota_totals() -> None:
+    """
+    Totaux relus à la prochaine requête, après une suppression de lignes.
+
+    `_quota_logged` est conservé : il ne fait que croître. Le vider sous une
+    relecture en cours rendrait son rattrapage négatif, donc le total sous-estimé.
+    """
+    _quota_totals.clear()
+
+
+def _record_quota_usage(user_id: int, tokens: int) -> None:
+    if tokens <= 0:
+        return
+    _quota_logged[user_id] = _quota_logged.get(user_id, 0) + tokens
+    entry = _quota_totals.get(user_id)
+    if entry is not None:
+        entry[0] += tokens
+
+
+async def tokens_used_for_quota(user_id: int) -> int:
+    """
+    `tokens_used_last_30_days` pour le contrôle de quota, servi depuis la
+    mémoire tant que la dernière lecture a moins de QUOTA_CACHE_TTL_SECONDS.
+
+    Une ligne écrite PENDANT la relecture peut y figurer ou non : elle est
+    rajoutée au total lu. Le compte peut alors la compter deux fois, jusqu'à
+    la relecture suivante ; il ne peut jamais l'oublier.
+    """
+    entry = _quota_totals.get(user_id)
+    if entry is not None and time.monotonic() - entry[1] < QUOTA_CACHE_TTL_SECONDS:
+        return entry[0]
+    logged_before = _quota_logged.get(user_id, 0)
+    started_at = time.monotonic()
+    total = await tokens_used_last_30_days(user_id)
+    total += _quota_logged.get(user_id, 0) - logged_before
+    # Aucun await entre la lecture du compteur et l'écriture de l'entrée :
+    # une écriture ultérieure s'ajoute à cette entrée-ci.
+    _quota_totals[user_id] = [total, started_at]
+    return total
+
+
 async def log_usage(
     user_id: int,
     key_id: int | None,
@@ -1150,23 +1300,36 @@ async def log_usage(
     duration_ms: int,
     status_code: int,
     request_id: str,
+    *,
+    cached_tokens: int | None = None,
+    prompt_ms: int | None = None,
+    predicted_ms: int | None = None,
+    ttft_ms: int | None = None,
 ) -> None:
-    """Une ligne d'usage, sur la connexion partagée d'écriture (autocommit)."""
+    """
+    Une ligne d'usage, sur la connexion partagée d'écriture (autocommit).
+
+    Les quatre derniers champs (forme de la requête) sont des entiers déjà
+    bornés par l'appelant, ou None quand le runtime ne les a pas rapportés.
+    """
     async with _hot_db("write") as db:
         await db.execute(
             """
             INSERT INTO usage_log
                 (user_id, api_key_id, model,
                  prompt_tokens, completion_tokens, total_tokens,
-                 duration_ms, status_code, request_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 duration_ms, status_code, request_id,
+                 cached_tokens, prompt_ms, predicted_ms, ttft_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, key_id, model,
                 prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
                 duration_ms, status_code, request_id,
+                cached_tokens, prompt_ms, predicted_ms, ttft_ms,
             ),
         )
+    _record_quota_usage(user_id, prompt_tokens + completion_tokens)
 
 
 async def _delete_usage_rows(db: aiosqlite.Connection, days: int) -> int:
@@ -1192,7 +1355,11 @@ async def delete_usage_older_than(days: int) -> int:
     if days < 0:
         raise ValueError("days doit être >= 0")
     async with get_db() as db:
-        return await _delete_usage_rows(db, days)
+        deleted = await _delete_usage_rows(db, days)
+    if deleted:
+        # Totaux de quota relus à la prochaine requête (lignes disparues).
+        forget_quota_totals()
+    return deleted
 
 
 async def purge_usage_older_than(days: int) -> int:
@@ -1236,6 +1403,20 @@ async def run_retention_pass(usage_days: int, bak_keep: int) -> dict[str, int]:
     return {"usage_deleted": deleted_usage, "backups_purged": purged_backups}
 
 
+_BARE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _to_date_condition(to_date: str) -> str:
+    """
+    Borne de fin d'un rapport d'usage. Une date seule (« 2025-01-31 ») inclut
+    toute la journée : comparée telle quelle à « 2025-01-31 10:00:00 », elle
+    en excluait chaque requête (comparaison de chaînes).
+    """
+    if _BARE_DATE.fullmatch(to_date):
+        return "l.timestamp < date(?, '+1 day')"
+    return "l.timestamp <= ?"
+
+
 async def get_usage_report(
     user_id: int | None = None,
     from_date: str | None = None,
@@ -1252,7 +1433,7 @@ async def get_usage_report(
         conditions.append("l.timestamp >= ?")
         params.append(from_date)
     if to_date:
-        conditions.append("l.timestamp <= ?")
+        conditions.append(_to_date_condition(to_date))
         params.append(to_date)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -1289,7 +1470,7 @@ async def get_usage_summary(
         conditions.append("l.timestamp >= ?")
         params.append(from_date)
     if to_date:
-        conditions.append("l.timestamp <= ?")
+        conditions.append(_to_date_condition(to_date))
         params.append(to_date)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -1515,3 +1696,285 @@ async def get_latency_samples(
             (f"-{period_hours}", limit),
         )).fetchall()
         return [r["duration_ms"] for r in rows]
+
+
+async def get_model_traffic_samples(
+    model: str,
+    period_hours: int = 168,
+    limit: int = 20_000,
+) -> list[dict]:
+    """
+    Requêtes récentes d'un modèle, réduites à des nombres, pour le conseiller.
+
+    Ni utilisateur ni clé : seuls l'horodatage de fin, la durée, les volumes de
+    tokens et la forme de la requête (tokens servis par le cache, temps de
+    prompt, de génération et du premier token, NULL si non rapportés) servent à
+    estimer la concurrence, la taille des contextes et l'attente réelle.
+    """
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT timestamp, duration_ms, prompt_tokens, completion_tokens, status_code,
+                   cached_tokens, prompt_ms, predicted_ms, ttft_ms
+            FROM usage_log
+            WHERE timestamp >= datetime('now', ? || ' hours')
+              AND model = ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (f"-{period_hours}", model, limit),
+        )).fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_hourly_request_counts(period_hours: int = 168) -> dict[int, int]:
+    """
+    Requêtes par heure de la journée (UTC, 0–23), tous modèles confondus.
+
+    Lecture seule, pour l'auto-tune planifié (`perf_scheduler.py`) : un simple
+    histogramme, sans utilisateur, clé ni modèle. Les heures sans requête sont
+    absentes du résultat.
+    """
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT CAST(strftime('%H', timestamp) AS INTEGER) AS hour, COUNT(*) AS n
+            FROM usage_log
+            WHERE timestamp >= datetime('now', ? || ' hours')
+            GROUP BY hour
+            """,
+            (f"-{period_hours}",),
+        )).fetchall()
+    return {int(r["hour"]): int(r["n"]) for r in rows if r["hour"] is not None}
+
+
+# ── Mesures de performance (benchmark, labo) et relevés mémoire ──────────────
+#
+# Écritures rares (une par mesure terminée, une par chargement de modèle) :
+# connexion dédiée, hors du chemin chaud. Les payloads sont les dicts JSON
+# déjà servis par l'API admin ; ils ne contiennent ni utilisateur ni prompt.
+
+PERF_RUNS_KEEP_PER_MODEL = 50
+_PERF_KINDS = ("benchmark", "experiment")
+
+
+async def save_perf_run(kind: str, run: dict) -> None:
+    """Enregistre (ou remplace) une mesure terminée ; rétention bornée par modèle."""
+    if kind not in _PERF_KINDS:
+        raise ValueError(f"Type de mesure inconnu : {kind!r}")
+    run_id = run.get("job_id") or run.get("experiment_id")
+    model_id = run.get("model_id")
+    if not run_id or not model_id:
+        raise ValueError("Mesure sans identifiant ni modèle : non enregistrée.")
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO perf_runs
+                (id, kind, model_id, status, started_at, finished_at, payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id, kind, model_id, str(run.get("status") or "unknown"),
+                str(run.get("started_at") or datetime.now(timezone.utc).isoformat()),
+                run.get("finished_at"), json.dumps(run, separators=(",", ":")),
+            ),
+        )
+        await db.execute(
+            """
+            DELETE FROM perf_runs
+            WHERE model_id = ? AND kind = ? AND id NOT IN (
+                SELECT id FROM perf_runs WHERE model_id = ? AND kind = ?
+                ORDER BY started_at DESC LIMIT ?
+            )
+            """,
+            (model_id, kind, model_id, kind, PERF_RUNS_KEEP_PER_MODEL),
+        )
+        await db.commit()
+
+
+async def list_perf_runs(model_id: str, kind: str, limit: int = 30) -> list[dict]:
+    """Mesures persistées d'un modèle, la plus récente d'abord."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT payload FROM perf_runs
+            WHERE model_id = ? AND kind = ?
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (model_id, kind, int(limit)),
+        )).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        try:
+            out.append(json.loads(row["payload"]))
+        except (TypeError, ValueError):
+            logger.warning("Mesure de performance illisible ignorée.")
+    return out
+
+
+async def get_perf_run(run_id: str) -> dict | None:
+    """Une mesure persistée par son identifiant (job ou expérience)."""
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT payload FROM perf_runs WHERE id = ?", (run_id,),
+        )).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["payload"])
+    except (TypeError, ValueError):
+        logger.warning("Mesure de performance illisible ignorée.")
+        return None
+
+
+async def save_load_report(model_id: str, measured_at: str, payload: dict) -> None:
+    """Dernier relevé mémoire de llama-server pour un modèle (un par modèle)."""
+    async with get_db() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO load_reports (model_id, measured_at, payload) VALUES (?, ?, ?)",
+            (model_id, measured_at, json.dumps(payload, separators=(",", ":"))),
+        )
+        await db.commit()
+
+
+async def delete_load_report(model_id: str) -> None:
+    async with get_db() as db:
+        await db.execute("DELETE FROM load_reports WHERE model_id = ?", (model_id,))
+        await db.commit()
+
+
+async def list_load_reports() -> list[tuple[str, dict]]:
+    """Tous les relevés persistés, pour réhydrater `load_report` au démarrage."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT model_id, payload FROM load_reports ORDER BY measured_at"
+        )).fetchall()
+    out: list[tuple[str, dict]] = []
+    for row in rows:
+        try:
+            out.append((row["model_id"], json.loads(row["payload"])))
+        except (TypeError, ValueError):
+            logger.warning("Relevé mémoire illisible ignoré.")
+    return out
+
+
+# ── Journal des événements de modèle (model_events.py) ───────────────────────
+#
+# Écritures rares (un chargement, un crash, une éviction) : connexion dédiée,
+# planifiée hors du chemin de requête par `events_api`. La rétention est
+# appliquée à chaque insertion — deux DELETE indexés, sur une table petite par
+# construction : au-delà de `MODEL_EVENTS_RETENTION_DAYS` jours, et au-delà
+# des `MODEL_EVENTS_KEEP_PER_MODEL` événements les plus récents d'un modèle.
+
+MODEL_EVENTS_RETENTION_DAYS = 90
+MODEL_EVENTS_KEEP_PER_MODEL = 200
+_INCIDENT_KINDS_SQL = "('load_failed', 'crashed')"
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+async def save_model_event(event: dict) -> None:
+    """Enregistre un événement (`ModelEvent.to_dict()`) puis applique la rétention."""
+    model_id = event["model_id"]
+    cutoff = _utc_iso(
+        datetime.now(timezone.utc) - timedelta(days=MODEL_EVENTS_RETENTION_DAYS)
+    )
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO model_events (created_at, model_id, kind, source, detail, data)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event["created_at"], model_id, event["kind"],
+                event.get("source") or "unknown", event.get("detail"),
+                json.dumps(event.get("data") or {}, separators=(",", ":")),
+            ),
+        )
+        await db.execute("DELETE FROM model_events WHERE created_at < ?", (cutoff,))
+        await db.execute(
+            """
+            DELETE FROM model_events
+            WHERE model_id = ? AND id NOT IN (
+                SELECT id FROM model_events WHERE model_id = ?
+                ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (model_id, model_id, MODEL_EVENTS_KEEP_PER_MODEL),
+        )
+        await db.commit()
+
+
+def _event_row(row: aiosqlite.Row) -> dict:
+    try:
+        data = json.loads(row["data"] or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    return {
+        "id": row["id"],
+        "created_at": row["created_at"],
+        "model_id": row["model_id"],
+        "kind": row["kind"],
+        "source": row["source"],
+        "detail": row["detail"],
+        "data": data if isinstance(data, dict) else {},
+        "acknowledged_at": row["acknowledged_at"],
+    }
+
+
+async def list_model_events(
+    model_id: str, limit: int = 50, since: str | None = None, kind: str | None = None,
+) -> list[dict]:
+    """
+    Événements d'un modèle, le plus récent d'abord (optionnellement depuis
+    `since`, optionnellement d'un seul `kind`).
+    """
+    query = "SELECT * FROM model_events WHERE model_id = ?"
+    params: list[object] = [model_id]
+    if since is not None:
+        query += " AND created_at >= ?"
+        params.append(since)
+    if kind is not None:
+        query += " AND kind = ?"
+        params.append(kind)
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    async with get_db() as db:
+        rows = await (await db.execute(query, params)).fetchall()
+    return [_event_row(row) for row in rows]
+
+
+async def acknowledge_model_events(model_id: str) -> int:
+    """Acquitte tous les événements non acquittés d'un modèle ; rend leur nombre."""
+    async with get_db() as db:
+        cursor = await db.execute(
+            "UPDATE model_events SET acknowledged_at = ? "
+            "WHERE model_id = ? AND acknowledged_at IS NULL",
+            (_utc_iso(datetime.now(timezone.utc)), model_id),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def unacked_incident_summaries() -> list[dict]:
+    """Par modèle : nombre d'incidents non acquittés et le plus récent (démarrage)."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            f"""
+            SELECT e.model_id, e.kind, e.created_at, c.n
+            FROM model_events e
+            JOIN (
+                SELECT model_id, COUNT(*) AS n, MAX(id) AS last_id
+                FROM model_events
+                WHERE acknowledged_at IS NULL AND kind IN {_INCIDENT_KINDS_SQL}
+                GROUP BY model_id
+            ) c ON c.last_id = e.id
+            """
+        )).fetchall()
+    return [
+        {"model_id": r["model_id"], "kind": r["kind"], "created_at": r["created_at"], "count": r["n"]}
+        for r in rows
+    ]

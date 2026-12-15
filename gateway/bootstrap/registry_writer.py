@@ -181,10 +181,6 @@ class ProofRejected(RegistryWriterError):
     """La preuve d'activation est absente, mal formée ou ne concerne pas ce cas."""
 
 
-class RegistryConflict(RegistryWriterError):
-    """L'entrée présente diffère de l'entrée générée : refus d'écraser."""
-
-
 def _enabled_state(entry: Mapping[str, Any], model_id: str | None = None) -> bool:
     """Lit ``enabled`` sans coercition ; absent conserve le défaut historique ``true``."""
     value = entry.get("enabled", True)
@@ -220,6 +216,10 @@ def _parse_timestamp(value: Any, champ: str) -> datetime:
 
 # ── Empreinte des paramètres de service ───────────────────────────────────────
 
+# Champs de `LlamaParams` exclus de l'empreinte quand ils valent None (cf.
+# `params_fingerprint`). `calibration.CalibrationParams.target` suit la même règle.
+FINGERPRINT_OMIT_WHEN_NONE = ("cache_ram_mib",)
+
 def params_fingerprint(llama_params: Mapping[str, Any] | None) -> str:
     """
     Empreinte `sha256:<hex>` des paramètres de service EFFECTIFS d'un modèle.
@@ -240,7 +240,14 @@ def params_fingerprint(llama_params: Mapping[str, Any] | None) -> str:
         raise RegistryWriterError(
             f"llama_params inexploitables pour le calcul d'empreinte : {exc}"
         ) from exc
-    payload = json.dumps(asdict(effective), sort_keys=True, separators=(",", ":"))
+    fields = asdict(effective)
+    # Réglages ajoutés après coup, dont l'absence (None) n'émet aucun flag :
+    # omis du hachage tant qu'ils sont absents, pour que l'ajout du champ au
+    # registre n'invalide pas les calibrations déjà faites.
+    for key in FINGERPRINT_OMIT_WHEN_NONE:
+        if fields.get(key) is None:
+            fields.pop(key, None)
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -1390,6 +1397,22 @@ def _backup(target: Path, stamp: str, retention: int) -> tuple[Path, tuple[str, 
     return chemin, _purge_backups(target, retention)
 
 
+def _backup_and_write(
+    config: WriterConfig, candidat: str, stamp: str, evidence: dict[str, Any], *, backup: bool
+) -> None:
+    """Sauvegarde (si `backup`), écrit atomiquement le candidat et consigne le tout dans `evidence`."""
+    sauvegarde: Path | None = None
+    purgees: tuple[str, ...] = ()
+    if backup:
+        sauvegarde, purgees = _backup(config.registry_path, stamp, config.backup_retention)
+    evidence["backup"] = str(sauvegarde) if sauvegarde else None
+    evidence["backups_purged"] = list(purgees)
+    evidence["models_after"] = _atomic_write(
+        config.registry_path, candidat, config.allowed_model_dirs, stamp
+    )
+    evidence["written"] = True
+
+
 def _purge_backups(target: Path, retention: int) -> tuple[str, ...]:
     """
     Ne garde que les `retention` sauvegardes les plus récentes. Motif strict.
@@ -1643,16 +1666,7 @@ def write_model_entry(
             evidence=evidence,
         )
 
-    sauvegarde: Path | None = None
-    purgees: tuple[str, ...] = ()
-    if document.exists:
-        sauvegarde, purgees = _backup(config.registry_path, stamp, config.backup_retention)
-    evidence["backup"] = str(sauvegarde) if sauvegarde else None
-    evidence["backups_purged"] = list(purgees)
-    evidence["models_after"] = _atomic_write(
-        config.registry_path, candidat, config.allowed_model_dirs, stamp
-    )
-    evidence["written"] = True
+    _backup_and_write(config, candidat, stamp, evidence, backup=document.exists)
     return RegistryChange(
         status=execution.STEP_DONE,
         summary=(
@@ -2016,13 +2030,7 @@ def rollback_provisional_model_entry(
         )
 
     stamp = _stamp(config)
-    sauvegarde, purgees = _backup(config.registry_path, stamp, config.backup_retention)
-    evidence["backup"] = str(sauvegarde)
-    evidence["backups_purged"] = list(purgees)
-    evidence["models_after"] = _atomic_write(
-        config.registry_path, candidat, config.allowed_model_dirs, stamp
-    )
-    evidence["written"] = True
+    _backup_and_write(config, candidat, stamp, evidence, backup=True)
     return RegistryChange(
         status=execution.STEP_DONE,
         summary=f"« {model_id} » remis à enabled: false ({reason})",
@@ -2206,13 +2214,7 @@ def enable_model_entry(
         )
 
     stamp = _stamp(config)
-    sauvegarde, purgees = _backup(config.registry_path, stamp, config.backup_retention)
-    evidence["backup"] = str(sauvegarde)
-    evidence["backups_purged"] = list(purgees)
-    evidence["models_after"] = _atomic_write(
-        config.registry_path, candidat, config.allowed_model_dirs, stamp
-    )
-    evidence["written"] = True
+    _backup_and_write(config, candidat, stamp, evidence, backup=True)
     return RegistryChange(
         status=execution.STEP_DONE,
         summary=(

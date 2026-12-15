@@ -287,6 +287,14 @@ Réponse attendue :
 }
 ```
 
+> **`usage.prompt_tokens` et le cache de prompt.** Le compte inclut les tokens du
+> prompt que le serveur a resservis depuis son cache : un prompt qui commence comme
+> le précédent (même prompt système, même historique) n'en recalcule que la fin.
+> La réponse peut porter un objet `timings` de llama-server (extension, relayé tel
+> quel). La gateway n'en conserve que quatre nombres dans son historique d'usage
+> (tokens servis par le cache, temps de traitement du prompt, temps de génération,
+> délai du premier token) : jamais le texte de la requête ni de la réponse.
+
 > **Première requête lente ?** C'est normal. Si le modèle n'est pas encore en mémoire,
 > il lui faut 60 à 90 secondes pour se charger (modèle 70B) ou 10 à 20 secondes (8B).
 > Les requêtes suivantes seront nettement plus rapides. Ce mécanisme est détaillé
@@ -1294,7 +1302,7 @@ print("Requêtes en attente :", capacity["waiters"])
 | `403` | `model_disabled` | Modèle désactivé par l'administrateur | Utiliser un modèle disponible via `GET /v1/models` |
 | `404` | `model_not_found` | Identifiant de modèle inconnu | Vérifier l'ID du modèle via `GET /v1/models` |
 | `429` | `rate_limit_error` | Limite de débit dépassée | Attendre 60 s ; consulter l'en-tête `Retry-After` |
-| `503` | `server_error` | Queue VRAM pleine/expirée, modèle en cours de déchargement, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
+| `503` | `server_error` | Queue VRAM pleine/expirée, aucun nœud avec la capacité (mode cluster), modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
 | `504` | `server_error` | Timeout de génération | Réduire `max_tokens` ou simplifier le prompt |
 | `502` | `server_error` | Moteur d'inférence injoignable | Transitoire — réessayer dans 30 s |
 | `500` | `server_error` | Erreur interne inattendue | Contacter l'admin avec le `X-Request-Id` de la réponse (voir ci-dessous) |
@@ -1319,6 +1327,27 @@ Toutes les erreurs suivent le format OpenAI standard :
 > message générique identifiant le modèle ; le détail technique complet reste
 > dans les journaux serveur (corrélation avec l'`request_id` du journal
 > d'usage).
+>
+> En mode cluster, tout `503` d'un échec de chargement porte le même message
+> générique, « Le modèle est momentanément indisponible ; réessayez plus
+> tard. » : jamais d'identifiant de nœud ou d'opération, d'URL, de port ni de
+> chemin. Quand la cause est une indisponibilité temporaire (queue
+> d'admission, modèle réservé, aucun nœud capable d'accueillir le modèle), la
+> réponse porte aussi `Retry-After`
+> (`CAPACITY_QUEUE_RETRY_AFTER_SECONDS`).
+
+### Nouvelle tentative transparente (mode cluster)
+
+En mode cluster, si le nœud qui sert le modèle est injoignable (connexion
+refusée ou coupée, erreur de protocole) **avant que le moindre octet de la
+réponse ne soit parti**, la gateway écarte ce placement et rejoue la requête
+**une fois** sur un nouveau placement. Le client ne voit que l'issue finale, et
+l'historique d'usage n'en garde qu'une ligne. Pas de nouvelle tentative sur un
+timeout de génération, sur une erreur HTTP renvoyée par le moteur, ni une fois
+le flux SSE commencé : un flux interrompu se termine par un événement
+`error` puis `[DONE]`, comme en mode local. Une requête non streamante
+interrompue en cours de génération peut donc être générée deux fois côté
+serveur ; le client n'en reçoit qu'une réponse.
 
 ### Identifier une requête — `X-Request-Id`
 

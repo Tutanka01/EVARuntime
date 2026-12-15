@@ -31,6 +31,10 @@ def state(monkeypatch) -> "main._AgentState":
 
 class TestStaleReadyOperation:
     def test_operation_status_after_unload_is_not_ready_on_reused_port(self, state):
+        # Un seul port : force la réutilisation (le pool est FIFO, cf.
+        # test_agent_hardening.py::TestPortReuseOrder).
+        state._port_pool = state._port_pool[:1]
+
         async def scenario():
             first = await load_and_wait(
                 state, make_model_dict("model-a"), operation_id="op-a"

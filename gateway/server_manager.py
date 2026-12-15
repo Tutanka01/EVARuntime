@@ -21,19 +21,25 @@ Le ModelManager crée et détruit les instances dynamiquement.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
+import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from datetime import datetime, timezone
+from collections.abc import Callable, Iterable
 from enum import Enum
 
 import httpx
 
+from aio_compat import wait_for
 from child_env import inherited_child_env
 from config import settings
 from integrity import attest_model_artifacts
+from load_report import LoadReportParser
+import load_report
 from model_registry import IntegrityError, ModelDefinition
 from telemetry import MODEL_LOAD_SECONDS
 
@@ -96,25 +102,187 @@ REAP_WAIT_SECONDS = 10.0
 # attendait la sonde suivante). On commence court — un petit modèle déjà en
 # cache de pages est prêt en quelques centaines de ms — puis on espace jusqu'au
 # plafond pour ne pas marteler un chargement de plusieurs dizaines de secondes.
+# Le plafond ne sert plus que de filet : la sonde est d'abord réveillée par
+# la ligne « model loaded » du journal de llama-server (`_loaded_signal`).
 HEALTH_POLL_INITIAL_SECONDS = 0.1
-HEALTH_POLL_MAX_SECONDS = 1.0
+HEALTH_POLL_MAX_SECONDS = 0.5
 HEALTH_POLL_BACKOFF = 1.5
 # Attente entre deux sondes. Indirection pour les tests, qui vérifient les
 # intervalles DEMANDÉS plutôt que du temps écoulé (instable sur une CI chargée).
 _health_poll_sleep = asyncio.sleep
 
 
+async def _wait_signal(signal: asyncio.Event, timeout: float) -> None:
+    """Attend `signal` au plus `timeout` secondes, sans lever à l'échéance."""
+    try:
+        await wait_for(signal.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+
+
 # Marqueurs de saturation GPU/CUDA recherchés dans le stderr de llama-server.
 # Source unique : LocalModelManager._is_load_capacity_error s'appuie sur la
 # même liste pour déclencher sa retry après éviction réelle.
+# Pas de marqueur « cuda » nu : tout hôte NVIDIA l'écrit dès l'initialisation,
+# si bien que n'importe quel échec (option refusée, MTP non pris en charge…)
+# passait pour une saturation mémoire et évinçait d'autres modèles pour rien.
 LOAD_CAPACITY_MARKERS: tuple[str, ...] = (
-    "cuda",
     "out of memory",
     "unable to allocate",
     "failed to allocate",
     "failed to fit params to free device memory",
     "cudamalloc failed",
 )
+
+
+# Autres causes d'échec au démarrage reconnues dans le stderr de llama-server,
+# traduites en une phrase sûre pour le client : ni chemin, ni stderr brut
+# (cf. build_load_failure). Aucune ne doit contenir de LOAD_CAPACITY_MARKERS.
+LOAD_FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("invalid argument", "error while handling argument", "the argument has been removed"),
+        "option de lancement refusée par llama-server (réglage du modèle "
+        "incompatible avec la version installée)",
+    ),
+    (
+        ("failed to create mtp context",),
+        "speculative MTP non pris en charge par ce modèle",
+    ),
+)
+
+# Diagnostic admin : lignes d'erreur de llama-server, chemins et URL masqués.
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"^\s*\d+(?:\.\d+){3}\s+E\s|\berror\b|\bfailed\b|\binvalid\b|\bremoved\b",
+    re.IGNORECASE,
+)
+_LLAMA_LOG_PREFIX_RE = re.compile(r"^\s*\d+(?:\.\d+){3}\s+[A-Z]\s+")
+_URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
+_PATH_RE = re.compile(r"(?<![\w.:-])/[^\s'\"]+")
+DIAGNOSTIC_MAX_LINES = 3
+DIAGNOSTIC_MAX_CHARS = 300
+
+
+class ModelLoadError(RuntimeError):
+    """
+    llama-server n'a pas démarré.
+
+    ``str(exc)`` est relayé tel quel aux clients /v1 par proxy.py : il reste
+    générique. ``diagnostic`` (lignes d'erreur de llama-server, chemins et URL
+    masqués) est réservé aux réponses admin, via ``admin_load_error_message``.
+    """
+
+    def __init__(self, message: str, diagnostic: str | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+# Échecs d'exec qui désignent le binaire lui-même (absent, non exécutable…).
+_BINARY_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ENOTDIR})
+
+
+def build_spawn_failure(model_id: str, exc: OSError) -> ModelLoadError:
+    """
+    llama-server n'a même pas pu être lancé (OPS-031).
+
+    Le message (client) reste générique. Le diagnostic (admin) donne la cause
+    système sans chemin, et le réglage à vérifier quand c'est le binaire qui
+    est en cause : sans cette traduction, l'`OSError` brute sortait en 500.
+    """
+    reason = exc.strerror or type(exc).__name__
+    diagnostic = f"lancement de llama-server impossible : {reason}"
+    if exc.errno in _BINARY_ERRNOS:
+        diagnostic += " ; vérifiez LLAMA_SERVER_BIN (`evaruntime doctor`)"
+    return ModelLoadError(
+        f"Le modèle '{model_id}' n'a pas démarré : le processus llama-server "
+        "n'a pas pu être lancé.",
+        diagnostic=diagnostic,
+    )
+
+
+def load_failure_diagnostic(tail: Iterable[str]) -> str | None:
+    """Résume les dernières lignes d'erreur de llama-server (admin uniquement)."""
+    picked = [line for line in tail if _DIAGNOSTIC_LINE_RE.search(line)]
+    cleaned: list[str] = []
+    for line in picked[-DIAGNOSTIC_MAX_LINES:]:
+        line = _LLAMA_LOG_PREFIX_RE.sub("", line)
+        line = _URL_RE.sub("<url>", line)
+        line = _PATH_RE.sub("<chemin>", line)
+        line = line.strip()[:DIAGNOSTIC_MAX_CHARS]
+        if line and line not in cleaned:
+            cleaned.append(line)
+    return " | ".join(cleaned) or None
+
+
+# Cause probable d'un arrêt PAR SIGNAL. Réservée au journal et aux réponses
+# admin : elle nomme l'infrastructure (systemd) et n'est jamais relayée en /v1.
+EXIT_SIGNAL_HINTS: dict[signal.Signals, str] = {
+    # Le filtre seccomp de l'unité (SystemCallFilter) tue le processus au
+    # premier appel système refusé, au lieu de lui renvoyer une erreur.
+    signal.SIGSYS: (
+        "appel système refusé par le filtre seccomp de l'unité systemd "
+        "(SystemCallFilter) ; `journalctl -k | grep type=1326` en donne le "
+        "numéro, cf. docs/deployment.md §15"
+    ),
+}
+
+
+def _exit_signal(returncode: int | None) -> signal.Signals | None:
+    """Signal qui a tué le processus : asyncio rend -N pour le signal N."""
+    if returncode is None or returncode >= 0:
+        return None
+    try:
+        return signal.Signals(-returncode)
+    except ValueError:
+        return None
+
+
+def describe_exit(returncode: int | None) -> str:
+    """
+    « code -31, signal SIGSYS » plutôt que « code -31 » : le numéro d'un
+    signal dépend de l'OS et n'apprend rien à l'opérateur. Sûr pour un client
+    /v1 : aucun détail d'infrastructure.
+    """
+    sig = _exit_signal(returncode)
+    if sig is None:
+        return f"code {returncode}"
+    return f"code {returncode}, signal {sig.name}"
+
+
+def exit_signal_hint(returncode: int | None) -> str | None:
+    """Cause probable d'un arrêt par signal (journal et admin uniquement)."""
+    sig = _exit_signal(returncode)
+    return EXIT_SIGNAL_HINTS.get(sig) if sig is not None else None
+
+
+def build_load_failure(model_id: str, returncode: int | None, tail: list[str]) -> ModelLoadError:
+    """
+    Erreur d'un llama-server mort avant d'être prêt.
+
+    Le message (client) ne porte que des causes classées ; seul « out of
+    memory » y déclenche la retry après éviction de LocalModelManager.
+    """
+    message = (
+        f"Le modèle '{model_id}' n'a pas démarré : le processus llama-server "
+        f"s'est terminé prématurément ({describe_exit(returncode)})."
+    )
+    lowered = "\n".join(tail).lower()
+    if any(m in lowered for m in LOAD_CAPACITY_MARKERS):
+        message += " Cause probable : mémoire GPU insuffisante (out of memory)."
+    else:
+        for markers, hint in LOAD_FAILURE_HINTS:
+            if any(m in lowered for m in markers):
+                message += f" Cause probable : {hint}."
+                break
+    return ModelLoadError(message, diagnostic=load_failure_diagnostic(tail))
+
+
+def admin_load_error_message(exc: BaseException) -> str:
+    """Message d'erreur pour une réponse ADMIN : ajoute le diagnostic llama-server."""
+    message = str(exc)
+    diagnostic = getattr(exc, "diagnostic", None)
+    if diagnostic:
+        message += f" Détail llama-server : {diagnostic}"
+    return message
 
 
 class ModelState(str, Enum):
@@ -136,6 +304,11 @@ class ServerManager:
                      permet à ModelManager de libérer le port et nettoyer son état
         idle_unload_enabled : active l'auto-déchargement après inactivité. Le
                      watchdog de crash reste actif même si cette option est False.
+
+    Attribut `on_event`, posé par le gestionnaire après construction : callback
+    `(kind, data)` des événements que seul ce manager voit, « crashed » (code de
+    sortie, diagnostic assaini) et « idle_unloaded ». Sans I/O ; une exception
+    y est journalisée et ignorée.
     """
 
     def __init__(
@@ -149,6 +322,8 @@ class ServerManager:
         self._model = model
         self._port = port
         self._on_unload = on_unload
+        # Branché par le gestionnaire après construction (voir docstring).
+        self.on_event: Callable[[str, dict], None] | None = None
         self._on_capacity_change = on_capacity_change
         self._idle_unload_enabled = idle_unload_enabled
 
@@ -178,13 +353,40 @@ class ServerManager:
 
         # Buffer des dernières lignes stderr — alimenté par _drain_logs, lu au crash.
         self._stderr_tail: deque[str] = deque(maxlen=30)
+        # Relevé mémoire du chargement en cours (journal de llama-server) ;
+        # None hors chargement : une fois prêt, plus aucune ligne n'est analysée.
+        self._load_parser: LoadReportParser | None = None
+        # Posé quand le journal du chargement en cours annonce « model loaded » :
+        # réveille la sonde /health au lieu d'attendre la fin de sa pause (jusqu'à
+        # HEALTH_POLL_MAX_SECONDS perdues à chaque démarrage à froid). Neuf à
+        # chaque lancement ; None tant qu'aucun processus n'a été lancé.
+        self._loaded_signal: asyncio.Event | None = None
         # Tâches de drainage des pipes : asyncio ne garde qu'une référence
         # faible vers une tâche ; sans celle-ci, une tâche de drainage pouvait
         # être ramassée par le GC en cours de route, et plus personne ne vidait
         # le pipe (llama-server gèle dès qu'il est plein). Retirées à la fin.
         self._drain_tasks: set[asyncio.Task] = set()
+        # Dernier crash détecté en état READY : code de sortie et diagnostic
+        # (lignes d'erreur, chemins masqués) pour les réponses admin.
+        self.last_crash_returncode: int | None = None
+        self.last_crash_diagnostic: str | None = None
 
     # ── Propriétés publiques ──────────────────────────────────────────────────
+
+    @property
+    def process_exited(self) -> bool:
+        """
+        llama-server s'est arrêté alors que le modèle est encore annoncé READY.
+
+        Le watchdog (_idle_monitor) ne le voit qu'à son prochain passage
+        (IDLE_CHECK_INTERVAL_SECONDS, 30 s par défaut) ; d'ici là, toute requête
+        partait vers un port mort (« All connection attempts failed »).
+        """
+        return (
+            self._state == ModelState.READY
+            and self._process is not None
+            and self._process.returncode is not None
+        )
 
     @property
     def state(self) -> ModelState:
@@ -272,7 +474,16 @@ class ServerManager:
         - Si UNLOADED → lance le chargement (un seul coroutine le fait, les autres attendent).
         Lance une exception si le chargement échoue ou dépasse le timeout.
         """
-        # Fast path — aucun lock nécessaire si déjà prêt
+        # Fast path — aucun lock nécessaire si déjà prêt. Un processus mort
+        # n'est jamais « prêt » : le crash est constaté tout de suite, et le
+        # port rendu (on_unload) ; LocalModelManager recharge alors un manager
+        # neuf. Ce manager-ci ne se relance pas sur un port déjà rendu.
+        if self.process_exited:
+            await self.reap_if_crashed()
+            raise RuntimeError(
+                f"Le modèle '{self._model.id}' s'est arrêté de façon inattendue ; "
+                "il sera rechargé à la prochaine requête."
+            )
         if self._state == ModelState.READY:
             self._last_request_time = time.monotonic()
             return
@@ -298,7 +509,7 @@ class ServerManager:
 
         effective_timeout = (self._model.load_timeout_seconds or settings.model_load_timeout_seconds) + 10
         try:
-            await asyncio.wait_for(event.wait(), timeout=effective_timeout)
+            await wait_for(event.wait(), timeout=effective_timeout)
         except asyncio.TimeoutError as exc:
             # Le délai porte sur le chargement partagé : abandonner l'appelant
             # sans arrêter _load_task libérerait ensuite le manager et son port
@@ -352,11 +563,14 @@ class ServerManager:
         LocalModelManager._is_load_capacity_error (sinon la retry après
         éviction déchargerait d'autres modèles en pure perte).
         """
-        # No-op pour un modèle texte sans empreinte déclarée. Une définition
-        # vision, elle, porte toujours l'empreinte de son projecteur (REG-002).
+        # No-op pour un modèle texte sans empreinte déclarée (ni draft_sha256).
+        # Une définition vision, elle, porte toujours l'empreinte de son projecteur (REG-002).
+        spec = getattr(self._model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             getattr(self._model, "sha256", None) is None
             and "vision" not in (getattr(self._model, "capabilities", ()) or ())
+            and not has_draft_sha
         ):
             return
         try:
@@ -396,6 +610,10 @@ class ServerManager:
                 self._state = ModelState.READY
                 now = time.monotonic()
                 self._last_load_seconds = max(0.0, now - started_at)
+                # Relevé provisoire : le drainage n'a peut-être pas encore lu la
+                # fin du chargement ; il le complètera à la ligne « model loaded ».
+                if self._load_parser is not None:
+                    self._store_load_report(self._load_parser)
                 self._load_start_time = now
                 self._last_request_time = now
 
@@ -417,6 +635,7 @@ class ServerManager:
             outcome = "error"
             log.error("Échec du chargement du modèle '%s' : %s", self._model.id, exc)
             self._load_error = exc
+            self._load_parser = None
             await self._kill_process()
             async with self._state_lock:
                 self._state = ModelState.UNLOADED
@@ -442,13 +661,23 @@ class ServerManager:
 
         env = build_child_env()
 
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
+        self._load_parser = LoadReportParser()
+        self._loaded_signal = asyncio.Event()
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            # Journal serveur : le chemin y figure déjà (ligne « Lancement »).
+            log.error(
+                "llama-server '%s' non lancé (%s) : %s", self._model.id, cmd[0], exc,
+            )
+            self._load_parser = None
+            raise build_spawn_failure(self._model.id, exc) from exc
 
         # Drainer les DEUX pipes : un pipe plein (64 KB) bloque llama-server.
         for pipe in (self._process.stderr, self._process.stdout):
@@ -472,6 +701,15 @@ class ServerManager:
         else:
             decoded = raw.decode(errors="replace").rstrip()
         self._stderr_tail.append(decoded)
+        parser = self._load_parser
+        if parser is not None:
+            parser.feed(decoded)
+            if parser.exhausted:
+                self._load_parser = None
+                self._store_load_report(parser)
+                signal = self._loaded_signal
+                if parser.complete and signal is not None:
+                    signal.set()
         llama_log.debug(decoded)
 
     async def _drain_stream(self, stream: asyncio.StreamReader | None) -> None:
@@ -561,23 +799,17 @@ class ServerManager:
                     await asyncio.sleep(0.15)
                     tail = list(self._stderr_tail)
                     tail_text = "\n  ".join(tail) if tail else "(aucune sortie capturée)"
+                    hint = exit_signal_hint(self._process.returncode)
                     log.error(
-                        "llama-server '%s' mort (code %s) — tail stderr complet :\n  %s",
+                        "llama-server '%s' mort (%s)%s — tail stderr complet :\n  %s",
                         self._model.id,
-                        self._process.returncode,
+                        describe_exit(self._process.returncode),
+                        f". Cause probable : {hint}" if hint else "",
                         tail_text,
                     )
-                    message = (
-                        f"Le modèle '{self._model.id}' n'a pas démarré : le "
-                        f"processus llama-server s'est terminé prématurément "
-                        f"(code {self._process.returncode})."
+                    raise build_load_failure(
+                        self._model.id, self._process.returncode, tail
                     )
-                    if any(m in tail_text.lower() for m in LOAD_CAPACITY_MARKERS):
-                        message += (
-                            " Cause probable : mémoire GPU insuffisante "
-                            "(out of memory)."
-                        )
-                    raise RuntimeError(message)
 
                 try:
                     resp = await client.get(url)
@@ -589,9 +821,18 @@ class ServerManager:
                     pass
 
                 # Jamais au-delà de l'échéance : le timeout de santé reste exact.
-                await _health_poll_sleep(
-                    max(0.0, min(interval, deadline - time.monotonic()))
-                )
+                remaining = max(0.0, deadline - time.monotonic())
+                signal = self._loaded_signal
+                if signal is not None and signal.is_set():
+                    # « model loaded » déjà lu : /health passe à « ok » dans
+                    # l'instant. Sonde courte, sans croissance.
+                    await _health_poll_sleep(min(HEALTH_POLL_INITIAL_SECONDS, remaining))
+                    continue
+                pause = min(interval, remaining)
+                if signal is None:
+                    await _health_poll_sleep(pause)
+                else:
+                    await _wait_signal(signal, pause)
                 interval = min(interval * HEALTH_POLL_BACKOFF, HEALTH_POLL_MAX_SECONDS)
 
         log.error(
@@ -692,7 +933,7 @@ class ServerManager:
             os.killpg(pgid, signal.SIGTERM)
 
             try:
-                await asyncio.wait_for(self._process.wait(), timeout=10.0)
+                await wait_for(self._process.wait(), timeout=10.0)
                 log.debug("llama-server '%s' terminé proprement (PID %d)", self._model.id, pid)
             except asyncio.TimeoutError:
                 log.warning("SIGTERM ignoré, SIGKILL → '%s' PID %d", self._model.id, pid)
@@ -720,7 +961,7 @@ class ServerManager:
         déjà mort, perdre la fin de son journal est sans conséquence.
         """
         try:
-            await asyncio.wait_for(process.wait(), timeout=REAP_WAIT_SECONDS)
+            await wait_for(process.wait(), timeout=REAP_WAIT_SECONDS)
             log.debug("llama-server tué (PID %d)", pid)
             return
         except asyncio.TimeoutError:
@@ -737,7 +978,7 @@ class ServerManager:
                 except Exception:
                     pass
         try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
+            await wait_for(process.wait(), timeout=5.0)
         except Exception:
             log.critical(
                 "Reap de llama-server (PID %d) toujours bloqué après fermeture "
@@ -757,7 +998,13 @@ class ServerManager:
         pas déduire l'inactivité depuis ses propres compteurs pin/unpin.
         """
         interval = settings.idle_check_interval_seconds
-        timeout  = settings.idle_timeout_seconds
+        # Réglage du modèle s'il existe (0 = jamais déchargé pour inactivité),
+        # sinon le réglage global. `is not None` : 0 est une valeur valide.
+        model_timeout = getattr(self._model, "idle_timeout_seconds", None)
+        never_idle_unload = model_timeout == 0
+        timeout = (
+            settings.idle_timeout_seconds if model_timeout is None else model_timeout
+        )
 
         log.debug(
             "Moniteur d'inactivité '%s' démarré (timeout=%ds, check=%ds)",
@@ -789,6 +1036,11 @@ class ServerManager:
             if not self._idle_unload_enabled:
                 continue
 
+            # Réglage du modèle à 0 : jamais déchargé pour inactivité (l'éviction
+            # LRU s'applique toujours). Le crash reste surveillé, d'où le `continue`.
+            if never_idle_unload:
+                continue
+
             # INVARIANT : un modèle avec des requêtes actives ne doit jamais être
             # déchargé. Un stream plus long qu'idle_timeout ne rafraîchit
             # _last_request_time qu'à son admission — sans ce garde-fou, le
@@ -804,38 +1056,90 @@ class ServerManager:
                     "Inactivité détectée sur '%s' (%.0fs sans requête) — déchargement.",
                     self._model.id, idle_for,
                 )
+                self._emit_event("idle_unloaded", {"idle_seconds": round(idle_for, 1)})
                 await self.unload(reason=f"inactivité ({idle_for:.0f}s)")
                 break
 
-    async def _mark_crashed(self) -> None:
+    async def reap_if_crashed(self) -> bool:
+        """
+        Constate un crash de llama-server sans attendre le watchdog.
+
+        Retourne True si ce manager vient d'être marqué UNLOADED (port rendu
+        via on_unload) : l'appelant doit alors recharger un manager neuf.
+        """
+        if not self.process_exited:
+            return False
+        # Laisser _drain_stream vider les pipes : le tail explique le crash.
+        await asyncio.sleep(0.15)
+        return await self._mark_crashed()
+
+    async def _mark_crashed(self) -> bool:
         """
         Nettoyage dédié au crash de llama-server détecté en état READY.
         N'annule PAS la tâche courante (contrairement à unload()) : il est
         appelé DEPUIS _idle_monitor (donc self._idle_task). Libère le port
         (on_unload) et signale le changement de capacité (on_capacity_change).
+
+        Idempotent : le watchdog et une requête (reap_if_crashed) peuvent
+        constater le même crash ; seul le premier nettoie et journalise.
         """
-        returncode = self._process.returncode if self._process else None
+        async with self._state_lock:
+            if not self.process_exited:
+                return False
+            returncode = self._process.returncode
+            self._state = ModelState.UNLOADED
+            self._process = None
+
         tail = list(self._stderr_tail)
         tail_text = "\n  ".join(tail) if tail else "(aucune sortie capturée)"
+        self.last_crash_returncode = returncode
+        self.last_crash_diagnostic = load_failure_diagnostic(tail)
+        hint = exit_signal_hint(returncode)
         log.error(
-            "llama-server '%s' a crashé en état READY (code %s) — VRAM libérée, "
-            "modèle marqué UNLOADED.\nStderr (dernières %d lignes) :\n  %s",
-            self._model.id, returncode, len(tail), tail_text,
+            "llama-server '%s' a crashé en état READY (%s) — VRAM libérée, "
+            "modèle marqué UNLOADED.%s\nStderr (dernières %d lignes) :\n  %s",
+            self._model.id, describe_exit(returncode),
+            f" Cause probable : {hint}." if hint else "",
+            len(tail), tail_text,
         )
 
-        async with self._state_lock:
-            self._state = ModelState.UNLOADED
-        self._process = None
-
+        self._emit_event("crashed", {
+            "returncode": returncode, "diagnostic": self.last_crash_diagnostic,
+        })
         if self._on_unload:
             self._on_unload(self._model.id)
         if self._on_capacity_change:
             self._on_capacity_change()
+        return True
+
+    def _emit_event(self, kind: str, data: dict) -> None:
+        """Transmet un événement au gestionnaire ; jamais bloquant ni fatal."""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(kind, data)
+        except Exception:  # noqa: BLE001 — un journal ne casse jamais le cycle de vie
+            log.exception("Événement '%s' de '%s' non transmis", kind, self._model.id)
+
+    def _store_load_report(self, parser: LoadReportParser) -> None:
+        """Conserve le relevé mémoire du chargement (voir `load_report`)."""
+        report = parser.report()
+        if report is None:
+            return
+        model_dict = self._model.to_dict() if hasattr(self._model, "to_dict") else {}
+        load_report.remember(
+            self._model.id,
+            report,
+            llama_params=model_dict.get("llama_params"),
+            speculative=model_dict.get("speculative"),
+            measured_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
 
     # ── Statut ────────────────────────────────────────────────────────────────
 
     def status(self) -> dict:
         """Retourne un dict de statut pour l'endpoint /admin/status."""
+        model_dict = self._model.to_dict() if hasattr(self._model, "to_dict") else {}
         return {
             "id": self._model.id,
             "description": self._model.description,
@@ -854,23 +1158,9 @@ class ServerManager:
                 else None
             ),
             "active_requests": self._active_requests,
-            "llama_params": {
-                "n_gpu_layers": self._model.llama_params.n_gpu_layers,
-                "ctx_size": self._model.llama_params.ctx_size,
-                "parallel": self._model.llama_params.parallel,
-                "flash_attn": self._model.llama_params.flash_attn,
-                "cache_type_k": self._model.llama_params.cache_type_k,
-                "cache_type_v": self._model.llama_params.cache_type_v,
-                "cpu_moe": self._model.llama_params.cpu_moe,
-            },
-            "speculative": (
-                {
-                    "type": self._model.speculative.type,
-                    "draft_max": self._model.speculative.draft_max,
-                    "draft_min": self._model.speculative.draft_min,
-                    "draft_p_min": self._model.speculative.draft_p_min,
-                }
-                if self._model.speculative is not None
-                else None
-            ),
+            "llama_params": model_dict.get("llama_params"),
+            "speculative": model_dict.get("speculative"),
+            "mmproj_path": str(self._model.mmproj_path) if getattr(self._model, "mmproj_path", None) else None,
+            "load_timeout_seconds": getattr(self._model, "load_timeout_seconds", None),
+            "sha256_configured": bool(getattr(self._model, "sha256", None)),
         }

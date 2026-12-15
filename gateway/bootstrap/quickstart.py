@@ -274,6 +274,7 @@ def select_for_host(host: HostFacts, requested: str, *, allow_no_gpu: bool) -> S
 # ── Proxy sortant des téléchargements ─────────────────────────────────────────
 
 PROXY_ENV_VARS = ("https_proxy", "HTTPS_PROXY")      # même ordre que curl
+DOWNLOAD_PROXY_SOURCE = "DOWNLOAD_PROXY"              # origine annoncée d'un proxy déjà posé pour le service
 
 
 def outbound_proxy(
@@ -287,22 +288,37 @@ def outbound_proxy(
     git et pip ont déjà suivi pendant l'installation. Une valeur inutilisable
     arrête la commande : l'ignorer mènerait à un délai dépassé inexpliqué.
     """
-    candidates = [("DOWNLOAD_PROXY", configured)]
+    candidates = [(DOWNLOAD_PROXY_SOURCE, configured)]
     candidates += [(name, environ.get(name, "")) for name in PROXY_ENV_VARS]
     for name, value in candidates:
         if not (value or "").strip():
             continue
-        source = name if name == "DOWNLOAD_PROXY" else f"{name} de l'environnement"
+        source = name if name == DOWNLOAD_PROXY_SOURCE else f"{name} de l'environnement"
         try:
             return public_https.parse_proxy(value), source
         except public_https.PublicHttpsError as exc:
             remedy = (
-                "corrigez-la dans le fichier d'environnement du service" if name == "DOWNLOAD_PROXY"
+                "corrigez-la dans le fichier d'environnement du service" if name == DOWNLOAD_PROXY_SOURCE
                 else "renseignez DOWNLOAD_PROXY=http://hôte:port dans le fichier d'environnement "
                      f"du service, ou retirez {name} pour une connexion directe"
             )
             raise QuickstartError(f"{source} : {exc} — {remedy}") from exc
     return None
+
+
+def persist_download_proxy(env_file: Path, proxy: public_https.Proxy) -> bool:
+    """
+    `DOWNLOAD_PROXY` ← le proxy suivi par la commande, s'il n'y en a pas déjà un.
+
+    Le service ne voit pas le `https_proxy` de l'opérateur (systemd ne lit ni
+    /etc/environment ni le profil du shell) : sans cette clé, la console
+    d'administration (`/admin/hub/*`) téléchargerait en direct. True si le
+    fichier a changé — le service doit alors redémarrer pour la lire.
+    """
+    try:
+        return service_env.record_download_proxy(env_file, str(proxy))
+    except service_env.ServiceEnvError as exc:
+        raise QuickstartError(f"{env_file} non modifié : {exc}") from exc
 
 
 def runtime_transport(proxy: public_https.Proxy | None) -> Any | None:
@@ -363,12 +379,10 @@ def _tail(text: str, lines: int = 6) -> str:
 
 def find_devices(output: str, kind: str) -> list[str]:
     """Lignes `<kind><n>: …` de `llama-server --list-devices` (« MTL0: Apple M5 Pro (…) »)."""
-    found = []
-    for line in output.splitlines():
-        match = _DEVICE_LINE.match(line)
-        if match and re.fullmatch(rf"{re.escape(kind)}\d+", match.group(1)):
-            found.append(line.strip())
-    return found
+    return [
+        line.strip() for line in output.splitlines()
+        if (match := _DEVICE_LINE.match(line)) and re.fullmatch(rf"{re.escape(kind)}\d+", match.group(1))
+    ]
 
 
 def check_devices(binary: Path, probe: Probe, backend: str) -> str:
@@ -482,9 +496,7 @@ def _prepare_runtime_root(root: Path) -> Path:
 
 
 def _points_to(link: Path, target: Path) -> bool:
-    if not link.is_symlink():
-        return False
-    return (link.parent / os.readlink(link)).resolve() == target.resolve()
+    return link.is_symlink() and (link.parent / os.readlink(link)).resolve() == target.resolve()
 
 
 def switch_current(root: Path, target: Path) -> bool:
@@ -802,7 +814,9 @@ def cmake_configure_args(backend: str, extra: Sequence[str] = ()) -> list[str]:
         f"-DLLAMA_BUILD_COMMIT={RELEASE_COMMIT[:9]}",
     ]
     if backend == BUILD_CUDA:
-        args.append("-DGGML_CUDA=ON")
+        # GGML_CUDA_FA_ALL_QUANTS active les kernels Flash Attention CUDA pour
+        # les caches KV quantifiés (q8_0, q4_0…), essentiels en production.
+        args += ["-DGGML_CUDA=ON", "-DGGML_CUDA_FA_ALL_QUANTS=ON"]
     elif backend == BUILD_METAL:
         args += ["-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON"]
     return args + list(extra)
@@ -947,6 +961,29 @@ def resolve_hub_model(
     """`org/nom[:quantisation]` → entrée épinglée à l'instant. Lève `hub.HubError`."""
     options: dict[str, Any] = {} if transport is None else {"transport": transport}
     return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, **options))
+
+
+def hub_sizing(resolution: hub.Resolution, *, transport: Any | None = None) -> hub.Sizing:
+    """Coût KV du dépôt, lu sur l'en-tête GGUF distant ; grossier si l'en-tête est illisible."""
+    options: dict[str, Any] = {} if transport is None else {"transport": transport}
+    header = asyncio.run(hub.probe_header(resolution.source, resolution.variant, **options))
+    return hub.sizing_of(header, resolution.source)
+
+
+def hub_projector_check(
+    resolution: hub.Resolution, projector: hub.Projector, *, transport: Any | None = None,
+) -> hub.ProjectorCheck:
+    """Compatibilité d'un projecteur avec le modèle texte, lue sur les deux en-têtes distants."""
+    options: dict[str, Any] = {} if transport is None else {"transport": transport}
+
+    async def run() -> hub.ProjectorCheck:
+        text, image = await asyncio.gather(
+            hub.probe_header(resolution.source, resolution.variant, **options),
+            hub.probe_projector(resolution.source, projector, **options),
+        )
+        return hub.check_projector(image, text.embedding_length if text else None)
+
+    return asyncio.run(run())
 
 
 def _weights_name(files: Sequence[Any]) -> str | None:
@@ -1504,9 +1541,7 @@ def ensure_first_user(client: AdminClient, username: str, *, issue_key: bool) ->
     if client.user_exists(username):
         return FirstUser(created=False)
     client.create_user(username)
-    if not issue_key:
-        return FirstUser(created=True)
-    return FirstUser(created=True, api_key=client.create_key(username))
+    return FirstUser(created=True, api_key=client.create_key(username) if issue_key else None)
 
 
 __all__ = [

@@ -171,12 +171,78 @@ def test_la_cle_interne_placeholder_est_remplacee_au_demarrage(monkeypatch):
     """
     monkeypatch.setattr(settings, "internal_api_key", "CHANGE_ME_INTERNAL_KEY")
     monkeypatch.setattr(settings, "cluster_mode", "local")
+    # Le lifespan pose ce marqueur sur le `settings` global : restauré au teardown.
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
 
     with TestClient(main.app):
         assert not settings.internal_api_key_is_placeholder()
         assert len(settings.internal_api_key) >= 32
         # Contrôle positif : la clé tirée est bien celle transmise au backend.
         assert build_child_env()["LLAMA_API_KEY"] == settings.internal_api_key
+
+
+# ── SEC-019 : clé interne courte acceptée en mode local ──────────────────────
+
+def test_une_cle_interne_trop_courte_est_remplacee_au_demarrage(monkeypatch, caplog):
+    """
+    Défaut corrigé : seule la valeur `CHANGE_ME_*` était remplacée ; une clé
+    courte mais distincte (« llama », « 1234 ») restait la clé du canal
+    gateway ↔ llama-server, devinable sur le loopback. Même traitement
+    désormais que le placeholder : une clé aléatoire pour ce processus.
+    """
+    courte = "cle-interne-courte-" + "z" * 12  # 31 caractères
+    monkeypatch.setattr(settings, "internal_api_key", courte)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        with TestClient(main.app):
+            assert settings.internal_api_key != courte
+            assert not settings.internal_api_key_is_weak()
+            assert settings.internal_api_key_was_generated()
+            # Contrôle positif : la clé tirée est bien celle transmise au backend.
+            assert build_child_env()["LLAMA_API_KEY"] == settings.internal_api_key
+
+    journal = "\n".join(r.getMessage() for r in caplog.records)
+    assert "INTERNAL_API_KEY trop courte (31 caractères ; 32 minimum)" in journal
+    assert courte not in journal
+
+
+def test_une_cle_interne_de_32_caracteres_est_conservee(monkeypatch):
+    """Contrôle positif du seuil : une clé de 32 caractères n'est pas remplacée."""
+    suffisante = "k" * 32
+    monkeypatch.setattr(settings, "internal_api_key", suffisante)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
+
+    with TestClient(main.app):
+        assert settings.internal_api_key == suffisante
+        assert not settings.internal_api_key_was_generated()
+        assert build_child_env()["LLAMA_API_KEY"] == suffisante
+
+
+@pytest.mark.parametrize(
+    ("cle", "attendu"),
+    [("cle-interne-courte-" + "z" * 12, "warn"), ("k" * 32, "pass")],
+)
+def test_ready_signale_une_cle_interne_remplacee_au_demarrage(monkeypatch, cle, attendu):
+    """
+    La clé faible est remplacée en mémoire avant le premier `/ready` : sans le
+    marqueur posé par le lifespan, le contrôle `secrets` verrait une clé forte
+    et annoncerait « pass » alors que l'EnvironmentFile reste à corriger.
+    La clé de 32 caractères est le contrôle positif (rien à signaler).
+    """
+    monkeypatch.setattr(settings, "internal_api_key", cle)
+    monkeypatch.setattr(settings, "cluster_mode", "local")
+    monkeypatch.setattr(settings, "_internal_api_key_generated", False)
+
+    with TestClient(main.app) as client:
+        resp = client.get(
+            "/ready", headers={"Authorization": f"Bearer {settings.admin_secret}"}
+        )
+
+    assert resp.json()["checks"]["secrets"] == attendu, resp.text
+    assert cle not in resp.text
 
 
 # ── DP-002 : le data-plane suivait les proxies d'environnement ───────────────
@@ -343,6 +409,8 @@ class _ServeurFactice:
     def __init__(self, model_id: str = "drain-test") -> None:
         self._stderr_tail: deque[str] = deque(maxlen=30)
         self._model = type("_M", (), {"id": model_id})()
+        # Pas de chargement en cours : aucun relevé mémoire à alimenter.
+        self._load_parser = None
 
 
 def _drainer(programme: str) -> _ServeurFactice:

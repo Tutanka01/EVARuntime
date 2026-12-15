@@ -283,7 +283,7 @@ async def test_startup_attestation_populates_shared_cache(monkeypatch, tmp_path)
 
     monkeypatch.setattr(main.settings, "cluster_mode", "local")
     monkeypatch.setattr(main, "enforce_llama_min_build", AsyncMock(return_value=True))
-    await main._validate_inference_runtime([model])
+    await main._attest_startup_artifacts([model])
     assert counter.calls == 1, "le démarrage hache le GGUF déclaré"
 
     mgr = make_manager(model, monkeypatch, calls)

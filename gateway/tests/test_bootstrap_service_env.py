@@ -146,6 +146,94 @@ def test_hardening_does_not_overwrite_a_concurrent_edit(
     assert "OPERATOR_NOTE=keep-me" in target.read_text(encoding="utf-8")
 
 
+def test_hardening_appends_missing_runtime_keys_under_its_own_header(tmp_path: Path) -> None:
+    target = tmp_path / "env"
+    target.write_text("ADMIN_SECRET=secret-qui-ne-doit-pas-bouger", encoding="utf-8")
+    target.chmod(0o600)
+
+    service_env.harden_runtime_environment(
+        target, binary=Path("/opt/llama.cpp/current/llama-server"), min_build=6120
+    )
+
+    assert target.read_text(encoding="utf-8") == (
+        "ADMIN_SECRET=secret-qui-ne-doit-pas-bouger\n"
+        "\n# Runtime attesté par bootstrap-apply\n"
+        "LLAMA_SERVER_BIN=/opt/llama.cpp/current/llama-server\n"
+        "LLAMA_SERVER_MIN_BUILD=6120\n"
+    )
+
+
+# ── DOWNLOAD_PROXY : le proxy de l'opérateur, posé pour le service ────────────
+
+PROXY = "http://proxy.example.test:3128"
+
+
+def test_download_proxy_is_appended_and_read_by_the_real_settings(tmp_path: Path) -> None:
+    target = _env(tmp_path / "env")
+    before = target.read_text(encoding="utf-8")
+
+    assert service_env.record_download_proxy(target, PROXY) is True
+
+    text = target.read_text(encoding="utf-8")
+    assert text.startswith(before), "le reste du fichier ne bouge pas"
+    assert text.endswith(f"DOWNLOAD_PROXY={PROXY}\n")
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert load_settings_from_env_file(target).download_proxy == PROXY
+    # Idempotent : la seconde fois, rien n'est réécrit.
+    inode = target.stat().st_ino
+    assert service_env.record_download_proxy(target, PROXY) is False
+    assert target.stat().st_ino == inode
+
+
+def test_download_proxy_never_replaces_the_operator_choice(tmp_path: Path) -> None:
+    target = _env(tmp_path / "env")
+    target.write_text(
+        target.read_text(encoding="utf-8") + "export DOWNLOAD_PROXY = http://choisi.example.test:8080\n",
+        encoding="utf-8",
+    )
+    before = target.read_bytes()
+
+    assert service_env.record_download_proxy(target, PROXY) is False
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("empty", ["DOWNLOAD_PROXY=", 'DOWNLOAD_PROXY=""', "DOWNLOAD_PROXY=  # à remplir"])
+def test_download_proxy_fills_an_empty_key_in_place(tmp_path: Path, empty: str) -> None:
+    target = _env(tmp_path / "env")
+    target.write_text(
+        target.read_text(encoding="utf-8") + f"{empty}\nAFTER=kept\n", encoding="utf-8",
+    )
+
+    assert service_env.record_download_proxy(target, PROXY) is True
+
+    lines = target.read_text(encoding="utf-8").splitlines()
+    assert lines[-2:] == [f"DOWNLOAD_PROXY={PROXY}", "AFTER=kept"]
+    assert sum(line.startswith("DOWNLOAD_PROXY") for line in lines) == 1
+
+
+def test_download_proxy_ignores_the_commented_template_line(tmp_path: Path) -> None:
+    target = _env(tmp_path / "env")
+    target.write_text(
+        target.read_text(encoding="utf-8") + "# DOWNLOAD_PROXY=http://proxy.example.org:3128\n",
+        encoding="utf-8",
+    )
+
+    assert service_env.record_download_proxy(target, PROXY) is True
+
+    text = target.read_text(encoding="utf-8")
+    assert "# DOWNLOAD_PROXY=http://proxy.example.org:3128\n" in text
+    assert load_settings_from_env_file(target).download_proxy == PROXY
+
+
+@pytest.mark.parametrize("unsafe", ["", " http://p:3128", "http://p:3128\nADMIN_SECRET=x", "http://p:3128#x", 'http://"p":1'])
+def test_download_proxy_refuses_an_unsafe_value(tmp_path: Path, unsafe: str) -> None:
+    target = _env(tmp_path / "env")
+    before = target.read_bytes()
+    with pytest.raises(service_env.ServiceEnvError, match="non sûr"):
+        service_env.record_download_proxy(target, unsafe)
+    assert target.read_bytes() == before
+
+
 def test_bootstrap_apply_really_publishes_the_runtime_environment() -> None:
     """Contrôle de raccord : le module testé ci-dessus est appelé par la CLI."""
     source = inspect.getsource(cli.bootstrap_apply)

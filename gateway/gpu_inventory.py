@@ -26,6 +26,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Generic, Literal, Mapping, Protocol, Sequence, TypeVar
 
+from aio_compat import wait_for
+
 
 # ``nounits`` rend les valeurs de mémoire stables et faciles à parser (MiB).
 # L'UUID est conservé dans la même ligne afin de ne jamais dépendre d'un index
@@ -442,12 +444,6 @@ class GpuVramMeasurement:
         return payload
 
 
-# Noms courts conservés pour rendre l'API facile à découvrir dans les tests et
-# les intégrations internes.
-GpuMemorySample = GpuVramSample
-GpuMemoryMeasurement = GpuVramMeasurement
-
-
 def _parse_rows(text: str) -> tuple[list[GpuVramSample], int]:
     """Parse les lignes et renvoie aussi le nombre de lignes irrécupérables."""
     samples: list[GpuVramSample] = []
@@ -605,7 +601,7 @@ async def probe_gpu_memory(
         )
 
     try:
-        stdout, _ = await asyncio.wait_for(
+        stdout, _ = await wait_for(
             process.communicate(), timeout=timeout
         )
     except asyncio.TimeoutError:
@@ -728,7 +724,3 @@ async def probe_gpu_memory(
         )
 
     return GpuVramMeasurement.measured(raw, decorated, visible_uuids)
-
-
-# Alias explicite pour les appelants qui parlent de VRAM plutôt que de mémoire.
-probe_gpu_vram = probe_gpu_memory

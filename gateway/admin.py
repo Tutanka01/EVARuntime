@@ -9,6 +9,7 @@ avec l'API OpenAI.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from dataclasses import dataclass, replace
@@ -17,11 +18,19 @@ from typing import Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 import database as db
+import hub_pull
+import load_report
+import model_events
 from auth import require_admin
+from bootstrap import hub
+from bootstrap import quickstart as qs
+from bootstrap.gguf_meta import GgufError, inspect_gguf
 from cluster.cluster_manager import ClusterUnloadUncertainError
 from config import settings
+from llama_version import probe_llama_version
 from model_registry import ModelDefinition, ModelRegistry, RegistrySnapshot
 from model_manager import (
     CapacityQueueFull,
@@ -29,16 +38,25 @@ from model_manager import (
     ModelBusyError,
     model_manager,
 )
+from server_manager import admin_load_error_message
 from schemas import (
     BootstrapModelSync,
     GatewayStatus,
+    HubPullJobResponse,
+    HubPullRequest,
+    HubResolveRequest,
+    HubResolveResponse,
     KeyCreate,
     KeyCreateResponse,
     KeyResponse,
     LlamaParamsSchema,
     ModelEntryCreate,
     ModelEntryUpdate,
+    ModelFilesResponse,
+    ModelInspectRequest,
+    ModelInspectResponse,
     ModelStatusResponse,
+    SystemHardwareResponse,
     UsageEntry,
     UsageSummaryEntry,
     UserAnonymizeResponse,
@@ -46,6 +64,7 @@ from schemas import (
     UserResponse,
     UserUpdate,
 )
+from tuning import build_tuning_presets, detect_hardware_profile
 
 log = logging.getLogger(__name__)
 
@@ -423,6 +442,26 @@ def _refuse_provisional_mutation(model_id: str) -> None:
         )
 
 
+def _refuse_while_lab_reserved(model_id: str) -> None:
+    """
+    409 si le labo de performance tient le modèle (`perf_lab.py`).
+
+    Changer, décharger ou supprimer un modèle pendant une expérience fausserait
+    la comparaison (la référence ne serait plus la configuration mesurée) ou
+    tuerait un essai en cours. Annuler l'expérience rend le modèle aussitôt.
+    """
+    is_reserved = getattr(model_manager, "is_reserved", None)
+    if is_reserved is not None and is_reserved(model_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Le modèle '{model_id}' est réservé par une expérience du labo de "
+                "performance : attendez sa fin, ou annulez-la "
+                "(POST /admin/experiments/{id}/cancel)."
+            ),
+        )
+
+
 def _refuse_registry_mutation_during_bootstrap() -> None:
     manager_id = id(model_manager)
     active = [
@@ -449,21 +488,39 @@ async def get_status(_: None = Depends(require_admin)) -> dict:
     transitions bootstrap-sync en cours (un `rolling_back` y explique un 409
     sur les mutations du registre).
     """
+    status = model_manager.status()
+    _overlay_idle_timeout(status["models"])
     return {
         "status": "ok",
-        **model_manager.status(),
+        **status,
         "bootstrap_transitions": bootstrap_transitions_status(),
     }
 
 
 # ── Registre des modèles ──────────────────────────────────────────────────────
 
+def _overlay_idle_timeout(entries: list[dict]) -> list[dict]:
+    """
+    Aligne `idle_timeout_seconds` et `pin_to_node` du statut sur le registre
+    (comme `vram_gb`) : le manager chargé garde la définition capturée au
+    chargement, et une entrée déchargée n'en porte pas. Un PATCH y est donc
+    visible aussitôt.
+    """
+    for entry in entries:
+        model = model_manager.registry.get(entry["id"])
+        entry["idle_timeout_seconds"] = (
+            getattr(model, "idle_timeout_seconds", None) if model else None
+        )
+        entry["pin_to_node"] = getattr(model, "pin_to_node", None) if model else None
+    return entries
+
+
 @router.get("/models", response_model=list[ModelStatusResponse])
 async def list_models(_: None = Depends(require_admin)) -> list[dict]:
     """
     Liste tous les modèles du registre avec leur état live (chargé / déchargé).
     """
-    return model_manager.status()["models"]
+    return _overlay_idle_timeout(model_manager.status()["models"])
 
 
 @router.post("/models/{model_id}/bootstrap-sync")
@@ -741,6 +798,466 @@ async def bootstrap_sync_model(
         }
 
 
+_MAX_DISCOVERED_GGUF_FILES = 200
+_MAX_SCAN_DEPTH = 3
+
+
+def _scan_allowed_gguf_files(allowed_dirs: list[str]) -> list[dict]:
+    """
+    Liste les fichiers .gguf présents sous ``ALLOWED_MODEL_DIRS`` (profondeur et
+    nombre bornés, sans suivre de lien symbolique sortant de l'allowlist).
+    """
+    resolved_roots: list[Path] = []
+    for raw in allowed_dirs:
+        try:
+            root = Path(raw).resolve()
+        except OSError:
+            continue
+        if root.is_dir() and root not in resolved_roots:
+            resolved_roots.append(root)
+
+    seen: set[Path] = set()
+    entries: list[dict] = []
+
+    def _walk(directory: Path, root: Path, depth: int) -> None:
+        if depth > _MAX_SCAN_DEPTH or len(entries) >= _MAX_DISCOVERED_GGUF_FILES:
+            return
+        try:
+            children = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            if len(entries) >= _MAX_DISCOVERED_GGUF_FILES:
+                return
+            try:
+                resolved = child.resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_dir():
+                _walk(resolved, root, depth + 1)
+            elif resolved.is_file() and resolved.suffix.lower() == ".gguf":
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    size_bytes = resolved.stat().st_size
+                except OSError:
+                    continue
+                lower_name = resolved.name.lower()
+                entries.append({
+                    "path": str(resolved),
+                    "name": resolved.name,
+                    "size_gb": round(size_bytes / (1024 ** 3), 2),
+                    "is_mmproj": "mmproj" in lower_name,
+                })
+
+    for root in resolved_roots:
+        _walk(root, root, 0)
+
+    entries.sort(key=lambda item: item["path"])
+    return entries
+
+
+@router.get("/models/files", response_model=ModelFilesResponse)
+async def list_model_files(
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Liste les fichiers .gguf découvrables dans ``ALLOWED_MODEL_DIRS``.
+    En mode cluster ou sans allowlist configurée, renvoie une liste vide.
+    """
+    allowed = list(settings.allowed_model_dirs or [])
+    if settings.cluster_mode != "local" or not allowed:
+        return {"allowed_dirs": allowed, "files": []}
+    files = await asyncio.to_thread(_scan_allowed_gguf_files, allowed)
+    return {"allowed_dirs": allowed, "files": files}
+
+
+@router.post("/models/inspect", response_model=ModelInspectResponse)
+async def inspect_model_file(
+    body: ModelInspectRequest,
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Inspecte l'en-tête d'un fichier GGUF autorisé et génère 3 profils de tuning
+    adaptés au matériel courant (Équilibré, Vitesse Max & Agents, Qualité).
+    """
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail="L'inspection GGUF locale n'est disponible qu'en mode local.",
+        )
+    try:
+        validated_path = model_manager.registry._validate_model_path(body.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not validated_path.is_file():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Fichier GGUF introuvable sur le serveur : {validated_path}",
+        )
+
+    try:
+        header = await asyncio.to_thread(inspect_gguf, validated_path)
+    except GgufError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    status_data = model_manager.status()
+    vram_budget = status_data.get("vram_budget") or {}
+    hw = detect_hardware_profile(
+        total_vram_gb=float(vram_budget.get("total_gb") or settings.total_vram_gb),
+        budget_net_gb=float(
+            vram_budget.get("budget_net_gb") or settings.effective_vram_budget_gb()
+        ),
+        gpu_measurement=vram_budget.get("gpu_measurement"),
+    )
+    presets = build_tuning_presets(header, hw)
+    quant_types = (
+        sorted(header.tensors.bytes_by_type.keys())
+        if header.tensors and header.tensors.bytes_by_type
+        else []
+    )
+    return {
+        "gguf": {
+            "path": str(validated_path),
+            "file_size_gb": round(header.file_size / (1024 ** 3), 2),
+            "architecture": header.architecture,
+            "model_name": header.model_name,
+            "block_count": header.block_count,
+            "context_length": header.context_length,
+            "is_moe": header.is_moe,
+            "expert_count": header.expert_count,
+            "expert_used_count": header.expert_used_count,
+            "has_mtp": header.has_mtp,
+            "nextn_predict_layers": header.nextn_predict_layers,
+            "quantization_types": quant_types,
+        },
+        "hardware": hw.to_dict(),
+        "presets": presets,
+    }
+
+
+# ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────
+
+def _require_local_hub() -> None:
+    if settings.cluster_mode != "local":
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Le téléchargement depuis Hugging Face n'est disponible qu'en mode local : "
+                "en cluster, les modèles vivent sur les nœuds."
+            ),
+        )
+
+
+def _hub_transport(*, timeout: float | None = None):
+    try:
+        return hub_pull.outbound_transport(
+            str(settings.download_proxy or ""), os.environ, timeout=timeout,
+        )
+    except hub_pull.HubPullError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+async def _resolve_hub_reference(text: str, transport) -> hub.Resolution | JSONResponse:
+    """Résolution du Hub, ses refus traduits en HTTP. Sans conversion de confiance : 422 + candidates."""
+    try:
+        return await hub.resolve(hub.parse_reference(text), hub_pull.load_catalog(), transport=transport)
+    except hub.NoConversion as exc:
+        return JSONResponse(
+            status_code=422, content={"detail": str(exc), "candidates": list(exc.candidates)},
+        )
+    except hub.InvalidReference as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except hub.NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except hub.HubUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except hub.HubError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _register_hub_entry(raw: dict) -> None:
+    """Enregistre l'entrée d'un téléchargement terminé, par la validation de POST /admin/models."""
+    try:
+        # Aller-retour JSON : exactement ce que la CLI envoie à POST /admin/models.
+        body = ModelEntryCreate.model_validate_json(json.dumps(raw))
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise hub_pull.HubPullError(f"entrée de registre invalide : {first.get('msg', exc)}") from exc
+    try:
+        await _register_model_entry(body)
+    except HTTPException as exc:
+        raise hub_pull.HubPullError(str(exc.detail), exc.status_code) from exc
+
+
+@router.post(
+    "/hub/resolve",
+    response_model=HubResolveResponse,
+    responses={422: {"description": (
+        "Référence refusée ; sans GGUF de confiance, `candidates` liste les conversions de tiers"
+    )}},
+)
+async def resolve_hub_model(
+    body: HubResolveRequest,
+    _: None = Depends(require_admin),
+):
+    """
+    Estime un dépôt Hugging Face AVANT tout téléchargement.
+
+    Le dépôt GGUF est choisi comme par `evaruntime models pull` (éditeur, puis
+    ggml-org ; jamais un tiers d'office) et sa révision épinglée. L'en-tête GGUF
+    est lu à distance sur ses premiers mégaoctets : il donne le coût du cache KV
+    par token, donc la mémoire de chaque quantisation au contexte demandé, le
+    plus grand contexte qui tient, et la quantisation conseillée — la plus
+    fidèle qui tient dans le budget. Rien n'est écrit sur disque.
+    """
+    _require_local_hub()
+    transport = _hub_transport(timeout=hub.API_TIMEOUT_SECONDS)
+    resolution = await _resolve_hub_reference(body.reference, transport)
+    if isinstance(resolution, JSONResponse):
+        return resolution
+    sizing = await hub_pull.sizing_for(resolution, transport=transport)
+    checks = await hub_pull.projector_checks(resolution, sizing, transport=transport)
+    return hub_pull.describe(
+        resolution,
+        sizing,
+        catalog=hub_pull.load_catalog(),
+        budget_gb=_max_model_capacity_gb() or 0.0,
+        ctx_size=body.ctx_size,
+        registered=lambda model_id: model_manager.registry.get(model_id) is not None,
+        directory=hub_pull.download_dir(settings.allowed_model_dirs or []),
+        outbound_proxy=hub_pull.proxy_of(transport),
+        projectors=checks,
+    )
+
+
+async def _with_requested_projector(
+    resolution: hub.Resolution, body: HubPullRequest, sizing: hub.Sizing, catalog, transport,
+) -> hub.Resolution:
+    """La vision demandée par la console, vérifiée avant tout octet téléchargé."""
+    if not body.vision:
+        if body.projector is not None:
+            raise HTTPException(status_code=422, detail="« projector » n'a de sens qu'avec « vision » activée.")
+        return resolution
+    if body.purpose != "model":
+        raise HTTPException(status_code=422, detail="Un draft sert au texte seul : retirez « vision ».")
+    if resolution.catalogued:
+        if "vision" in resolution.entry.runtime.capabilities:
+            return resolution
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"« {resolution.entry.id} » est une entrée revue du catalogue, sans vision : "
+                "son contenu est fixé par le catalogue."
+            ),
+        )
+    source = resolution.source
+    try:
+        if body.projector is not None:
+            projector = hub.pick_projector(source.projectors, body.projector, source.repo_id)
+            candidates: tuple[hub.Projector, ...] = (projector,)
+        else:
+            # Sans choix explicite : celui que l'estimation recommande, jamais un incompatible.
+            candidates = source.projectors
+            hub.pick_projector(candidates, None, source.repo_id)       # dépôt sans projecteur : 422
+    except hub.HubError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    checks = await hub_pull.projector_checks(
+        resolution, sizing, transport=transport, only=candidates[0] if len(candidates) == 1 else None,
+    )
+    usable = tuple(p for p in candidates if checks[p.label].status != hub.PROJECTOR_INCOMPATIBLE)
+    if not usable:
+        refused = "; ".join(f"{p.label} : {checks[p.label].detail}" for p in candidates)
+        raise HTTPException(status_code=422, detail=f"Projecteur refusé — {refused}.")
+    return hub.with_projector(resolution, hub.pick_projector(usable, None, source.repo_id), catalog)
+
+
+@router.post("/hub/pulls", response_model=HubPullJobResponse, status_code=202)
+async def start_hub_pull(
+    body: HubPullRequest,
+    _: None = Depends(require_admin),
+):
+    """
+    Télécharge une quantisation estimée par /admin/hub/resolve, puis l'enregistre désactivée.
+
+    Tout est vérifié AVANT le départ du job : même révision qu'à l'estimation,
+    contexte admis par le modèle, estimation dans le budget, identifiant libre,
+    licence acceptée. Le job (un seul à la fois) impose ensuite révision et
+    SHA-256, reprend un partiel, et enregistre le modèle `enabled: false` par la
+    validation de POST /admin/models. Aucune recette du premier token : activez
+    le modèle depuis la console, puis mesurez-le par le benchmark.
+    """
+    _require_local_hub()
+    if hub_pull.hub_pull_runner.is_running:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Un téléchargement est déjà en cours (job {hub_pull.hub_pull_runner.active_job_id}). "
+                "Attendez sa fin ou annulez-le."
+            ),
+        )
+    directory = hub_pull.download_dir(settings.allowed_model_dirs or [])
+    problem = hub_pull.download_problem(directory)
+    if problem is not None or directory is None:
+        raise HTTPException(status_code=409, detail=problem)
+    try:
+        selector = hub.parse_reference(body.reference).selector
+    except hub.InvalidReference as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if selector is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Précisez la quantisation : org/nom:QUANTISATION, telle que rendue par l'estimation.",
+        )
+
+    api_transport = _hub_transport(timeout=hub.API_TIMEOUT_SECONDS)
+    resolution = await _resolve_hub_reference(body.reference, api_transport)
+    if isinstance(resolution, JSONResponse):
+        return resolution
+    if resolution.source.revision != body.revision:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"« {resolution.source.repo_id} » a changé depuis l'estimation (révision "
+                f"{resolution.source.revision[:12]} au lieu de {body.revision[:12]}) : relancez l'estimation."
+            ),
+        )
+    sizing = await hub_pull.sizing_for(resolution, transport=api_transport)
+    if sizing.context_length and body.ctx_size > sizing.context_length:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Contexte {body.ctx_size} supérieur à celui du modèle ({sizing.context_length})."
+            ),
+        )
+    catalog = hub_pull.load_catalog()
+    resolution = await _with_requested_projector(resolution, body, sizing, catalog, api_transport)
+    entry = hub_pull.with_ctx_size(resolution.entry, body.ctx_size)
+    if body.purpose == "model" and model_manager.registry.get(entry.id) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Le modèle « {entry.id} » est déjà enregistré : rien à télécharger.",
+        )
+    # Le projecteur est chargé en mémoire GPU avec les poids : il compte dans le budget.
+    projector_bytes = resolution.projector.size_bytes if resolution.projector else 0
+    estimate = sizing.estimate_gb(resolution.variant.total_bytes + projector_bytes, body.ctx_size)
+    budget = _max_model_capacity_gb()
+    if budget is not None and estimate > budget:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{resolution.variant.label}{' + vision' if projector_bytes else ''} à {body.ctx_size} "
+                f"tokens : ~{estimate:g} Go estimés, au-delà du budget ({budget:.1f} Go). Choisissez une "
+                "quantisation plus petite, un contexte plus court, ou retirez la vision."
+            ),
+        )
+    try:
+        needs_license = entry.license.operator_acceptance_required and not await asyncio.to_thread(
+            qs.license_recorded, catalog, entry, directory,
+        )
+    except qs.QuickstartError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if needs_license and not body.accept_license:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"La licence de « {entry.id} » ({entry.license.base_model.id}) doit être acceptée "
+                "explicitement avant le téléchargement."
+            ),
+        )
+
+    plan = hub_pull.PullPlan(
+        catalog=catalog,
+        entry=entry,
+        catalogued=resolution.catalogued,
+        directory=directory,
+        allowed_model_dirs=tuple(str(d) for d in settings.allowed_model_dirs or []),
+        record_license=needs_license,
+        transport=_hub_transport(),
+        register=_register_hub_entry,
+    )
+    job = hub_pull.new_job(
+        resolution, entry, ctx_size=body.ctx_size, estimated_gb=estimate,
+        estimation_basis=sizing.basis, directory=directory, purpose=body.purpose,
+    )
+    try:
+        hub_pull.hub_pull_runner.start(job, plan)
+    except hub_pull.HubPullError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    log.info("Admin : téléchargement Hugging Face lancé pour '%s' (job %s)", entry.id, job.job_id)
+    return job.to_dict()
+
+
+@router.get("/hub/pulls", response_model=list[HubPullJobResponse])
+async def list_hub_pulls(
+    _: None = Depends(require_admin),
+) -> list[dict]:
+    """Téléchargements récents, du plus récent au plus ancien (historique borné, en mémoire)."""
+    return hub_pull.hub_pull_runner.list_jobs()
+
+
+@router.get("/hub/pulls/{job_id}", response_model=HubPullJobResponse)
+async def get_hub_pull(
+    job_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """État et avancement (octets sur disque) d'un téléchargement."""
+    job = hub_pull.hub_pull_runner.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Téléchargement '{job_id}' introuvable.")
+    return job.to_dict()
+
+
+@router.delete("/hub/pulls/{job_id}", response_model=HubPullJobResponse)
+async def cancel_hub_pull(
+    job_id: str,
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Annule un téléchargement en cours : il s'arrête au bloc suivant. Le partiel
+    est conservé ; relancé, le téléchargement le reprend.
+    """
+    job = hub_pull.hub_pull_runner.cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Téléchargement '{job_id}' introuvable.")
+    return job.to_dict()
+
+
+@router.get("/system/hardware", response_model=SystemHardwareResponse)
+async def get_system_hardware(
+    _: None = Depends(require_admin),
+) -> dict:
+    """Profil matériel et build llama-server détectés sur l'hôte."""
+    status_data = model_manager.status()
+    vram_budget = status_data.get("vram_budget") or {}
+    hw = detect_hardware_profile(
+        total_vram_gb=float(vram_budget.get("total_gb") or settings.total_vram_gb),
+        budget_net_gb=float(
+            vram_budget.get("budget_net_gb") or settings.effective_vram_budget_gb()
+        ),
+        gpu_measurement=vram_budget.get("gpu_measurement"),
+    )
+    llama_build: int | None = None
+    llama_raw: str | None = None
+    if settings.cluster_mode == "local":
+        try:
+            probe = await probe_llama_version(settings.llama_server_bin)
+            llama_build = probe.build
+            llama_raw = probe.raw or None
+        except Exception:
+            pass
+    return {
+        "hardware": hw.to_dict(),
+        "cluster_mode": settings.cluster_mode,
+        "llama_build": llama_build,
+        "llama_version_raw": llama_raw,
+        "vram_budget": vram_budget,
+    }
+
+
 @router.post("/models", response_model=ModelStatusResponse, status_code=201)
 async def register_model(
     body: ModelEntryCreate,
@@ -757,6 +1274,11 @@ async def register_model(
     - vram_gb doit tenir sur au moins un hôte d'inférence connu
     - Le modèle n'est PAS chargé automatiquement après enregistrement
     """
+    return await _register_model_entry(body)
+
+
+async def _register_model_entry(body: ModelEntryCreate) -> dict:
+    """Validation et ajout au registre : le corps de POST /admin/models, partagé avec /admin/hub."""
     _refuse_registry_mutation_during_bootstrap()
     # En cluster les GGUF vivent sur les nœuds, pas nécessairement sur
     # l'orchestrateur. Le node-agent valide existence, lisibilité et intégrité
@@ -775,6 +1297,16 @@ async def register_model(
         raise HTTPException(
             status_code=422,
             detail=f"Fichier projecteur multimodal introuvable sur le serveur : {body.mmproj_path}",
+        )
+    if (
+        settings.cluster_mode == "local"
+        and body.speculative is not None
+        and body.speculative.draft_path is not None
+        and not Path(body.speculative.draft_path).exists()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Fichier modèle draft introuvable sur le serveur : {body.speculative.draft_path}",
         )
 
     # En cluster, comparer au plus grand budget EFFECTIF d'un seul nœud (pas à
@@ -809,6 +1341,10 @@ async def register_model(
             entry_dict["mmproj_sha256"] = body.mmproj_sha256
         if body.load_timeout_seconds is not None:
             entry_dict["load_timeout_seconds"] = body.load_timeout_seconds
+        if body.idle_timeout_seconds is not None:
+            entry_dict["idle_timeout_seconds"] = body.idle_timeout_seconds
+        if body.pin_to_node is not None:
+            entry_dict["pin_to_node"] = body.pin_to_node
         if body.speculative is not None:
             entry_dict["speculative"] = body.speculative.model_dump()
         if body.sha256 is not None:
@@ -818,6 +1354,7 @@ async def register_model(
         raise HTTPException(status_code=422, detail=str(exc))
 
     log.info("Admin : nouveau modèle enregistré '%s'", body.id)
+    model_dict = model.to_dict()
     return {
         "id": model.id,
         "description": model.description,
@@ -830,7 +1367,13 @@ async def register_model(
         "port": None,
         "uptime_seconds": None,
         "idle_seconds": None,
-        "llama_params": None,
+        "llama_params": model_dict.get("llama_params"),
+        "speculative": model_dict.get("speculative"),
+        "mmproj_path": str(model.mmproj_path) if model.mmproj_path else None,
+        "load_timeout_seconds": model.load_timeout_seconds,
+        "idle_timeout_seconds": model.idle_timeout_seconds,
+        "pin_to_node": model.pin_to_node,
+        "sha256_configured": bool(model.sha256),
     }
 
 
@@ -857,10 +1400,44 @@ async def update_model(
     _refuse_registry_mutation_during_bootstrap()
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
-    updates = body.model_dump(exclude_none=True)
+    # Utilise `model_fields_set` pour distinguer un champ omis d'un champ
+    # explicitement remis à null (ex. `speculative: null` pour désactiver).
+    _nullable_patch_fields = {
+        "speculative",
+        "mmproj_path",
+        "mmproj_sha256",
+        "load_timeout_seconds",
+        "idle_timeout_seconds",
+        "pin_to_node",
+        "sha256",
+    }
+    updates = body.model_dump(exclude_unset=True)
+    updates = {
+        key: val
+        for key, val in updates.items()
+        if val is not None or key in _nullable_patch_fields
+    }
     if not updates:
         raise HTTPException(status_code=422, detail="Aucun champ à mettre à jour.")
+
+    if settings.cluster_mode == "local":
+        if updates.get("mmproj_path") is not None and not Path(updates["mmproj_path"]).exists():
+            raise HTTPException(
+                status_code=422,
+                detail=f"Fichier projecteur multimodal introuvable sur le serveur : {updates['mmproj_path']}",
+            )
+        spec_upd = updates.get("speculative")
+        if (
+            isinstance(spec_upd, dict)
+            and spec_upd.get("draft_path") is not None
+            and not Path(spec_upd["draft_path"]).exists()
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Fichier modèle draft introuvable sur le serveur : {spec_upd['draft_path']}",
+            )
 
     if "vram_gb" in updates:
         budget = _max_model_capacity_gb()
@@ -873,7 +1450,8 @@ async def update_model(
                 ),
             )
 
-    # Hot-reload : si llama_params changent, le processus doit être relancé.
+    # Hot-reload : si les paramètres de lancement changent (llama_params,
+    # speculative, mmproj_path), le processus doit être relancé.
     # enabled=false : le modèle doit cesser de servir.
     #
     # Le déchargement a lieu AVANT la mise à jour du registre : un refus (409)
@@ -883,8 +1461,8 @@ async def update_model(
     # asyncio coopératif, aucune requête ne peut s'intercaler pour recharger le
     # modèle avec les anciens paramètres.
     unload_reason = None
-    if "llama_params" in updates:
-        unload_reason = "llama_params modifiés"
+    if any(k in updates for k in ("llama_params", "speculative", "mmproj_path")):
+        unload_reason = "paramètres de lancement modifiés"
     elif updates.get("enabled") is False:
         unload_reason = "modèle désactivé"
 
@@ -906,13 +1484,15 @@ async def update_model(
             unload_reason, model_id,
         )
 
+    model_events.record(model_id, model_events.CONFIG_CHANGED, source="admin", data={"changed_keys": sorted(updates)})
+
     # Avertissement KV cache si vram_gb ou llama_params ont changé
     if "vram_gb" in updates or "llama_params" in updates:
         lp_schema = LlamaParamsSchema(**model.llama_params.__dict__)
         _warn_kv_cache(model_id, model.vram_gb, lp_schema)
 
     # Récupérer l'état live
-    status_list = model_manager.status()["models"]
+    status_list = _overlay_idle_timeout(model_manager.status()["models"])
     entry = next((m for m in status_list if m["id"] == model_id), None)
     return entry or {"id": model_id, "state": "unloaded", **model.__dict__}
 
@@ -933,6 +1513,7 @@ async def delete_model(
     _refuse_registry_mutation_during_bootstrap()
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
     # Décharger d'abord si chargé (protégé contre les requêtes actives).
     # Un refus lève une 409 ici même : le registre n'est pas touché.
@@ -953,6 +1534,8 @@ async def delete_model(
         # donc quoi corriger dans son fichier — était perdue.
         raise HTTPException(status_code=422, detail=str(exc))
 
+    # Un futur modèle du même nom ne doit pas hériter de ce relevé mémoire.
+    load_report.forget(model_id)
     log.info("Admin : modèle '%s' supprimé du registre", model_id)
     return {"message": f"Modèle '{model_id}' supprimé du registre."}
 
@@ -970,9 +1553,11 @@ async def load_model(
     # Chargement explicite par l'opérateur : il vient peut-être de corriger
     # l'artefact sur le nœud, donc l'échec récent mémorisé en mode cluster ne
     # doit pas lui être resservi. Le mode local n'a pas ce cache.
+    _refuse_while_lab_reserved(model_id)
     forget_load_failures = getattr(model_manager, "forget_load_failures", None)
     if forget_load_failures is not None:
         forget_load_failures(model_id)
+    model_events.set_load_source("admin")
     try:
         await model_manager.ensure_model_loaded(model_id)
     except LookupError as exc:
@@ -986,7 +1571,7 @@ async def load_model(
             headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
         )
     except (RuntimeError, TimeoutError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail=admin_load_error_message(exc))
 
     log.info("Admin : modèle '%s' pré-chargé", model_id)
     return {"message": f"Modèle '{model_id}' chargé et prêt."}
@@ -1010,6 +1595,7 @@ async def unload_model(
     _refuse_provisional_mutation(model_id)
     if not model_manager.registry.get(model_id):
         raise HTTPException(status_code=404, detail=f"Modèle '{model_id}' introuvable dans le registre.")
+    _refuse_while_lab_reserved(model_id)
 
     await _unload_for_admin(model_id, force=force)
     log.info("Admin : modèle '%s' déchargé", model_id)
@@ -1060,6 +1646,47 @@ async def cluster_status(_: None = Depends(require_admin)) -> dict:
     }
 
 
+async def _set_node_draining(node_id: str, draining: bool) -> dict:
+    """Bascule le drain d'un nœud ; 501 hors cluster, 404 si nœud inconnu."""
+    setter = getattr(model_manager, "set_node_draining", None)
+    if settings.cluster_mode != "cluster" or setter is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Le drain d'un nœud n'existe qu'en mode cluster (CLUSTER_MODE=cluster).",
+        )
+    try:
+        return await setter(node_id, draining)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Nœud '{node_id}' inconnu. Consultez GET /admin/cluster.",
+        ) from None
+
+
+@router.post("/cluster/nodes/{node_id}/drain")
+async def drain_cluster_node(node_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Met un nœud en drain (maintenance) : plus aucun placement ni nouvelle
+    requête sur ses copies ; les requêtes en vol finissent normalement et
+    chaque copie est déchargée dès sa dernière requête. Idempotent. Retourne
+    l'entrée du nœud (`draining`, `active_requests`, `loaded_models`) : le nœud
+    est vide quand `active_requests == 0` et `loaded_models` est vide.
+
+    État runtime, perdu au redémarrage de la gateway : la clé `draining: true`
+    de nodes.yaml en est la forme durable.
+    """
+    return await _set_node_draining(node_id, True)
+
+
+@router.delete("/cluster/nodes/{node_id}/drain")
+async def undrain_cluster_node(node_id: str, _: None = Depends(require_admin)) -> dict:
+    """
+    Sort un nœud du drain : il redevient candidat au placement et au routage.
+    Rien n'est rechargé de façon proactive. Idempotent.
+    """
+    return await _set_node_draining(node_id, False)
+
+
 # ── Gestion utilisateurs ──────────────────────────────────────────────────────
 
 @router.post("/users", response_model=UserResponse, status_code=201)
@@ -1103,6 +1730,9 @@ async def get_user(
     return user
 
 
+_CLEARABLE_USER_FIELDS = ("email", "notes")
+
+
 @router.patch("/users/{username}", response_model=UserResponse)
 async def update_user(
     username: str,
@@ -1114,7 +1744,15 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
 
-    updates = body.model_dump(exclude_none=True)
+    # exclude_unset : un champ envoyé à null (ou vide) efface email et notes ;
+    # avec exclude_none, la console ne pouvait jamais vider ces deux champs.
+    updates = body.model_dump(exclude_unset=True)
+    for key in _CLEARABLE_USER_FIELDS:
+        if key in updates and not (updates[key] or "").strip():
+            updates[key] = None
+    updates = {
+        k: v for k, v in updates.items() if v is not None or k in _CLEARABLE_USER_FIELDS
+    }
     if not updates:
         raise HTTPException(status_code=422, detail="Aucun champ à mettre à jour.")
 

@@ -30,11 +30,11 @@ import os
 import re
 import logging
 import stat
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping
+from typing import Any, Mapping
 
 import yaml
 
@@ -93,13 +93,148 @@ class RegistryWriteRefused(ValueError):
     modification sûre » — et doit lui parvenir, pas se perdre dans une 500 muette.
     """
 
+
+class ModelPathError(ValueError):
+    """
+    Un chemin d'artefact (`path`, `mmproj_path`, `speculative.draft_path`) est
+    refusé par la validation du registre.
+
+    `str(exc)` garde le diagnostic complet — chemin demandé, répertoires
+    autorisés — destiné au journal et à l'opérateur de la machine qui valide.
+    `public_message` dit la même règle sans aucun chemin : c'est lui que le
+    node-agent renvoie en HTTP, pour que son arborescence ne remonte pas
+    jusqu'aux routes admin de l'orchestrateur (SEC-020).
+
+    Hérite de `ValueError` : tous les appelants qui traduisent déjà les
+    `ValueError` du registre (admin, chargement YAML) restent inchangés.
+    """
+
+    def __init__(self, message: str, *, public_message: str) -> None:
+        super().__init__(message)
+        self.public_message = public_message
+
 # Types valides pour la quantisation du KV cache
 _CACHE_TYPES = {"f16", "bf16", "q8_0", "q5_0", "q4_0"}
 
-# Types de speculative decoding supportés. Pour l'instant uniquement MTP
-# (Multi-Token Prediction) — tête intégrée au GGUF, pas de modèle draft séparé.
-# Extensible plus tard (draft-simple, draft-eagle3, ngram-*…).
-_SPEC_TYPES = {"mtp"}
+# Formats de raisonnement supportés par llama-server (--reasoning-format)
+_REASONING_FORMATS = {"auto", "deepseek", "none"}
+
+# Borne haute de cache_ram_mib : 1 Tio, très au-delà de toute RAM hôte réaliste.
+# Elle refuse une faute d'unité (octets pris pour des Mio) sans brider personne.
+CACHE_RAM_MIB_MAX = 1024 * 1024
+
+# Types de speculative decoding supportés :
+#   - mtp          : Multi-Token Prediction (tête intégrée au GGUF, 0 VRAM en plus)
+#   - draft        : modèle draft séparé (--spec-type draft-simple --spec-draft-model)
+#   - eagle3       : tête EAGLE-3 convertie (--spec-type draft-eagle3 --spec-draft-model)
+#   - dflash       : tête DFlash convertie (--spec-type draft-dflash --spec-draft-model)
+#   - ngram-simple / ngram-cache / ngram-mod : prédiction par n-grammes (0 VRAM)
+# eagle3 et dflash suivent docs/speculative.md du tag épinglé (b13079) ; aucune
+# tête convertie n'a été lancée avec cette gateway (cf. OPS-029 pour MTP).
+_SPEC_TYPES = {"mtp", "draft", "eagle3", "dflash", "ngram-simple", "ngram-cache", "ngram-mod"}
+_NGRAM_SPEC_TYPES = {"ngram-simple", "ngram-cache", "ngram-mod"}
+# Types qui chargent un fichier GGUF à part (--spec-draft-model) : chemin obligatoire,
+# confiné à ALLOWED_MODEL_DIRS, empreinte SHA-256 attestée.
+DRAFT_MODEL_SPEC_TYPES = frozenset({"draft", "eagle3", "dflash"})
+_DRAFT_TYPES_TEXT = ", ".join(repr(t) for t in sorted(DRAFT_MODEL_SPEC_TYPES))
+# Valeur de --spec-type de chaque type à fichier draft.
+_DRAFT_SPEC_TYPE_FLAGS: Mapping[str, str] = MappingProxyType({
+    "draft": "draft-simple",
+    "eagle3": "draft-eagle3",
+    "dflash": "draft-dflash",
+})
+
+# Réglages qui ont un effet réel sur llama-server, par type (llama.cpp épinglé,
+# cf. bootstrap/runtime_pins.py). Les flags --spec-draft-* ne règlent que les
+# méthodes à modèle draft (draft, mtp) ; chaque famille n-gramme a ses propres
+# flags, et ngram-cache n'en a aucun (draft fixé à 8 tokens côté llama.cpp).
+# Un champ hors de cette table doit garder sa valeur par défaut : sinon
+# llama-server l'ignorerait en silence et l'opérateur croirait l'avoir réglé.
+#
+#   type          draft_max            draft_min            ngram_n                    ngram_m
+#   mtp / draft   --spec-draft-n-max   --spec-draft-n-min   -                          -
+#   eagle3/dflash --spec-draft-n-max   -                     -                          -
+#   ngram-simple  -                    -                    --spec-ngram-simple-size-n --spec-ngram-simple-size-m
+#   ngram-mod     --spec-ngram-mod-n-max --spec-ngram-mod-n-min --spec-ngram-mod-n-match -
+#   ngram-cache   -                    -                    -                          -
+SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "mtp": frozenset({"draft_max", "draft_min", "draft_p_min"}),
+    "draft": frozenset({
+        "draft_max", "draft_min", "draft_p_min",
+        "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    # docs/speculative.md (b13079) ne documente pour EAGLE-3 / DFlash que le
+    # modèle (-md), n-max (borné à la taille de bloc pour DFlash) et les flags
+    # généraux du draft ; n-min et p-min n'y sont pas associés : refusés.
+    "eagle3": frozenset({
+        "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    "dflash": frozenset({
+        "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    "ngram-simple": frozenset({"ngram_n", "ngram_m"}),
+    "ngram-mod": frozenset({"draft_max", "draft_min", "ngram_n"}),
+    "ngram-cache": frozenset(),
+})
+SPEC_FIELD_DEFAULTS: Mapping[str, Any] = MappingProxyType({
+    "draft_max": 16,
+    "draft_min": 0,
+    "draft_p_min": 0.0,
+    "draft_path": None,
+    "draft_sha256": None,
+    "draft_gpu_layers": None,
+    "draft_cache_type_k": None,
+    "draft_cache_type_v": None,
+    "ngram_n": None,
+    "ngram_m": None,
+})
+# Bornes imposées par llama-server aux réglages n-grammes (common/arg.cpp).
+_NGRAM_LIMIT = 1024
+
+
+def speculative_inert_fields_error(spec_type: str, values: Mapping[str, Any]) -> str | None:
+    """
+    Message d'erreur si un réglage speculative est renseigné mais sans effet
+    pour ``spec_type`` ; ``None`` si tout est cohérent.
+
+    Source unique partagée par ``SpeculativeParams`` (YAML, node agent) et par
+    le schéma admin, pour que les deux chemins refusent exactement la même chose.
+    """
+    tunable = SPEC_TUNABLE_FIELDS.get(spec_type)
+    if tunable is None:
+        return None  # type inconnu : signalé par la validation du type
+    inert = [
+        name
+        for name, default in SPEC_FIELD_DEFAULTS.items()
+        if name not in tunable and values.get(name, default) != default
+    ]
+    if not inert:
+        return None
+    admis = ", ".join(sorted(tunable)) or "aucun"
+    return (
+        f"speculative.type={spec_type!r} : {', '.join(inert)} sans effet sur "
+        f"llama-server pour ce type (laisser la valeur par défaut). "
+        f"Réglages admis : {admis}."
+    )
+
+
+def speculative_limits_error(spec_type: str, values: Mapping[str, Any]) -> str | None:
+    """Bornes que llama-server impose aux réglages n-grammes (sinon refus au démarrage)."""
+    for name in ("ngram_n", "ngram_m"):
+        value = values.get(name)
+        if value is not None and value > _NGRAM_LIMIT:
+            return f"{name} doit être ≤ {_NGRAM_LIMIT}, reçu : {value}"
+    if spec_type == "ngram-mod":
+        draft_max = values.get("draft_max", SPEC_FIELD_DEFAULTS["draft_max"])
+        if draft_max > _NGRAM_LIMIT:
+            return (
+                f"draft_max doit être ≤ {_NGRAM_LIMIT} pour ngram-mod "
+                f"(--spec-ngram-mod-n-max), reçu : {draft_max}"
+            )
+    return None
 
 # Capacités exposées par le registre public. Une valeur inconnue est presque
 # toujours une faute de frappe qui désactive silencieusement un garde-fou
@@ -126,9 +261,69 @@ _MODEL_ENTRY_KEYS = frozenset({
     "mmproj_path",
     "mmproj_sha256",
     "load_timeout_seconds",
+    "idle_timeout_seconds",
+    "pin_to_node",
     "speculative",
     "sha256",
 })
+
+# Clés de `to_dict()` lues par la seule gateway, sans effet sur le processus
+# lancé : le placement (`pin_to_node`) et le délai d'inactivité
+# (`idle_timeout_seconds`, appliqué par la gateway en cluster, CLU-008).
+# Persistées dans le registre, mais jamais envoyées à un node-agent ni hachées
+# dans le digest de déploiement (cf. `cluster_manager._runtime_definition`) :
+# les changer ne recharge pas une copie en service.
+GATEWAY_ONLY_KEYS = frozenset({"pin_to_node", "idle_timeout_seconds"})
+
+# Bornes de `idle_timeout_seconds` (par modèle) : 0 = jamais déchargé pour
+# inactivité, sinon 1 s à 24 h. Le plancher suit celui du réglage global
+# (IDLE_TIMEOUT_SECONDS ≥ 1) ; la granularité réelle reste l'intervalle du
+# moniteur (IDLE_CHECK_INTERVAL_SECONDS).
+IDLE_TIMEOUT_MAX_SECONDS = 86_400
+
+
+# Threads HTTP de llama-server au-delà des slots d'inférence. Son serveur HTTP
+# (cpp-httplib) occupe un thread par connexion ouverte, y compris une connexion
+# keep-alive au repos, jusqu'à l'expiration de celle-ci. Avec `threads_http`
+# ≤ `parallel`, la sonde de santé, la collecte /metrics ou une connexion au
+# repos du pool de la gateway suffisaient à faire attendre une requête avant
+# même sa lecture, alors qu'un slot était libre. llama.cpp lui-même retient au
+# moins `parallel + 2`.
+HTTP_THREADS_HEADROOM = 4
+
+
+def effective_threads_http(params: "LlamaParams") -> int:
+    """
+    Threads HTTP réellement passés à llama-server : `threads_http`, relevé si
+    besoin à `parallel + HTTP_THREADS_HEADROOM`. Un plancher, jamais un
+    plafond : une valeur plus haute du registre est conservée telle quelle.
+    """
+    return max(params.threads_http, params.parallel + HTTP_THREADS_HEADROOM)
+
+
+def _strict_idle_timeout(model_id: str, value: object) -> int | None:
+    """Valide `idle_timeout_seconds` : None, 0 (jamais) ou 1..24 h, entier réel."""
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= IDLE_TIMEOUT_MAX_SECONDS:
+        raise ValueError(
+            f"[{model_id}] idle_timeout_seconds doit être un entier compris entre 0 "
+            f"(jamais déchargé pour inactivité) et {IDLE_TIMEOUT_MAX_SECONDS}, "
+            f"reçu : {value!r}"
+        )
+    return value
+
+
+def _strict_pin_to_node(model_id: str, value: object) -> str | None:
+    """Valide `pin_to_node` : None ou un id de nœud (même grammaire que nodes.yaml)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _MODEL_ID_RE.match(value):
+        raise ValueError(
+            f"[{model_id}] pin_to_node doit être un id de nœud (minuscules, chiffres, "
+            f"tirets, points, underscores ; 63 caractères max), reçu : {value!r}"
+        )
+    return value
 
 
 def _strict_sha256(model_id: str, field_name: str, value: object) -> str | None:
@@ -166,6 +361,37 @@ class LlamaParams:
     # Les couches attention restent sur GPU. Sans ce flag, un MoE massif
     # ne tient pas en VRAM — llama-server échoue à charger.
     cpu_moe: bool = False
+    # Offload granulaire des experts MoE sur CPU (--n-cpu-moe N) : llama-server
+    # garde sur CPU les poids d'experts des N PREMIÈRES couches, le reste sur GPU.
+    # Mutuellement exclusif avec cpu_moe=True.
+    n_cpu_moe: int | None = None
+    # Partage dynamique du KV cache entre les slots (--kv-unified) : évite de
+    # figer ctx_size / parallel par requête quand un seul utilisateur est actif.
+    kv_unified: bool = False
+    # Force le moteur Jinja de templates (--jinja), requis pour un tool calling
+    # fiable. Jinja est déjà ACTIF par défaut dans le llama-server épinglé :
+    # False laisse ce défaut, il ne désactive rien.
+    jinja: bool = False
+    # Format d'extraction du raisonnement (--reasoning-format auto|deepseek|none).
+    reasoning_format: str | None = None
+    # Seuil de similarité pour réutiliser un slot de prompt cache
+    # (--slot-prompt-similarity, entre 0.0 et 1.0). Utile pour les agents.
+    slot_prompt_similarity: float | None = None
+    # Plafond du prompt cache hôte, en Mio (--cache-ram). None laisse le défaut
+    # de llama-server (8192 Mio par instance, cf. advisor.memory) ; -1 = sans
+    # limite, 0 = désactivé. C'est de la RAM hôte, non comptée dans vram_gb.
+    cache_ram_mib: int | None = None
+    # Charge le modèle sans mmap (--load-mode none ; l'ancien --no-mmap n'existe
+    # plus) : parfois utile sur mémoire unifiée ou stockage lent pour éviter les
+    # fautes de page pendant la génération.
+    no_mmap: bool = False
+    # Défauts de sampling optionnels au niveau modèle (appliqués si le client
+    # n'en précise pas dans sa requête OpenAI).
+    temp: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -188,14 +414,109 @@ class LlamaParams:
                 raise ValueError(
                     f"{field_name} doit être une chaîne, reçu : {value!r}"
                 )
-        if type(self.flash_attn) is not bool:
-            raise ValueError(
-                f"flash_attn doit être un booléen YAML réel, reçu : {self.flash_attn!r}"
-            )
-        if type(self.cpu_moe) is not bool:
-            raise ValueError(
-                f"cpu_moe doit être un booléen YAML réel, reçu : {self.cpu_moe!r}"
-            )
+        for field_name in ("flash_attn", "cpu_moe", "kv_unified", "jinja", "no_mmap"):
+            value = getattr(self, field_name)
+            if type(value) is not bool:
+                raise ValueError(
+                    f"{field_name} doit être un booléen YAML réel, reçu : {value!r}"
+                )
+        if self.n_cpu_moe is not None:
+            if type(self.n_cpu_moe) is not int:
+                raise ValueError(
+                    f"n_cpu_moe doit être un entier YAML réel, reçu : {self.n_cpu_moe!r}"
+                )
+            if self.n_cpu_moe < 1:
+                raise ValueError(f"n_cpu_moe doit être ≥ 1, reçu : {self.n_cpu_moe}")
+            if self.cpu_moe:
+                raise ValueError(
+                    "cpu_moe et n_cpu_moe sont mutuellement exclusifs : choisissez soit "
+                    "cpu_moe=true (tous les experts sur CPU), soit n_cpu_moe=N."
+                )
+        if self.reasoning_format is not None:
+            if not isinstance(self.reasoning_format, str):
+                raise ValueError(
+                    f"reasoning_format doit être une chaîne, reçu : {self.reasoning_format!r}"
+                )
+            if self.reasoning_format not in _REASONING_FORMATS:
+                raise ValueError(
+                    f"reasoning_format invalide : {self.reasoning_format!r}. "
+                    f"Valeurs : {sorted(_REASONING_FORMATS)}"
+                )
+        if self.slot_prompt_similarity is not None:
+            if (
+                isinstance(self.slot_prompt_similarity, bool)
+                or not isinstance(self.slot_prompt_similarity, (int, float))
+                or not math.isfinite(float(self.slot_prompt_similarity))
+            ):
+                raise ValueError(
+                    "slot_prompt_similarity doit être un nombre fini, reçu : "
+                    f"{self.slot_prompt_similarity!r}"
+                )
+            if not (0.0 <= float(self.slot_prompt_similarity) <= 1.0):
+                raise ValueError(
+                    "slot_prompt_similarity doit être dans [0, 1], reçu : "
+                    f"{self.slot_prompt_similarity}"
+                )
+            self.slot_prompt_similarity = float(self.slot_prompt_similarity)
+        if self.cache_ram_mib is not None:
+            if type(self.cache_ram_mib) is not int:
+                raise ValueError(
+                    f"cache_ram_mib doit être un entier YAML réel, reçu : {self.cache_ram_mib!r}"
+                )
+            if not (-1 <= self.cache_ram_mib <= CACHE_RAM_MIB_MAX):
+                raise ValueError(
+                    f"cache_ram_mib doit être dans [-1, {CACHE_RAM_MIB_MAX}] "
+                    f"(-1 = sans limite, 0 = désactivé), reçu : {self.cache_ram_mib}"
+                )
+        if self.temp is not None:
+            if (
+                isinstance(self.temp, bool)
+                or not isinstance(self.temp, (int, float))
+                or not math.isfinite(float(self.temp))
+            ):
+                raise ValueError(f"temp doit être un nombre fini, reçu : {self.temp!r}")
+            if float(self.temp) < 0.0:
+                raise ValueError(f"temp doit être ≥ 0, reçu : {self.temp}")
+            self.temp = float(self.temp)
+        if self.top_p is not None:
+            if (
+                isinstance(self.top_p, bool)
+                or not isinstance(self.top_p, (int, float))
+                or not math.isfinite(float(self.top_p))
+            ):
+                raise ValueError(f"top_p doit être un nombre fini, reçu : {self.top_p!r}")
+            if not (0.0 < float(self.top_p) <= 1.0):
+                raise ValueError(f"top_p doit être dans (0, 1], reçu : {self.top_p}")
+            self.top_p = float(self.top_p)
+        if self.top_k is not None:
+            if type(self.top_k) is not int:
+                raise ValueError(f"top_k doit être un entier YAML réel, reçu : {self.top_k!r}")
+            if self.top_k < 0:
+                raise ValueError(f"top_k doit être ≥ 0, reçu : {self.top_k}")
+        if self.min_p is not None:
+            if (
+                isinstance(self.min_p, bool)
+                or not isinstance(self.min_p, (int, float))
+                or not math.isfinite(float(self.min_p))
+            ):
+                raise ValueError(f"min_p doit être un nombre fini, reçu : {self.min_p!r}")
+            if not (0.0 <= float(self.min_p) <= 1.0):
+                raise ValueError(f"min_p doit être dans [0, 1], reçu : {self.min_p}")
+            self.min_p = float(self.min_p)
+        if self.presence_penalty is not None:
+            if (
+                isinstance(self.presence_penalty, bool)
+                or not isinstance(self.presence_penalty, (int, float))
+                or not math.isfinite(float(self.presence_penalty))
+            ):
+                raise ValueError(
+                    f"presence_penalty doit être un nombre fini, reçu : {self.presence_penalty!r}"
+                )
+            if not (-2.0 <= float(self.presence_penalty) <= 2.0):
+                raise ValueError(
+                    f"presence_penalty doit être dans [-2, 2], reçu : {self.presence_penalty}"
+                )
+            self.presence_penalty = float(self.presence_penalty)
         if self.ubatch_size > self.batch_size:
             raise ValueError(
                 f"ubatch_size ({self.ubatch_size}) doit être ≤ batch_size ({self.batch_size})"
@@ -223,17 +544,30 @@ class LlamaParams:
 @dataclass
 class SpeculativeParams:
     """
-    Paramètres de speculative decoding MTP (Multi-Token Prediction).
+    Paramètres de speculative decoding supportés par llama-server :
 
-    MTP utilise une tête de prédiction multi-tokens intégrée AU MÊME GGUF
-    (DeepSeek-V3, GLM, etc.) : aucun modèle draft séparé, aucune VRAM
-    additionnelle. La tête propose plusieurs tokens d'avance, vérifiés en un
-    seul forward pass. Mappé sur les flags llama-server --spec-* .
+    - ``mtp`` : tête Multi-Token Prediction intégrée au GGUF (0 VRAM additionnelle).
+    - ``draft`` : modèle draft GGUF séparé (``--spec-draft-model``), validé
+      contre ``ALLOWED_MODEL_DIRS`` et attesté par ``draft_sha256`` s'il est fourni.
+    - ``ngram-simple`` / ``ngram-cache`` / ``ngram-mod`` : prédiction par n-grammes
+      sur le contexte/cache (0 VRAM additionnelle, très efficace sur code et RAG).
+
+    Chaque type n'accepte que les réglages qui ont un effet (cf.
+    ``SPEC_TUNABLE_FIELDS``) ; ``build_llama_cmd`` les traduit en flags.
     """
     type: str = "mtp"
-    draft_max: int = 16       # --spec-draft-n-max : nb de tokens draftés par étape
-    draft_min: int = 0        # --spec-draft-n-min : minimum de draft tokens
-    draft_p_min: float = 0.0  # --spec-draft-p-min : proba min d'acceptation (greedy)
+    draft_max: int = 16       # tokens draftés max (mtp/draft, ngram-mod)
+    draft_min: int = 0        # tokens draftés min (mtp/draft, ngram-mod)
+    draft_p_min: float = 0.0  # proba min greedy (mtp/draft uniquement)
+    draft_path: Path | None = None
+    draft_sha256: str | None = None
+    draft_gpu_layers: int | None = None
+    # Type du cache KV du draft (--spec-draft-type-k/-v). llama.cpp le laisse en
+    # f16 quel que soit le cache de la cible, pour un contexte aussi long.
+    draft_cache_type_k: str | None = None
+    draft_cache_type_v: str | None = None
+    ngram_n: int | None = None  # longueur du n-gramme cherché (ngram-simple, ngram-mod)
+    ngram_m: int | None = None  # longueur du m-gramme drafté (ngram-simple)
 
     def __post_init__(self) -> None:
         if not isinstance(self.type, str):
@@ -259,7 +593,7 @@ class SpeculativeParams:
             )
         if self.type not in _SPEC_TYPES:
             raise ValueError(
-                f"type de speculative invalide : {self.type!r}. Valeurs : {_SPEC_TYPES}"
+                f"type de speculative invalide : {self.type!r}. Valeurs : {sorted(_SPEC_TYPES)}"
             )
         if self.draft_max < 1:
             raise ValueError(f"draft_max doit être ≥ 1, reçu : {self.draft_max}")
@@ -271,6 +605,130 @@ class SpeculativeParams:
             )
         if not (0.0 <= self.draft_p_min <= 1.0):
             raise ValueError(f"draft_p_min doit être dans [0, 1], reçu : {self.draft_p_min}")
+
+        if self.type in DRAFT_MODEL_SPEC_TYPES:
+            if self.draft_path is None:
+                raise ValueError(
+                    f"draft_path est obligatoire quand speculative.type={self.type!r}"
+                )
+            if isinstance(self.draft_path, str):
+                self.draft_path = Path(self.draft_path)
+            elif not isinstance(self.draft_path, Path):
+                raise ValueError(f"draft_path invalide : {self.draft_path!r}")
+            if self.draft_sha256 is not None:
+                self.draft_sha256 = _strict_sha256(
+                    "speculative", "draft_sha256", self.draft_sha256
+                )
+            if self.draft_gpu_layers is not None:
+                if type(self.draft_gpu_layers) is not int:
+                    raise ValueError(
+                        f"draft_gpu_layers doit être un entier réel, reçu : {self.draft_gpu_layers!r}"
+                    )
+                if self.draft_gpu_layers < 0:
+                    raise ValueError(
+                        f"draft_gpu_layers doit être ≥ 0, reçu : {self.draft_gpu_layers}"
+                    )
+        else:
+            if self.draft_path is not None:
+                raise ValueError(
+                    f"draft_path n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+            if self.draft_sha256 is not None:
+                raise ValueError(
+                    f"draft_sha256 n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+            if self.draft_gpu_layers is not None:
+                raise ValueError(
+                    f"draft_gpu_layers n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+        for name in ("draft_cache_type_k", "draft_cache_type_v"):
+            value = getattr(self, name)
+            if value is not None and value not in _CACHE_TYPES:
+                raise ValueError(f"{name} invalide : {value!r}. Valeurs : {sorted(_CACHE_TYPES)}")
+
+        if self.type in _NGRAM_SPEC_TYPES:
+            for name in ("ngram_n", "ngram_m"):
+                val = getattr(self, name)
+                if val is not None:
+                    if type(val) is not int:
+                        raise ValueError(f"{name} doit être un entier réel, reçu : {val!r}")
+                    if val < 1:
+                        raise ValueError(f"{name} doit être ≥ 1, reçu : {val}")
+        else:
+            if self.ngram_n is not None or self.ngram_m is not None:
+                raise ValueError(
+                    f"ngram_n/ngram_m ne sont admis que pour un type ngram-* (reçu type={self.type!r})"
+                )
+
+        values = {name: getattr(self, name) for name in SPEC_FIELD_DEFAULTS}
+        for error in (
+            speculative_limits_error(self.type, values),
+            speculative_inert_fields_error(self.type, values),
+        ):
+            if error is not None:
+                raise ValueError(error)
+
+
+def _speculative_args(s: SpeculativeParams) -> list[str]:
+    """
+    Traduit un bloc speculative en flags llama-server (llama.cpp épinglé).
+
+    Les flags historiques --draft-max/--draft-min et --spec-ngram-size-n/-m ont
+    été retirés de llama.cpp : les passer fait échouer le démarrage. Le test
+    ``test_llama_server_flags_pinned`` vérifie chaque flag émis contre la
+    sortie ``--help`` du binaire épinglé.
+    """
+    if s.type == "mtp":
+        # --spec-type draft-mtp active la tête MTP intégrée au GGUF.
+        args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(s.draft_max)]
+        if s.draft_min:
+            args += ["--spec-draft-n-min", str(s.draft_min)]
+        if s.draft_p_min:
+            args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        return args
+    if s.type in DRAFT_MODEL_SPEC_TYPES:
+        # --spec-type est indispensable : sans lui, llama-server charge le
+        # modèle draft mais ne drafte jamais (aucun gain, VRAM perdue).
+        ngl = 999 if s.draft_gpu_layers is None else s.draft_gpu_layers
+        args = [
+            "--spec-type", _DRAFT_SPEC_TYPE_FLAGS[s.type],
+            "--spec-draft-model", str(s.draft_path),
+            "--spec-draft-n-max", str(s.draft_max),
+            "--spec-draft-ngl", str(ngl),
+        ]
+        if s.draft_min:
+            args += ["--spec-draft-n-min", str(s.draft_min)]
+        if s.draft_p_min:
+            args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        if s.draft_cache_type_k is not None:
+            args += ["--spec-draft-type-k", s.draft_cache_type_k]
+        if s.draft_cache_type_v is not None:
+            args += ["--spec-draft-type-v", s.draft_cache_type_v]
+        return args
+    if s.type == "ngram-simple":
+        args = ["--spec-type", "ngram-simple"]
+        if s.ngram_n is not None:
+            args += ["--spec-ngram-simple-size-n", str(s.ngram_n)]
+        if s.ngram_m is not None:
+            args += ["--spec-ngram-simple-size-m", str(s.ngram_m)]
+        return args
+    if s.type == "ngram-mod":
+        # n-min et n-max toujours passés ensemble : le défaut llama.cpp de
+        # n-min (48) dépasserait un n-max plus petit et bloquerait tout draft.
+        args = [
+            "--spec-type", "ngram-mod",
+            "--spec-ngram-mod-n-max", str(s.draft_max),
+            "--spec-ngram-mod-n-min", str(s.draft_min),
+        ]
+        if s.ngram_n is not None:
+            args += ["--spec-ngram-mod-n-match", str(s.ngram_n)]
+        return args
+    if s.type == "ngram-cache":
+        return ["--spec-type", "ngram-cache"]
+    raise ValueError(f"type de speculative non géré : {s.type!r}")
 
 
 def _verify_file_integrity(
@@ -325,6 +783,18 @@ class ModelDefinition:
     # Surcharge settings.model_load_timeout_seconds si défini.
     # Utile pour les modèles massifs (ex: MiniMax M2.7 — 248 GB, ~10 min).
     load_timeout_seconds: int | None = None
+    # Inactivité avant déchargement (secondes), propre au modèle. None = réglage
+    # global IDLE_TIMEOUT_SECONDS ; 0 = jamais déchargé pour inactivité (l'éviction
+    # LRU, elle, s'applique toujours). Local : lu au chargement, un changement
+    # vaut dès le prochain chargement. Cluster : appliqué par la gateway, qui
+    # relit le registre à chaque tour (CLU-008) ; jamais envoyé à l'agent ni
+    # haché dans le digest (GATEWAY_ONLY_KEYS).
+    idle_timeout_seconds: int | None = None
+    # Cluster : id du nœud qui doit héberger le modèle (nodes.yaml). Nœud
+    # inconnu, hors ligne ou en drain ⇒ refus immédiat, jamais de repli
+    # ailleurs. Métadonnée de placement, hors du digest de déploiement.
+    # Ignoré en mode local.
+    pin_to_node: str | None = None
     # Speculative decoding MTP (tête intégrée au GGUF). None = désactivé.
     # N'ajoute pas de VRAM (pas de modèle draft séparé) — vram_gb inchangé.
     speculative: SpeculativeParams | None = None
@@ -365,6 +835,18 @@ class ModelDefinition:
                 self.mmproj_sha256,
                 "projecteur multimodal (mmproj)",
             )
+        if (
+            self.speculative is not None
+            and self.speculative.type in DRAFT_MODEL_SPEC_TYPES
+            and self.speculative.draft_path is not None
+            and self.speculative.draft_sha256 is not None
+        ):
+            _verify_file_integrity(
+                self.id,
+                self.speculative.draft_path,
+                self.speculative.draft_sha256,
+                "modèle draft (speculative)",
+            )
         return True
 
     def build_llama_cmd(
@@ -390,6 +872,9 @@ class ModelDefinition:
         cmd = [
             str(binary),
             "--model", str(self.path),
+            # Le backend répond sous l'identifiant public : le proxy relaie alors
+            # ses réponses telles quelles, sans réécrire le champ `model`.
+            "--alias", self.id,
             "--host", host,
             "--port", str(port),
             "-ngl", str(p.n_gpu_layers),
@@ -400,7 +885,7 @@ class ModelDefinition:
             "-ctk", p.cache_type_k,
             "-ctv", p.cache_type_v,
             "-t", str(p.threads),
-            "--threads-http", str(p.threads_http),
+            "--threads-http", str(effective_threads_http(p)),
             "--cont-batching",
             "--cache-prompt",
             "--metrics",
@@ -408,18 +893,38 @@ class ModelDefinition:
         ]
         if p.flash_attn:
             cmd += ["-fa", "on"]
+        if p.kv_unified:
+            cmd += ["--kv-unified"]
+        if p.jinja:
+            cmd += ["--jinja"]
+        if p.reasoning_format is not None:
+            cmd += ["--reasoning-format", p.reasoning_format]
+        if p.slot_prompt_similarity is not None:
+            cmd += ["--slot-prompt-similarity", str(p.slot_prompt_similarity)]
+        if p.cache_ram_mib is not None:
+            cmd += ["--cache-ram", str(p.cache_ram_mib)]
         if p.cpu_moe:
             cmd += ["--cpu-moe"]
+        elif p.n_cpu_moe is not None:
+            cmd += ["--n-cpu-moe", str(p.n_cpu_moe)]
+        if p.no_mmap:
+            # --no-mmap a été retiré de llama.cpp : le mode « none » charge le
+            # modèle par lecture classique, sans mmap.
+            cmd += ["--load-mode", "none"]
+        if p.temp is not None:
+            cmd += ["--temp", str(p.temp)]
+        if p.top_p is not None:
+            cmd += ["--top-p", str(p.top_p)]
+        if p.top_k is not None:
+            cmd += ["--top-k", str(p.top_k)]
+        if p.min_p is not None:
+            cmd += ["--min-p", str(p.min_p)]
+        if p.presence_penalty is not None:
+            cmd += ["--presence-penalty", str(p.presence_penalty)]
         if self.mmproj_path is not None and "vision" in self.capabilities:
             cmd += ["--mmproj", str(self.mmproj_path)]
         if self.speculative is not None:
-            s = self.speculative
-            # MTP : --spec-type draft-mtp active la tête intégrée au GGUF.
-            cmd += ["--spec-type", f"draft-{s.type}", "--spec-draft-n-max", str(s.draft_max)]
-            if s.draft_min:
-                cmd += ["--spec-draft-n-min", str(s.draft_min)]
-            if s.draft_p_min:
-                cmd += ["--spec-draft-p-min", str(s.draft_p_min)]
+            cmd += _speculative_args(self.speculative)
         return cmd
 
     def to_dict(self) -> dict:
@@ -439,6 +944,30 @@ class ModelDefinition:
         }
         if p.cpu_moe:
             llama_dict["cpu_moe"] = True
+        if p.n_cpu_moe is not None:
+            llama_dict["n_cpu_moe"] = p.n_cpu_moe
+        if p.kv_unified:
+            llama_dict["kv_unified"] = True
+        if p.jinja:
+            llama_dict["jinja"] = True
+        if p.reasoning_format is not None:
+            llama_dict["reasoning_format"] = p.reasoning_format
+        if p.slot_prompt_similarity is not None:
+            llama_dict["slot_prompt_similarity"] = p.slot_prompt_similarity
+        if p.cache_ram_mib is not None:
+            llama_dict["cache_ram_mib"] = p.cache_ram_mib
+        if p.no_mmap:
+            llama_dict["no_mmap"] = True
+        if p.temp is not None:
+            llama_dict["temp"] = p.temp
+        if p.top_p is not None:
+            llama_dict["top_p"] = p.top_p
+        if p.top_k is not None:
+            llama_dict["top_k"] = p.top_k
+        if p.min_p is not None:
+            llama_dict["min_p"] = p.min_p
+        if p.presence_penalty is not None:
+            llama_dict["presence_penalty"] = p.presence_penalty
 
         d: dict = {
             "id": self.id,
@@ -453,18 +982,36 @@ class ModelDefinition:
             d["mmproj_path"] = str(self.mmproj_path)
         if self.load_timeout_seconds is not None:
             d["load_timeout_seconds"] = self.load_timeout_seconds
+        if self.idle_timeout_seconds is not None:
+            d["idle_timeout_seconds"] = self.idle_timeout_seconds
+        if self.pin_to_node is not None:
+            d["pin_to_node"] = self.pin_to_node
         if self.sha256 is not None:
             d["sha256"] = self.sha256
         if self.mmproj_sha256 is not None:
             d["mmproj_sha256"] = self.mmproj_sha256
         if self.speculative is not None:
             s = self.speculative
-            d["speculative"] = {
+            spec_dict: dict[str, Any] = {
                 "type": s.type,
                 "draft_max": s.draft_max,
                 "draft_min": s.draft_min,
                 "draft_p_min": s.draft_p_min,
             }
+            if s.draft_path is not None:
+                spec_dict["draft_path"] = str(s.draft_path)
+            if s.draft_sha256 is not None:
+                spec_dict["draft_sha256"] = s.draft_sha256
+            if s.draft_gpu_layers is not None:
+                spec_dict["draft_gpu_layers"] = s.draft_gpu_layers
+            for name in ("draft_cache_type_k", "draft_cache_type_v"):
+                if getattr(s, name) is not None:
+                    spec_dict[name] = getattr(s, name)
+            if s.ngram_n is not None:
+                spec_dict["ngram_n"] = s.ngram_n
+            if s.ngram_m is not None:
+                spec_dict["ngram_m"] = s.ngram_m
+            d["speculative"] = spec_dict
         return d
 
 
@@ -615,10 +1162,11 @@ class ModelRegistry:
 
         raw_path = entry.get("path", "")
         if not isinstance(raw_path, str):
-            raise ValueError(
-                f"[{model_id}] path doit être une chaîne, reçu : {raw_path!r}"
+            raise ModelPathError(
+                f"[{model_id}] path doit être une chaîne, reçu : {raw_path!r}",
+                public_message=f"[{model_id}] path doit être une chaîne",
             )
-        path = self._validate_model_path(raw_path)
+        path = self._validate_model_path(raw_path, field_name="path", model_id=model_id)
 
         raw_vram = entry.get("vram_gb", 0)
         if (
@@ -670,13 +1218,18 @@ class ModelRegistry:
         mmproj_path: Path | None = None
         if raw_mmproj is not None:
             if not isinstance(raw_mmproj, str):
-                raise ValueError(
+                raise ModelPathError(
                     f"[{model_id}] mmproj_path doit être une chaîne ou null, "
-                    f"reçu : {raw_mmproj!r}"
+                    f"reçu : {raw_mmproj!r}",
+                    public_message=(
+                        f"[{model_id}] mmproj_path doit être une chaîne ou null"
+                    ),
                 )
             if not raw_mmproj:
                 raise ValueError(f"[{model_id}] mmproj_path ne peut pas être vide")
-            mmproj_path = self._validate_model_path(raw_mmproj)
+            mmproj_path = self._validate_model_path(
+                raw_mmproj, field_name="mmproj_path", model_id=model_id
+            )
 
         mmproj_sha256 = _strict_sha256(
             model_id, "mmproj_sha256", entry.get("mmproj_sha256")
@@ -709,23 +1262,18 @@ class ModelRegistry:
                     f"[{model_id}] load_timeout_seconds doit être ≥ 30, reçu : {load_timeout_seconds}"
                 )
 
+        idle_timeout_seconds = _strict_idle_timeout(
+            model_id, entry.get("idle_timeout_seconds")
+        )
+        pin_to_node = _strict_pin_to_node(model_id, entry.get("pin_to_node"))
+
         # sha256 — empreinte GGUF optionnelle (opt-in supply-chain). Si présente,
         # doit être 64 caractères hexadécimaux. Normalisée en minuscules.
         sha256 = _strict_sha256(model_id, "sha256", entry.get("sha256"))
 
-        # speculative — bloc optionnel MTP. Absent = comportement inchangé.
+        # speculative — bloc optionnel (mtp, draft, ngram-*). Absent = comportement inchangé.
         spec_raw = entry.get("speculative")
-        speculative: SpeculativeParams | None = None
-        if spec_raw is not None:
-            if not isinstance(spec_raw, dict):
-                raise ValueError(
-                    f"[{model_id}] speculative doit être un objet YAML ou null, "
-                    f"reçu : {spec_raw!r}"
-                )
-            try:
-                speculative = SpeculativeParams(**spec_raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"[{model_id}] speculative invalide : {exc}") from exc
+        speculative = self._parse_speculative(model_id, spec_raw)
 
         enabled = entry.get("enabled", True)
         if type(enabled) is not bool:
@@ -755,10 +1303,48 @@ class ModelRegistry:
             llama_params=llama_params,
             mmproj_path=mmproj_path,
             load_timeout_seconds=load_timeout_seconds,
+            idle_timeout_seconds=idle_timeout_seconds,
+            pin_to_node=pin_to_node,
             speculative=speculative,
             sha256=sha256,
             mmproj_sha256=mmproj_sha256,
         )
+
+    def _parse_speculative(
+        self, model_id: str, spec_raw: Any
+    ) -> SpeculativeParams | None:
+        """Valide et construit un bloc SpeculativeParams (avec validation chemin draft)."""
+        if spec_raw is None:
+            return None
+        if hasattr(spec_raw, "model_dump"):
+            spec_raw = spec_raw.model_dump()
+        if not isinstance(spec_raw, dict):
+            raise ValueError(
+                f"[{model_id}] speculative doit être un objet YAML ou null, "
+                f"reçu : {spec_raw!r}"
+            )
+        spec_data = dict(spec_raw)
+        if spec_data.get("draft_path") is not None:
+            raw_draft = spec_data["draft_path"]
+            if not isinstance(raw_draft, str):
+                raise ModelPathError(
+                    f"[{model_id}] speculative.draft_path doit être une chaîne, "
+                    f"reçu : {raw_draft!r}",
+                    public_message=(
+                        f"[{model_id}] speculative.draft_path doit être une chaîne"
+                    ),
+                )
+            spec_data["draft_path"] = self._validate_model_path(
+                raw_draft, field_name="speculative.draft_path", model_id=model_id
+            )
+        if spec_data.get("draft_sha256") is not None:
+            spec_data["draft_sha256"] = _strict_sha256(
+                model_id, "speculative.draft_sha256", spec_data["draft_sha256"]
+            )
+        try:
+            return SpeculativeParams(**spec_data)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"[{model_id}] speculative invalide : {exc}") from exc
 
     def _validate_model_id(self, model_id: str) -> None:
         if not model_id:
@@ -770,41 +1356,66 @@ class ModelRegistry:
                 f"Doit commencer par une lettre ou un chiffre. Max 63 caractères."
             )
 
-    def _validate_model_path(self, raw_path: str) -> Path:
+    def _validate_model_path(
+        self,
+        raw_path: str,
+        *,
+        field_name: str = "path",
+        model_id: str | None = None,
+    ) -> Path:
+        """
+        Valide un chemin d'artefact GGUF et le renvoie en `Path`.
+
+        Lève `ModelPathError` : le message complet cite le chemin et les
+        répertoires autorisés, `public_message` (préfixé de `[model_id] champ`)
+        n'en cite aucun — c'est la seule partie qu'un node-agent renvoie.
+        """
+        subject = f"[{model_id}] {field_name}" if model_id else field_name
         if not raw_path:
-            raise ValueError("Le chemin du modèle ne peut pas être vide")
+            raise ModelPathError(
+                "Le chemin du modèle ne peut pas être vide",
+                public_message=f"{subject} ne peut pas être vide",
+            )
 
         path = Path(raw_path)
 
         if not path.is_absolute():
-            raise ValueError(
-                f"Le chemin du modèle doit être absolu : {raw_path!r}"
+            raise ModelPathError(
+                f"Le chemin du modèle doit être absolu : {raw_path!r}",
+                public_message=f"{subject} doit être un chemin absolu",
             )
         if path.suffix.lower() != ".gguf":
-            raise ValueError(
-                f"Le chemin du modèle doit pointer vers un fichier .gguf : {raw_path!r}"
+            raise ModelPathError(
+                f"Le chemin du modèle doit pointer vers un fichier .gguf : {raw_path!r}",
+                public_message=f"{subject} doit pointer vers un fichier .gguf",
             )
 
         # Vérification des répertoires autorisés (si configuré)
         if self._allowed_dirs:
             allowed_str = ", ".join(str(d) for d in self._allowed_dirs)
+            refused_public = (
+                f"{subject} refusé : hors des répertoires autorisés "
+                "(ALLOWED_MODEL_DIRS)"
+            )
             # Fail-closed : un chemin non résolvable (octet NUL, boucle de liens…)
             # est refusé. Retomber sur le chemin brut laissait passer
             # `<autorisé>/../hors\x00.gguf`, `..` n'étant alors jamais résolu.
             try:
                 resolved = path.resolve()
             except Exception:
-                raise ValueError(
+                raise ModelPathError(
                     f"Chemin refusé : {raw_path!r} n'est pas sous un répertoire autorisé. "
-                    f"Répertoires autorisés : {allowed_str}"
+                    f"Répertoires autorisés : {allowed_str}",
+                    public_message=refused_public,
                 ) from None
             if not any(
                 resolved == allowed or resolved.is_relative_to(allowed)
                 for allowed in self._allowed_dirs
             ):
-                raise ValueError(
+                raise ModelPathError(
                     f"Chemin refusé : {raw_path!r} n'est pas sous un répertoire autorisé. "
-                    f"Répertoires autorisés : {allowed_str}"
+                    f"Répertoires autorisés : {allowed_str}",
+                    public_message=refused_public,
                 )
 
         return path
@@ -862,6 +1473,8 @@ class ModelRegistry:
             llama_params=model.llama_params,
             mmproj_path=model.mmproj_path,
             load_timeout_seconds=model.load_timeout_seconds,
+            idle_timeout_seconds=model.idle_timeout_seconds,
+            pin_to_node=model.pin_to_node,
             speculative=model.speculative,
             sha256=model.sha256,
             mmproj_sha256=model.mmproj_sha256,
@@ -874,12 +1487,15 @@ class ModelRegistry:
 
     def update(self, model_id: str, **kwargs) -> ModelDefinition:
         """
-        Met à jour les champs d'un modèle (vram_gb, description, enabled, llama_params).
+        Met à jour les champs d'un modèle (vram_gb, description, enabled,
+        llama_params, speculative, capabilities, mmproj_path, mmproj_sha256,
+        load_timeout_seconds, idle_timeout_seconds, pin_to_node, sha256).
         Ne modifie pas l'ID ni le path (pour ça, supprimer et re-créer).
 
         llama_params — remplacement complet si fourni (dict ou objet avec .model_dump()).
-        L'appelant est responsable de décharger le modèle si llama_params change,
-        car le processus llama-server en cours utilise encore les anciens paramètres.
+        speculative — remplacement complet si fourni ; None explicite le désactive.
+        L'appelant est responsable de décharger le modèle si les paramètres de
+        lancement changent.
         """
         model = self._models.get(model_id)
         if not model:
@@ -896,19 +1512,108 @@ class ModelRegistry:
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"llama_params invalide : {exc}") from exc
 
+        # Résoudre speculative (distingue absent vs None explicite pour désactiver)
+        new_speculative = model.speculative
+        if "speculative" in kwargs:
+            new_speculative = self._parse_speculative(model_id, kwargs["speculative"])
+
+        # Résoudre capabilities
+        new_capabilities = model.capabilities
+        if "capabilities" in kwargs and kwargs["capabilities"] is not None:
+            raw_caps = kwargs["capabilities"]
+            if not isinstance(raw_caps, list) or not raw_caps:
+                raise ValueError(f"[{model_id}] capabilities doit être une liste non vide")
+            if any(not isinstance(c, str) or not c for c in raw_caps):
+                raise ValueError(
+                    f"[{model_id}] capabilities doit contenir uniquement des chaînes non vides"
+                )
+            unknown_caps = sorted(set(raw_caps) - MODEL_CAPABILITIES)
+            if unknown_caps:
+                raise ValueError(
+                    f"[{model_id}] capabilities inconnues : {unknown_caps}. "
+                    f"Valeurs admises : {sorted(MODEL_CAPABILITIES)}"
+                )
+            new_capabilities = list(raw_caps)
+
+        # Résoudre mmproj_path et mmproj_sha256
+        new_mmproj_path = model.mmproj_path
+        if "mmproj_path" in kwargs:
+            raw_mmproj = kwargs["mmproj_path"]
+            if raw_mmproj is None:
+                new_mmproj_path = None
+            else:
+                if not isinstance(raw_mmproj, str) or not raw_mmproj:
+                    raise ValueError(f"[{model_id}] mmproj_path invalide : {raw_mmproj!r}")
+                new_mmproj_path = self._validate_model_path(
+                    raw_mmproj, field_name="mmproj_path", model_id=model_id
+                )
+
+        new_mmproj_sha256 = model.mmproj_sha256
+        if "mmproj_sha256" in kwargs:
+            new_mmproj_sha256 = _strict_sha256(
+                model_id, "mmproj_sha256", kwargs["mmproj_sha256"]
+            )
+
+        if "vision" in new_capabilities:
+            if new_mmproj_path is None:
+                raise ValueError(
+                    f"[{model_id}] la capability 'vision' exige un projecteur multimodal (mmproj_path)"
+                )
+            if new_mmproj_sha256 is None:
+                raise ValueError(
+                    f"[{model_id}] la capability 'vision' exige un projecteur multimodal (mmproj_sha256)"
+                )
+        elif new_mmproj_sha256 is not None and new_mmproj_path is None:
+            raise ValueError(
+                f"[{model_id}] mmproj_sha256 ne peut pas être utilisé sans mmproj_path"
+            )
+
+        # Résoudre load_timeout_seconds et sha256
+        new_timeout = model.load_timeout_seconds
+        if "load_timeout_seconds" in kwargs:
+            raw_timeout = kwargs["load_timeout_seconds"]
+            if raw_timeout is None:
+                new_timeout = None
+            else:
+                if type(raw_timeout) is not int or raw_timeout < 30:
+                    raise ValueError(
+                        f"[{model_id}] load_timeout_seconds doit être un entier ≥ 30, reçu : {raw_timeout!r}"
+                    )
+                new_timeout = raw_timeout
+
+        new_idle_timeout = model.idle_timeout_seconds
+        if "idle_timeout_seconds" in kwargs:
+            new_idle_timeout = _strict_idle_timeout(
+                model_id, kwargs["idle_timeout_seconds"]
+            )
+
+        new_pin = model.pin_to_node
+        if "pin_to_node" in kwargs:
+            new_pin = _strict_pin_to_node(model_id, kwargs["pin_to_node"])
+
+        new_sha256 = model.sha256
+        if "sha256" in kwargs:
+            new_sha256 = _strict_sha256(model_id, "sha256", kwargs["sha256"])
+
+        new_description = kwargs.get("description", model.description)
+        if not isinstance(new_description, str) or len(new_description) > 200:
+            raise ValueError(f"[{model_id}] description invalide (max 200 caractères)")
+
         updated = ModelDefinition(
             id=model.id,
             path=model.path,
-            description=kwargs.get("description", model.description),
+            description=new_description,
             vram_gb=kwargs.get("vram_gb", model.vram_gb),
             enabled=kwargs.get("enabled", model.enabled),
-            capabilities=model.capabilities,
+            capabilities=new_capabilities,
             llama_params=new_llama_params,
-            mmproj_path=model.mmproj_path,
-            load_timeout_seconds=model.load_timeout_seconds,
-            speculative=model.speculative,
-            sha256=model.sha256,
-            mmproj_sha256=model.mmproj_sha256,
+            mmproj_path=new_mmproj_path,
+            load_timeout_seconds=new_timeout,
+            idle_timeout_seconds=new_idle_timeout,
+            pin_to_node=new_pin,
+            speculative=new_speculative,
+            sha256=new_sha256,
+            mmproj_sha256=new_mmproj_sha256,
         )
         if updated.vram_gb <= 0:
             raise ValueError(f"vram_gb doit être > 0, reçu : {updated.vram_gb}")
@@ -917,6 +1622,47 @@ class ModelRegistry:
         self._models[model_id] = updated
         self._save(precedent)
         return updated
+
+    _KEEP: Any = object()
+
+    def trial_definition(
+        self,
+        model_id: str,
+        *,
+        llama_params: Mapping[str, Any] | None = None,
+        speculative: Any = _KEEP,
+        vram_gb: float | None = None,
+    ) -> ModelDefinition:
+        """
+        Variante d'essai validée comme `update`, JAMAIS persistée ni enregistrée.
+
+        Sert au labo de performance (`perf_lab.py`) : les contrôles d'un PATCH
+        (types et bornes de `LlamaParams`, chemin du draft sous
+        ALLOWED_MODEL_DIRS) avant de lancer llama-server avec une configuration
+        qui n'est pas celle du registre. `llama_params` est fusionné dans la
+        configuration courante ; `speculative=None` désactive le speculative.
+        """
+        model = self._models.get(model_id)
+        if not model:
+            raise KeyError(f"Modèle inconnu : '{model_id}'")
+        new_llama_params = model.llama_params
+        if llama_params is not None:
+            try:
+                new_llama_params = LlamaParams(**{**asdict(model.llama_params), **llama_params})
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"llama_params invalide : {exc}") from exc
+        new_speculative = model.speculative
+        if speculative is not self._KEEP:
+            new_speculative = self._parse_speculative(model_id, speculative)
+        new_vram = model.vram_gb if vram_gb is None else float(vram_gb)
+        if not new_vram > 0:
+            raise ValueError(f"vram_gb doit être > 0, reçu : {new_vram}")
+        return replace(
+            model,
+            llama_params=new_llama_params,
+            speculative=new_speculative,
+            vram_gb=new_vram,
+        )
 
     def remove(self, model_id: str) -> None:
         """
@@ -1077,10 +1823,13 @@ class ModelRegistry:
             ecart = self._entry_delta(brute, self._models[identifiant])
             if ecart is None:
                 continue
-            scalaires, llama, llama_absent = ecart
+            scalaires, llama, llama_absent, spec_info, new_caps = ecart
             for champ, valeur in scalaires.items():
                 texte = _set_entry_scalar(rw, texte, identifiant, champ, valeur)
                 brute[champ] = valeur
+            if new_caps is not None:
+                texte = _set_entry_sequence(rw, texte, identifiant, "capabilities", new_caps)
+                brute["capabilities"] = list(new_caps)
             if llama:
                 if llama_absent:
                     complet = self._models[identifiant].to_dict()["llama_params"]
@@ -1094,6 +1843,24 @@ class ModelRegistry:
                     sous = dict(brute.get("llama_params") or {})
                     sous.update(llama)
                     brute["llama_params"] = sous
+            if spec_info is not None:
+                spec_mode, spec_payload = spec_info
+                if spec_mode == "clear":
+                    texte = _clear_entry_mapping(rw, texte, identifiant, "speculative")
+                    brute["speculative"] = None
+                elif spec_mode == "insert":
+                    texte = _insert_entry_mapping(
+                        rw, texte, identifiant, "speculative", spec_payload
+                    )
+                    brute["speculative"] = dict(spec_payload)
+                elif spec_mode == "patch":
+                    for champ, valeur in spec_payload.items():
+                        texte = _set_entry_nested_scalar(
+                            rw, texte, identifiant, "speculative", champ, valeur
+                        )
+                    sous_spec = dict(brute.get("speculative") or {})
+                    sous_spec.update(spec_payload)
+                    brute["speculative"] = sous_spec
 
         restantes = [brutes[positions[i]] for i in positions if i not in retires]
 
@@ -1166,7 +1933,13 @@ class ModelRegistry:
 
     def _entry_delta(
         self, brute: dict, model: ModelDefinition
-    ) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+    ) -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        bool,
+        tuple[str, dict[str, Any]] | None,
+        list[str] | None,
+    ] | None:
         """
         Écart entre l'entrée du disque et le modèle en mémoire, ou `None` si nul.
 
@@ -1175,12 +1948,12 @@ class ModelRegistry:
         pour une divergence. Sans cette normalisation, toute mutation aurait
         « touché » chaque entrée du fichier livré.
 
-        Rend `(scalaires, llama_params, llama_params_absent_du_disque)`.
+        Rend ``(scalaires, llama_params, llama_params_absent_du_disque,
+        speculative_info, new_capabilities)``.
 
-        **Refus** si un champ non scalaire diverge — `capabilities`, `speculative`,
-        `path`, `id` : aucune mutation admin ne les change, donc une divergence
-        vient d'une édition manuelle concurrente ou d'un fichier déjà désynchronisé.
-        La retoucher à l'aveugle écraserait le réglage de l'exploitant.
+        Note : ``_assert_disk_matches_precedent`` a déjà garanti que le disque
+        correspondait au snapshot précédent ; tout écart observé ici provient
+        donc exclusivement de la mutation admin en cours.
         """
         cible = model.to_dict()
         try:
@@ -1194,7 +1967,22 @@ class ModelRegistry:
         if actuel == cible:
             return None
 
-        disparus = sorted(champ for champ in actuel if champ not in cible)
+        # Champs scalaires optionnels pouvant être remis à null via PATCH admin.
+        _clearable_scalars = {
+            "load_timeout_seconds",
+            "idle_timeout_seconds",
+            "pin_to_node",
+            "sha256",
+            "mmproj_path",
+            "mmproj_sha256",
+        }
+        disparus = sorted(
+            champ
+            for champ in actuel
+            if champ not in cible
+            and champ not in _clearable_scalars
+            and champ != "speculative"
+        )
         if disparus:
             raise RegistryWriteRefused(
                 f"« {model.id} » : les champs {disparus} devraient disparaître du registre. "
@@ -1203,8 +1991,12 @@ class ModelRegistry:
             )
 
         scalaires: dict[str, Any] = {}
+        for champ in _clearable_scalars:
+            if champ in actuel and champ not in cible:
+                scalaires[champ] = None
+
         for champ, valeur in cible.items():
-            if champ == "llama_params":
+            if champ in ("llama_params", "speculative", "capabilities"):
                 continue
             if champ in actuel and actuel[champ] == valeur:
                 continue
@@ -1213,9 +2005,12 @@ class ModelRegistry:
             else:
                 raise RegistryWriteRefused(
                     f"« {model.id} » : le champ « {champ} » diverge du disque et n'est pas un "
-                    "scalaire. Aucune mutation admin ne le modifie ; la gateway refuse de "
-                    "réécrire le bloc. Rien n'a été écrit."
+                    "scalaire. La gateway refuse de réécrire le bloc. Rien n'a été écrit."
                 )
+
+        new_caps: list[str] | None = None
+        if actuel.get("capabilities") != cible.get("capabilities"):
+            new_caps = list(cible["capabilities"])
 
         llama_cible = cible["llama_params"]
         llama_actuel = actuel["llama_params"]
@@ -1226,14 +2021,36 @@ class ModelRegistry:
         }
         for champ in llama_actuel:
             if champ not in llama_cible:
-                # `to_dict()` omet `cpu_moe` quand il est faux. L'écrire
-                # explicitement à `false` est plus sûr que d'effacer la ligne :
-                # même sens, et le commentaire de fin de ligne survit.
-                llama[champ] = getattr(model.llama_params, champ, False)
+                # `to_dict()` omet les booléens faux et scalaires None. Les écrire
+                # explicitement (`false` / `null`) est plus sûr que d'effacer la
+                # ligne : même sens, et le commentaire de fin de ligne survit.
+                llama[champ] = getattr(model.llama_params, champ, None)
 
         sous_disque = brute.get("llama_params")
         absent = not isinstance(sous_disque, dict) or not sous_disque
-        return scalaires, llama, absent
+
+        spec_info: tuple[str, dict[str, Any]] | None = None
+        spec_actuel = actuel.get("speculative")
+        spec_cible = cible.get("speculative")
+        if spec_actuel != spec_cible:
+            if spec_cible is None:
+                spec_info = ("clear", {})
+            else:
+                spec_disque = brute.get("speculative")
+                if not isinstance(spec_disque, dict) or not spec_disque:
+                    spec_info = ("insert", dict(spec_cible))
+                else:
+                    spec_diff: dict[str, Any] = {
+                        champ: valeur
+                        for champ, valeur in spec_cible.items()
+                        if champ not in (spec_actuel or {}) or (spec_actuel or {})[champ] != valeur
+                    }
+                    for champ in (spec_actuel or {}):
+                        if champ not in spec_cible:
+                            spec_diff[champ] = None
+                    spec_info = ("patch", spec_diff)
+
+        return scalaires, llama, absent, spec_info, new_caps
 
 
 # ── Politique d'écriture partagée ────────────────────────────────────────────
@@ -1532,15 +2349,81 @@ def _insert_entry_mapping(
         for ligne in rendu.rstrip("\n").split("\n")
     ]
 
-    # Une ligne `champ:` vide peut exister sans sous-bloc : on écrit sous elle.
-    motif = re.compile(r"^(\s*)" + re.escape(champ) + r":\s*(#.*)?$")
+    # Une ligne `champ:` vide ou `champ: null` / `champ: {}` peut déjà exister :
+    # on la normalise en `champ:` (en gardant le commentaire de fin) et on insère dessous.
+    motif = re.compile(
+        r"^(\s*)" + re.escape(champ) + r":\s*(?:null|~|\{\})?\s*(#.*)?$"
+    )
     for index in range(debut, fin):
         match = motif.match(lignes[index])
         if match and len(match.group(1)) == champ_indent:
+            commentaire = match.group(2)
+            suffixe = f"  {commentaire.strip()}" if commentaire else ""
+            lignes[index] = f"{' ' * champ_indent}{champ}:{suffixe}"
             lignes[index + 1:index + 1] = bloc[1:]
             return _join(lignes)
 
     lignes[fin:fin] = bloc
+    return _join(lignes)
+
+
+def _clear_entry_mapping(rw, texte: str, model_id: str, champ: str) -> str:
+    """
+    Remplace un sous-bloc `champ:` existant par `champ: null` (sans perdre le
+    commentaire de la ligne clé). Si des commentaires existent dans les lignes
+    internes supprimées, `_assert_comments_kept` refusera l'écriture.
+    """
+    lignes = _lines(texte)
+    debut, fin, champ_indent = _entry_bounds(lignes, model_id)
+    motif = re.compile(r"^(\s*)" + re.escape(champ) + r":\s*(?P<rest>.*)$")
+    for index in range(debut, fin):
+        match = motif.match(lignes[index])
+        if not match or len(match.group(1)) != champ_indent:
+            continue
+        bornes = _sub_block_bounds(lignes, debut, fin, champ_indent, champ)
+        # Conserver un éventuel commentaire en fin de ligne clé
+        rest = match.group("rest")
+        commentaire = ""
+        if "#" in rest:
+            _, _, com = rest.partition("#")
+            commentaire = f"  #{com.rstrip()}"
+        lignes[index] = f"{' ' * champ_indent}{champ}: null{commentaire}"
+        if bornes is not None:
+            sous_debut, sous_fin, _ = bornes
+            del lignes[sous_debut:sous_fin]
+        return _join(lignes)
+    return _join(lignes)
+
+
+def _set_entry_sequence(
+    rw, texte: str, model_id: str, champ: str, values: list[str]
+) -> str:
+    """Remplace (ou insère) une liste YAML `champ:` dans une entrée."""
+    lignes = _lines(texte)
+    debut, fin, champ_indent = _entry_bounds(lignes, model_id)
+    bloc_items = [
+        f"{' ' * (champ_indent + 2)}- {rw._render_scalar(v)}" for v in values
+    ]
+    motif = re.compile(r"^(\s*)" + re.escape(champ) + r":\s*(?P<rest>.*)$")
+    for index in range(debut, fin):
+        match = motif.match(lignes[index])
+        if not match or len(match.group(1)) != champ_indent:
+            continue
+        bornes = _sub_block_bounds(lignes, debut, fin, champ_indent, champ)
+        rest = match.group("rest")
+        commentaire = ""
+        if "#" in rest and not rest.lstrip().startswith("["):
+            _, _, com = rest.partition("#")
+            commentaire = f"  #{com.rstrip()}"
+        lignes[index] = f"{' ' * champ_indent}{champ}:{commentaire}"
+        if bornes is not None:
+            sous_debut, sous_fin, _ = bornes
+            lignes[sous_debut:sous_fin] = bloc_items
+        else:
+            lignes[index + 1:index + 1] = bloc_items
+        return _join(lignes)
+
+    lignes[fin:fin] = [f"{' ' * champ_indent}{champ}:", *bloc_items]
     return _join(lignes)
 
 

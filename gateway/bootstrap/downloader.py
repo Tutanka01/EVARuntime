@@ -585,14 +585,38 @@ def build_file_url(entry: catalog_mod.CatalogEntry, filename: str, *, endpoint: 
             f"« {entry.id} » : révision {entry.revision!r} — attendu un commit de 40 "
             "hexadécimaux. Une branche bouge : elle ne peut pas servir de révision figée"
         )
-    if filename not in {f.name for f in entry.files}:
+    cfile = next((f for f in entry.files if f.name == filename), None)
+    if cfile is None:
         raise DownloadError(
             f"« {entry.id} » : {filename!r} ne fait pas partie de la liste exacte de "
             "fichiers du catalogue — aucun fichier non listé n'est téléchargé"
         )
+    # Sous-dossier du dépôt : chaque segment est un nom simple, le dernier est le fichier déclaré.
+    # Seule exception : un projecteur multimodal est préfixé sur disque (`hub.projector_local_name`),
+    # son nom distant restant le suffixe exact du nom local.
+    segments = cfile.remote_path.split("/")
+    if not _same_file(cfile, segments[-1]) or any(
+        not segment or segment.startswith(".") for segment in segments
+    ):
+        raise DownloadError(
+            f"« {entry.id} » : chemin {cfile.remote_path!r} refusé dans le dépôt — attendu "
+            f"des noms simples terminés par {cfile.name!r}"
+        )
     return (
         f"{endpoint.rstrip('/')}/{entry.repo_id}/resolve/{entry.revision}/"
-        + urllib.parse.quote(filename)
+        + urllib.parse.quote(cfile.remote_path)
+    )
+
+
+def _same_file(cfile: catalog_mod.CatalogFile, remote_name: str) -> bool:
+    """Le nom local désigne bien le fichier distant : identique, ou projecteur préfixé."""
+    if remote_name == cfile.name:
+        return True
+    return (
+        cfile.role == "mmproj"
+        and "mmproj" in remote_name.lower()
+        and remote_name.endswith(".gguf")
+        and cfile.name.endswith("-" + remote_name)
     )
 
 
@@ -1126,6 +1150,7 @@ def build_manifest(
                 "sha256": f.sha256,
                 "size_bytes": f.size_bytes,
                 "path": str(models_dir / f.name),
+                **({"source_path": f.source_path} if f.source_path else {}),
             }
             for f in entry.files
         ],
@@ -1275,6 +1300,24 @@ def _finding(code: str, level: schema.FindingLevel, message: str) -> schema.Find
     return schema.Finding(code=code, level=level, message=message)
 
 
+def _failed(
+    step: schema.PlanStep,
+    summary: str,
+    code: str,
+    message: str,
+    evidence: dict[str, Any] | None = None,
+) -> execution.StepResult:
+    """Résultat `failed` dont le message est à la fois constat `fail` et erreur."""
+    return execution.StepResult.for_step(
+        step,
+        status=execution.STEP_FAILED,
+        summary=summary,
+        evidence=evidence,
+        findings=(_finding(code, "fail", message),),
+        error=message,
+    )
+
+
 def _resolved_models_dir(context: execution.ExecutionContext, config: DownloadConfig) -> Path:
     """Répertoire de destination, prouvé dans les racines autorisées du contexte."""
     return context.resolve_path(config.models_dir)
@@ -1338,12 +1381,11 @@ async def _execute_download(
 
     acceptance, refusal = _license_gate(entry, models_dir, config)
     if refusal is not None:
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"licence non acceptée pour « {entry.id} » — rien n'a été téléchargé",
-            findings=(_finding("licence_non_acceptee", "fail", refusal),),
-            error=refusal,
+            f"licence non acceptée pour « {entry.id} » — rien n'a été téléchargé",
+            "licence_non_acceptee",
+            refusal,
         )
 
     verify = context.applying
@@ -1359,13 +1401,12 @@ async def _execute_download(
             "correspond pas au catalogue. Il n'est NI écrasé NI réparé : déplacez-le ou "
             "supprimez-le vous-même après avoir compris d'où il vient."
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"fichier existant divergent pour « {entry.id} »",
+            f"fichier existant divergent pour « {entry.id} »",
+            "artefact_existant_divergent",
+            message,
             evidence={"files": [s.to_dict() for s in states]},
-            findings=(_finding("artefact_existant_divergent", "fail", message),),
-            error=message,
         )
 
     todo = [f for f in fileset if not _state_of(states, f.name).satisfied]
@@ -1376,12 +1417,11 @@ async def _execute_download(
             f"« {entry.id} » : taille absente du catalogue pour {missing_size} — l'espace "
             "disque ne peut pas être prévu avant écriture, le téléchargement est refusé"
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"prévision d'espace disque impossible pour « {entry.id} »",
-            findings=(_finding("taille_inconnue", "fail", message),),
-            error=message,
+            f"prévision d'espace disque impossible pour « {entry.id} »",
+            "taille_inconnue",
+            message,
         )
 
     forecast = forecast_disk(required, config.disk_free(models_dir), config)
@@ -1394,13 +1434,12 @@ async def _execute_download(
             f"« {entry.id} » : espace disque insuffisant sur {models_dir} — "
             f"{forecast.message}. Rien n'a été écrit."
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"espace disque insuffisant pour « {entry.id} »",
+            f"espace disque insuffisant pour « {entry.id} »",
+            "espace_disque_insuffisant",
+            message,
             evidence={"disk": forecast.to_dict()},
-            findings=(_finding("espace_disque_insuffisant", "fail", message),),
-            error=message,
         )
 
     if not todo:
@@ -1655,13 +1694,12 @@ async def _execute_verify(
         message = (
             f"« {entry.id} » : l'ensemble n'est pas utilisable — " + " ; ".join(problems)
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"vérification de « {entry.id} » en échec",
+            f"vérification de « {entry.id} » en échec",
+            "artefact_non_verifiable",
+            message,
             evidence=evidence,
-            findings=(_finding("artefact_non_verifiable", "fail", message),),
-            error=message,
         )
 
     return execution.StepResult.for_step(
@@ -1694,12 +1732,11 @@ async def _execute_accept_license(
             "courant ne requiert pas (`operator_acceptance_required: false`). Le plan et le "
             "catalogue divergent — régénérez le plan plutôt que d'appliquer celui-ci."
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"plan et catalogue divergents pour « {entry.id} »",
-            findings=(_finding("licence_plan_divergent", "fail", message),),
-            error=message,
+            f"plan et catalogue divergents pour « {entry.id} »",
+            "licence_plan_divergent",
+            message,
         )
 
     acceptance = config.acceptance_for(entry.id)
@@ -1720,12 +1757,11 @@ async def _execute_accept_license(
         message = refusal or (
             f"« {entry.id} » : aucune acceptation de licence fournie."
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"acceptation de licence manquante pour « {entry.id} »",
-            findings=(_finding("licence_non_acceptee", "fail", message),),
-            error=message,
+            f"acceptation de licence manquante pour « {entry.id} »",
+            "licence_non_acceptee",
+            message,
         )
 
     problems = _acceptance_problems(acceptance, entry)
@@ -1734,12 +1770,11 @@ async def _execute_accept_license(
             f"« {entry.id} » : l'acceptation fournie ne vaut pas pour cette entrée — "
             + " ; ".join(problems)
         )
-        return execution.StepResult.for_step(
+        return _failed(
             step,
-            status=execution.STEP_FAILED,
-            summary=f"acceptation de licence invalide pour « {entry.id} »",
-            findings=(_finding("licence_acceptation_invalide", "fail", message),),
-            error=message,
+            f"acceptation de licence invalide pour « {entry.id} »",
+            "licence_acceptation_invalide",
+            message,
         )
 
     if context.dry_run:

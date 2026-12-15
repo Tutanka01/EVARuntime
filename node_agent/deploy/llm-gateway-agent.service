@@ -2,6 +2,17 @@
 Description=EVARuntime Node Agent (GPU inference worker)
 Wants=network-online.target
 After=network-online.target
+# Start-limit EXPLICITE (OPS-032) : sinon il dépend de DefaultStartLimit* de
+# l'hôte. Ces deux directives vivent dans [Unit] (systemd >= 229) ; placées dans
+# [Service], seule l'ancienne forme StartLimitInterval y serait lue.
+# Compromis : 10 démarrages en 300 s avec Restart toutes les 5 s, soit ~50 s de
+# tentatives. Une panne transitoire au boot (montage des modèles tardif, GPU pas
+# encore prêt) se rétablit seule ; une erreur persistante (configuration, TLS)
+# finit `failed`, visible, au lieu de relancer indéfiniment. Après correction :
+# `systemctl reset-failed llm-gateway-agent`. update-agent.sh et
+# install-agent.sh le font avant chaque start (COR-017).
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -78,10 +89,21 @@ MemoryMax=90%
 # Ne jamais swapper un llama-server : refault NVMe d'une page propre < swap-in
 # d'une page anonyme, et le swap dégrade durablement le TTFT.
 MemorySwapMax=0
-# Un llama-server tué par le noyau laisserait de la VRAM orpheline et un slot
-# compté « chargé » côté agent : arrêter l'unité et laisser Restart=on-failure
-# repartir propre.
-OOMPolicy=stop
+# OOMPolicy=continue (OPS-032, auparavant `stop`) : un OOM-kill d'UN llama-server
+# ne doit pas arrêter l'agent, donc tous les autres modèles du nœud et leurs
+# générations en cours. Ce que `stop` protégeait est déjà couvert :
+#   • VRAM : le pilote NVIDIA la rend à la sortie du processus tué ; aucune
+#     mémoire GPU ne survit à un processus mort ;
+#   • comptabilité : l'agent ignore aussitôt un llama-server sorti
+#     (`_AgentState._is_dead` → exclu de `_used_vram` et de /agent/health), puis
+#     rend port et slot à chaque heartbeat (`_AgentState.reap_crashed` sur
+#     /agent/health et /agent/status, node_agent/main.py) et via le watchdog
+#     de ServerManager (`_mark_crashed`, gateway/server_manager.py, toutes les
+#     10 s). Le modèle se recharge à la requête suivante ;
+#   • si c'est l'agent lui-même que le noyau tue : processus principal mort →
+#     KillMode=control-group arrête ses llama-server et Restart=on-failure le
+#     relance proprement.
+OOMPolicy=continue
 # ~64 tâches par llama-server x MAX_LOADED_MODELS=5, plus les threads de l'agent.
 TasksMax=4096
 

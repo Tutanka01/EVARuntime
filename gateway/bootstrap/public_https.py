@@ -85,12 +85,18 @@ def resolve_public_addresses(
     port: int,
     resolver: Resolver = system_resolve,
 ) -> tuple[AddressInfo, ...]:
-    """Résout une fois et refuse toute réponse DNS vide, invalide ou mixte."""
+    """
+    Résout une fois et refuse toute réponse DNS vide, invalide ou mixte.
+
+    Connexion directe seulement : derrière un proxy, c'est lui qui résout. Un nom
+    public introuvable est le symptôme ordinaire d'un hôte qui n'a qu'un proxy
+    pour sortir : le message dit alors comment en désigner un.
+    """
     try:
         candidates = tuple(resolver(host, port))
     except (OSError, UnicodeError) as exc:
         raise PublicHttpsError(
-            f"résolution DNS impossible pour la source d'artefact {host!r}"
+            f"résolution DNS impossible pour la source d'artefact {host!r}{connection_hint(None)}"
         ) from exc
     if not candidates:
         raise PublicHttpsError(
@@ -256,7 +262,8 @@ def connection_hint(proxy: Proxy | None) -> str:
         return f" (via le proxy {proxy})"
     return (
         " — hôte derrière un proxy sortant ? Renseignez DOWNLOAD_PROXY=http://hôte:port "
-        "dans le fichier d'environnement du service"
+        "dans le fichier d'environnement du service, puis redémarrez-le : la console "
+        "d'administration ne voit pas le proxy du shell"
     )
 
 

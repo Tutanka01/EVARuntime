@@ -332,3 +332,43 @@ def test_upstream_headers_sans_identifiant_reste_valide():
 
     assert REQUEST_ID_HEADER not in headers
     assert headers["Authorization"] == "Bearer test-internal"
+
+
+def test_request_log_middleware_is_pure_asgi():
+    """
+    Le journal d'accès ne repasse pas par `BaseHTTPMiddleware` : celui-ci
+    faisait transiter chaque chunk streamé par un canal mémoire et une tâche
+    séparée. Contrôle positif : le middleware de main.py est bien installé.
+    """
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    classes = [middleware.cls for middleware in main.app.user_middleware]
+    assert main.RequestLogMiddleware in classes
+    assert BaseHTTPMiddleware not in classes
+
+
+def test_streaming_response_carries_request_id_and_is_logged(caplog):
+    """L'en-tête part avec le début d'une réponse streamée ; la ligne de journal aussi."""
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    app = FastAPI()
+    app.add_middleware(main.RequestLogMiddleware)
+
+    @app.get("/stream")
+    async def stream():
+        async def body():
+            yield b"data: a\n\n"
+            yield b"data: b\n\n"
+        return StreamingResponse(body(), media_type="text/event-stream", status_code=201)
+
+    with caplog.at_level("INFO", logger=main.log.name):
+        response = TestClient(app).get("/stream", headers={REQUEST_ID_HEADER: "req_stream"})
+
+    assert response.status_code == 201
+    assert response.text == "data: a\n\ndata: b\n\n"
+    assert response.headers[REQUEST_ID_HEADER] == "req_stream"
+    assert any(
+        "GET /stream 201" in record.getMessage() and "rid=req_stream" in record.getMessage()
+        for record in caplog.records
+    )

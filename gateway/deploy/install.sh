@@ -362,6 +362,9 @@ chmod 750 "$DATA_DIR" "$LOG_DIR"
 if [[ "$EFFECTIVE_MODE" == "local" ]]; then
     chown -R root:"$SERVICE_USER" "$MODELS_DIR"
     chmod -R 750 "$MODELS_DIR"
+    # Seule exception : hub/, où la console télécharge depuis Hugging Face.
+    deploy_ensure_hub_models_dir "$MODELS_DIR" "$SERVICE_USER" \
+        || error "Impossible de préparer $MODELS_DIR/hub pour le service."
 fi
 
 info "Répertoires créés."
@@ -374,16 +377,14 @@ info "Copie du code source vers $INSTALL_DIR…"
 deploy_sync_gateway_code "$SCRIPT_DIR" "$INSTALL_DIR"
 
 # Fichiers statiques (dashboard admin servi par /admin/dashboard)
-if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
-fi
+deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
 
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR"
 chmod -R 640 "$INSTALL_DIR"/*.py
 chmod 640 "$INSTALL_DIR/cluster"/*.py
 chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
-chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap"
+chmod 640 "$INSTALL_DIR/advisor"/*.py
+chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap" "$INSTALL_DIR/advisor"
 if [[ -d "$INSTALL_DIR/static" ]]; then
     find "$INSTALL_DIR/static" -type d -exec chmod 755 {} \;
     find "$INSTALL_DIR/static" -type f -exec chmod 644 {} \;
@@ -416,18 +417,24 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     TOTAL_VRAM_GB_VALUE="48.0"
     CUDA_DEVICES_VALUE="0"
     VRAM_BUDGET=""
+    VRAM_UNIFIED=false
     if [[ "$GPU_VERDICT" == "detected" ]]; then
         VRAM_BUDGET="$(deploy_gpu_vram_budget "${INSTALL_REQUIRED_COMMANDS_GPU[0]}")" || VRAM_BUDGET=""
+        if [[ -z "$VRAM_BUDGET" ]]; then
+            VRAM_BUDGET="$(deploy_gpu_unified_vram_budget "${INSTALL_REQUIRED_COMMANDS_GPU[0]}")" \
+                && VRAM_UNIFIED=true || VRAM_BUDGET=""
+        fi
     fi
     if [[ -n "$VRAM_BUDGET" ]]; then
         TOTAL_VRAM_GB_VALUE="${VRAM_BUDGET%% *}"
         CUDA_DEVICES_VALUE="${VRAM_BUDGET#* }"
-        info "VRAM mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE (CUDA_VISIBLE_DEVICES=$CUDA_DEVICES_VALUE)."
+        if [[ "$VRAM_UNIFIED" == "true" ]]; then
+            info "GPU à mémoire unifiée détecté (GB10/Jetson) : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE (80 % de la RAM hôte, CUDA_VISIBLE_DEVICES=$CUDA_DEVICES_VALUE)."
+        else
+            info "VRAM mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE (CUDA_VISIBLE_DEVICES=$CUDA_DEVICES_VALUE)."
+        fi
     else
         warn "VRAM non mesurée : TOTAL_VRAM_GB=$TOTAL_VRAM_GB_VALUE par défaut, à aligner sur le matériel dans $CONFIG_FILE."
-        if [[ "$GPU_VERDICT" == "detected" ]]; then
-            warn "→ GPU à mémoire unifiée (GB10, Jetson) : nvidia-smi n'y rapporte pas memory.total ; le budget se règle à la main."
-        fi
     fi
 
     # Le rendu vit dans deploy/env-template-lib.sh : il porte les trois

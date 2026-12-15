@@ -118,16 +118,31 @@ transfert interrompu ne lance aucune étape.
 
 ### Derrière un proxy sortant
 
-`setup`, `runtime install` et `models pull` téléchargent le runtime, les modèles
-et les fiches Hugging Face par un proxy HTTP quand un proxy est désigné, dans
-cet ordre :
+`setup`, `runtime install`, `models pull` et la console d'administration
+(bouton Hugging Face) téléchargent le runtime, les modèles et les fiches
+Hugging Face par un proxy HTTP quand un proxy est désigné, dans cet ordre :
 
 1. `DOWNLOAD_PROXY=http://hôte:port` dans `/etc/llm-gateway/env` — à préférer :
-   il survit à `sudo`, qui efface `https_proxy` ;
-2. sinon le `https_proxy` (ou `HTTPS_PROXY`) de l'environnement de la commande,
-   celui que `git` et `pip` suivent déjà pendant l'installation.
+   il survit à `sudo`, qui efface `https_proxy`, et c'est le seul que le
+   service voit ;
+2. sinon le `https_proxy` (ou `HTTPS_PROXY`) de l'environnement du processus :
+   celui de la commande, que `git` et `pip` suivent déjà pendant
+   l'installation — pour le service, seulement ce que systemd lui transmet.
 
-Le proxy retenu et son origine sont affichés avant tout téléchargement. Chaque
+Le proxy retenu et son origine sont affichés avant tout téléchargement.
+
+**Le service ne voit pas le proxy de la VM.** systemd ne transmet au service ni
+`/etc/environment`, ni `/etc/profile.d/*`, ni le shell de l'opérateur : seul
+`/etc/llm-gateway/env` compte. Aussi, quand `setup`, `runtime install` ou
+`models pull` suivent un `https_proxy` de l'environnement et que
+`DOWNLOAD_PROXY` est absent ou vide, ils l'y écrivent (atomiquement, mode et
+propriétaire conservés, rien d'autre ne bouge) et le disent ; une valeur déjà
+posée n'est jamais remplacée. `setup` et `runtime install` redémarrent alors le
+service ; `models pull` ne le fait pas, pour ne pas décharger les modèles
+servis, et demande un `evaruntime restart`. La console affiche le chemin
+réellement emprunté (« via le proxy … » ou « connexion directe ») ; en direct,
+un nom introuvable ou une connexion impossible renvoient vers
+`DOWNLOAD_PROXY`. Chaque
 connexion passe par un tunnel `CONNECT` : le certificat de GitHub ou de Hugging
 Face est vérifié de bout en bout et l'empreinte SHA-256 épinglée reste exigée,
 le proxy ne voit qu'un flux chiffré. En direct, EVARuntime refuse une
@@ -142,8 +157,9 @@ sudo evaruntime setup
 
 Limites : proxy HTTP seulement (`http://`, pas `https://` ni SOCKS), sans
 identifiants — une valeur inutilisable arrête la commande et le dit, sans
-l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. La gateway en
-service n'utilise jamais ce réglage : ses appels restent internes.
+l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. En service, la
+gateway ne l'emploie que pour le bouton Hugging Face de la console
+(`/admin/hub/*`) ; ses autres appels restent internes.
 
 ### Ce que vous obtenez
 
@@ -229,7 +245,21 @@ octets reçus, le débit et le temps restant.
 eva setup --model Qwen/Qwen3.5-0.8B          # ou tapez-le à la question « Modèle à installer »
 eva models pull Qwen/Qwen3.5-0.8B:Q8_0       # une quantisation précise
 eva models pull unsloth/Qwen3.5-0.8B-GGUF    # un dépôt GGUF désigné explicitement
+eva models pull unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL   # quantisation rangée en sous-dossier
 ```
+
+Un dépôt qui range chaque quantisation dans son dossier (`UD-Q4_K_XL/…`,
+`BF16/…`, souvent en shards) est lu comme les autres. La quantisation se
+désigne par son libellé (`Q4_K_XL`), par son dossier (`UD-Q4_K_XL`, la forme
+que propose Hugging Face pour llama.cpp), par le nom de son premier fichier,
+ou par l'URL du dossier (`…/tree/main/UD-Q4_K_XL`). Les fichiers sont
+téléchargés depuis leur chemin dans le dépôt, mais écrits à plat dans le
+répertoire des modèles, sous leur nom : les shards d'une série restent voisins,
+comme llama-server les attend. Sont écartés des quantisations : les têtes MTP
+(`mtp-…`, dossier `MTP/`), les brouillons DFlash, les projecteurs (`mmproj`,
+proposés à part, voir ci-dessous), les matrices d'importance, un même nom de
+fichier publié dans deux dossiers (ambigu une fois à plat), et tout chemin qui
+n'est pas une suite de noms simples (trois dossiers au plus).
 
 | Vous donnez | EVARuntime retient |
 |---|---|
@@ -237,10 +267,13 @@ eva models pull unsloth/Qwen3.5-0.8B-GGUF    # un dépôt GGUF désigné explici
 | un modèle de base (safetensors) | la conversion de son éditeur (`org/nom-GGUF`), sinon celle de `ggml-org` (mainteneurs de llama.cpp) |
 | un modèle de base sans conversion de ces deux sources | rien d'office : les conversions de tiers sont listées, et vous en désignez une |
 
-Sans quantisation nommée, c'est `Q4_K_M`, sinon la première présente parmi
-`Q4_K_S`, `Q4_0`, `Q5_K_M`, `Q5_K_S`, `Q6_K`, `Q8_0`, `MXFP4`, sinon la plus
-petite. Dans un terminal, les quantisations du dépôt sont affichées et vous
-choisissez.
+Sans quantisation nommée et sans terminal (`--yes`, script), c'est `Q4_K_M`,
+sinon la première présente parmi `Q4_K_S`, `Q4_0`, `Q5_K_M`, `Q5_K_S`, `Q6_K`,
+`Q8_0`, `MXFP4`, sinon la plus petite. Dans un terminal, les quantisations du
+dépôt sont affichées avec leur mémoire estimée au contexte servi, le plus grand
+contexte qui tient dans le budget, et une **★ conseillée** proposée par défaut :
+la plus fidèle qui tient (F16/BF16 jamais d'office, quantisations sous ~3 bits
+signalées « dégradée »).
 
 Ce qui reste garanti, et ce qui ne l'est plus :
 
@@ -253,15 +286,66 @@ Ce qui reste garanti, et ce qui ne l'est plus :
   inconnue d'EVARuntime est traitée comme non permissive : `--yes` la refuse.
 - **Preuve** : même enregistrement désactivé, même recette du premier token
   avant activation.
-- **Mémoire** : estimée d'après la taille du fichier au moment du choix, puis
-  d'après l'en-tête du GGUF une fois téléchargé. Le modèle est enregistré avec
-  un contexte de 8 192 tokens (moins si le modèle en accepte moins) et un slot ;
-  ajustez `llama_params` dans le [registre](#6-registre-des-modèles-modelsyaml)
-  au besoin.
+- **Mémoire** : avant téléchargement, l'en-tête GGUF est lu à distance sur ses
+  premiers mégaoctets (jamais les poids) : il donne le coût du cache KV par
+  token, donc `(poids + KV f16 × contexte + 1 Gio) × 1,2` pour chaque
+  quantisation. En-tête illisible : estimation d'après la taille des fichiers.
+  Après téléchargement, l'estimation est refaite sur le fichier vérifié. Le
+  modèle est enregistré avec un contexte de 8 192 tokens (moins si le modèle en
+  accepte moins) et un slot ; ajustez `llama_params` dans le
+  [registre](#6-registre-des-modèles-modelsyaml) au besoin. L'estimation du KV
+  est conservatrice pour les architectures à fenêtre glissante (Gemma 3) ou à
+  attention hybride : elle compte le cache plein sur toutes les couches.
 
-Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de GGUF
-rangé en sous-dossier, pas de projecteur multimodal (texte seul), pas de modèle
-d'embeddings. Dans ces cas, déclarez le modèle à la main.
+**Vision.** Si le dépôt publie un projecteur multimodal (`mmproj-*.gguf`), la
+CLI propose de l'installer (« Activer la vision ? », oui par défaut) ; sans
+terminal ou avec `--yes`, il est installé d'office. `--vision` l'exige (erreur
+si le dépôt n'en a pas), `--no-vision` garde le texte seul. Le projecteur est
+choisi en F16, sinon BF16, Q8_0, F32, sinon le plus petit ; il est téléchargé
+avec les poids (même révision, SHA-256 imposé), écrit sous un nom préfixé du
+dépôt (`unsloth-gemma-3-4b-it-gguf-mmproj-F16.gguf`) pour que deux modèles
+vision cohabitent, puis inscrit en `mmproj_path`/`mmproj_sha256` avec la
+capability `vision`. Avant le téléchargement, son en-tête est lu à distance :
+s'il produit des embeddings d'une autre dimension que le modèle texte, ou s'il
+n'est pas un projecteur d'images, il est écarté (refusé avec `--vision`), car
+llama-server refuserait le couple. Sa taille entre dans l'estimation mémoire.
+Chaque image consomme des centaines de tokens : prévoyez le contexte en
+conséquence. Une entrée du catalogue garde le contenu revu du catalogue.
+
+Limites : pas de dépôt privé ni gated (aucun jeton n'est envoyé), pas de modèle
+d'embeddings, et un projecteur publié dans un autre dépôt que les poids n'est
+pas apparié. Dans ces cas, déclarez le modèle à la main.
+
+#### Depuis la console d'administration
+
+**Modèles & Tuning → Hugging Face** fait le même parcours depuis le navigateur
+(API : [`/admin/hub/*`](admin.md#télécharger-un-modèle-depuis-hugging-face)) :
+estimation de chaque quantisation au contexte choisi, quantisation conseillée,
+licence à accepter par une case, puis téléchargement de fond avec avancement,
+annulation et reprise d'un partiel. Mêmes choix de dépôt, même épinglage
+révision + SHA-256, même téléchargeur que la CLI. Différences voulues :
+
+- **Emplacement** : la gateway n'écrit que dans `<répertoire des modèles>/hub`
+  (`/models/hub` par défaut). Sous Linux, `/models` reste `root:llmservice`
+  750, en lecture seule pour le service ; `install.sh` et `update.sh` créent
+  `hub/` au nom de `llmservice` (`LLM_GATEWAY_MODELS_DIR` si vos modèles vivent
+  ailleurs). Sans ce dossier, la console l'indique et renvoie vers
+  `sudo evaruntime update` ou `evaruntime models pull`.
+- **Preuve** : pas de recette du premier token. Le modèle est enregistré
+  désactivé ; activez-le depuis la console, puis lancez un benchmark pour
+  mesurer sa VRAM réelle.
+- **Contexte** : choisi dans la console (borné par celui du modèle) ; refusé
+  avant tout téléchargement si l'estimation dépasse le budget d'un hôte.
+- **Vision** : un interrupteur, activé par défaut quand le dépôt publie un
+  projecteur compatible, et le choix du projecteur (★ conseillé, badge
+  compatible / incompatible / non vérifié). Un projecteur incompatible ne peut
+  pas être choisi ; l'estimation de chaque quantisation compte le projecteur.
+- **Proxy** : celui du service, `DOWNLOAD_PROXY` de `/etc/llm-gateway/env`
+  ([détails](#derrière-un-proxy-sortant)) — jamais le `https_proxy` de la VM,
+  que systemd ne transmet pas. La console affiche « via le proxy … » ou
+  « connexion directe ».
+- Un téléchargement à la fois ; mode local seulement (en cluster, les modèles
+  vivent sur les nœuds).
 
 ### Vérifier avant d'exécuter, figer une version
 
@@ -1625,8 +1709,8 @@ Le script effectue automatiquement :
 1. Création de l'utilisateur système `llmservice` (sans shell, sans home)
 2. Ajout au groupe `render,video` pour l'accès GPU
 3. Création des répertoires (`/opt/llm-gateway`, `/var/lib/llm-gateway`, `/var/log/llm-gateway`, `/etc/llm-gateway`)
-4. Copie du code source (`gateway`, `cluster/` et `bootstrap/` avec son
-   catalogue) et création du virtualenv Python
+4. Copie du code source (`gateway`, `cluster/`, `bootstrap/` avec son
+   catalogue et `advisor/`) et création du virtualenv Python
 5. Installation des dépendances Python
 6. **Génération automatique des secrets** (`INTERNAL_API_KEY`, `ADMIN_SECRET`)
    dans `/etc/llm-gateway/env`, avec `TOTAL_VRAM_GB` mesuré (somme des
@@ -1846,6 +1930,10 @@ CUDA_VISIBLE_DEVICES=0          # index du GPU (0 = premier)
 
 # ── Comportement idle (commun à tous les modèles) ────────────────────────────
 IDLE_TIMEOUT_SECONDS=300        # décharger après 5 min sans requête
+# Un modèle peut avoir son propre délai : `idle_timeout_seconds` dans models.yaml
+# (0 = jamais déchargé pour inactivité). En cluster, l'orchestrateur applique
+# les mêmes règles (IDLE_* et CAPACITY_QUEUE_* valent pour les deux modes).
+PRELOAD_MODELS=                 # modèles chargés au démarrage (CSV), sans éviction
 # ↑ Augmenter si les utilisateurs reviennent souvent (ex: 600 pour 10 min)
 # ↓ Diminuer pour économiser l'électricité (ex: 120 pour 2 min)
 
@@ -2401,9 +2489,11 @@ curl -s "$GW/admin/metrics/llama" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 # Exemple de réponse avec deux modèles chargés :
 # {
-#   "llama-3.3-70b-instruct": { "kv_cache_usage_ratio": 0.12, "tokens_per_second": 18.4, ... },
-#   "llama-3.1-8b-instruct":  { "kv_cache_usage_ratio": 0.05, "tokens_per_second": 62.1, ... }
+#   "llama-3.3-70b-instruct": { "tokens_per_second": 18.4, "busy_slots_per_decode": 1.7, "requests_deferred": 0.0, ... },
+#   "llama-3.1-8b-instruct":  { "tokens_per_second": 62.1, "busy_slots_per_decode": 0.4, "requests_deferred": 0.0, ... }
 # }
+# kv_cache_usage_ratio vaut null : le llama-server épinglé ne publie plus cette série
+# (détail des clés : docs/admin.md, « Métriques Prometheus »)
 ```
 
 ---
@@ -2436,9 +2526,10 @@ Checkout figé sur un tag (installation `--ref <tag>`) : il n'y a pas de branche
 affiche la commande pour en changer :
 `git -C <checkout> fetch --depth 1 origin tag <tag> && git -C <checkout> checkout <tag>`.
 
-En cluster, cette commande met à jour **l'orchestrateur uniquement**. Exécuter
-ensuite `node_agent/deploy/update-agent.sh` sur chaque nœud GPU; aucun code n'est
-poussé à distance par l'orchestrateur.
+En cluster, cette commande met à jour **l'orchestrateur uniquement**. Mettre
+d'abord à jour chaque nœud GPU avec `node_agent/deploy/update-agent.sh`, puis
+l'orchestrateur ([ordre](#mise-à-jour-orchestrateur-et-agents)) ; aucun code
+n'est poussé à distance par l'orchestrateur.
 
 Le `git pull` explicite avant l'invocation est important quand la release modifie
 `update.sh` lui-même : le processus déjà lancé ne peut pas remplacer son propre
@@ -2450,8 +2541,8 @@ Ce que fait le script :
 1. Refuse un checkout sale puis exécute `git pull --ff-only` (rien sur un
    checkout figé)
 2. Synchronise les modules racine, `cluster/`, `bootstrap/` avec son catalogue,
-   les contraintes `requirements.txt` et le `requirements.lock` vérifié vers
-   `/opt/llm-gateway/`
+   `advisor/`, les contraintes `requirements.txt` et le `requirements.lock`
+   vérifié vers `/opt/llm-gateway/`
 3. Synchronise le répertoire `static/` (dashboard HTML…)
 4. Construit un **nouveau venv**, installe uniquement les versions et empreintes
    de `requirements.lock`, puis exige `pip check`; l'ancien venv reste intact
@@ -2818,7 +2909,7 @@ l'ancienne version refuse de démarrer sur une base plus récente qu'elle
 automatique restaure donc un code qui ne démarre pas, et la gateway reste à
 l'arrêt jusqu'à la restauration manuelle de `gateway-pre-update-*.db` (ou de la
 sauvegarde `*.pre-migration.*.bak`). C'est le cas de la migration 3, qui ne
-fait pourtant que remplacer un index (suivi `OPS-013` dans `ROADMAP.md`).
+fait pourtant que remplacer un index.
 Prévoyez la mise à jour sur une fenêtre où cette restauration est possible.
 
 ### Mettre à jour la configuration nginx
@@ -2847,12 +2938,13 @@ sudo nginx -t && sudo systemctl reload nginx
 ### Comportements à vérifier avant une mise à jour
 
 Ces changements peuvent concerner vos clients, vos scripts ou votre
-configuration. Un seul modifie le schéma de la base : la migration 3, en tête
-du tableau.
+configuration. Les migrations du schéma de la base sont en tête du tableau :
+chacune rend la base illisible par l'ancienne version.
 
 | Changement | À vérifier sur votre installation |
 |---|---|
 | Migration 3 du schéma SQLite : l'index du quota devient couvrant | Appliquée au premier démarrage, avec une sauvegarde `*.pre-migration.v2.*.bak`. La construction de l'index allonge ce démarrage sur une grosse table `usage_log`. Un retour à l'ancienne version exige de restaurer la base (voir [Rollback automatique](#rollback-automatique)). |
+| Migrations 4 à 6 du schéma SQLite : tables `perf_runs`, `load_reports` et `model_events`, puis quatre colonnes numériques dans `usage_log` (tokens servis par le cache de prompt, durées du prompt et de la génération, délai du premier token) | Appliquées au premier démarrage, avec une sauvegarde `*.pre-migration.*.bak`. L'ajout de colonnes ne réécrit pas la table. Un retour à l'ancienne version exige de restaurer la base (voir [Rollback automatique](#rollback-automatique)). |
 | Le registre est validé strictement : capability inconnue refusée, `vision` exige `mmproj_path` et `mmproj_sha256` | Une seule entrée invalide de `models.yaml`, même désactivée, bloque `doctor` avant la bascule (le service en place n'est pas arrêté). Corriger une capability mal orthographiée (`embedding` au lieu de `embeddings`), retirer `vision` d'un modèle sans projecteur, ou déclarer le projecteur et le résultat de `sha256sum` sur son fichier. Le nouveau `doctor` se relance sans refaire la mise à jour : `<venv-release-…>/bin/python <checkout>/gateway/cli.py doctor --env-file /etc/llm-gateway/env`. |
 | L'admission est plafonnée par la VRAM libre mesurée par `nvidia-smi` | Un processus tiers sur le GPU, ou un `vram_gb` sous-estimé, provoque désormais des évictions ou une attente en queue. Le journal l'indique (« Capacité insuffisante … VRAM insuffisante »). `VRAM_RECONCILE_INTERVAL_SECONDS=0` revient au seul budget configuré. |
 | Les connexions SQLite du trafic passent en `synchronous=NORMAL` | Une coupure de courant peut perdre les dernières lignes d'usage validées, sans corruption de la base. |
@@ -3142,6 +3234,18 @@ sudo bash gateway/deploy/install.sh --mode cluster
 sudo nano /etc/llm-gateway/nodes.yaml
 ```
 
+Le démarrage de la gateway refuse un `nodes.yaml` ambigu : clé inconnue dans
+une entrée de nœud (autorisées : `id`, `base_url`, `description`, `draining`),
+`base_url` avec identifiants, query ou fragment, port invalide ou `0`, et deux
+nœuds qui désignent le même schéma, hôte et port (casse ignorée, ports par
+défaut résolus). Un nœud n'est `online` qu'après son premier health réussi.
+
+`draining: true` (booléen YAML réel, `false` par défaut) démarre la gateway avec
+ce nœud en drain : aucun placement, copies déchargées dès leur dernière
+requête. C'est la forme durable du drain ; la bascule à chaud
+`POST|DELETE /admin/cluster/nodes/<id>/drain` n'est pas persistée et se perd au
+redémarrage (voir [admin.md](admin.md#cluster--nœuds-drain-et-maintenance)).
+
 ### Installation — chaque nœud GPU
 
 Voir [la procédure de compilation CUDA](#2-installation-de-llamacpp) pour
@@ -3212,6 +3316,81 @@ son comportement en panne. Valider le SHA-256 avant d'activer le modèle.
 > gateway refuse de démarrer en `CLUSTER_MODE=cluster` tant que ce secret
 > n'est pas défini.
 
+#### Rotation d'`AGENT_SECRET` sans coupure
+
+`AGENT_SECRET` est partagé par la gateway et tous les agents (un secret par
+nœud n'est pas encore géré). Pour le changer sans couper tout le plan de
+contrôle à la fois, chaque agent accepte, en plus d'`AGENT_SECRET`, un
+`AGENT_SECRET_NEXT` facultatif (SEC-023). Les deux sont comparés en temps
+constant à chaque requête, sans court-circuit. `AGENT_SECRET_NEXT` obéit aux
+mêmes règles que le secret courant (32 caractères minimum, pas de
+`CHANGE_ME_*`) et doit en différer : le préflight (`ExecStartPre`) refuse
+sinon de démarrer l'agent. La valeur n'est jamais journalisée ni affichée.
+
+Redémarrer un agent arrête ses `llama-server` : les générations en cours sur ce
+nœud sont interrompues et ses modèles se rechargent à la demande. Procédez nœud
+par nœud : drainez-le d'abord (`POST /admin/cluster/nodes/<id>/drain`, attendre
+`active_requests == 0`, [procédure](admin.md#cluster--nœuds-drain-et-maintenance)),
+redémarrez, attendez son retour `online` dans `/admin/cluster`, sortez-le du
+drain (`DELETE …/drain`) puis passez au suivant.
+
+Prérequis : chaque agent doit être à une version qui connaît
+`AGENT_SECRET_NEXT`. Un agent plus ancien **ignore la variable sans erreur** ;
+la preuve de l'étape 2 est là pour l'attraper avant que la gateway ne bascule.
+
+1. **Nouveau secret.** Sur l'orchestrateur, générez-le dans un fichier
+   root-only, puis transférez-le sur chaque nœud par stdin (jamais en argument) :
+
+   ```bash
+   sudo sh -c 'umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(48))" \
+     > /root/evaruntime-agent-secret.next'
+   sudo cat /root/evaruntime-agent-secret.next | \
+     ssh root@gpu-node-a 'umask 077; cat > /root/evaruntime-agent-secret.next'
+   ```
+
+2. **Agents : accepter le nouveau secret, et le prouver.** Sur chaque nœud, un
+   par un, ajoutez `AGENT_SECRET_NEXT` puis redémarrez. L'agent accepte
+   désormais l'ancien et le nouveau secret ; la gateway continue d'utiliser
+   l'ancien. L'ajout n'utilise que des commandes internes du shell (`read`,
+   `printf`) : le secret n'apparaît dans la ligne de commande d'aucun processus.
+   Il commence par un saut de ligne, pour ne jamais se coller à une dernière
+   ligne qui n'en aurait pas (une ligne vide est sans effet).
+
+   ```bash
+   sudo sh -c 'IFS= read -r s < /root/evaruntime-agent-secret.next && printf "\nAGENT_SECRET_NEXT=%s\n" "$s" >> /etc/llm-gateway-agent/env'
+   sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
+     --env /etc/llm-gateway-agent/env
+   sudo systemctl restart llm-gateway-agent
+   # Preuve OBLIGATOIRE : l'agent en service accepte le NOUVEAU secret.
+   sudo /opt/llm-gateway/venv-agent/bin/python /opt/llm-gateway/node_agent/preflight.py \
+     --env /etc/llm-gateway-agent/env --check-health --use-next-secret
+   ```
+
+   `--use-next-secret` s'authentifie avec `AGENT_SECRET_NEXT` au lieu
+   d'`AGENT_SECRET`. Il échoue si la variable manque, si l'agent n'a pas été
+   redémarré depuis l'ajout, ou si l'agent est antérieur à cette fonctionnalité
+   (il ignore alors la variable ; un `preflight.py` aussi ancien rejette
+   l'option elle-même). Dans tous ces cas, mettez l'agent à jour et
+   recommencez : **ne passez pas à l'étape 3**.
+
+3. **Gateway : basculer.** Une fois que **tous** les agents ont réussi la preuve
+   de l'étape 2, remplacez
+   `AGENT_SECRET` par le nouveau secret dans `/etc/llm-gateway/env`
+   (`sudoedit`, en collant le contenu de `/root/evaruntime-agent-secret.next`),
+   puis `sudo systemctl restart llm-gateway` et vérifiez que tous les nœuds sont
+   `online` dans `/admin/cluster`. Retour arrière possible à ce stade : remettre
+   l'ancien secret, que les agents acceptent toujours.
+
+4. **Agents : retirer l'ancien secret.** Sur chaque nœud, un par un, remplacez
+   `AGENT_SECRET` par le nouveau secret, **supprimez** la ligne
+   `AGENT_SECRET_NEXT` (`sudoedit /etc/llm-gateway-agent/env`), redémarrez
+   l'agent et relancez `preflight.py --check-health` (sans `--use-next-secret`,
+   la variable n'existe plus). Effacez
+   enfin `/root/evaruntime-agent-secret.next` sur l'orchestrateur et les nœuds.
+
+Laisser `AGENT_SECRET_NEXT` en place après la rotation garderait deux secrets
+valides : l'étape 4 n'est pas facultative.
+
 ### Configuration TLS (certificats auto-signés)
 
 Si vous utilisez des certificats auto-signés générés par `install-agent.sh` :
@@ -3244,6 +3423,11 @@ Sur le nœud, `AGENT_TLS_CERT` peut être auto-signé, une feuille d'AC seule ou
 fullchain : le health-check local l'épingle tel quel. Le bundle de l'orchestrateur
 doit, lui, contenir de quoi valider le nom du nœud : racine de l'AC, ou certificat
 auto-signé portant ce nom en SAN.
+
+Le préflight de l'agent (`ExecStartPre`) affiche `[AVERTISSEMENT]` lorsque
+`AGENT_TLS_CERT` est expiré ou expire dans moins de 30 jours ; il ne bloque
+pas le démarrage (code de sortie inchangé). L'agent authentifie chaque requête
+avant d'en lire le corps (1 MiB au plus, sinon 413).
 
 ### Démarrage et vérification
 
@@ -3293,16 +3477,34 @@ sudoedit /etc/llm-gateway-agent/env
 ```
 
 ```bash
-# 1. Orchestrateur uniquement
-sudo bash gateway/deploy/update.sh --mode cluster
-
-# 2. Sur CHAQUE nœud, séparément
+# 1. Sur CHAQUE nœud, séparément : les agents d'abord
 sudo bash node_agent/deploy/update-agent.sh
 
-# 3. Gate production après retour des nœuds
+# 2. Orchestrateur ensuite
+sudo bash gateway/deploy/update.sh --mode cluster
+
+# 3. Gate production : chaque nœud online ET compatible
+curl -fsS -H "Authorization: Bearer $ADMIN_SECRET" \
+  http://127.0.0.1:8000/admin/cluster \
+  | jq '.nodes[] | {node_id, online, compatible, protocol_version, agent_version}'
 curl -fsS http://127.0.0.1:8000/ready
 sudo bash /opt/llm-gateway/deploy/smoke_test.sh
 ```
+
+**Ordre : agents d'abord, puis gateway.** La gateway exige que chaque agent
+annonce exactement son protocole (`NODE_PROTOCOL_VERSION`, actuellement `2`,
+champ `protocol_version` de `/agent/health`). Un agent qui annonce autre chose —
+un agent antérieur à l'annonce est lu comme `0` — est **incompatible** : il
+reste joignable mais ne reçoit plus ni placement ni requête, ses modèles chargés
+restent en place sans être servis, et `/ready` répond 503 dès qu'aucun nœud
+online et compatible ne reste. Une gateway mise à jour avant ses agents sort
+donc tout le cluster du service. L'inverse est sûr pour le passage du protocole
+1 au 2 : une gateway antérieure ignore le champ et n'envoie jamais
+`cancel_loading`. L'incompatibilité n'est pas comptée comme une panne
+(`consecutive_failures` reste à 0) ; elle est journalisée une fois en erreur
+(`Nœud '<id>' INCOMPATIBLE : l'agent '<version>' annonce le protocole <n>, la
+gateway attend <m>`) et le nœud revient en service au premier heartbeat
+compatible, sans redémarrer la gateway.
 
 La recette du premier token fonctionne à l'identique en mode cluster : le
 chargement explicite du modèle est délégué au node-agent qui l'héberge, et le
@@ -3311,8 +3513,12 @@ nœuds — raison de plus pour ne pas s'en contenter.
 
 Mettre les agents à jour un par un et attendre leur retour `online` avant de
 continuer maintient la capacité si le cluster possède au moins un autre nœud
-capable d'héberger les modèles. L'orchestrateur ne fait aucune mise à jour SSH
-ou distante implicite.
+capable d'héberger les modèles. Drainer le nœud d'abord évite de couper des
+streams : `POST /admin/cluster/nodes/<id>/drain`, attendre
+`active_requests == 0` et `loaded_models` vide dans `GET /admin/cluster`, lancer
+`update-agent.sh`, puis `DELETE …/drain` une fois le nœud `online`
+([procédure](admin.md#cluster--nœuds-drain-et-maintenance)). L'orchestrateur ne
+fait aucune mise à jour SSH ou distante implicite.
 
 > **Cohérence orchestrateur ↔ agents obligatoire.** Depuis l'introduction du
 > protocole de chargement identifié, `POST /agent/models/load` transporte des
@@ -3320,9 +3526,9 @@ ou distante implicite.
 > `deadline_seconds`). Une version d'orchestrateur ou d'agent qui ignore ces
 > champs rejette la requête : un couple de versions mixtes refuse donc tout
 > chargement (et non plus seulement dégrade des garanties d'idempotence).
-> Enchaînez `update.sh --mode cluster` puis `update-agent.sh` sur **tous** les
-> nœuds dans la même fenêtre de maintenance, et validez par un chargement réel
-> (`smoke_test.sh`) avant de considérer le cluster cohérent.
+> Enchaînez `update-agent.sh` sur **tous** les nœuds puis
+> `update.sh --mode cluster` dans la même fenêtre de maintenance, et validez par
+> un chargement réel (`smoke_test.sh`) avant de considérer le cluster cohérent.
 
 #### Stratégie de venv du node-agent
 
@@ -3388,6 +3594,59 @@ readlink -f /opt/llm-gateway/venv-agent
 sudo bash node_agent/deploy/update-agent.sh --dry-run --no-pull   # annonce la purge
 ```
 
+#### Ne pas couper les générations en cours (`--drain-timeout`, `--force`)
+
+Arrêter l'agent arrête tous ses `llama-server`, donc tous les streams en cours
+sur le nœud. **Drainez d'abord le nœud depuis la gateway** :
+`POST /admin/cluster/nodes/<id>/drain`, puis attendre `active_requests == 0` et
+`loaded_models` vide dans `GET /admin/cluster`
+([procédure](admin.md#cluster--nœuds-drain-et-maintenance)). Le garde ci-dessous
+ne remplace pas ce drain : il attend que le trafic du nœud s'arrête, il ne
+l'arrête pas.
+
+Avant l'arrêt, et seulement si le service tournait, `update-agent.sh` demande à
+l'agent local si un `llama-server` traite encore une requête
+(`requests_processing` ou `requests_deferred` non nuls, lus via
+`/agent/metrics`, ou un modèle chargé dont l'activité est inconnue — chargement
+en cours, `llama-server` muet). Il réessaie toutes les 5 s pendant au plus
+`--drain-timeout` secondes (défaut `300`), puis :
+
+- nœud inactif → la mise à jour continue ;
+- toujours occupé → **abandon, code `3`**, avant toute sauvegarde ou tout arrêt :
+  le nœud est laissé tel quel ;
+- connexion refusée (rien n'écoute : agent arrêté ou pas encore démarré) → rien
+  à interrompre, la mise à jour continue (avertissement) ;
+- **toute autre erreur** → **abandon, code `4`**, rien n'est modifié : secret
+  refusé (`401`/`403`, typiquement un `AGENT_SECRET` modifié dans le fichier
+  sans redémarrer l'agent), certificat présenté différent d'`AGENT_TLS_CERT`
+  (certificat renouvelé sans redémarrage), réponse illisible ou délai dépassé.
+  L'agent sert peut-être : on ne l'arrête pas à l'aveugle ;
+- `--force` → aucune attente ni requête : les générations en cours sont
+  interrompues.
+
+La vérification est faite par `preflight.py --wait-idle` (root) : il lit
+`AGENT_SECRET` dans l'EnvironmentFile et ne le passe jamais en argument, et
+épingle le certificat de l'agent comme la sonde de santé. Elle n'interroge que
+des routes que servent déjà les agents en place.
+
+> **Première mise à jour vers cette version.** Le garde vit dans le script de
+> mise à jour lui-même. Lancé sans `--no-pull`, `update-agent.sh` fait son
+> `git pull` mais c'est l'**ancien** script, déjà chargé, qui continue de
+> s'exécuter : cette première fois, aucun garde. Tirez d'abord le dépôt, puis
+> lancez le nouveau script :
+>
+> ```bash
+> git -C /chemin/du/checkout pull --ff-only
+> sudo bash /chemin/du/checkout/node_agent/deploy/update-agent.sh --no-pull
+> ```
+>
+> Les mises à jour suivantes sont protégées quelle que soit la forme utilisée.
+
+```bash
+sudo bash node_agent/deploy/update-agent.sh --drain-timeout 900   # attendre jusqu'à 15 min
+sudo bash node_agent/deploy/update-agent.sh --force               # couper sans attendre
+```
+
 #### Start-limit systemd et codes de sortie de `update-agent.sh`
 
 Après plusieurs redémarrages rapprochés, systemd refuse de démarrer une unité
@@ -3397,12 +3656,30 @@ qui se contente de `systemctl start` laisse alors le **nœud à terre**. Chaque
 `systemctl reset-failed` — no-op sur une unité saine, donc sans risque —, y
 compris dans le chemin de rollback et après une réinstallation.
 
+Le start-limit de l'unité node-agent est **explicite**, dans `[Unit]` :
+`StartLimitIntervalSec=300` et `StartLimitBurst=10`, avec `RestartSec=5s`. Il ne
+dépend donc plus des `DefaultStartLimit*` de l'hôte. Le compromis :
+
+- une panne **transitoire** au démarrage (montage des modèles ou réseau tardif,
+  GPU pas encore prêt) dispose d'environ 50 s de tentatives et se rétablit
+  seule ;
+- une erreur **persistante** (configuration, certificat, binaire) épuise les 10
+  essais et laisse l'unité `failed`, visible dans `systemctl status`, au lieu de
+  la relancer indéfiniment. Un 3 essais en 60 s aurait abandonné au bout de
+  ~15 s, même sur une panne passagère.
+
+Une fois la cause corrigée, l'unité ne redémarre pas seule : il faut
+`sudo systemctl reset-failed llm-gateway-agent` puis
+`sudo systemctl start llm-gateway-agent`.
+
 Codes de sortie de `update-agent.sh` :
 
 | Code | Signification | Action |
 |------|---------------|--------|
 | `0` | Mise à jour déployée et health-check passé | aucune |
 | `1` | Échec : version précédente restaurée, agent **en service** | investiguer avant de réessayer |
+| `3` | **Nœud occupé** : générations toujours en cours après `--drain-timeout` ; **rien n'a été modifié** | drainer le nœud puis relancer, ou `--force` |
+| `4` | **Activité inconnue** : l'agent répond mais sa réponse ne prouve pas qu'il est inactif (secret refusé, certificat différent, réponse illisible, délai) ; **rien n'a été modifié** | lire le message, corriger (redémarrer l'agent après un changement de secret ou de certificat), ou `--force` |
 | `9` | **INDISPONIBILITÉ** : rollback effectué mais l'agent ne redémarre pas | intervention immédiate |
 
 Un `9` n'est jamais un simple avertissement : le nœud ne sert plus aucune
@@ -3573,7 +3850,8 @@ Directives ajoutées : `ProtectKernelTunables`, `ProtectKernelModules`,
 `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`,
 `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`,
 `SystemCallArchitectures=native`, `SystemCallFilter=@system-service` (moins
-`@privileged @resources @mount @reboot @swap @debug`), et des limites
+`@privileged @resources @mount @reboot @swap @debug`, avec une seule exception
+réautorisée : `mbind`), et des limites
 `MemoryHigh`/`MemoryMax`/`MemorySwapMax`/`OOMPolicy`/`TasksMax` — ces dernières
 étant **dérivées du profil de modèles activés** ([§15.1](#151-couple-modelsyaml--limites-mémoire-systemd)).
 
@@ -3607,10 +3885,39 @@ personne ne les découvre en production.
 
 | Directive | Conflit potentiel | Décision |
 |-----------|-------------------|----------|
-| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`. `llama-server` n'est **pas** lancé avec `--numa` (cf. `build_llama_cmd`), donc aucun modèle approuvé n'est bloqué aujourd'hui. Sur un hôte bi-socket, `--numa distribute` améliorerait pourtant nettement les modèles `cpu_moe`. | Filtre **conservé**. Activer `--numa` exige de lever `~@resources` : décision de sécurité explicite, à valider en staging (le refus d'un appel filtré termine le processus par `SIGSYS`, il ne renvoie pas une erreur). |
+| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`… Un appel refusé **tue** le processus (`SIGSYS`), il ne renvoie pas d'erreur. Sur GB10 (aarch64, build CUDA), `llama-server` appelle `mbind` en service normal, dès qu'un slot passe à un autre prompt : chaque second benchmark le tuait (`code -31`, `syscall=235`). | Filtre **conservé**, avec une exception unique : `SystemCallFilter=mbind`, placée **après** la ligne `~` (avant, elle serait aussitôt retirée). `mbind` ne fixe que la politique NUMA de la mémoire de l'appelant ; déplacer celle d'un autre processus exige `CAP_SYS_NICE`, que le service n'a pas. `--numa` (utile aux modèles `cpu_moe` sur un hôte bi-socket) exigerait d'autres exceptions : décision de sécurité explicite, à valider en staging. `test_deploy_syscall_filter.py` garde cette liste. |
 | `LimitMEMLOCK` (défaut, 8 Mo) | `--mlock` verrouillerait les poids en RAM. | `--mlock` **n'est pas utilisé** : le GGUF est lu via `mmap`, ses pages restent réclamables, ce qui est exactement ce qui évite l'OOM-kill. Ne pas relever `LimitMEMLOCK` « au cas où » : avec `--mlock`, `MemoryMax` redevient un plafond dur et le modèle entier doit tenir en RAM. Un test (`test_local_unit_does_not_grant_memlock`) garde cette décision. |
 | `ProtectSystem=strict` + `ReadWritePaths` | Un répertoire listé mais **absent** empêche l'unité de démarrer. | Les répertoires de modèles sont préfixés `-` (`-/models -/data/models`) : ignorés s'ils n'existent pas. `install.sh` ne crée que `/models`. Tout nouveau répertoire déclaré dans `models.yaml` doit être ajouté ici. |
 | `PrivateDevices` / `MemoryDenyWriteExecute` | Casseraient CUDA et le JIT. | Omises (cf. table précédente), inchangé. |
+
+#### `llama-server` tué par `SIGSYS`
+
+Le journal de la gateway affiche alors `code -31, signal SIGSYS` suivi d'une
+cause probable. Le numéro de l'appel refusé n'apparaît que dans le journal du
+noyau :
+
+```bash
+journalctl -k | grep type=1326
+# … comm="llama-server" … sig=31 arch=c00000b7 syscall=235 … code=0x80000000
+```
+
+Le numéro dépend de l'architecture : `arch=c00000b7` désigne aarch64, où 235
+est `mbind` (237 sur x86_64). `ausyscall <arch> <numéro>` le traduit si auditd
+est installé. Pour débloquer un hôte sans attendre une mise à jour, réautoriser
+**seulement** cet appel dans un drop-in, qui survit à `update.sh` (lequel
+réécrit l'unité principale) :
+
+```bash
+mkdir -p /etc/systemd/system/llm-gateway.service.d
+printf '[Service]\nSystemCallFilter=<appel>\n' \
+  > /etc/systemd/system/llm-gateway.service.d/10-syscall.conf
+systemctl daemon-reload
+systemctl show llm-gateway -p SystemCallFilter | tr ' ' '\n' | grep -x '<appel>'
+systemctl restart llm-gateway
+```
+
+Puis reporter l'exception dans `gateway/deploy/llm-gateway.service`, dans le
+tableau ci-dessus et dans `test_deploy_syscall_filter.py`.
 
 ### 15.1 Couple `models.yaml` × limites mémoire systemd
 
@@ -3647,9 +3954,22 @@ provoque. La limite doit être **dérivée du profil de modèles activés**.
 MemoryHigh=80%      # pression douce (reclaim/throttle) — adapté à des pages mmap réclamables
 MemoryMax=90%       # garde-fou dur contre une fuite de mémoire ANONYME uniquement
 MemorySwapMax=0     # ne jamais swapper : refault d'une page propre ≪ swap-in d'une page anonyme
-OOMPolicy=stop      # un llama-server tué ⇒ arrêt de l'unité, Restart=on-failure repart propre
+OOMPolicy=stop      # gateway : un llama-server tué ⇒ arrêt de l'unité, Restart=on-failure repart propre
 TasksMax=4096       # ~64 tâches par llama-server × MAX_LOADED_MODELS=5
 ```
+
+**Exception node-agent : `OOMPolicy=continue`** (OPS-032). Sur un nœud, `stop`
+faisait tomber l'agent entier — donc tous les autres modèles du nœud et leurs
+générations en cours — dès que le noyau tuait **un** `llama-server`. Ce que
+`stop` protégeait est déjà couvert : le pilote NVIDIA rend la VRAM à la sortie
+du processus tué ; l'agent ignore aussitôt un `llama-server` sorti (exclu du
+budget VRAM et de `/agent/health`), puis rend son port au heartbeat suivant
+(`reap_crashed`) ou au watchdog (10 s) ; le modèle se recharge à la requête
+suivante. Si c'est l'agent lui-même que le noyau tue, `KillMode=control-group`
+arrête ses `llama-server` et `Restart=on-failure` le relance. Entre le crash et
+ce constat, le port du processus mort n'est pas encore rendu au pool : un
+chargement d'un **autre** modèle peut alors être refusé faute de port, puis
+réussir au heartbeat suivant.
 
 > **Prérequis :** les valeurs en pourcentage et `MemorySwapMax=` exigent
 > **cgroup v2** (hiérarchie unifiée) et systemd ≥ 231 — c'est le défaut sur Ubuntu
@@ -3786,6 +4106,16 @@ large_client_header_buffers 4 16k;
 ```
 
 `client_max_body_size 10m` reste **inchangé** (prompts longs).
+`client_body_buffer_size` reste à 128k exprès : nginx lit le corps AVANT que la
+gateway n'authentifie la requête. Un tampon plus grand multiplierait la
+mémoire qu'un client anonyme peut immobiliser en envoyant lentement son corps,
+y compris sur `/admin/`, qui n'a pas de `limit_conn`. Au-delà, le corps passe
+par un fichier temporaire, en pratique servi depuis le cache de pages.
+
+Côté gateway, uvicorn est lancé avec `--timeout-keep-alive 75`, au-dessus du
+`keepalive_timeout 60s` de l'upstream nginx : sinon uvicorn (5 s par défaut)
+fermait des connexions que nginx croyait encore réutilisables (reconnexions,
+502 occasionnels).
 
 ### Granularité du rate-limiting
 
@@ -3988,7 +4318,8 @@ le runtime de la gateway locale.
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `LLAMA_SERVER_HOST` | `127.0.0.1` | Adresse d'écoute des `llama-server` en mode local. |
-| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés. |
+| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés ; c'est aussi la précision des délais d'inactivité, y compris `idle_timeout_seconds` par modèle (surcharge de `IDLE_TIMEOUT_SECONDS`, `0` = jamais ; voir `docs/architecture.md`). |
+| `PRELOAD_MODELS` | vide | Modèles chargés en tâche de fond au démarrage (CSV ou tableau JSON, mode local) : le premier appel après un redémarrage ou une mise à jour ne paie plus le chargement à froid. Sans éviction : un modèle qui ne tient pas dans le budget est sauté. Combiner avec `idle_timeout_seconds: 0` pour le garder chaud. |
 | `DEFAULT_RPM_LIMIT` | `20` | Requêtes par minute d'un nouvel utilisateur (de `1` à `1000`). |
 | `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota mensuel d'un nouvel utilisateur (`0` = illimité). |
 
@@ -3997,6 +4328,24 @@ le runtime de la gateway locale.
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `MAX_NEW_TOKENS_PER_REQUEST` | `0` | Nombre maximal de tokens demandables via `max_tokens`, `max_completion_tokens` ou `n_predict`. `0` = aucune borne (comportement historique). Un dépassement, une valeur négative, un booléen ou un type non entier est refusé en `400`. Une requête de génération sans borne reçoit cette limite (`finish_reason: length`). |
+
+### Auto-tune planifié (labo de performance, mode local)
+
+Désactivé par défaut. Activé, la gateway lance elle-même l'auto-tune du labo
+quand elle est inactive et que l'heure (UTC) est parmi les 6 plus calmes des 7
+derniers jours de `usage_log` (avec trop peu d'historique, l'inactivité seule
+décide). Rien n'est appliqué : la recommandation attend l'opérateur dans la
+console. **Un client qui arrive pendant une mesure planifiée l'annule : ce
+client reçoit une fois 503 + `Retry-After`, la requête suivante recharge la
+configuration du registre.** Sans effet en mode cluster (la tâche ne démarre
+pas, le journal l'indique). État : `GET /admin/autotune/schedule`.
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `AUTOTUNE_SCHEDULE_ENABLED` | `false` | Active l'ordonnanceur. |
+| `AUTOTUNE_SCHEDULE_MODELS` | vide | Modèles visés (CSV ou tableau JSON) ; vide = tous les modèles activés. |
+| `AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS` | `7` | Jours minimum entre deux auto-tunes réussis d'un même modèle (de `1` à `365`), sauf `llama_params`/`speculative` modifiés depuis. |
+| `AUTOTUNE_SCHEDULE_QUIET_MINUTES` | `30` | Minutes sans requête avant une mesure (de `5` à `1440`) ; aussi l'attente après une mesure annulée ou en échec. |
 
 ### Robustesse du cycle de vie (shutdown, VRAM, orphelins)
 
@@ -4021,6 +4370,8 @@ inertes sans GPU / `nvidia-smi` / port occupé. Détails :
 | `CLUSTER_STRICT_TLS_VERIFY` | `false` | Si `true`, refuse au démarrage une config `tls_verify: false` combinée à un nœud `https://` (fail-fast). Par défaut : simple avertissement (compatibilité dev/certs auto-signés). |
 | `CLUSTER_LOAD_TIMEOUT` | `300.0` | Timeout (s) dédié au chargement d'un modèle sur un agent — un gros GGUF prend plusieurs minutes, bien au-delà de `CLUSTER_REQUEST_TIMEOUT` (défaut `10.0`, plan de contrôle). |
 | `CLUSTER_UNLOAD_TIMEOUT` | `30.0` | Timeout (s) de `POST /agent/models/{id}/unload` et `/agent/unload-all`. L'agent attend l'arrêt du `llama-server` (SIGTERM, 10 s de grâce, puis SIGKILL et reap jusqu'à 15 s) ; unload-all arrête les modèles en parallèle sous ce même budget. Non défini : `max(30, CLUSTER_REQUEST_TIMEOUT)` — une installation existante qui ne le définit pas démarre donc sans changement. Défini explicitement sous `CLUSTER_REQUEST_TIMEOUT`, la gateway refuse de démarrer. Trop court, un unload simplement lent est déclaré « non confirmé » (`unload_uncertain`). |
+| `CLUSTER_DATA_PLANE_PROBE_TIMEOUT` | `5.0` | Délai (s) de la sonde `GET /health` envoyée à chaque heartbeat directement à chaque `llama-server` routé. Seules une erreur de transport ou l'absence de réponse dans ce délai comptent comme un échec ; tout statut HTTP prouve que le processus répond. |
+| `CLUSTER_DATA_PLANE_FAILURES` | `3` | Échecs consécutifs de cette sonde avant d'invalider la route de la copie (même effet qu'un échec vu par le proxy). `0` désactive la sonde. |
 
 `tls_verify` lui-même (bundle CA, `true`/`false`) se déclare dans `nodes.yaml`
 (section `cluster:`), pas via une variable d'environnement — voir
@@ -4028,7 +4379,10 @@ inertes sans GPU / `nvidia-smi` / port occupé. Détails :
 (défaut `10`) et `CLUSTER_HEALTH_FAILURES_TO_OFFLINE` (défaut `3`) pilotent le
 heartbeat.
 
-Ces variables s'appliquent à l'**orchestrateur**.
+Ces variables s'appliquent à l'**orchestrateur**. En cluster, il applique aussi
+`IDLE_TIMEOUT_SECONDS`, `IDLE_CHECK_INTERVAL_SECONDS` (et `idle_timeout_seconds`
+par modèle) et `CAPACITY_QUEUE_*`, avec la même sémantique qu'en local : voir
+[architecture.md](architecture.md#sonde-data-plane-inactivité-et-queue-dadmission-audit-cluster-2026-12).
 
 ### Node-agent (`/etc/llm-gateway-agent/env`)
 
@@ -4038,6 +4392,7 @@ Ces variables s'appliquent à l'**orchestrateur**.
 | `AGENT_HOST`, `AGENT_PORT` | `0.0.0.0`, `9443` | Écoute HTTPS du plan de contrôle. |
 | `AGENT_TLS_CERT`, `AGENT_TLS_KEY` | `/etc/llm-gateway-agent/tls/agent.crt`, `agent.key` | Certificat et clé de l'agent. Obligatoires. |
 | `AGENT_SECRET` | — | Secret partagé avec l'orchestrateur. Obligatoire, 32 caractères minimum. |
+| `AGENT_SECRET_NEXT` | vide | Secret suivant, accepté en plus d'`AGENT_SECRET` pendant une rotation ([procédure](#rotation-dagent_secret-sans-coupure)). Mêmes exigences, différent du courant ; à retirer une fois la rotation terminée. |
 | `INTERNAL_API_KEY` | — | Clé du plan de données, propre au nœud. Obligatoire, 32 caractères minimum. |
 | `ALLOWED_MODEL_DIRS` | — | Répertoires de GGUF autorisés (absolus, CSV ou JSON). **Obligatoire.** |
 | `LLAMA_SERVER_BIN` | `/opt/llama.cpp/current/llama-server` | Binaire lancé par l'agent. |
@@ -4046,7 +4401,12 @@ Ces variables s'appliquent à l'**orchestrateur**.
 | `BASE_LLAMA_PORT`, `MAX_LOADED_MODELS` | `8081`, `5` | Premier port et taille du pool. |
 | `TOTAL_VRAM_GB`, `VRAM_OVERHEAD_GB`, `VRAM_SAFETY_MARGIN` | `120.0`, `4.0`, `0.03` | Budget VRAM du nœud. |
 | `MODEL_LOAD_TIMEOUT_SECONDS` | `180` | Attente maximale d'un chargement. |
-| `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période de la boucle de surveillance de l'agent. |
 | `CUDA_VISIBLE_DEVICES` | `0` | GPU visibles par `llama-server` (index ou UUID). |
 | `GPU_PROBE_TIMEOUT_SECONDS`, `GPU_PROBE_INTERVAL_SECONDS` | `5.0`, `60.0` | Sonde `nvidia-smi` (`0` désactive le rafraîchissement). |
 | `LOG_DIR` | `/var/log/llm-gateway-agent` | Répertoire des journaux. |
+
+`IDLE_TIMEOUT_SECONDS` et `IDLE_CHECK_INTERVAL_SECONDS` ne sont **pas** des
+réglages de l'agent (CLU-008) : un nœud ne décharge jamais pour inactivité, et un
+crash de `llama-server` est constaté au heartbeat suivant (watchdog interne fixé
+à 10 s). Un EnvironmentFile qui les définit encore démarre normalement ; le
+préflight et le journal de démarrage le signalent en une ligne, retirez-les.

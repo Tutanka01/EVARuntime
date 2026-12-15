@@ -221,6 +221,8 @@ CONFIG_DIR="${LLM_GATEWAY_CONFIG_DIR:-$(dirname "$CONFIG_FILE")}"
 DB_PATH="$DATA_DIR/gateway.db"
 BACKUP_DIR="$DATA_DIR/backups"
 SERVICE_USER="llmservice"
+# Même défaut qu'install.sh : y créer hub/ pour les téléchargements de la console.
+MODELS_DIR="${LLM_GATEWAY_MODELS_DIR:-/models}"
 # Copie de ce que NOUS avons écrit dans NGINX_SITE (cf. nginx_install_site).
 NGINX_REFERENCE="$CONFIG_DIR/nginx-site.installed"
 # Emplacement de la commande `evaruntime` (même défaut qu'install.sh).
@@ -292,6 +294,8 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "  Migration      : $CURRENT_MODE → $EFFECTIVE_MODE; l'exécution exigera --allow-mode-change"
     fi
     [[ "$EFFECTIVE_MODE" == "cluster" ]] && echo "  Agents         : à mettre à jour séparément sur chaque nœud"
+    [[ "$EFFECTIVE_MODE" == "local" && -d "$MODELS_DIR" ]] && \
+        echo "  Modèles        : $MODELS_DIR/hub serait remis au service (téléchargements de la console)"
     exit 0
 fi
 
@@ -404,6 +408,7 @@ restore_code_snapshot() {
         "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
     [[ ! -d "$INSTALL_DIR/cluster" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/cluster"
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/bootstrap"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/advisor"
     [[ ! -d "$INSTALL_DIR/static" ]] || chown -R root:"$SERVICE_USER" "$INSTALL_DIR/static"
     chmod 640 "$INSTALL_DIR"/*.py
     [[ ! -d "$INSTALL_DIR/cluster" ]] || chmod 750 "$INSTALL_DIR/cluster"
@@ -411,6 +416,8 @@ restore_code_snapshot() {
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || chmod 750 "$INSTALL_DIR/bootstrap"
     [[ ! -d "$INSTALL_DIR/bootstrap" ]] || \
         chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chmod 750 "$INSTALL_DIR/advisor"
+    [[ ! -d "$INSTALL_DIR/advisor" ]] || chmod 640 "$INSTALL_DIR/advisor"/*.py
     chmod 644 "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 }
 
@@ -674,19 +681,19 @@ chown root:"$SERVICE_USER" "$INSTALL_DIR"/*.py \
     "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/cluster"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/bootstrap"
-chmod 640 "$INSTALL_DIR"/*.py "$INSTALL_DIR/cluster"/*.py
+chown -R root:"$SERVICE_USER" "$INSTALL_DIR/advisor"
+chmod 640 "$INSTALL_DIR"/*.py "$INSTALL_DIR/cluster"/*.py "$INSTALL_DIR/advisor"/*.py
 chmod 640 "$INSTALL_DIR/bootstrap"/*.py "$INSTALL_DIR/bootstrap/catalog.yaml"
-chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap"
+chmod 750 "$INSTALL_DIR/cluster" "$INSTALL_DIR/bootstrap" "$INSTALL_DIR/advisor"
 chmod 644 "$INSTALL_DIR/requirements.txt" "$INSTALL_DIR/requirements.lock"
 
-info "Fichiers Python copiés (gateway + cluster/ + bootstrap/)."
+info "Fichiers Python copiés (gateway + cluster/ + bootstrap/ + advisor/)."
 
 # ── 3. Synchronisation des fichiers statiques ─────────────────────────────────
 
 section "3/5  Synchronisation des fichiers statiques"
 if [[ -d "$SCRIPT_DIR/static" ]]; then
-    mkdir -p "$INSTALL_DIR/static"
-    cp -r "$SCRIPT_DIR/static/." "$INSTALL_DIR/static/"
+    deploy_sync_static_files "$SCRIPT_DIR" "$INSTALL_DIR"
     chown -R root:"$SERVICE_USER" "$INSTALL_DIR/static"
     find "$INSTALL_DIR/static" -type d -exec chmod 755 {} \;
     find "$INSTALL_DIR/static" -type f -exec chmod 644 {} \;
@@ -710,6 +717,18 @@ chown root:"$SERVICE_USER" "$CONFIG_FILE"
 
 info "Mode $EFFECTIVE_MODE activé."
 }
+
+# ── 4a. Téléchargements de la console (mode local) ───────────────────────────
+# Les installations antérieures n'ont pas de hub/ : sans lui, la console ne peut
+# rien télécharger (/models reste en lecture seule pour le service).
+
+if [[ "$EFFECTIVE_MODE" == "local" ]]; then
+    if deploy_ensure_hub_models_dir "$MODELS_DIR" "$SERVICE_USER"; then
+        [[ -d "$MODELS_DIR/hub" ]] && info "Téléchargements de la console : $MODELS_DIR/hub (au compte $SERVICE_USER)."
+    else
+        warn "$MODELS_DIR/hub non préparé : la console ne pourra pas télécharger de modèle."
+    fi
+fi
 
 # ── 4b. Mise à jour nginx (optionnel) ────────────────────────────────────────
 

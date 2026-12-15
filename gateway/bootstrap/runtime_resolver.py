@@ -1349,6 +1349,16 @@ class _BinaryVerdict:
     findings: tuple[schema.Finding, ...]
 
 
+def _replace_binary(code: str, message: str) -> _BinaryVerdict:
+    """Verdict « à remplacer » : ni réutilisable ni fatal, un seul constat `warn`."""
+    return _BinaryVerdict(
+        reuse=False,
+        fatal=False,
+        summary="",
+        findings=(schema.Finding(code=code, level="warn", message=message),),
+    )
+
+
 def _commits_agree(declared: str, observed: str) -> bool:
     """
     Le commit du manifeste et celui rendu par `--version` désignent-ils la même révision ?
@@ -1412,18 +1422,12 @@ def _judge_existing_binary(
                     ),
                 ),),
             )
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="llama_server_version_unreadable",
-                level="warn",
-                message=(
-                    f"Version de {binary} illisible ({version.raw[:120]}) et aucun plancher exigé : le "
-                    "binaire en place ne peut pas être attesté, il sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "llama_server_version_unreadable",
+            (
+                f"Version de {binary} illisible ({version.raw[:120]}) et aucun plancher exigé : le "
+                "binaire en place ne peut pas être attesté, il sera remplacé."
+            ),
         )
 
     if version.build <= SHALLOW_CLONE_MAX_BUILD:
@@ -1451,34 +1455,22 @@ def _judge_existing_binary(
                     ),
                 ),),
             )
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="llama_server_shallow_clone",
-                level="warn",
-                message=(
-                    f"{shallow} Aucun plancher n'est exigé pour l'instant, mais tout "
-                    "LLAMA_SERVER_MIN_BUILD futur deviendrait insatisfiable : le binaire sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "llama_server_shallow_clone",
+            (
+                f"{shallow} Aucun plancher n'est exigé pour l'instant, mais tout "
+                "LLAMA_SERVER_MIN_BUILD futur deviendrait insatisfiable : le binaire sera remplacé."
+            ),
         )
 
     if min_build > 0 and version.build < min_build:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="llama_server_build_too_old",
-                level="warn",
-                message=(
-                    f"llama-server build {version.build} < plancher {min_build} : binaire "
-                    "potentiellement vulnérable (GHSA-8947-pfff-2f3c). Il sera remplacé par la "
-                    "version épinglée."
-                ),
-            ),),
+        return _replace_binary(
+            "llama_server_build_too_old",
+            (
+                f"llama-server build {version.build} < plancher {min_build} : binaire "
+                "potentiellement vulnérable (GHSA-8947-pfff-2f3c). Il sera remplacé par la "
+                "version épinglée."
+            ),
         )
 
     # Le binaire satisfait le plancher. Reste la question du backend : `--version`
@@ -1486,21 +1478,15 @@ def _judge_existing_binary(
     # sur un hôte GPU serait conservé en silence — précisément le repli interdit.
     if existing_manifest is None:
         if profile.targeted_backend is not None:
-            return _BinaryVerdict(
-                reuse=False,
-                fatal=False,
-                summary="",
-                findings=(schema.Finding(
-                    code="runtime_provenance_unknown",
-                    level="warn",
-                    message=(
-                        f"{binary} satisfait le plancher (build {version.build}) mais n'a pas de manifeste "
-                        f"de provenance : rien ne prouve qu'il a été compilé pour « "
-                        f"{profile.targeted_backend} ». Le conserver reviendrait à accepter un éventuel "
-                        "binaire CPU sur un hôte GPU sans le savoir ; il sera donc remplacé. Fournissez "
-                        "son manifeste (§6) pour éviter cette réinstallation."
-                    ),
-                ),),
+            return _replace_binary(
+                "runtime_provenance_unknown",
+                (
+                    f"{binary} satisfait le plancher (build {version.build}) mais n'a pas de manifeste "
+                    f"de provenance : rien ne prouve qu'il a été compilé pour « "
+                    f"{profile.targeted_backend} ». Le conserver reviendrait à accepter un éventuel "
+                    "binaire CPU sur un hôte GPU sans le savoir ; il sera donc remplacé. Fournissez "
+                    "son manifeste (§6) pour éviter cette réinstallation."
+                ),
             )
         return _BinaryVerdict(
             reuse=True,
@@ -1523,106 +1509,70 @@ def _judge_existing_binary(
     # nécessaires : le manifeste doit décrire CE binaire-ci, pas un binaire.
 
     if existing_manifest.build_number != version.build:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_manifest_build_mismatch",
-                level="warn",
-                message=(
-                    f"Le manifeste de {binary} déclare {existing_manifest.version} "
-                    f"(build {existing_manifest.build_number}) alors que le binaire rend le build "
-                    f"{version.build}. Le manifeste ne décrit pas ce binaire : il a été recopié "
-                    "d'un autre hôte, ou il a survécu à un remplacement du binaire. Il ne vaut "
-                    "donc pas attestation de provenance et le binaire sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_manifest_build_mismatch",
+            (
+                f"Le manifeste de {binary} déclare {existing_manifest.version} "
+                f"(build {existing_manifest.build_number}) alors que le binaire rend le build "
+                f"{version.build}. Le manifeste ne décrit pas ce binaire : il a été recopié "
+                "d'un autre hôte, ou il a survécu à un remplacement du binaire. Il ne vaut "
+                "donc pas attestation de provenance et le binaire sera remplacé."
+            ),
         )
 
     if version.commit is not None and not _commits_agree(existing_manifest.commit, version.commit):
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_manifest_commit_mismatch",
-                level="warn",
-                message=(
-                    f"Le manifeste de {binary} déclare le commit {existing_manifest.commit} alors "
-                    f"que le binaire rend {version.commit}, pour un même numéro de build "
-                    f"{version.build}. Deux révisions différentes derrière une même étiquette : la "
-                    "provenance annoncée est fausse, le binaire sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_manifest_commit_mismatch",
+            (
+                f"Le manifeste de {binary} déclare le commit {existing_manifest.commit} alors "
+                f"que le binaire rend {version.commit}, pour un même numéro de build "
+                f"{version.build}. Deux révisions différentes derrière une même étiquette : la "
+                "provenance annoncée est fausse, le binaire sera remplacé."
+            ),
         )
 
     if existing_manifest.backend not in profile.known_backends:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_backend_mismatch",
-                level="warn",
-                message=(
-                    f"Le manifeste du binaire en place annonce le backend « {existing_manifest.backend} », "
-                    f"absent des candidats de cet hôte ({', '.join(profile.known_backends) or 'aucun'}). "
-                    "Le conserver produirait un TTFT dégradé sans que rien ne le signale : il sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_backend_mismatch",
+            (
+                f"Le manifeste du binaire en place annonce le backend « {existing_manifest.backend} », "
+                f"absent des candidats de cet hôte ({', '.join(profile.known_backends) or 'aucun'}). "
+                "Le conserver produirait un TTFT dégradé sans que rien ne le signale : il sera remplacé."
+            ),
         )
 
     if attested_sha256 is None:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_binary_unattested",
-                level="warn",
-                message=(
-                    f"Le manifeste de {binary} ne consigne aucune empreinte du binaire posé "
-                    "(bloc « install.binary_sha256 »). Version et commit concordent, mais rien ne "
-                    "distingue ce binaire d'un autre build de la même révision : la provenance "
-                    "n'est pas vérifiable et le binaire sera réinstallé. Réinstallez-le par "
-                    "`runtime_installer`, qui consigne cette empreinte à chaque passe."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_binary_unattested",
+            (
+                f"Le manifeste de {binary} ne consigne aucune empreinte du binaire posé "
+                "(bloc « install.binary_sha256 »). Version et commit concordent, mais rien ne "
+                "distingue ce binaire d'un autre build de la même révision : la provenance "
+                "n'est pas vérifiable et le binaire sera réinstallé. Réinstallez-le par "
+                "`runtime_installer`, qui consigne cette empreinte à chaque passe."
+            ),
         )
 
     if observed_sha256 is None:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_binary_unreadable",
-                level="warn",
-                message=(
-                    f"L'empreinte de {binary} n'a pas pu être calculée (fichier illisible) : le "
-                    "manifeste ne peut pas être recoupé contre le binaire. Sans ce recoupement, "
-                    "la provenance n'est pas attestée et le binaire sera remplacé."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_binary_unreadable",
+            (
+                f"L'empreinte de {binary} n'a pas pu être calculée (fichier illisible) : le "
+                "manifeste ne peut pas être recoupé contre le binaire. Sans ce recoupement, "
+                "la provenance n'est pas attestée et le binaire sera remplacé."
+            ),
         )
 
     if observed_sha256 != attested_sha256:
-        return _BinaryVerdict(
-            reuse=False,
-            fatal=False,
-            summary="",
-            findings=(schema.Finding(
-                code="runtime_binary_tampered",
-                level="warn",
-                message=(
-                    f"L'empreinte de {binary} ({observed_sha256[:16]}…) ne correspond pas à celle "
-                    f"consignée à l'installation ({attested_sha256[:16]}…), alors que version et "
-                    "commit concordent. Le binaire a été remplacé ou altéré sous une attestation "
-                    "restée en place : anomalie de chaîne d'approvisionnement, il sera réinstallé "
-                    "depuis la variante épinglée."
-                ),
-            ),),
+        return _replace_binary(
+            "runtime_binary_tampered",
+            (
+                f"L'empreinte de {binary} ({observed_sha256[:16]}…) ne correspond pas à celle "
+                f"consignée à l'installation ({attested_sha256[:16]}…), alors que version et "
+                "commit concordent. Le binaire a été remplacé ou altéré sous une attestation "
+                "restée en place : anomalie de chaîne d'approvisionnement, il sera réinstallé "
+                "depuis la variante épinglée."
+            ),
         )
 
     return _BinaryVerdict(reuse=True, fatal=False, summary="", findings=())
