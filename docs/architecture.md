@@ -1347,7 +1347,7 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 | DoS via modèles | `MAX_LOADED_MODELS` = taille du pool de ports |
 | Accès non autorisé | `require_admin` sur tous les endpoints `/admin/models/*` |
 | Injection model_id | Regex `^[a-z0-9][a-z0-9._-]{0,62}$` sur tous les model_id |
-| GGUF substitué / corrompu | Champ `sha256` optionnel — attestation fail-closed au démarrage puis à chaque transition vers LOADING (SEC-ART-001) |
+| GGUF substitué / corrompu | Champ `sha256` optionnel — attestation fail-closed à chaque transition vers LOADING (SEC-ART-001) ; pré-hachage en tâche de fond au démarrage, qui ne bloque pas l'ouverture du port et journalise un fichier altéré en `CRITICAL` |
 
 ### Isolation de llama-server
 

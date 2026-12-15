@@ -121,6 +121,20 @@ async def _validate_inference_runtime(enabled_models) -> None:
             "démarrage refusé (binaire potentiellement vulnérable)."
         )
 
+
+async def _attest_startup_artifacts(enabled_models) -> None:
+    """
+    Pré-hache en tâche de fond les GGUF à empreinte déclarée (mode local).
+
+    Hors du chemin de démarrage : hacher des centaines de Go à froid prend
+    plusieurs minutes, et uvicorn n'ouvre son port qu'après le lifespan — la
+    sonde /ready de `update.sh` expirait donc au premier redémarrage. Aucun
+    artefact n'est servi sans attestation : chaque chargement reste fail-closed
+    (`ServerManager._verify_artifact_integrity`). Cette passe détecte tôt un
+    fichier altéré et alimente le cache partagé, le chargement ne re-hache pas.
+    """
+    if settings.cluster_mode == "cluster":
+        return
     for model in enabled_models:
         spec = getattr(model, "speculative", None)
         has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
@@ -134,11 +148,8 @@ async def _validate_inference_runtime(enabled_models) -> None:
             await attest_gguf(model)
             log.info("Intégrité des artefacts vérifiée : %s", model.id)
         except IntegrityError as exc:
+            # Ce modèle seul sera refusé à chaque chargement ; les autres servent.
             log.critical("Intégrité GGUF compromise : %s", exc)
-            raise RuntimeError(
-                f"Vérification d'intégrité échouée pour '{model.id}' — "
-                "démarrage refusé."
-            ) from exc
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -147,6 +158,8 @@ _RETENTION_INTERVAL_SECONDS = 24 * 3600
 _retention_task: asyncio.Task | None = None
 # Préchargement des modèles de PRELOAD_MODELS (mode local), annulé à l'arrêt.
 _preload_task: asyncio.Task | None = None
+# Pré-hachage des GGUF au démarrage (mode local), annulé à l'arrêt.
+_attest_task: asyncio.Task | None = None
 
 
 def _start_preload() -> asyncio.Task | None:
@@ -349,11 +362,22 @@ async def lifespan(app: FastAPI):
     # fermé au shutdown. Jamais recréé par requête.
     init_http_client()
 
-    global _preload_task
+    global _preload_task, _attest_task
+    _attest_task = asyncio.create_task(
+        _attest_startup_artifacts(enabled_models), name="startup-attestation"
+    )
     _preload_task = _start_preload()
 
     yield
 
+    # Le hachage en vol est shieldé (integrity.attest_file) : l'annulation rend
+    # la main sans attendre la fin du fichier en cours.
+    _attest_task.cancel()
+    try:
+        await _attest_task
+    except asyncio.CancelledError:
+        pass
+    _attest_task = None
     if _preload_task is not None:
         # Avant le déchargement : on n'attend pas la fin d'un préchargement. Le
         # chargement en cours vit dans la tâche de son ServerManager ;
