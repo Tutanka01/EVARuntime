@@ -316,6 +316,14 @@ async def _ensure_db():
     return db_module
 
 
+async def _user_or_exit(db, username: str) -> dict:
+    user = await db.get_user_by_username(username)
+    if not user:
+        console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
+        raise typer.Exit(1)
+    return user
+
+
 # ── Utilisateurs ──────────────────────────────────────────────────────────────
 
 @app.command("add-user", rich_help_panel=PANEL_USERS)
@@ -389,10 +397,7 @@ def disable_user(username: str = typer.Argument(...)):
     """Désactive un utilisateur (toutes ses clés deviennent invalides immédiatement)."""
     async def _do():
         db = await _ensure_db()
-        user = await db.get_user_by_username(username)
-        if not user:
-            console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-            raise typer.Exit(1)
+        user = await _user_or_exit(db, username)
         await db.update_user(user["id"], is_active=False)
         console.print(f"[yellow]Utilisateur '{username}' désactivé.[/yellow]")
 
@@ -404,10 +409,7 @@ def enable_user(username: str = typer.Argument(...)):
     """Réactive un utilisateur désactivé."""
     async def _do():
         db = await _ensure_db()
-        user = await db.get_user_by_username(username)
-        if not user:
-            console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-            raise typer.Exit(1)
+        user = await _user_or_exit(db, username)
         await db.update_user(user["id"], is_active=True)
         console.print(f"[green]Utilisateur '{username}' réactivé.[/green]")
 
@@ -432,10 +434,7 @@ def anonymize_user(
     """
     async def _do():
         db = await _ensure_db()
-        user = await db.get_user_by_username(username)
-        if not user:
-            console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-            raise typer.Exit(1)
+        user = await _user_or_exit(db, username)
 
         if not yes:
             console.print(
@@ -483,10 +482,7 @@ def create_key(
     """
     async def _do():
         db = await _ensure_db()
-        user = await db.get_user_by_username(username)
-        if not user:
-            console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-            raise typer.Exit(1)
+        user = await _user_or_exit(db, username)
 
         raw_key, key_row = await db.create_api_key(
             user_id=user["id"],
@@ -513,10 +509,7 @@ def list_keys(username: str = typer.Argument(...)):
     """Liste les clés API d'un utilisateur."""
     async def _do():
         db = await _ensure_db()
-        user = await db.get_user_by_username(username)
-        if not user:
-            console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-            raise typer.Exit(1)
+        user = await _user_or_exit(db, username)
 
         keys = await db.list_keys_for_user(user["id"])
         if not keys:
@@ -612,10 +605,7 @@ def usage_report(
         else:
             user_id = None
             if username:
-                user = await db.get_user_by_username(username)
-                if not user:
-                    console.print(f"[red]Utilisateur '{username}' introuvable.[/red]")
-                    raise typer.Exit(1)
+                user = await _user_or_exit(db, username)
                 user_id = user["id"]
 
             rows = await db.get_usage_report(

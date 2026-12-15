@@ -930,10 +930,7 @@ async def _rollback_provisional(
             ),),
             error=f"rollback impossible pour « {model_id} » : {detail}",
         )
-    disk_safe = change.status in {
-        execution.STEP_DONE, execution.STEP_ALREADY_SATISFIED,
-    }
-    if not disk_safe:
+    if change.status not in {execution.STEP_DONE, execution.STEP_ALREADY_SATISFIED}:
         return change
 
     if mode is execution.ExecutionMode.APPLY and registry_sync is not None:

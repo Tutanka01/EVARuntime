@@ -87,6 +87,7 @@ class _Env:
     layout: qs.Layout
     allow_no_gpu: bool
     proxy: Any = None           # public_https.Proxy des téléchargements, None = connexion directe
+    proxy_saved: bool = False   # DOWNLOAD_PROXY vient d'être posé : le service doit redémarrer
 
 
 def _load_env(*, downloads: bool = False) -> _Env:
@@ -95,6 +96,8 @@ def _load_env(*, downloads: bool = False) -> _Env:
 
     `downloads` : la commande télécharge — le proxy sortant est résolu et annoncé
     avant de servir (`DOWNLOAD_PROXY`, sinon `https_proxy` de l'environnement).
+    Un proxy venu de l'environnement est posé en `DOWNLOAD_PROXY` pour le service
+    (`_save_proxy`), qui ne voit pas l'environnement de l'opérateur.
     """
     ops = _ops()
     try:
@@ -119,6 +122,7 @@ def _load_env(*, downloads: bool = False) -> _Env:
     layout = qs.layout_for(context, settings.allowed_model_dirs)
     waiver = doctor.gpu_waiver_declared(doctor.parse_env_file(env_file))
     proxy = None
+    proxy_saved = False
     if downloads:
         try:
             found = qs.outbound_proxy(str(getattr(settings, "download_proxy", "") or ""), os.environ)
@@ -127,7 +131,34 @@ def _load_env(*, downloads: bool = False) -> _Env:
         if found is not None:
             proxy, source = found
             console.print(f"Proxy sortant des téléchargements : {proxy} ({source})", soft_wrap=True)
-    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver, proxy=proxy)
+            if source != qs.DOWNLOAD_PROXY_SOURCE:
+                proxy_saved = _save_proxy(env_file, proxy)
+    return _Env(settings=settings, layout=layout, allow_no_gpu=waiver, proxy=proxy, proxy_saved=proxy_saved)
+
+
+def _save_proxy(env_file: Path, proxy: Any) -> bool:
+    """
+    Le proxy de l'opérateur, posé en `DOWNLOAD_PROXY` pour le service ; True si écrit.
+
+    Sans lui, la console d'administration (`/admin/hub/*`) télécharge en direct :
+    systemd ne transmet au service ni /etc/environment ni le profil du shell.
+    Un échec n'arrête pas la commande, qui a déjà son proxy : il est signalé.
+    """
+    try:
+        saved = qs.persist_download_proxy(env_file, proxy)
+    except (qs.QuickstartError, OSError) as exc:
+        _notice(
+            f"DOWNLOAD_PROXY non enregistré ({exc}) : la console d'administration téléchargera "
+            f"en direct. Renseignez DOWNLOAD_PROXY={proxy} dans {env_file}, puis redémarrez le service."
+        )
+        return False
+    if saved:
+        console.print(
+            f"DOWNLOAD_PROXY={proxy} enregistré dans {env_file} : la console d'administration "
+            "passera par le même proxy une fois le service redémarré.",
+            soft_wrap=True,
+        )
+    return saved
 
 
 def _gateway_host(env: _Env) -> str:
@@ -600,22 +631,51 @@ def _show_resolution(resolution: hub.Resolution) -> None:
         )
 
 
-def _ask_variant(resolution: hub.Resolution, catalog: catalog_mod.Catalog, budget: float) -> hub.Resolution:
-    variants = resolution.source.variants
-    table = Table(title=f"Quantisations de {resolution.source.repo_id}")
-    for column in ("#", "Quantisation", "Taille", "Mémoire est.", "Adapté"):
+def _ask_variant(
+    resolution: hub.Resolution, catalog: catalog_mod.Catalog, budget: float, sizing: hub.Sizing,
+) -> hub.Resolution:
+    """
+    Les quantisations du dépôt, estimées au contexte servi, la plus fidèle qui tient en ★.
+
+    Même calcul que la console (`hub.Sizing`) : coût KV lu sur l'en-tête GGUF
+    distant, sinon estimation d'après la taille des fichiers.
+    """
+    source = resolution.source
+    variants = source.variants
+    ctx = hub.default_ctx_size(sizing, source)
+    recommended = hub.recommend_variant(variants, sizing, budget, ctx)
+    table = Table(title=f"Quantisations de {source.repo_id} — budget {budget:.1f} Go")
+    for column in ("#", "Quantisation", "Taille", f"Mémoire est. ({ctx} tokens)", "Contexte max", "Adapté"):
         table.add_column(column)
     for index, variant in enumerate(variants, 1):
-        estimate = hub.rough_estimate_gb(variant.total_bytes)
+        estimate = sizing.estimate_gb(variant.total_bytes, ctx)
+        max_ctx = sizing.max_ctx_size(variant.total_bytes, budget)
+        label = escape(variant.label) + (" ★" if variant is recommended else "")
+        if hub.degraded(variant.label):
+            label += " [dim](dégradée)[/dim]"
         table.add_row(
-            str(index),
-            escape(variant.label) + (" ★" if variant is resolution.variant else ""),
+            str(index), label,
             f"{variant.total_bytes / 1e9:.2f} Go", f"~{estimate:g} Go",
+            "?" if max_ctx is None else (f"{max_ctx:,}".replace(",", " ") if max_ctx else "—"),
             "oui" if estimate <= budget else "non",
         )
     console.print(table)
+    if recommended is not None:
+        console.print(
+            f"★ conseillée : la plus fidèle qui tient dans {budget:.1f} Go à {ctx} tokens "
+            "(une plus petite répond plus vite et laisse de la place aux autres modèles).",
+            markup=False, soft_wrap=True,
+        )
+    else:
+        _notice(f"Aucune quantisation de {source.repo_id} ne tient dans {budget:.1f} Go à {ctx} tokens.")
+    if sizing.basis == hub.ESTIMATION_ROUGH:
+        console.print(
+            "[dim]En-tête GGUF illisible à distance : estimation d'après la taille des fichiers, "
+            "affinée après téléchargement.[/dim]", soft_wrap=True,
+        )
+    default = (recommended or resolution.variant).label
     while True:
-        answer = typer.prompt("Quantisation (numéro ou nom)", default=resolution.variant.label).strip()
+        answer = typer.prompt("Quantisation (numéro ou nom)", default=default).strip()
         if answer.isdigit() and 1 <= int(answer) <= len(variants):
             answer = variants[int(answer) - 1].label
         try:
@@ -645,12 +705,15 @@ def _hub_transport(env: _Env) -> Any | None:
 
 def _resolve_model(
     env: _Env, catalog: catalog_mod.Catalog, text: str, *, ask: bool, budget: float | None = None,
+    vision: bool | None = None,
 ) -> catalog_mod.CatalogEntry:
     """
     Identifiant du catalogue, modèle hors catalogue déjà téléchargé, ou dépôt Hugging Face.
 
     `ask` (terminal, sans `--yes`) : un dépôt qui publie plusieurs quantisations
-    les montre et laisse choisir, sauf si la référence en nomme déjà une.
+    les montre et laisse choisir, sauf si la référence en nomme déjà une ; un
+    dépôt qui publie un projecteur multimodal demande si la vision est voulue.
+    `vision` : `--vision` / `--no-vision` (None : question, ou défaut du dépôt).
     """
     text = text.strip()
     entry = catalog.get(text)
@@ -679,16 +742,73 @@ def _resolve_model(
         if ask and resolution.reference.selector is None and len(resolution.source.variants) > 1:
             if budget is None:
                 budget = _budget(env, _detect_host(env))
-            resolution = _ask_variant(resolution, catalog, budget)
+            with console.status("Hugging Face : lecture de l'en-tête GGUF…"):
+                sizing = qs.hub_sizing(resolution, transport=_hub_transport(env))
+            resolution = _ask_variant(resolution, catalog, budget, sizing)
+        resolution = _choose_vision(env, resolution, catalog, vision, ask=ask)
     except hub.HubError as exc:
         raise _ChoiceError(str(exc), exc.exit_code) from exc
     _show_resolution(resolution)
     return resolution.entry
 
 
+def _choose_vision(
+    env: _Env, resolution: hub.Resolution, catalog: catalog_mod.Catalog, vision: bool | None, *, ask: bool,
+) -> hub.Resolution:
+    """
+    La vision : le projecteur multimodal (mmproj) que publie le dépôt, avec les poids.
+
+    `--vision` / `--no-vision` tranchent. Sinon, en terminal, la question est
+    posée (oui par défaut) ; sans terminal ou avec `--yes`, la vision suit le
+    dépôt : activée quand il publie un projecteur compatible. Le projecteur est
+    vérifié sur son en-tête distant AVANT le téléchargement.
+    """
+    if vision is False:
+        return resolution
+    source = resolution.source
+    if resolution.catalogued:
+        if vision and "vision" not in resolution.entry.runtime.capabilities:
+            raise _ChoiceError(
+                f"« {resolution.entry.id} » est une entrée revue du catalogue, sans vision : "
+                "son contenu est fixé par le catalogue."
+            )
+        return resolution
+    if not source.projectors:
+        if vision:
+            raise _ChoiceError(
+                f"« {source.repo_id} » ne publie aucun projecteur multimodal (mmproj) : "
+                "la vision n'est pas disponible depuis ce dépôt.", 1,
+                hint="Relancez sans --vision, ou désignez un dépôt qui publie un mmproj.",
+            )
+        return resolution
+    projector = hub.pick_projector(source.projectors, None, source.repo_id)
+    with console.status("Hugging Face : lecture de l'en-tête du projecteur…"):
+        check = qs.hub_projector_check(resolution, projector, transport=_hub_transport(env))
+    if check.status == hub.PROJECTOR_INCOMPATIBLE:
+        if vision:
+            raise _ChoiceError(f"Projecteur {projector.label} de {source.repo_id} refusé : {check.detail}.", 1)
+        _notice(f"Projecteur {projector.label} écarté : {check.detail}. Le modèle sera servi en texte seul.")
+        return resolution
+    size = f"{projector.size_bytes / 1e9:.2f} Go"
+    if vision is None:
+        vision = typer.confirm(
+            f"Ce dépôt publie un projecteur vision ({projector.label}, {size}, chargé en mémoire GPU avec "
+            "le modèle). Activer la vision (images en entrée) ?",
+            default=True,
+        ) if ask else True
+    if not vision:
+        return resolution
+    console.print(
+        f"→ Vision : projecteur {projector.label} ({size}) — {check.detail}. "
+        "Chaque image consomme des centaines de tokens de contexte.",
+        markup=False, soft_wrap=True,
+    )
+    return hub.with_projector(resolution, projector, catalog)
+
+
 def _ask_model(
     env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog, budget: float,
-    recommended: catalog_mod.CatalogEntry | None, why: str,
+    recommended: catalog_mod.CatalogEntry | None, why: str, *, vision: bool | None = None,
 ) -> tuple[catalog_mod.CatalogEntry, str]:
     """Montre le catalogue, puis demande : numéro, identifiant ou dépôt Hugging Face. Redemande après un refus."""
     table, choices = _catalog_table(
@@ -714,7 +834,7 @@ def _ask_model(
                 if not 1 <= int(answer) <= len(choices):
                     raise _ChoiceError(f"numéro hors liste : {answer} (1 à {len(choices)})")
                 return choices[int(answer) - 1], "choisi"
-            return _resolve_model(env, catalog, answer, ask=True, budget=budget), "choisi"
+            return _resolve_model(env, catalog, answer, ask=True, budget=budget, vision=vision), "choisi"
         except _ChoiceError as exc:
             err_console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
 
@@ -730,19 +850,20 @@ def _warn_unless_fits(entry: catalog_mod.CatalogEntry, budget: float) -> None:
 def _choose_model(
     env: _Env, host: qs.HostFacts, catalog: catalog_mod.Catalog,
     requested: Optional[str], *, backend: str, assume_yes: bool, interactive: bool,
+    vision: bool | None = None,
 ) -> catalog_mod.CatalogEntry:
     budget = _budget(env, host)
     ask = interactive and not assume_yes
     if requested:
         try:
-            entry = _resolve_model(env, catalog, requested, ask=ask, budget=budget)
+            entry = _resolve_model(env, catalog, requested, ask=ask, budget=budget, vision=vision)
         except _ChoiceError as exc:
             _fail(exc.full(), exc.code)
         why = "choisi par --model"
     else:
         recommended, why = _recommend(env, host, catalog, backend)
         if ask:
-            entry, why = _ask_model(env, host, catalog, budget, recommended, why)
+            entry, why = _ask_model(env, host, catalog, budget, recommended, why, vision=vision)
         elif recommended is None:
             _fail(
                 f"aucun modèle épinglé et permissif du catalogue ne tient dans {budget:.1f} Go : "
@@ -856,6 +977,11 @@ def setup(
         False, "--skip-smoke",
         help="Ne pas prouver le premier token : le modèle est enregistré mais reste désactivé.",
     ),
+    vision: Optional[bool] = typer.Option(
+        None, "--vision/--no-vision",
+        help="Dépôt Hugging Face : télécharger aussi son projecteur multimodal (mmproj) pour accepter "
+             "des images. Défaut : question en terminal, sinon activée quand le dépôt en publie un.",
+    ),
 ) -> None:
     """Du runtime au premier token : runtime épinglé, modèle vérifié, premier utilisateur et sa clé."""
     interactive = _interactive()
@@ -877,7 +1003,9 @@ def setup(
     # 1. Questions d'abord, pour que l'opérateur puisse s'absenter ensuite.
     host = _host_step(env)
     local_build = _offer_build(env, host, backend, assume_yes=yes, interactive=interactive)
-    entry = _choose_model(env, host, catalog, model, backend=backend, assume_yes=yes, interactive=interactive)
+    entry = _choose_model(
+        env, host, catalog, model, backend=backend, assume_yes=yes, interactive=interactive, vision=vision,
+    )
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
     username = user or qs.default_login()
@@ -895,7 +1023,7 @@ def setup(
         restart = _build_step(env, *local_build)
     else:
         restart = _runtime_step(env, host, backend, keep_current=True)
-    _service_step(env, restart)
+    _service_step(env, restart or env.proxy_saved)
     measured = _download_step(env, catalog, entry)
     if measured is not entry:
         _warn_unless_fits(measured, _budget(env, host))
@@ -919,7 +1047,7 @@ def runtime_install(
     _validate_backend(backend)
     env = _load_env(downloads=True)
     host = _host_step(env)
-    _service_step(env, _runtime_step(env, host, backend))
+    _service_step(env, _runtime_step(env, host, backend) or env.proxy_saved)
 
 
 @runtime_app.command("build")
@@ -993,6 +1121,11 @@ def models_pull(
         ..., help="Identifiant du catalogue (evaruntime models list) ou dépôt Hugging Face org/nom[:quantisation].",
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accepte sans question une licence PERMISSIVE."),
+    vision: Optional[bool] = typer.Option(
+        None, "--vision/--no-vision",
+        help="Dépôt Hugging Face : télécharger aussi son projecteur multimodal (mmproj) pour accepter "
+             "des images. Défaut : question en terminal, sinon activée quand le dépôt en publie un.",
+    ),
 ) -> None:
     """Licence, téléchargement vérifié, enregistrement, premier token prouvé, puis activation."""
     interactive = _interactive()
@@ -1000,11 +1133,12 @@ def models_pull(
     _require_admin_secret(env)
     catalog = _load_catalog()
     try:
-        entry = _resolve_model(env, catalog, model_id, ask=interactive and not yes)
+        entry = _resolve_model(env, catalog, model_id, ask=interactive and not yes, vision=vision)
     except _ChoiceError as exc:
         _fail(exc.full(), exc.code)
     if _license_preflight(env, catalog, entry, assume_yes=yes, interactive=interactive):
         _license_step(env, catalog, entry, assume_yes=yes)
+    # Pas de redémarrage pour un DOWNLOAD_PROXY tout juste posé : il déchargerait les modèles servis.
     _service_step(env, False)
     measured = _download_step(env, catalog, entry)
     activation = _activation_step(env, measured, skip_smoke=False, catalogued=_catalogued(catalog, entry))
@@ -1012,6 +1146,11 @@ def models_pull(
         console.print(
             f"[green]{escape(entry.id)} est servi.[/green] "
             f"Recette à la demande : evaruntime smoke --model {escape(entry.id)}"
+        )
+    if env.proxy_saved:
+        _notice(
+            "Redémarrez le service pour que la console d'administration emploie ce proxy : "
+            "evaruntime restart"
         )
 
 

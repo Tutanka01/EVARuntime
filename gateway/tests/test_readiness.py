@@ -660,6 +660,39 @@ def test_weak_admin_secret_is_reported_by_secrets_check(tmp_path):
     assert readiness._check_secrets(_healthy_settings(tmp_path)).status == "pass"
 
 
+def test_short_internal_key_is_reported_by_secrets_check(tmp_path):
+    """SEC-019 : même seuil que le remplacement au démarrage (32 caractères)."""
+    short = readiness._check_secrets(
+        _healthy_settings(tmp_path, internal_api_key="k" * 31)
+    )
+    assert short.status == "warn"
+    assert "INTERNAL_API_KEY" in short.message
+    assert "k" * 31 not in short.message
+    assert short.critical is False
+    # Contrôle positif du seuil : 32 caractères passent.
+    exact = readiness._check_secrets(
+        _healthy_settings(tmp_path, internal_api_key="k" * 32)
+    )
+    assert exact.status == "pass"
+
+
+def test_short_internal_key_is_not_reported_in_cluster_mode(tmp_path):
+    """En cluster, la clé du plan de données est celle de chaque nœud."""
+    cluster = readiness._check_secrets(
+        _healthy_settings(
+            tmp_path, cluster_mode="cluster", internal_api_key="k" * 31
+        )
+    )
+    assert cluster.status == "pass"
+    # Contrôle positif : le contrôle cluster porte bien sur AGENT_SECRET.
+    placeholder_agent = readiness._check_secrets(
+        _healthy_settings(
+            tmp_path, cluster_mode="cluster", agent_secret="CHANGE_ME_AGENT"
+        )
+    )
+    assert "AGENT_SECRET" in placeholder_agent.message
+
+
 # ── Coût : cache et invalidation ──────────────────────────────────────────────
 
 def test_filesystem_probe_is_cached_across_calls(client, monkeypatch, tmp_path):

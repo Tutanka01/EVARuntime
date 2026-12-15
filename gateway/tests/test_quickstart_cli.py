@@ -29,10 +29,11 @@ from bootstrap import catalog as catalog_mod
 from bootstrap import hub
 from bootstrap import quickstart as qs
 from bootstrap import runtime_pins as rp
-from tests.test_bootstrap_hub import BASE, FakeHub, repo, sibling, tiny_hub
+from tests.test_bootstrap_hub import BASE, MMPROJ_F16, FakeHub, gguf_bytes, repo, seer, sibling, tiny_hub
 from tests.test_quickstart import GOOD_VERSION, NO_DEVICE, SECRET, FakeGateway, _script, place_release
 
 RAW_KEY = "sk-cle-brute-de-test"
+_REAL_PERSIST_PROXY = qs.persist_download_proxy
 
 
 def make_app() -> typer.Typer:
@@ -88,6 +89,7 @@ def wired(monkeypatch, tmp_path):
             gateway_host="127.0.0.1", gateway_port=8000, cuda_visible_devices="0",
         ),
         env_values={}, host=MAC, gateway=FakeGateway(),
+        persisted=[], persist_result=False,          # DOWNLOAD_PROXY posé pour le service
     )
 
     def wait_healthy(*, port=None, host=None):
@@ -122,6 +124,11 @@ def wired(monkeypatch, tmp_path):
         return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
     monkeypatch.setattr(qs, "install_prebuilt", install)
     monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b: False)
+
+    def persist(env_file, proxy):
+        state.persisted.append((env_file, str(proxy)))
+        return state.persist_result
+    monkeypatch.setattr(qs, "persist_download_proxy", persist)
     monkeypatch.setattr(qs, "license_recorded", lambda _c, _e, _d: state.license)
 
     def record(_c, _e, _d, *, reference):
@@ -353,7 +360,17 @@ def terminal(wired, monkeypatch):
     def resolve(reference, catalog, *, transport=None):
         wired.proxies["hub"] = getattr(transport, "proxy", None)
         return asyncio.run(hub.resolve(hub.parse_reference(reference), catalog, transport=wired.hub))
+
+    def sizing(resolution, *, transport=None):
+        header = asyncio.run(hub.probe_header(resolution.source, resolution.variant, transport=wired.hub))
+        return hub.sizing_of(header, resolution.source)
+    real_projector_check = qs.hub_projector_check
+
+    def projector_check(resolution, projector, *, transport=None):
+        return real_projector_check(resolution, projector, transport=wired.hub)
     monkeypatch.setattr(qs, "resolve_hub_model", resolve)
+    monkeypatch.setattr(qs, "hub_sizing", sizing)
+    monkeypatch.setattr(qs, "hub_projector_check", projector_check)
     return wired
 
 
@@ -403,7 +420,10 @@ def test_setup_installs_a_hugging_face_model_and_lets_pick_the_quantisation(term
 
     assert result.exit_code == 0, result.output
     assert "Qwen/Tiny-1B → ggml-org/Tiny-1B-GGUF" in result.output and "Hors catalogue" in result.output
-    assert "Quantisations de ggml-org/Tiny-1B-GGUF" in result.output and "Q4_0 ★" in result.output
+    # ★ : la plus fidèle qui tient (Q8_0), estimée d'après l'en-tête GGUF lu à distance.
+    assert "Quantisations de ggml-org/Tiny-1B-GGUF" in result.output and "Q8_0 ★" in result.output
+    assert "Mémoire est. (8192 tokens)" in result.output and "conseillée" in result.output
+    assert "En-tête GGUF illisible" not in result.output
     assert terminal.downloads == ["tiny-1b-q8_0"]
     assert terminal.references == ["evaruntime : acceptation interactive"]
     registered = next(
@@ -705,6 +725,68 @@ def test_setup_without_proxy_stays_direct(wired):
     assert wired.proxies == {"runtime": None, "model": None}
 
 
+def _unchanged_runtime(monkeypatch, wired) -> None:
+    """Runtime déjà en place : seul le proxy peut décider d'un redémarrage."""
+    def install(pin, root, *, probe, transport=None):
+        wired.pins.append(pin.backend)
+        return qs.RuntimeOutcome(root / "releases" / pin.release_name, "version: 1 (build 1)", False, False)
+    monkeypatch.setattr(qs, "install_prebuilt", install)
+
+
+def test_environment_proxy_is_saved_for_the_service_which_restarts(wired, monkeypatch, tmp_path):
+    """Le service ne voit pas le https_proxy de la VM : la commande le lui pose, puis le redémarre."""
+    _unchanged_runtime(monkeypatch, wired)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    wired.persist_result = True
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert wired.persisted == [(tmp_path / "env", PROXY_URL)]
+    assert "restart" in wired.events and "✓ Service — redémarré" in result.output
+
+
+def test_already_saved_proxy_restarts_nothing(wired, monkeypatch):
+    """Contrôle du précédent : même commande, DOWNLOAD_PROXY déjà en place → pas de redémarrage."""
+    _unchanged_runtime(monkeypatch, wired)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert len(wired.persisted) == 1 and "restart" not in wired.events
+
+
+def test_configured_proxy_is_not_written_again(wired):
+    wired.settings.download_proxy = PROXY_URL
+    result = run("runtime", "install")
+    assert result.exit_code == 0, result.output
+    assert "(DOWNLOAD_PROXY)" in result.output and wired.persisted == []
+
+
+def test_models_pull_saves_the_proxy_for_real_but_leaves_served_models_alone(wired, monkeypatch, tmp_path):
+    env_file = tmp_path / "env"
+    env_file.write_text("ADMIN_SECRET=x\n# DOWNLOAD_PROXY=http://proxy.example.org:3128\n", encoding="utf-8")
+    env_file.chmod(0o600)
+    monkeypatch.setattr(qs, "persist_download_proxy", _REAL_PERSIST_PROXY)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    entry = _smallest(catalog_mod.load_catalog())
+
+    result = run("models", "pull", entry.id, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert env_file.read_text(encoding="utf-8").endswith(f"DOWNLOAD_PROXY={PROXY_URL}\n")
+    assert f"DOWNLOAD_PROXY={PROXY_URL} enregistré dans {env_file}" in result.output
+    assert "restart" not in wired.events and "evaruntime restart" in result.output
+
+
+def test_proxy_that_cannot_be_saved_warns_but_the_command_goes_on(wired, monkeypatch):
+    def refused(env_file, proxy):
+        raise qs.QuickstartError(f"{env_file} non modifié : permissions trop ouvertes")
+    monkeypatch.setattr(qs, "persist_download_proxy", refused)
+    monkeypatch.setenv("https_proxy", PROXY_URL)
+    result = run("setup", "--yes", "--user", "alice")
+    assert result.exit_code == 0, result.output
+    assert "DOWNLOAD_PROXY non enregistré" in result.output and "en direct" in result.output
+    assert str(wired.proxies["model"]) == PROXY_URL
+
+
 def test_unusable_proxy_stops_download_commands_only(wired, monkeypatch):
     monkeypatch.setenv("https_proxy", "http://alice:s3cret@proxy.example.test:3128")
     for command in (["setup", "--yes", "--user", "alice"], ["runtime", "install"]):
@@ -816,3 +898,58 @@ def test_os_error_is_a_failed_step_not_a_traceback(wired, monkeypatch):
     result = run("runtime", "install")
     assert result.exit_code == 1 and "✗ Runtime" in result.output and "Permission denied" in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+# ── Vision : le projecteur multimodal d'un dépôt Hugging Face ────────────────
+
+def _registered(terminal) -> dict:
+    return next(body for method, path, body in terminal.gateway.calls if (method, path) == ("POST", "/admin/models"))
+
+
+@pytest.fixture
+def vision_hub(terminal):
+    terminal.hub = FakeHub(
+        seer(MMPROJ_F16), repo("acme/Plain-GGUF", [sibling("Plain-Q4_K_M.gguf", gguf_bytes(4096))]),
+    )
+    return terminal
+
+
+def test_pull_asks_for_vision_when_the_repo_publishes_a_projector(vision_hub):
+    result = ask(["models", "pull", "acme/Seer-4B-GGUF:Q4_K_M"], "y\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Activer la vision" in result.output and "Vision : projecteur F16" in result.output
+    body = _registered(vision_hub)
+    assert "vision" in body["capabilities"] and body["mmproj_path"].endswith("acme-seer-4b-gguf-mmproj-F16.gguf")
+    assert body["mmproj_sha256"] == MMPROJ_F16["lfs"]["sha256"]
+
+
+def test_vision_declined_or_disabled_keeps_the_model_text_only(vision_hub):
+    declined = ask(["models", "pull", "acme/Seer-4B-GGUF:Q4_K_M"], "n\ny\n")
+    assert declined.exit_code == 0, declined.output
+    assert "vision" not in _registered(vision_hub)["capabilities"]
+
+    vision_hub.gateway.calls.clear()
+    disabled = ask(["models", "pull", "acme/Seer-4B-GGUF:Q8_0", "--no-vision"], "y\n")
+    assert disabled.exit_code == 0, disabled.output
+    assert "Activer la vision" not in disabled.output
+    assert "mmproj_path" not in _registered(vision_hub)
+
+
+def test_without_terminal_vision_follows_the_repo_and_is_refused_where_absent(vision_hub, monkeypatch):
+    monkeypatch.setattr(qc, "_interactive", lambda: False)
+    scripted = run("models", "pull", "acme/Seer-4B-GGUF:Q4_K_M", "--yes")
+    assert scripted.exit_code == 0, scripted.output
+    assert "vision" in _registered(vision_hub)["capabilities"]
+
+    absent = run("models", "pull", "acme/Plain-GGUF", "--yes", "--vision")
+    assert absent.exit_code == 1 and "aucun projecteur" in absent.output
+    assert vision_hub.downloads == ["seer-4b-q4_k_m"]
+
+
+def test_a_projector_that_is_not_one_is_set_aside_without_a_question(terminal):
+    """Tiny publie un « mmproj » qui n'est pas un projecteur (architecture qwen2) : texte seul, sans question."""
+    result = ask(["models", "pull", "ggml-org/Tiny-1B-GGUF:Q4_0"], "y\n")
+    assert result.exit_code == 0, result.output
+    assert "écarté" in result.output and "Activer la vision" not in result.output
+    assert "vision" not in _registered(terminal)["capabilities"]

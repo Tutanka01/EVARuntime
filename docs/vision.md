@@ -1,7 +1,7 @@
 # EVARuntime — Vision produit
 
 > Résumé stratégique du positionnement et de la direction produit.
-> Le plan détaillé, les preuves de test, les limites connues et les jalons sont maintenus dans [ROADMAP.md](../ROADMAP.md).
+> Le travail prévu est suivi dans les [issues GitHub](https://github.com/Tutanka01/EVARuntime/issues).
 
 ---
 
@@ -79,4 +79,4 @@ La compatibilité OpenAI est un **contrat porté par EVARuntime**, pas un détai
 ## Ce qui arrive ensuite
 
 - **Déjà livré aujourd’hui** : le socle complet `llama.cpp` (local et multi-nœuds, cycle de vie, épinglage, scheduling VRAM, quotas, intégrité SHA-256, CLI `eva`, installation en une commande, dashboard et 3 100+ tests automatisés).
-- **Prochains jalons** : comptage énergétique (*Tokens par watt*), backend `vLLM`, réplicas, *Warm Fleet* (snapshots KV) et sharding d’un grand modèle sur plusieurs nœuds — suivis dans [ROADMAP.md](../ROADMAP.md).
+- **Prochains jalons** : comptage énergétique (*Tokens par watt*), backend `vLLM`, réplicas, *Warm Fleet* (snapshots KV) et sharding d’un grand modèle sur plusieurs nœuds.

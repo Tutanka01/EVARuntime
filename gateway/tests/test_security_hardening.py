@@ -111,7 +111,7 @@ async def test_monthly_quota_blocks_when_exhausted(monkeypatch):
     async def fake_usage(user_id: int) -> int:
         return 500_000
 
-    monkeypatch.setattr(rate_limiter.db, "tokens_used_last_30_days", fake_usage)
+    monkeypatch.setattr(rate_limiter.db, "tokens_used_for_quota", fake_usage)
 
     with pytest.raises(HTTPException) as exc_info:
         await check_rate_limit(user=_user(monthly_limit=100_000))
@@ -125,7 +125,7 @@ async def test_monthly_quota_allows_under_limit(monkeypatch):
     async def fake_usage(user_id: int) -> int:
         return 50_000
 
-    monkeypatch.setattr(rate_limiter.db, "tokens_used_last_30_days", fake_usage)
+    monkeypatch.setattr(rate_limiter.db, "tokens_used_for_quota", fake_usage)
 
     user = await check_rate_limit(user=_user(monthly_limit=100_000))
     assert user["user_id"] == 42
@@ -136,7 +136,7 @@ async def test_monthly_quota_zero_means_unlimited(monkeypatch):
     async def fail_if_called(user_id: int) -> int:
         raise AssertionError("ne doit pas interroger la DB quand le quota est illimité")
 
-    monkeypatch.setattr(rate_limiter.db, "tokens_used_last_30_days", fail_if_called)
+    monkeypatch.setattr(rate_limiter.db, "tokens_used_for_quota", fail_if_called)
 
     user = await check_rate_limit(user=_user(monthly_limit=0))
     assert user["user_id"] == 42

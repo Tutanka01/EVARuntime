@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 import httpx
 
+from aio_compat import wait_for
 from child_env import inherited_child_env
 from llama_version import probe_llama_version
 
@@ -1108,7 +1109,7 @@ class LlamaServerCalibrationProbes:
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(process.wait(), timeout=10.0)
+                await wait_for(process.wait(), timeout=10.0)
             except asyncio.TimeoutError:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -1132,7 +1133,7 @@ async def _subprocess_output(
     except (FileNotFoundError, PermissionError, OSError) as exc:
         return 127, "", f"{command[0]} indisponible : {exc}"
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        stdout, stderr = await wait_for(process.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
@@ -1164,12 +1165,17 @@ def _positive_int(value: Any, fallback: int) -> int:
     return value
 
 
-def hardware_fingerprint_from_plan(document: Mapping[str, Any]) -> str:
-    """Adapte les noms AUT-002 vers le contrat d'empreinte AUT-008."""
+def _plan_gpus(document: Mapping[str, Any]) -> list[Any]:
     hardware = _object(_section(document, schema.SECTION_HARDWARE).get("data"), "hardware.data")
     raw_gpus = hardware.get("gpus")
     if not isinstance(raw_gpus, list):
         raise ProductionWiringError("hardware.data.gpus doit être une liste")
+    return raw_gpus
+
+
+def hardware_fingerprint_from_plan(document: Mapping[str, Any]) -> str:
+    """Adapte les noms AUT-002 vers le contrat d'empreinte AUT-008."""
+    raw_gpus = _plan_gpus(document)
     gpus = []
     for index, raw in enumerate(raw_gpus):
         gpu = _object(raw, f"hardware.data.gpus[{index}]")
@@ -1191,10 +1197,7 @@ def hardware_fingerprint_from_plan(document: Mapping[str, Any]) -> str:
 
 def visible_gpu_indices_from_plan(document: Mapping[str, Any]) -> tuple[int, ...]:
     """Index nvidia-smi des seuls GPU exposés lors de l'inventaire relu."""
-    hardware = _object(_section(document, schema.SECTION_HARDWARE).get("data"), "hardware.data")
-    raw_gpus = hardware.get("gpus")
-    if not isinstance(raw_gpus, list):
-        raise ProductionWiringError("hardware.data.gpus doit être une liste")
+    raw_gpus = _plan_gpus(document)
     indices: list[int] = []
     for position, raw in enumerate(raw_gpus):
         gpu = _object(raw, f"hardware.data.gpus[{position}]")
@@ -1211,10 +1214,7 @@ def visible_gpu_indices_from_plan(document: Mapping[str, Any]) -> tuple[int, ...
 
 def visible_gpu_uuids_from_plan(document: Mapping[str, Any]) -> tuple[str, ...]:
     """UUID stables à imposer au processus de calibration relu."""
-    hardware = _object(_section(document, schema.SECTION_HARDWARE).get("data"), "hardware.data")
-    raw_gpus = hardware.get("gpus")
-    if not isinstance(raw_gpus, list):
-        raise ProductionWiringError("hardware.data.gpus doit être une liste")
+    raw_gpus = _plan_gpus(document)
     uuids = tuple(
         _string(_object(raw, f"hardware.data.gpus[{position}]").get("uuid"),
                 f"gpus[{position}].uuid")

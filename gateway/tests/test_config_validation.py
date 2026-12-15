@@ -45,11 +45,25 @@ def make_settings(**overrides: object) -> Settings:
         ("cluster_load_timeout", 0),
         ("cluster_health_interval", 0),
         ("cluster_health_failures_to_offline", 0),
+        ("cluster_data_plane_probe_timeout", 0),
+        ("cluster_data_plane_probe_timeout", math.inf),
+        ("cluster_data_plane_failures", -1),
+        ("cluster_data_plane_failures", True),
+        ("autotune_schedule_min_interval_days", 0),
+        ("autotune_schedule_min_interval_days", 366),
+        ("autotune_schedule_quiet_minutes", 4),
+        ("autotune_schedule_quiet_minutes", 1441),
+        ("autotune_schedule_quiet_minutes", True),
     ],
 )
 def test_rejects_out_of_range_scalar_settings(field: str, value: object) -> None:
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
+
+
+def test_data_plane_probe_can_be_disabled() -> None:
+    # 0 désactive la sonde data-plane (CLU-007) : valeur admise, pas une erreur.
+    assert make_settings(cluster_data_plane_failures=0).cluster_data_plane_failures == 0
 
 
 def test_rejects_boolean_disguised_as_numeric_setting() -> None:
@@ -152,3 +166,14 @@ def test_user_monthly_quota_respects_sqlite_integer_contract(schema, value) -> N
         payload["username"] = "quota-test"
     with pytest.raises(ValidationError):
         schema.model_validate(payload)
+
+
+def test_autotune_schedule_is_off_by_default_and_accepts_its_bounds() -> None:
+    s = make_settings()
+    assert s.autotune_schedule_enabled is False
+    assert (s.autotune_schedule_min_interval_days, s.autotune_schedule_quiet_minutes) == (7, 30)
+    assert s.autotune_schedule_models == []
+    bounds = make_settings(
+        autotune_schedule_min_interval_days=365, autotune_schedule_quiet_minutes=5,
+    )
+    assert bounds.autotune_schedule_quiet_minutes == 5

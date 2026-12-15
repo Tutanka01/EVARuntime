@@ -132,12 +132,6 @@ REASON_NO_USAGE = "no_usage"
 REASON_STREAM_TIMEOUT = "stream_timeout"
 REASON_TRANSPORT = "transport_error"
 
-STREAM_REASONS: frozenset[str] = frozenset({
-    REASON_OK, REASON_HTTP_STATUS, REASON_UPSTREAM_ERROR, REASON_NO_SSE_DATA,
-    REASON_NO_CONTENT, REASON_NO_DONE, REASON_MODEL_MISMATCH, REASON_BAD_ENVELOPE,
-    REASON_NO_USAGE, REASON_STREAM_TIMEOUT, REASON_TRANSPORT,
-})
-
 # Causes hors flux, propres à la recette.
 REASON_LIVENESS = "liveness_failed"
 REASON_STRUCTURAL = "structural_readiness_failed"
@@ -634,18 +628,13 @@ class RecipeReport:
             and self.usage_entries > 0
         )
 
-    def failed_stages(self) -> tuple[RecipeStage, ...]:
-        return tuple(s for s in self.stages if s.status == STAGE_FAIL)
-
     def findings(self) -> tuple[schema.Finding, ...]:
         """Constats destinés au `StepResult`. Un `skip` ne produit rien."""
-        constats: list[schema.Finding] = []
-        for stage in self.stages:
-            if stage.status == STAGE_FAIL:
-                constats.append(schema.Finding(code=stage.code, level="fail", message=stage.message))
-            elif stage.status == STAGE_WARN:
-                constats.append(schema.Finding(code=stage.code, level="warn", message=stage.message))
-        return tuple(constats)
+        return tuple(
+            schema.Finding(code=stage.code, level=stage.status, message=stage.message)
+            for stage in self.stages
+            if stage.status in (STAGE_FAIL, STAGE_WARN)
+        )
 
     def proof(self) -> dict[str, Any]:
         """

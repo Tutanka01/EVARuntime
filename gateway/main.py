@@ -17,18 +17,26 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Depends, Request
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.datastructures import URL, Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import database as db
 from admin import router as admin_router
+from advisor_api import router as advisor_router
 from auth import get_current_user
 from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
+import config_cards_api
+import events_api
+from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
+import perf_api
+from perf_scheduler import scheduler as autotune_scheduler
 from model_manager import model_manager
 from model_registry import IntegrityError
 from proxy import (
@@ -113,27 +121,66 @@ async def _validate_inference_runtime(enabled_models) -> None:
             "démarrage refusé (binaire potentiellement vulnérable)."
         )
 
+
+async def _attest_startup_artifacts(enabled_models) -> None:
+    """
+    Pré-hache en tâche de fond les GGUF à empreinte déclarée (mode local).
+
+    Hors du chemin de démarrage : hacher des centaines de Go à froid prend
+    plusieurs minutes, et uvicorn n'ouvre son port qu'après le lifespan — la
+    sonde /ready de `update.sh` expirait donc au premier redémarrage. Aucun
+    artefact n'est servi sans attestation : chaque chargement reste fail-closed
+    (`ServerManager._verify_artifact_integrity`). Cette passe détecte tôt un
+    fichier altéré et alimente le cache partagé, le chargement ne re-hache pas.
+    """
+    if settings.cluster_mode == "cluster":
+        return
     for model in enabled_models:
+        spec = getattr(model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             getattr(model, "sha256", None) is None
             and "vision" not in (getattr(model, "capabilities", ()) or ())
+            and not has_draft_sha
         ):
             continue
         try:
             await attest_gguf(model)
             log.info("Intégrité des artefacts vérifiée : %s", model.id)
         except IntegrityError as exc:
+            # Ce modèle seul sera refusé à chaque chargement ; les autres servent.
             log.critical("Intégrité GGUF compromise : %s", exc)
-            raise RuntimeError(
-                f"Vérification d'intégrité échouée pour '{model.id}' — "
-                "démarrage refusé."
-            ) from exc
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 
 _RETENTION_INTERVAL_SECONDS = 24 * 3600
 _retention_task: asyncio.Task | None = None
+# Préchargement des modèles de PRELOAD_MODELS (mode local), annulé à l'arrêt.
+_preload_task: asyncio.Task | None = None
+# Pré-hachage des GGUF au démarrage (mode local), annulé à l'arrêt.
+_attest_task: asyncio.Task | None = None
+
+
+def _start_preload() -> asyncio.Task | None:
+    """
+    Lance le préchargement en tâche de fond : la gateway sert déjà pendant
+    qu'il tourne, et une requête sur un modèle en cours de chargement attend
+    ce chargement au lieu d'en lancer un second.
+    """
+    wanted = list(settings.preload_models)
+    if not wanted:
+        return None
+    preload = getattr(model_manager, "preload_models", None)
+    if preload is None:
+        log.warning(
+            "PRELOAD_MODELS ignoré en mode %s : les modèles distants sont "
+            "conservés par les nœuds à travers un redémarrage.",
+            settings.cluster_mode,
+        )
+        return None
+    log.info("Préchargement en arrière-plan : %s", ", ".join(wanted))
+    return asyncio.create_task(preload(wanted), name="preload-models")
 
 
 async def _retention_loop() -> None:
@@ -186,26 +233,39 @@ async def lifespan(app: FastAPI):
             len(settings.admin_secret),
             SECRET_MIN_LENGTH,
         )
-    if settings.cluster_mode == "local" and settings.internal_api_key_is_placeholder():
-        # Clé absente ou laissée à l'exemple : plutôt que d'avertir et de
-        # démarrer quand même avec une constante publiée dans le code source, on
-        # en tire une aléatoire pour ce processus. Les llama-server du pool
-        # reçoivent la valeur tirée (`build_child_env`) et la gateway la présente
-        # (`auth_headers`), donc le canal gateway ↔ backend reste fermé.
+    if settings.cluster_mode == "local" and settings.internal_api_key_is_weak():
+        # Clé absente, laissée à l'exemple ou trop courte (< SECRET_MIN_LENGTH,
+        # SEC-019) : plutôt que de démarrer avec une constante publiée dans le
+        # code source ou une clé devinable, on en tire une aléatoire pour ce
+        # processus. Les llama-server du pool reçoivent la valeur tirée
+        # (`build_child_env`) et la gateway la présente (`auth_headers`), donc
+        # le canal gateway ↔ backend reste fermé.
         #
         # Fail-closed serait plus strict, mais casserait les déploiements
         # manuels documentés (`uvicorn main:app`) pour un risque qui n'existe
-        # qu'en loopback : la clé aléatoire supprime le risque sans bloquer.
+        # qu'en loopback : la clé aléatoire supprime le risque sans bloquer. Le
+        # mode local n'adopte jamais un llama-server d'une instance précédente,
+        # remplacer la clé ne coupe donc rien de ce que ce processus sert.
         # En mode cluster, la clé doit rester partagée avec les node-agents :
         # elle n'est jamais générée ici, et `_build_manager` refuse un
         # AGENT_SECRET faible côté nœuds.
+        if settings.internal_api_key_is_placeholder():
+            raison = "non configurée (vide ou CHANGE_ME_*)"
+        else:
+            # La longueur est loguée, jamais la valeur.
+            raison = (
+                f"trop courte ({len(settings.internal_api_key)} caractères ; "
+                f"{SECRET_MIN_LENGTH} minimum)"
+            )
         settings.internal_api_key = secrets.token_urlsafe(32)
+        settings.mark_internal_api_key_generated()
         log.warning(
-            "INTERNAL_API_KEY non configurée (vide ou CHANGE_ME_*) — une clé "
-            "aléatoire a été générée pour ce processus. Les llama-server déjà "
-            "lancés par une instance précédente ne sont plus joignables : "
-            "définissez INTERNAL_API_KEY dans l'environnement pour un "
-            "déploiement durable."
+            "INTERNAL_API_KEY %s — une clé aléatoire a été générée pour ce "
+            "processus ; elle change à chaque démarrage. Définissez dans "
+            "l'environnement une INTERNAL_API_KEY d'au moins %d caractères "
+            "pour une configuration durable.",
+            raison,
+            SECRET_MIN_LENGTH,
         )
 
     # Afficher le registre des modèles et le budget VRAM
@@ -261,6 +321,12 @@ async def lifespan(app: FastAPI):
     # ouverture ici plutôt qu'à la première requête, fermées au shutdown.
     await db.open_shared_db()
     log.info("Base de données initialisée : %s", settings.db_path)
+    # Mesures de performance et relevés mémoire : réhydratés depuis SQLite,
+    # puis persistés à chaque nouvelle mesure (ADV-002).
+    await perf_api.start_persistence()
+    # Journal des événements de modèle : résumé des incidents non acquittés
+    # réhydraté, puis chaque événement persisté en tâche de fond.
+    await events_api.start_persistence()
 
     # ── Rétention RGPD (usage_log + sauvegardes pre-migration) ────────────────
     # Une passe au démarrage (borne aussi les fichiers hérités d'avant ce
@@ -268,6 +334,8 @@ async def lifespan(app: FastAPI):
     # sous trafic. 0 désactive la rétention usage_log.
     global _retention_task
     _retention_task = asyncio.create_task(_retention_loop(), name="rgpd-retention")
+    # Auto-tune planifié (opt-in, mode local) : lance le labo en heure calme.
+    autotune_scheduler.start()
 
     log.info("Mode déploiement : CLUSTER_MODE=%s", settings.cluster_mode)
     await model_manager.start_health_monitor()
@@ -294,8 +362,41 @@ async def lifespan(app: FastAPI):
     # fermé au shutdown. Jamais recréé par requête.
     init_http_client()
 
+    global _preload_task, _attest_task
+    _attest_task = asyncio.create_task(
+        _attest_startup_artifacts(enabled_models), name="startup-attestation"
+    )
+    _preload_task = _start_preload()
+
     yield
 
+    # Le hachage en vol est shieldé (integrity.attest_file) : l'annulation rend
+    # la main sans attendre la fin du fichier en cours.
+    _attest_task.cancel()
+    try:
+        await _attest_task
+    except asyncio.CancelledError:
+        pass
+    _attest_task = None
+    if _preload_task is not None:
+        # Avant le déchargement : on n'attend pas la fin d'un préchargement. Le
+        # chargement en cours vit dans la tâche de son ServerManager ;
+        # `model_manager.shutdown()` ci-dessous le décharge comme les autres.
+        _preload_task.cancel()
+        try:
+            await _preload_task
+        except asyncio.CancelledError:
+            pass
+        _preload_task = None
+
+    # Un téléchargement Hugging Face en cours tourne dans un thread : il
+    # s'arrête au bloc suivant et garde son partiel pour une reprise.
+    hub_pull_runner.shutdown()
+    # L'ordonnanceur s'arrête avant le labo : il ne relance rien pendant l'arrêt.
+    await autotune_scheduler.stop()
+    # Une mesure en cours est interrompue avant le déchargement des modèles :
+    # le labo rend sa réservation, sans recharger le modèle.
+    await perf_api.stop_measurements()
     if _retention_task is not None:
         _retention_task.cancel()
         try:
@@ -319,6 +420,8 @@ async def lifespan(app: FastAPI):
     remaining = await drain_pending(settings.shutdown_background_flush_seconds)
     if remaining:
         log.info("Flush des tâches d'arrière-plan : %d encore en cours.", remaining)
+    perf_api.detach_persistence()
+    events_api.detach_persistence()
     # Après le flush : les dernières lignes d'usage passent par la connexion
     # partagée d'écriture.
     await db.close_shared_db()
@@ -353,6 +456,10 @@ app.add_middleware(
 )
 
 app.include_router(admin_router)
+app.include_router(advisor_router)
+app.include_router(events_api.router)
+app.include_router(perf_api.router)
+app.include_router(config_cards_api.router)
 app.include_router(metrics_router)
 
 
@@ -477,7 +584,7 @@ _DASHBOARD_SECURITY_HEADERS = {
         "default-src 'none'; base-uri 'none'; connect-src 'self'; "
         "font-src 'self'; form-action 'self'; frame-ancestors 'none'; "
         "img-src 'self' data:; object-src 'none'; "
-        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+        "script-src 'self'; style-src 'self'"
     ),
     "Permissions-Policy": "camera=(), geolocation=(), microphone=()",
     "Referrer-Policy": "no-referrer",
@@ -485,9 +592,10 @@ _DASHBOARD_SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
 }
 
+_ADMIN_UI_ROOT = (Path(__file__).parent / "static" / "admin").resolve()
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
+
+class RequestLogMiddleware:
     """
     Journal d'accès de la gateway et propagation de l'identifiant de requête.
 
@@ -496,52 +604,104 @@ async def log_requests(request: Request, call_next):
     repart systématiquement dans l'en-tête de réponse, y compris sur une
     erreur — c'est précisément le cas où l'utilisateur a besoin de pouvoir
     citer un identifiant.
+
+    Middleware ASGI pur, et non `@app.middleware("http")` : ce dernier
+    (`BaseHTTPMiddleware`) exécute la route dans une tâche séparée et fait
+    transiter CHAQUE chunk d'une réponse par un canal mémoire anyio, soit un
+    changement de tâche par token streamé. Ici, la réponse passe directement ;
+    seul le message `http.response.start` est retouché (en-tête, journal).
+    `receive` est celui d'uvicorn : `proxy._wait_for_disconnect` y lit
+    `http.disconnect` sans intermédiaire.
     """
-    request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
-    set_request_id(request_id)
 
-    start = time.monotonic()
-    response = await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = resolve_request_id(Headers(scope=scope).get(REQUEST_ID_HEADER))
+        set_request_id(request_id)
+        start = time.monotonic()
+
+        async def send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                # Posé avant le départ des en-têtes, y compris pour une
+                # StreamingResponse dont le générateur n'a pas encore démarré.
+                MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+                _log_access(scope, message["status"], start, request_id)
+            await send(message)
+
+        await self.app(scope, receive, send_with_request_id)
+
+
+_SILENT_PATHS = ("/health", "/v1/models")
+
+
+def _log_access(scope: Scope, status_code: int, start: float, request_id: str) -> None:
     duration_ms = int((time.monotonic() - start) * 1000)
-
-    # Posé avant le retour : le corps n'est pas encore parti, y compris pour
-    # une StreamingResponse dont le générateur n'a pas encore démarré.
-    response.headers[REQUEST_ID_HEADER] = request_id
-
-    _silent = ("/health", "/v1/models")
-    if not request.url.path.startswith("/admin/metrics") and request.url.path not in _silent:
+    path = URL(scope=scope).path
+    if not path.startswith("/admin/metrics") and path not in _SILENT_PATHS:
         log.info(
             "%s %s %d %dms rid=%s",
-            request.method,
-            _redact_target(request.url.path),
-            response.status_code,
+            scope["method"],
+            _redact_target(path),
+            status_code,
             duration_ms,
             request_id,
         )
-    return response
+
+
+# Ajouté après CORSMiddleware, donc enveloppe extérieure : même position que
+# l'ancien `@app.middleware("http")`.
+app.add_middleware(RequestLogMiddleware)
 
 
 # ── Routes publiques ──────────────────────────────────────────────────────────
 
 @app.get("/admin/dashboard", include_in_schema=False)
 async def dashboard_ui():
-    """Sert le dashboard d'administration (SPA HTML)."""
-    html_path = Path(__file__).parent / "static" / "dashboard.html"
+    """Sert la console d'administration compilée (SPA React/TS, CSP stricte)."""
+    index_path = _ADMIN_UI_ROOT / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Bundle console admin introuvable (gateway/static/admin/index.html).",
+        )
     return HTMLResponse(
-        content=html_path.read_text(encoding="utf-8"),
-        headers=_DASHBOARD_SECURITY_HEADERS,
+        content=index_path.read_text(encoding="utf-8"),
+        headers={**_DASHBOARD_SECURITY_HEADERS, "Cache-Control": "no-cache"},
     )
 
 
-@app.get("/admin/assets/chart.umd.js", include_in_schema=False)
-async def dashboard_chart_asset():
-    """Sert la copie vérifiée de Chart.js sans dépendance réseau tierce."""
-    asset_path = Path(__file__).parent / "static" / "chart.umd.js"
+@app.get("/admin/ui/{asset_path:path}", include_in_schema=False)
+async def dashboard_ui_asset(asset_path: str):
+    """
+    Sert les assets statiques compilés de la console admin (JS/CSS/polices)
+    sans aucune dépendance réseau tierce (SEC-001).
+
+    Fail-closed contre toute traversée de répertoire ou symlink sortant de
+    ``gateway/static/admin/``.
+    """
+    if not asset_path or "\x00" in asset_path:
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+    try:
+        candidate = (_ADMIN_UI_ROOT / asset_path).resolve()
+        candidate.relative_to(_ADMIN_UI_ROOT)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Asset introuvable.")
+
+    is_hashed = asset_path.startswith("assets/")
+    cache_control = "public, max-age=31536000, immutable" if is_hashed else "no-cache"
     return FileResponse(
-        asset_path,
-        media_type="text/javascript",
+        candidate,
         headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
+            "Cache-Control": cache_control,
+            "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         },
     )

@@ -127,6 +127,18 @@ CAPACITY_QUEUE_RETRY_AFTER_SECONDS=10
 # Une génération sans borne reçoit cette limite (finish_reason: length).
 MAX_NEW_TOKENS_PER_REQUEST=0
 
+# ── Auto-tune planifié (labo de performance, mode local, opt-in) ─────────────
+# Lance l'auto-tune du labo quand la gateway est inactive depuis
+# AUTOTUNE_SCHEDULE_QUIET_MINUTES et que l'heure est parmi les plus calmes des
+# 7 derniers jours. N'applique jamais rien : la recommandation reste à appliquer
+# depuis la console. Un client qui arrive pendant la mesure annule celle-ci ; il
+# reçoit une fois 503 + Retry-After, le suivant est servi.
+# AUTOTUNE_SCHEDULE_MODELS : CSV ou tableau JSON ; vide = tous les modèles activés.
+AUTOTUNE_SCHEDULE_ENABLED=false
+AUTOTUNE_SCHEDULE_MODELS=
+AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS=7
+AUTOTUNE_SCHEDULE_QUIET_MINUTES=30
+
 # ── DURCISSEMENT 1/3 — allowlist des répertoires de modèles (SEC-002) ────────
 ALLOWED_MODEL_DIRS=${allowed_dirs}
 

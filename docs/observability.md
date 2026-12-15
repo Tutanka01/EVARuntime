@@ -96,7 +96,7 @@ contrôle critique en échec) :
 |---|---|---|---|
 | `models_config` | `MODELS_CONFIG_PATH` présent et lisible | oui | identique |
 | `enabled_models` | au moins un modèle `enabled: true` dans le registre | oui | identique |
-| `secrets` | `ADMIN_SECRET` / `INTERNAL_API_KEY` (ou `AGENT_SECRET`) non laissés à une valeur `CHANGE_ME_*` | **non** (`warn`) | identique, sur `AGENT_SECRET` |
+| `secrets` | `ADMIN_SECRET` / `INTERNAL_API_KEY` (ou `AGENT_SECRET`) non laissés à une valeur `CHANGE_ME_*` ; `ADMIN_SECRET` et `INTERNAL_API_KEY` d'au moins 32 caractères | **non** (`warn`) | identique, sur `AGENT_SECRET` |
 | `admin_secret` | `ADMIN_SECRET` présent, non-placeholder et d'au moins 32 caractères (routes `/admin` fail-closed sinon) | oui | identique |
 | `llama_server_binary` | `LLAMA_SERVER_BIN` existe et est exécutable | oui | `skip` — délégué aux node-agents |
 | `model_files` | pour chaque modèle **activé** : GGUF présent et lisible, plus `mmproj_path` si la capability `vision` est déclarée | oui | `skip` — délégué aux node-agents |
@@ -114,8 +114,10 @@ contrôle critique en échec) :
   seulement par le smoke test de mise à jour.
 - **Que les GGUF sont intègres.** `/ready` fait un `stat`, jamais une lecture ni
   un hash : un fichier de 0 octet satisfait le contrôle de présence. La
-  vérification SHA-256 (`sha256:` dans `models.yaml`) a lieu au démarrage puis
-  **à chaque transition vers LOADING** (SEC-ART-001), hors event loop et avec un
+  vérification SHA-256 (`sha256:` dans `models.yaml`) est fail-closed **à chaque
+  transition vers LOADING** (SEC-ART-001). Au démarrage, une passe de fond
+  pré-hache les GGUF sans retarder l'ouverture du port : un fichier altéré y est
+  journalisé en `CRITICAL`, seul ce modèle est refusé. Hors event loop et avec un
   cache attesté — un fichier inchangé n'est haché qu'une fois par processus.
 - **Que le binaire llama-server est d'une version patchée.** L'épinglage
   (`LLAMA_SERVER_MIN_BUILD`) est appliqué au démarrage : `/ready` ne lance aucun
@@ -278,11 +280,23 @@ Métriques exposées (noms exacts) :
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
 | `eva_inference_ttft_seconds` | histogram | `model`, `node`, `outcome` | Temps entre la réception de la requête et le premier delta SSE significatif (`content`, `reasoning_content` ou `tool_calls`; queue et chargement inclus) |
 | `eva_model_load_seconds` | histogram | `model`, `node`, `outcome` | Durée d'un appel réel de chargement local ou distant |
-| `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue locale de capacité VRAM/ports |
-| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) |
+| `eva_model_load_failures_total` | counter | `model` | Chargements en échec depuis le démarrage de la gateway (une série à 0 par modèle du registre) |
+| `eva_model_crashes_total` | counter | `model` | Arrêts inattendus de llama-server en service (watchdog), depuis le démarrage |
+| `eva_model_evictions_total` | counter | `model` | Évictions LRU au profit d'un autre modèle, depuis le démarrage |
+| `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue de capacité VRAM/ports (`node="local"` en local, `node="cluster"` pour la queue globale de l'orchestrateur) |
+| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé (b13079), qui ne publie plus cette série |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
 | `eva_llama_requests_deferred` | gauge | `model` (+ `node`) | Requêtes en attente de slot |
+| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage : concurrence réellement servie, à comparer à `parallel` |
+| `eva_llama_prompt_cache_hit_ratio` | gauge | `model` (+ `node`) | Part des tokens de prompt servis par le cache de prompt (0–1) |
+| `eva_llama_speculative_acceptance_ratio` | gauge | `model` (+ `node`) | Part des tokens draftés acceptés par la cible (0–1) ; absente sans speculative decoding |
+
+Une alerte ou un tableau de bord construit sur `eva_llama_kv_cache_usage_ratio`
+ne reçoit plus d'échantillon : basez la saturation sur
+`eva_llama_requests_deferred > 0` et `eva_llama_busy_slots_per_decode` proche de
+`parallel`. Les noms des séries lues dans llama-server sont centralisés dans
+`gateway/llama_metrics.py`.
 
 Propriétés importantes :
 
@@ -361,7 +375,11 @@ nœud. Il ne renvoie **jamais** de contenu de prompt.
 L'orchestrateur les agrège automatiquement : `/admin/metrics/llama` (JSON) et
 `/admin/metrics/prometheus` interrogent tous les nœuds `online` et taguent chaque
 échantillon par un label `node` (le `node_id`) pour éviter les collisions de
-`model_id` entre nœuds. Un nœud injoignable est simplement ignoré (best-effort,
+`model_id` entre nœuds. Un modèle présent en double garde sa clé sur le nœud de
+son placement ; l'autre copie est exposée sous `model@node` dans le JSON (le
+label Prometheus `model` reste l'identifiant du modèle). Un échantillon non
+fini ou non numérique renvoyé par un agent est ignoré et journalisé une fois
+par (modèle, métrique). Un nœud injoignable est simplement ignoré (best-effort,
 hors chemin d'inférence) — le heartbeat reste seul responsable de l'état
 online/offline.
 
@@ -398,7 +416,24 @@ sum(eva_requests_total{status="503"}) / sum(eva_requests_total) > 0.05
 ```
 
 L'état exact de la queue (waiters/max) est aussi lisible via `/admin/status`
-(`capacity_queue`) et `/v1/capacity`.
+(`capacity_queue`) et `/v1/capacity`, dans les deux modes.
+
+En cluster, des lignes de journal de l'orchestrateur complètent ce tableau :
+`Sonde data-plane : '<modèle>' sur '<nœud>' sans réponse N fois de suite`
+(un `llama-server` ne répond plus alors que son agent, oui),
+`Inactivité détectée sur '<modèle>' (nœud '<nœud>', …)`, doublée d'un
+événement `idle_unloaded` portant `node`, et pour la maintenance
+`Nœud '<nœud>' mis en drain` / `sorti du drain` puis
+`Nœud '<nœud>' en drain : '<modèle>' sans requête active — déchargement`
+(événement `idle_unloaded` avec `reason=drained`). Un modèle épinglé à un nœud
+indisponible journalise `Modèle '<modèle>' épinglé au nœud '<nœud>' …` ; le
+message client, lui, ne nomme pas le nœud. Un agent de protocole différent
+journalise une seule fois, en `ERROR`,
+`Nœud '<nœud>' INCOMPATIBLE : l'agent '<version>' annonce le protocole <n>, la gateway attend <m>`,
+puis `Nœud '<nœud>' de nouveau compatible …` à son retour. Un unload admin
+pendant un chargement journalise
+`Chargement de '<modèle>' annulé sur '<nœud>' par un déchargement admin`, sans
+événement `load_failed`.
 
 ### Taux d'erreurs 5xx élevé
 
@@ -424,7 +459,10 @@ en cluster, l'état des nœuds.
 La façon la plus simple : sonder `/ready`. En mode cluster, un `503` avec
 `reason=all_nodes_offline` signale la perte totale des nœuds. Pour un suivi plus
 fin par nœud, scripter une vérification de `/admin/cluster` (champ `online` par
-nœud) et alerter dès qu'un `online` passe à `false`.
+nœud) et alerter dès qu'un `online` passe à `false`. Un nœud n'est `online`
+qu'après son premier health réussi : juste après un démarrage de la gateway, un
+nœud injoignable apparaît directement `offline` et n'est pas compté dans
+`nodes_online`.
 
 ### Latence dégradée
 

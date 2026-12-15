@@ -17,7 +17,7 @@ import os
 import pytest
 import yaml
 
-from model_registry import ModelRegistry
+from model_registry import ModelPathError, ModelRegistry
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -197,6 +197,106 @@ def test_unresolvable_path_fails_closed(tmp_path):
 
     with pytest.raises(ValueError, match="autoris"):
         reg._validate_model_path(f"{allowed_dir}/../outside\x00.gguf")
+
+
+# ── 9 bis. ModelPathError : diagnostic complet, forme publique sans chemin ──
+#
+# SEC-020 : le node-agent renvoie `public_message` en HTTP. `str(exc)` reste le
+# diagnostic complet (admin de la gateway, journaux) : il ne doit pas changer.
+
+
+def _registry_with_allowed(tmp_path):
+    allowed_dir = tmp_path / "autorise-prive"
+    allowed_dir.mkdir()
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text("models: []\n", encoding="utf-8")
+    reg = ModelRegistry(config_path=cfg, allowed_model_dirs=[str(allowed_dir)])
+    return reg, allowed_dir
+
+
+@pytest.mark.parametrize(
+    ("overrides", "public"),
+    [
+        (
+            {"path": "/hors-perimetre/secret.gguf"},
+            "[llama-3.3-70b] path refusé : hors des répertoires autorisés",
+        ),
+        (
+            {"path": "relatif/secret.gguf"},
+            "[llama-3.3-70b] path doit être un chemin absolu",
+        ),
+        (
+            {"path": "/hors-perimetre/secret.bin"},
+            "[llama-3.3-70b] path doit pointer vers un fichier .gguf",
+        ),
+        (
+            {"path": ["/hors-perimetre/secret.gguf"]},
+            "[llama-3.3-70b] path doit être une chaîne",
+        ),
+        (
+            {
+                "mmproj_path": "/hors-perimetre/secret-mmproj.gguf",
+                "capabilities": ["text_generation", "vision"],
+            },
+            "[llama-3.3-70b] mmproj_path refusé : hors des répertoires autorisés",
+        ),
+        (
+            {"mmproj_path": 42},
+            "[llama-3.3-70b] mmproj_path doit être une chaîne ou null",
+        ),
+        (
+            {
+                "speculative": {
+                    "type": "draft",
+                    "draft_path": "/hors-perimetre/secret-draft.gguf",
+                }
+            },
+            "[llama-3.3-70b] speculative.draft_path refusé : hors des répertoires",
+        ),
+        (
+            {"speculative": {"type": "draft", "draft_path": 7}},
+            "[llama-3.3-70b] speculative.draft_path doit être une chaîne",
+        ),
+    ],
+)
+def test_model_path_error_public_message_has_no_path(tmp_path, overrides, public):
+    reg, allowed_dir = _registry_with_allowed(tmp_path)
+    entry = _base_entry(path=str(allowed_dir / "principal.gguf"))
+    entry.update(overrides)
+
+    with pytest.raises(ModelPathError) as caught:
+        reg._parse_entry(entry)
+
+    assert caught.value.public_message.startswith(public)  # contrôle positif
+    assert "/" not in caught.value.public_message.replace(public, "")
+    assert "hors-perimetre" not in caught.value.public_message
+    assert "secret" not in caught.value.public_message
+    assert str(allowed_dir) not in caught.value.public_message
+
+
+def test_model_path_error_keeps_full_diagnostic_in_str(tmp_path):
+    """Le message complet reste celui que l'admin et les journaux connaissent."""
+    reg, allowed_dir = _registry_with_allowed(tmp_path)
+
+    with pytest.raises(ModelPathError) as caught:
+        reg._parse_entry(_base_entry(path="/hors-perimetre/secret.gguf"))
+
+    assert isinstance(caught.value, ValueError)
+    assert str(caught.value) == (
+        "Chemin refusé : '/hors-perimetre/secret.gguf' n'est pas sous un "
+        f"répertoire autorisé. Répertoires autorisés : {allowed_dir.resolve()}"
+    )
+
+
+def test_unresolvable_path_raises_model_path_error_without_path(tmp_path):
+    reg, allowed_dir = _registry_with_allowed(tmp_path)
+
+    with pytest.raises(ModelPathError) as caught:
+        reg._validate_model_path(f"{allowed_dir}/../hors\x00.gguf")
+
+    assert caught.value.public_message == (
+        "path refusé : hors des répertoires autorisés (ALLOWED_MODEL_DIRS)"
+    )
 
 
 # ── 10. add() : persistance atomique + rejet doublon ────────────────────────

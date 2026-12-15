@@ -1,8 +1,8 @@
 # Architecture technique — EVARuntime Inference Gateway
 
-> Ce document décrit l’architecture actuellement livrée. Pour les limites
-> connues, l’intégration multi-runtime, les modèles multi-GPU et les jalons à
-> venir, consulter la [roadmap](../ROADMAP.md) et la [vision produit](vision.md).
+> Ce document décrit l’architecture actuellement livrée. Pour la direction
+> produit, consulter la [vision](vision.md) ; le travail prévu est suivi dans les
+> [issues GitHub](https://github.com/Tutanka01/EVARuntime/issues).
 
 Ce document explique les décisions de conception, les flux de données et
 les invariants de sécurité du gateway. Il s'adresse aux développeurs et
@@ -42,7 +42,7 @@ aux administrateurs souhaitant comprendre ou modifier le système.
 │  │                                      └────────────┬─────────────┘ │ │
 │  │                                                   │               │ │
 │  │  ┌──────────────────────────────┐  ┌─────────────▼─────────────┐ │ │
-│  │  │  metrics.py + dashboard.html │  │   ModelManager            │ │ │
+│  │  │  metrics.py + console (SPA) │  │   ModelManager            │ │ │
 │  │  │  /admin/metrics/*  (JSON)    │  │   model_manager.py        │ │ │
 │  │  │  /admin/dashboard  (HTML)    │  │  ┌─────────────────────┐  │ │ │
 │  │  └──────────────┬───────────────┘  │  │ Budget VRAM + LRU   │  │ │ │
@@ -148,10 +148,28 @@ Les champs `mmproj_path` et `mmproj_sha256` sont obligatoires quand `vision` est
 présent dans `capabilities`. Le registre refuse sinon de démarrer. Le projecteur
 est attesté avant chaque chargement, puis transmis à llama-server via `--mmproj`.
 
-### Speculative decoding MTP
+### Inactivité par modèle (`idle_timeout_seconds`)
 
-Un bloc optionnel `speculative:` active le **Multi-Token Prediction** (MTP) sur les
-modèles dont la tête MTP est intégrée au GGUF (DeepSeek-V3, GLM, etc.) :
+Champ optionnel de premier niveau (pas un paramètre `llama_params` : il n'entre
+pas dans l'empreinte de calibration). Absent, le modèle suit `IDLE_TIMEOUT_SECONDS`
+(300 s par défaut) ; `0` le dispense du déchargement d'inactivité (l'éviction LRU
+s'applique toujours) ; sinon un entier de 1 à 86 400 s. Le moniteur le lit au
+chargement : un `PATCH` qui ne change que ce champ ne décharge pas le modèle et
+vaut dès son prochain chargement. La granularité reste `IDLE_CHECK_INTERVAL_SECONDS`.
+En cluster, c'est l'orchestrateur qui décharge pour inactivité, avec les mêmes
+règles (les nœuds, aveugles au trafic direct, ne le font pas) ; il lit le
+registre courant à chaque passage, sans attendre un rechargement : le champ
+n'entre pas dans le digest de déploiement, un `PATCH` ne recharge donc pas la
+copie en service. Voir
+« Sonde data-plane, inactivité et queue d'admission ». Le conseiller
+(`_require_local`) ne propose ce réglage qu'en local.
+
+### Speculative decoding
+
+Un bloc optionnel `speculative:` active le décodage spéculatif : `mtp` (tête intégrée
+au GGUF), `draft` (modèle draft séparé), ou `ngram-mod` / `ngram-simple` /
+`ngram-cache` (n-grammes du contexte, sans modèle). Le détail des champs est dans
+`docs/admin.md`.
 
 ```yaml
   - id: "deepseek-v3-mtp"
@@ -159,23 +177,42 @@ modèles dont la tête MTP est intégrée au GGUF (DeepSeek-V3, GLM, etc.) :
     vram_gb: 42.0
     capabilities: [text_generation, streaming]
     speculative:
-      type: mtp        # seul type supporté actuellement
+      type: mtp
       draft_max: 16    # --spec-draft-n-max : nb de tokens draftés
-      draft_min: 0     # --spec-draft-n-min (optionnel)
-      draft_p_min: 0.0 # --spec-draft-p-min, proba min greedy (optionnel)
 ```
 
-`build_llama_cmd` traduit ce bloc en flags `--spec-type draft-mtp --spec-draft-n-max …`.
-**Invariant VRAM :** la tête MTP est dans le même GGUF, donc MTP **n'ajoute pas de
-VRAM** — `vram_gb` reste l'empreinte du modèle seul, et la logique de capacité/éviction
-est inchangée. Absent, le bloc ne produit aucun flag : comportement strictement
-identique à avant (rétrocompatible).
+`build_llama_cmd` délègue à `_speculative_args()`, qui traduit chaque type vers ses
+propres flags llama-server : `--spec-draft-*` ne règle que les méthodes à modèle
+draft, chaque famille n-gramme a ses flags (`--spec-ngram-mod-*`,
+`--spec-ngram-simple-*`). `SPEC_TUNABLE_FIELDS` (model_registry) liste les réglages
+qui ont un effet par type ; un réglage sans effet est refusé, à l'identique par le
+registre et par le schéma admin (`speculative_inert_fields_error`, source unique).
+
+**Invariant VRAM :** `mtp` et `ngram-*` n'ajoutent **pas de VRAM** — `vram_gb` reste
+l'empreinte du modèle seul. Avec `draft`, `vram_gb` doit inclure le modèle draft :
+ses poids et son cache KV. llama.cpp donne au draft le contexte de la cible
+(`ctx_size`) et un cache f16 par défaut, quel que soit celui de la cible ;
+`draft_cache_type_k/v` (`--spec-draft-type-k/-v`, type `draft` seulement) le
+quantise. Absent, le bloc ne produit aucun flag.
+
+**Compatibilité du draft :** llama-server refuse de démarrer un draft dont le
+vocabulaire diffère de la cible (`common_speculative_are_compatible` : même type
+de tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à partir
+du token 5). `advisor/compat.py` applique la même règle aux en-têtes GGUF, avant
+tout chargement ou téléchargement (section « Conseiller de configuration »).
+
+**Compatibilité avec le llama-server épinglé :** `tests/fixtures/llama_server_flags.json`
+fige la sortie `--help` du binaire de `bootstrap/runtime_pins.py`
+(`scripts/snapshot_llama_server_flags.py`). `tests/test_llama_server_flags_pinned.py`
+y confronte chaque commande émise (tous les champs, tous les types, tous les presets
+de `tuning.py`) et l'aperçu de la console admin : un flag retiré ou renommé par
+llama.cpp échoue en CI au lieu d'empêcher le modèle de démarrer. Monter le pin sans
+régénérer le snapshot fait échouer le test.
 
 **Local et cluster :** la définition transite vers les `node_agent` sous forme de dict
 (`to_dict()` → `LoadRequest.model` → `_parse_entry`), donc le bloc `speculative` est
-re-validé et appliqué à l'identique sur les nodes — aucun changement de protocole. Le
-binaire `llama-server` de chaque node doit supporter `--spec-type` (vérifier avec
-`llama-server --help | grep spec`).
+re-validé et appliqué à l'identique sur les nodes — aucun changement de protocole.
+Chaque node doit exécuter la même version de llama-server que le pin.
 
 ### Validation à la charge
 
@@ -193,6 +230,12 @@ binaire `llama-server` de chaque node doit supporter `--spec-type` (vérifier av
    coercées en vrai
 8. `vram_gb > 0` et `ubatch_size ≤ batch_size`
 9. `vision` exige `mmproj_path` et son `mmproj_sha256` valide
+
+Un chemin refusé (`path`, `mmproj_path`, `speculative.draft_path`) lève
+`ModelPathError`, une `ValueError` à deux faces : `str(exc)` cite le chemin
+demandé et les répertoires autorisés (journaux, réponses admin de la gateway
+sur son propre registre), `public_message` ne nomme que le modèle, le champ et
+la règle violée. Seule la seconde sort d'un node-agent (SEC-020, ci-dessous).
 
 ---
 
@@ -254,9 +297,41 @@ Trois règles y sont tenues :
   URL, un chemin ou l'affichage. Aucun jeton n'est envoyé ; une licence absente
   ou hors de la table de `catalog.py` devient `other`, non permissive.
 
-Le `vram_gb` d'une telle entrée est estimé d'après la taille du fichier au
-moment du choix, puis recalculé sur l'en-tête du GGUF vérifié
-(`quickstart.refine_estimate`) avant l'enregistrement.
+Avant téléchargement, `hub.probe_header` lit l'en-tête GGUF d'un fichier du
+dépôt sur ses premiers mégaoctets (requête `Range` sans jeton, chaque
+redirection revalidée en HTTPS public, lecture par paliers de 2, 8 puis 24 Mio,
+arrêtée dès que les métadonnées sont complètes ; la table des tenseurs peut
+manquer, `gguf_meta.parse_header_prefix`). Toutes les quantisations d'un dépôt
+partagent l'architecture : `hub.Sizing` en tire le coût du cache KV par token,
+puis la mémoire de chaque quantisation à un contexte donné
+(`(poids + KV × contexte + 1 Gio) × 1,2`, la formule de `refine_estimate`), le
+plus grand contexte qui tient dans un budget, et `recommend_variant` la plus
+fidèle qui tient (F16/BF16 seulement si le dépôt n'a rien d'autre). En-tête
+illisible : estimation d'après la taille des fichiers. Le `vram_gb` enregistré
+est recalculé sur l'en-tête du GGUF vérifié (`quickstart.refine_estimate`).
+
+Un GGUF rangé en sous-dossier du dépôt garde deux noms : `CatalogFile.name`, le
+nom simple écrit à plat dans le répertoire des modèles, et
+`CatalogFile.source_path`, son chemin dans le dépôt, qui ne sert qu'à l'URL
+`resolve/<révision>/<chemin>`. `downloader.build_file_url` revérifie ce chemin
+(noms simples, terminé par `name`) avant toute requête, et le manifeste de
+provenance le conserve.
+
+La console fait le même parcours par `/admin/hub/*` (`gateway/hub_pull.py`),
+par le même proxy sortant (`DOWNLOAD_PROXY` du service, que les commandes de
+téléchargement y écrivent quand elles ont suivi le `https_proxy` de
+l'opérateur, invisible du service), avec trois différences. La gateway ne télécharge que sous
+`<répertoire des modèles>/hub`, seul sous-dossier que le compte de service
+possède (`deploy_ensure_hub_models_dir`) : le reste de `/models` lui reste en
+lecture seule. Le téléchargement tourne dans un thread, sur sa propre boucle,
+pour que le hachage en flux ne touche jamais la boucle qui sert les requêtes ;
+l'annulation passe par un transport qui s'interrompt entre deux blocs et laisse
+le partiel à reprendre. Enfin, pas de recette du premier token : le modèle est
+enregistré `enabled: false` par la validation de `POST /admin/models`, et
+l'opérateur l'active. Tout ce qui peut être refusé l'est avant le départ du job
+(révision changée depuis l'estimation, contexte, budget, licence, identifiant
+déjà pris, dossier non inscriptible). Un seul job à la fois, historique borné en
+mémoire.
 
 La commande `evaruntime` est un lanceur généré par l'installeur
 (`gateway/deploy/cli-shim-lib.sh`) : il exporte le fichier de configuration du
@@ -560,6 +635,358 @@ Catalogue de modèles approuvés : [guide de déploiement](deployment.md#catalog
 
 ---
 
+## Conseiller de configuration (`advisor/`)
+
+Les profils de `tuning.py` sont des points de départ statiques. Le conseiller
+part du modèle tel qu'il est servi et en tire des constats chiffrés, chacun avec
+le diff de configuration qui le corrige. Il est exposé par
+`GET /admin/models/{id}/advice` et `POST /admin/models/{id}/drafts/search`
+(`advisor_api.py`), et affiché par l'espace de travail de la console
+(`#/models/<id>`). Mode local seulement : le relevé de chargement et l'inventaire
+des fichiers sont ceux de l'hôte de la gateway.
+
+### Sources, de la plus sûre à la moins sûre
+
+| Source | Module | Ce qu'elle apporte |
+|---|---|---|
+| Relevé du dernier chargement | `load_report.py` | Taille réelle de chaque buffer (poids, cache KV, calcul, états récurrents, draft), par périphérique ; coût exact d'un token de contexte |
+| Métriques live | `llama_metrics.py` | Débit, slots occupés par passe, requêtes en attente, cache de prompt, acceptation du draft |
+| Trafic | `advisor/usage.py` | Concurrence reconstruite, tailles de prompt et de génération (p50/p95), part de génération, sur 7 jours ; pour les requêtes chronométrées par llama-server (migration 6) : part du prompt servie par le cache, attente réelle (p50/p95), part du temps passée sur le prompt, et comparaison avant/après un changement de configuration |
+| En-tête GGUF | `bootstrap/gguf_meta.py` | Architecture, couches, têtes KV, contexte entraîné, tokenizer et son empreinte, tête MTP, experts, sampling recommandé par l'éditeur |
+| Configuration | `models.yaml` | `llama_params`, `speculative`, `vram_gb` |
+
+**Relevé de chargement.** Pendant un chargement, `ServerManager` passe chaque
+ligne de stderr à `LoadReportParser`, jusqu'à la fin du chargement ; ensuite plus
+aucune ligne n'est analysée. Le relevé ne garde que des nombres et des noms de
+périphériques (`CUDA0`, `CPU_Mapped`…), jamais un chemin ni un texte libre. Il
+vit en mémoire (dernier relevé par modèle), avec les paramètres du chargement :
+perdu au redémarrage, il est repris au chargement suivant.
+
+**Trafic.** `database.get_model_traffic_samples` ne lit que l'horodatage, la
+durée, les tokens et le code HTTP d'un modèle : aucune colonne d'utilisateur ni
+de clé. La concurrence est reconstruite à partir de la fin et de la durée de
+chaque requête ; la durée inclut l'attente, c'est donc un majorant. En dessous de
+30 requêtes, le profil n'est pas jugé significatif et les règles qui en
+dépendent se taisent.
+
+### Pipeline
+
+1. `advisor/memory.py` calcule l'empreinte **poste par poste**, chaque poste avec
+   sa provenance : `measured` (relevé, à paramètres identiques pour ce poste),
+   `computed` (fait exact de l'en-tête), `estimated` (ordre de grandeur). La
+   mesure remplace le calcul poste par poste : changer `ctx_size` invalide la
+   taille mesurée du cache KV, pas son coût par token. Le plafond du prompt
+   cache hôte (`cache_ram_mib`, sinon les 8192 Mio par défaut de `--cache-ram` au
+   tag b13079 ; -1 = sans limite) figure sur le plan (`prompt_cache_mib`) comme
+   **borne haute d'information** : il se remplit au fil des requêtes, il n'est
+   ni dans `footprint_gb` ni dans `fits`. La règle `memory.prompt_cache_ram` ne
+   s'en sert qu'en mémoire unifiée, où cette RAM est celle du modèle.
+2. `advisor/drafts.py` inventorie les drafts : fichiers de `ALLOWED_MODEL_DIRS`
+   (en-têtes en cache par chemin, taille et mtime), familles connues des éditeurs
+   pour Hugging Face, options avancées (EAGLE-3, DFlash) pour les cibles qui en
+   ont une publiée. `advisor/compat.py` vérifie chaque candidat. Pour Hugging
+   Face, `advisor/discovery.py` complète la table : il lit l'éditeur, la famille
+   et la taille dans l'en-tête GGUF, interroge l'API de recherche du Hub (3
+   requêtes au plus, éditeur et ggml-org seulement) et rend de plus petits
+   modèles, vérifiés ensuite exactement comme ceux de la table (8 références au
+   plus, provenance `discovered`). `drafts.py` reste sans réseau : résolution,
+   lecture d'en-tête et recherche lui sont injectées par `advisor_api.py`.
+3. `advisor/rules.py` évalue des règles pures. Chaque règle peut produire des
+   `Finding` (sévérité, confiance, détail, patch, action). Une règle qui lève une
+   exception est journalisée (avec l'id du modèle) et ignorée. Deux règles
+   comparent la mesure à la configuration : `context.reduced_at_load` (le
+   `n_ctx` du dernier chargement, à `ctx_size`, `parallel` et `kv_unified`
+   identiques, est inférieur à `ctx_size`) et `acceleration.low_acceptance`,
+   qui, pour un draft séparé de taille connue, tranche sur le gain estimé
+   (`advisor/speedup.py`, formule de Leviathan et al. 2023, coût du draft =
+   rapport des tailles de fichier) plutôt que sur le seul seuil de 35 %.
+4. Chaque patch est rejoué dans le plan mémoire (`_with_impact`) :
+   `memory_delta_gb` et `fits_after` sont donc calculés, pas annoncés. Un gain
+   qui ferait sortir du budget est rétrogradé en `info`.
+5. `advisor/report.py` assemble la réponse. Il lit des fichiers : l'API l'appelle
+   par `asyncio.to_thread`, hors de la boucle d'événements.
+
+### Invariants
+
+- **Le conseiller n'écrit rien.** Un patch n'est qu'une proposition, appliquée par
+  `PATCH /admin/models/{id}`, avec la validation habituelle du registre. Un test
+  (`test_advisor_rules.py`) passe chaque patch généré dans `ModelEntryUpdate`.
+- **Compatibilité prouvée, pas supposée.** Un draft n'est proposé que si son
+  en-tête GGUF passe la règle de llama.cpp. Pour Hugging Face, l'en-tête est lu à
+  distance par plages (2, 8 puis 24 Mo) avant tout téléchargement, sans jeton,
+  dans les dépôts d'éditeurs seulement ; un dépôt saisi par l'opérateur ou
+  découvert par recherche passe par la même résolution que `eva models pull`.
+  L'URL de recherche n'est construite que d'un éditeur et d'une famille validés
+  par expression régulière, vers l'hôte fixe du Hub ; chaque champ de la réponse
+  est validé, et un résultat d'un autre propriétaire que celui cherché est écarté.
+- **Un draft téléchargé n'est pas un modèle servi.** `POST /admin/hub/pulls` avec
+  `purpose: "draft"` range et atteste le fichier sans l'enregistrer ; le job
+  renvoie `artifact_path`.
+
+### Ce que le conseiller ne fait pas
+
+- Il ne chiffre pas d'avance les gains de vitesse (draft, EAGLE-3, `ngram-mod`,
+  `ubatch_size`) : chaque conseil de vitesse porte l'action `ab_test`, qui les
+  mesure dans le labo de performance (ci-dessous). Seule exception, une
+  estimation : le gain d'un draft séparé déjà en service, calculé d'après son
+  taux d'acceptation observé et le rapport des tailles de fichier (deux proxys),
+  pour décider d'un avertissement, jamais pour promettre une accélération.
+- Les types `eagle3` et `dflash` du registre se lancent d'après
+  `docs/speculative.md` du tag épinglé (`--spec-type draft-eagle3` /
+  `draft-dflash`, tête passée par `--spec-draft-model`). Les flags sont vérifiés
+  contre le `--help` épinglé, mais aucune tête convertie n'a été chargée avec la
+  gateway : même réserve que MTP (OPS-029). Le conseiller n'applique pas à ces
+  types la règle de vocabulaire des drafts séparés (la conversion `--target-model-dir`
+  hérite du tokenizer de la cible) et ne propose pas de patch pour eux.
+- Avant le premier chargement, il ne compte pas les états récurrents des
+  architectures hybrides : ils n'apparaissent qu'avec le relevé. La fenêtre
+  glissante (SWA) est calculée d'après l'en-tête ou le motif connu de
+  l'architecture (`_SWA_DEFAULT_PATTERN`) ; une architecture absente des deux est
+  comptée en cache plein jusqu'au relevé.
+- Il ne fonctionne pas en cluster (501) : le relevé de chargement et
+  l'inventaire des fichiers devraient remonter des node agents.
+
+## Mesure de performance et labo (`perf_workload`, `perf_lab`)
+
+Deux chemins de mesure partagent une même charge, `perf_workload.run()` :
+
+- **benchmark** (`benchmark.py`, `POST /admin/models/{id}/benchmark`) : la
+  configuration servie, modèle partagé avec ses clients ;
+- **labo** (`perf_lab.py`, `POST /admin/models/{id}/experiments`) : la
+  configuration du registre contre des variantes, modèle réservé.
+
+```
+perf_api.py (routes, historique fusionné mémoire + SQLite)
+   │
+   ├─ benchmark.BenchmarkRunner ── ensure_model_loaded → pin → perf_workload.run → unpin
+   │
+   └─ perf_lab.PerfLab
+        reserve(token)                       ← drain, déchargement, admission fermée
+        pour chaque essai :
+          ModelRegistry.trial_definition()   ← validée comme un PATCH, jamais écrite
+          load_trial(token, définition) → pin → perf_workload.run
+              [verdict serré → seconde passe, échantillons réunis]
+              → épreuve de fidélité (hors baseline) → unpin → end_trial
+          judge(référence, essai)            ← au-delà du bruit, 3 % au moins
+        contrôle : configuration du registre remesurée → dérive (A/B, auto-tune)
+        verdicts finaux : seuil = max(3 %, bruits, dérive)
+        finally : release(token), relevé mémoire du registre restauré,
+                  rechargement si le modèle servait avant (sauf annulation)
+```
+
+**La charge** (`perf_workload.py`) est déterministe : texte synthétique à graine
+fixe, `cache_prompt: false`, `temperature: 0`, `ignore_eos`. Elle enchaîne
+échauffement, génération répétée (médiane, min, max, dispersion), prompts de
+taille exacte (`/tokenize` puis `/completion` sur la liste de tokens ; repli
+texte signalé si le runtime ne l'accepte pas) et concurrence sur tous les
+slots — ou, dans le labo avec un trafic significatif, au p95 de la concurrence
+observée arrondi au-dessus, borné entre 1 et le plus petit `parallel` comparé
+(`workload_spec.concurrency_source` : `traffic` ou `slots`). Les tailles de prompt sont communes à toutes les configurations
+comparées : elles tiennent dans le plus petit contexte par slot. Les chiffres
+sont lus dans les `timings` de llama-server ; l'acceptation du speculative vient
+des `timings`, sinon de l'écart des compteurs `/metrics`. Les requêtes clientes
+servies pendant la mesure (pins au-delà du sien) sont comptées.
+
+**Scénario de conversation** (labo seulement, `conversation_pass`) : exécuté en
+dernier, c'est la seule passe à `cache_prompt: true`. 4 tours synthétiques
+(graines propres, aucun préfixe commun avec les autres passes) : chaque tour
+renvoie l'historique, une réponse synthétique et un nouveau message ; le
+premier message suit la taille de prompt représentative, la conversation
+entière tient dans le plus petit contexte par slot (3 tokens par mot au plus).
+Sur les tours chauds (tous sauf le premier), `cache_n` et `prompt_n` des
+`timings` donnent `conversation.warm_cached_share` (tokens resservis par le
+cache / total), plus le TTFT des tours chauds. Les passes suivantes (seconde
+passe, fidélité) désactivent le cache : rien de ce scénario ne les avantage.
+Le benchmark ne l'exécute pas : il tourne sur un modèle partagé, et remplir un
+slot d'une conversation synthétique évincerait le préfixe en cache d'un client.
+La seconde passe d'un verdict serré ne la rejoue pas. Un échec laisse les
+champs vides et ajoute une note nommant l'essai, sans le faire échouer.
+
+**L'objectif** (`perf_workload.Objective`) transforme un résultat en score :
+temps de réponse d'une requête type du trafic (prompt médian, génération
+p95/2), génération, prompt ou débit agrégé. `auto` choisit le débit si le
+trafic est significatif et concurrent (p95 ≥ 2 avec `parallel` ≥ 2), la
+latence sinon. Si le trafic significatif rapporte la part de prompt servie par
+le cache (`cache_hit_ratio`), la latence ne compte que la part traitée :
+`prompt × (1 − r) / prefill + génération / decode`, au débit de prefill mesuré à
+la taille du prompt entier, `r` plafonné à 95 % pour que le prompt garde un
+poids. `objective.cache_ratio` et la description l'exposent ; les autres
+objectifs n'en tiennent pas compte.
+
+**Fiches de configuration** (`config_cards.py`, module pur ; routes dans
+`config_cards_api.py`) : le fait mesuré par le labo (matériel, runtime, fichier,
+configuration, vitesse, mémoire, fidélité) s'exporte en JSON pour une autre
+installation. Elle contient l'identité du GGUF d'après son en-tête (SHA-256
+seulement s'il est déjà attesté au registre), la configuration sans fichier
+draft et les mesures de la configuration courante ; jamais de chemin,
+d'identifiant de modèle ou de machine, ni de donnée d'usage. Importée, elle
+n'est qu'une variante à mesurer : une expérience A/B à une variante, par le même
+code que les autres (validation, plan mémoire, réservation), précédée d'un
+contrôle d'identité (SHA-256, sinon architecture et taille). Ses chiffres ne
+sont jamais repris.
+
+**L'espace de recherche** (`advisor/search.py`, module pur) : dimensions
+ordonnées par gain attendu (speculative, experts MoE, cache KV, Flash
+Attention, batch, threads, slots), options venues des constats du conseiller
+qui tiennent en mémoire et des alternatives connues de llama.cpp. L'auto-tune
+procède par coordonnées dans un budget d'essais : coût linéaire en options,
+chaque essai étant un rechargement.
+
+**Verdicts serrés.** Le bruit est la demi-étendue de 3 passes de génération
+(2 de prompt). Quand l'écart d'un essai à sa référence tombe entre la moitié et
+le double du seuil, une seconde passe de la charge (sans échauffement) est
+prise sur l'instance encore chargée, une fois au plus par essai ; médianes et
+dispersions sont recalculées sur les échantillons réunis
+(`perf_workload.pooled`, échantillons bruts gardés hors sérialisation), et
+l'essai porte `resampled: true`.
+
+**Contrôle de dérive.** En A/B et en auto-tune, dès qu'une variante a été
+mesurée, la configuration du registre est remesurée en dernier (source
+`control`, hors budget `max_trials`, jamais gagnante ni référence).
+`drift_pct` = |contrôle − t0| / t0. Les verdicts finaux contre t0 et la
+recommandation utilisent `max(3 %, bruits, dérive)` : une recommandation que la
+dérive couvre est retirée, avec une note. Un contrôle en échec garde la
+recommandation, avec une note « dérive non mesurée ».
+
+**Fidélité des réponses.** Le labo seul (pas le benchmark) complète 24 prompts
+fixes (6 consignes, 18 textes synthétiques à graine, tous sous le plus petit
+contexte par slot) en glouton (`temperature: 0`, `top_k: 1`, graine fixe,
+`cache_prompt: false`), 16 tokens chacun, et compare les ids de tokens
+(`return_tokens`) ou, à défaut, le texte. Score par prompt : préfixe commun /
+longueur de la réponse de t0 ; `fidelity_pct` en est la moyenne. t0 passe
+l'épreuve deux fois : leur accord est `fidelity_floor_pct`. Un essai
+`alters_output` quand sa fidélité est à plus de 5 points sous ce plancher.
+L'auto-tune ne retient jamais une telle option (gardée dans la liste avec sa
+vitesse, et nommée dans une note) ; en A/B la variante demandée reste
+recommandable, la recommandation portant `fidelity_pct` et une note. Une
+épreuve en échec (HTTP, option refusée) laisse les champs vides et ajoute une
+note, sans faire échouer l'essai.
+
+**Cache de prompt.** Chaque essai porte `warm_cached_share` (scénario de
+conversation). Une variante à plus de 10 points sous t0 est nommée dans une
+note ; l'auto-tune ne la retient pas comme gagnante de sa dimension (même
+règle que `alters_output`), l'A/B la laisse recommandable.
+
+### Invariants
+
+- **Une mesure à la fois** sur la gateway : le benchmark refuse de démarrer
+  pendant une expérience (`exclusive_check`) et inversement.
+- **Réservation exclusive** (`LocalModelManager.reserve`) : l'admission est
+  fermée avant tout `await` ; les clients reçoivent `ModelReservedError`
+  (503 + `Retry-After`), y compris ceux qui attendaient le verrou du modèle.
+  Les requêtes en cours ne sont jamais interrompues sans `force`. Le modèle
+  réservé n'est pas évincé par la LRU ; une erreur pendant la réservation la
+  rend aussitôt.
+- **Variante jamais persistée** : seul le détenteur du jeton charge la
+  définition d'essai ; `status()` affiche la configuration du registre et
+  `reserved_by_lab`. `release()` décharge le dernier essai, si bien que la
+  requête suivante relance la configuration du registre.
+- **Relevé mémoire** : celui de la configuration du registre (mesuré à
+  l'essai de référence, sinon celui d'avant) est restauré en fin d'expérience,
+  jamais celui du dernier essai.
+- **Admin pendant une expérience** : `PATCH`, `DELETE`, `load`, `unload` du
+  modèle réservé répondent 409 ; l'annulation libère le modèle sans le
+  recharger.
+
+### Auto-tune planifié (`perf_scheduler.py`)
+
+Opt-in (`AUTOTUNE_SCHEDULE_ENABLED`, désactivé par défaut), mode local
+seulement : en cluster, la tâche ne démarre pas et le journal le dit une fois.
+Une tâche périodique du lifespan (tick de 5 min, arrêtée avant le labo)
+lance au plus une expérience `autotune` par tick, marquée `origin: "scheduled"`
+(`"manual"` depuis la console ; absente des runs persistés plus anciens), si
+tout tient :
+
+- aucune expérience ni benchmark en cours, pas d'attente (backoff) en cours ;
+- aucune demande de modèle depuis `AUTOTUNE_SCHEDULE_QUIET_MINUTES`. Source :
+  `LocalModelManager.last_request_at`, horloge monotone posée par chaque
+  `ensure_model_loaded` (toute requête `/v1` y passe, refusée ou non ; aussi
+  les chargements admin, benchmark et la restauration du labo, ce qui ne fait
+  que retarder la mesure suivante). Initialisée au démarrage : un redémarrage
+  n'ouvre pas de fenêtre ;
+- aucun modèle pinné par une requête ;
+- l'heure UTC courante est parmi les 6 plus calmes (ex aequo inclus) de
+  l'histogramme horaire des 7 derniers jours de `usage_log`
+  (`database.get_hourly_request_counts`). Sous 168 requêtes sur la fenêtre, ou
+  journal illisible, l'inactivité seule décide ;
+- un modèle est dû : activé, fichier lisible, dans `AUTOTUNE_SCHEDULE_MODELS`
+  (vide = tous), et son dernier auto-tune **réussi**, manuel ou planifié, date
+  d'au moins `AUTOTUNE_SCHEDULE_MIN_INTERVAL_DAYS` jours, sauf si ses
+  `llama_params`/`speculative` diffèrent de ceux enregistrés sur cette
+  expérience. Le plus anciennement mesuré passe d'abord (jamais mesuré en tête).
+
+**Cession au trafic.** Une expérience planifiée passe un rappel
+`on_contention` à `reserve()` ; `ensure_model_loaded` l'appelle quand un client
+se heurte à la réservation (`ModelReservedError`). Le labo annule alors
+l'expérience (une seule fois) : le modèle est rendu sans rechargement, la
+requête suivante relance la configuration du registre. Ce premier client reçoit
+le 503 + `Retry-After` habituel : une mesure planifiée fait attendre au plus
+un client, une fois. Une expérience manuelle ne pose pas de rappel et garde le
+modèle jusqu'au bout. Une mesure annulée ou en échec ne compte pas comme
+mesurée ; l'ordonnanceur attend une période calme avant toute relance, et un
+échec propre au modèle (chargement, préparation) l'écarte pour l'intervalle
+minimal (mémoire du processus).
+
+Rien n'est appliqué : la recommandation rejoint l'historique des expériences.
+L'état (dernière décision et sa raison, prochain modèle, heures calmes, dernier
+auto-tune par modèle) est lu par `GET /admin/autotune/schedule`.
+- **Arrêt de la gateway** : la mesure en cours est annulée avant le
+  déchargement des modèles, sa persistance vidée par `drain_pending`.
+
+### Persistance (migration 4)
+
+`perf_runs` garde chaque benchmark et expérience terminés (corps JSON complet,
+50 derniers par modèle et par type) ; `load_reports` garde le dernier relevé
+mémoire de chaque modèle. Au démarrage, `perf_api.start_persistence()`
+réhydrate `load_report` (modèles encore au registre seulement), puis branche
+l'écriture : chaque relevé écrit l'état courant en mémoire, sous un verrou,
+pour que la base reflète le dernier état quel que soit l'ordre des tâches. Un
+run persisté qui ne respecte plus le contrat de réponse est ignoré à la
+lecture. Rien de tout cela ne contient de prompt, de réponse ni d'utilisateur.
+
+### Journal des événements de modèle (migration 5)
+
+Le diagnostic d'un échec de chargement vivait sur l'exception, celui d'un crash
+sur l'instance `ServerManager`, détruite aussitôt. `model_events.py` (sans E/S)
+les fige au moment où ils arrivent : `load_ok`, `load_failed`, `crashed`,
+`evicted`, `idle_unloaded`, `config_changed`.
+
+- **Sondes** : `LocalModelManager.ensure_model_loaded` journalise une seule fois
+  par chargement réel (l'appelant qui crée le manager, pas ceux qui attendent),
+  l'éviction LRU avant `unload`, le `ServerManager` remonte crash et inactivité
+  par son callback `on_event`. `ClusterManager` journalise les chargements vus
+  par la gateway. L'origine (`admin`, `v1`, `benchmark`, `lab`, `watchdog`)
+  passe par un `ContextVar`, sans changer de signature.
+- **Jamais bloquant** : `record()` ne lève pas ; la persistance (`events_api`)
+  écrit en tâche de fond, sous un verrou qui sérialise écritures et
+  acquittements. Le statut lit un résumé en mémoire, réhydraté au démarrage.
+- **Données** : identifiant de modèle, identifiant technique de requête,
+  diagnostic déjà assaini (de nouveau borné, chemins et URL masqués) et une
+  liste fermée de clés techniques (`DATA_KEYS`). Jamais d'utilisateur ni de
+  prompt.
+- **Rétention** : appliquée à chaque insertion, 90 jours et 200 événements par
+  modèle. Compteurs Prometheus en mémoire, bornés à 512 modèles (série de
+  débordement au-delà), exposés pour les seuls modèles du registre.
+- **Conseiller** : `events_api.advisor_summary` résume les 24 dernières heures
+  et ajoute les deux derniers `config_changed` des 7 derniers jours
+  (`config_changes` : horodatage et clés modifiées, jamais les valeurs, donc
+  aucun patch de retour arrière possible) ; les règles du journal
+  (`EVENT_RULES` : `stability.*` et `measurement.config_change`) s'appliquent
+  même quand l'en-tête GGUF est illisible. Le résumé porte aussi une
+  chronologie (`timeline`) des chargements, déchargements d'inactivité et
+  évictions : horodatage et durées `load_seconds` / `idle_seconds` seulement.
+  `stability.idle_thrash` s'en sert : au moins trois déchargements d'inactivité
+  suivis d'un retour (la requête qui relance le modèle arrive moins d'une heure
+  après), il propose `idle_timeout_seconds` = délai effectif + 90e centile des
+  délais observés, arrondi à la minute et plafonné à 1 h, en disant que le
+  modèle garde alors sa mémoire plus longtemps. Si le modèle est aussi évincé
+  (LRU) au moins 3 fois, il décrit sans proposer de valeur. Avec la même
+  condition d'éviction, `context.oversized_under_pressure` propose de ramener
+  `ctx_size` à la plus grande requête vue + 25 %, arrondie à 4 096 par requête
+  (× slots sans `kv_unified`), avec le `vram_gb` recalculé, si le plan libère
+  au moins 1 Gio ; `stability.lru_thrash` y renvoie et `context.room_to_grow`
+  se tait alors.
+
 ## Budget VRAM et éviction LRU
 
 ### Calcul du budget
@@ -647,7 +1074,8 @@ réveillées et peuvent retenter l'éviction LRU.
 
 Le moniteur d'inactivité respecte le même invariant : un modèle pinné n'est
 jamais déchargé pour idle timeout, même si la génération en cours dure plus
-longtemps qu'`IDLE_TIMEOUT_SECONDS` (cas des streams longs). `unpin()` repart
+longtemps que le délai d'inactivité (`IDLE_TIMEOUT_SECONDS`, ou `idle_timeout_seconds`
+du modèle ; cas des streams longs). `unpin()` repart
 d'une fenêtre idle fraîche à la fin de chaque requête. Pour le streaming, un
 pin de garde couvre aussi la fenêtre entre la création de la réponse SSE et le
 démarrage effectif du générateur (relâché au premier chunk, ou après 30 s si
@@ -745,10 +1173,25 @@ subprocess (`asyncio.Lock`), tous les waiters repartent ensemble
 (`asyncio.Event`).
 
 La sonde `/health` du chargement est progressive : première sonde immédiate,
-puis 100 ms, intervalle ×1,5 plafonné à 1 s
+puis 100 ms, intervalle ×1,5 plafonné à 0,5 s
 (`server_manager.HEALTH_POLL_*`). L'ancien intervalle fixe de 2 s ajoutait
-jusqu'à 2 s à chaque démarrage à froid. La détection de crash et les messages
-d'erreur assainis sont inchangés.
+jusqu'à 2 s à chaque démarrage à froid. La sonde est surtout **réveillée** par
+la ligne `model loaded` du journal de llama-server, déjà lue pour le relevé
+mémoire (`load_report.py`) : la sonde suivante part aussitôt, puis toutes les
+100 ms sans croissance, au lieu d'attendre la fin d'une pause allant jusqu'au
+plafond. Le plafond ne sert plus que de filet pour un runtime qui
+n'écrirait pas cette ligne. La détection de crash et les messages d'erreur
+assainis sont inchangés.
+
+**Préchargement (`PRELOAD_MODELS`).** Mode local : au démarrage, une tâche de
+fond charge en séquence les modèles listés, pendant que la gateway sert déjà
+(une requête sur un modèle en cours de chargement attend ce chargement). Un
+préchargement n'évince jamais : un modèle sans place dans le budget VRAM ou
+le pool de ports est sauté, comme un modèle inconnu, désactivé ou en échec, avec
+un avertissement au journal. Il couvre le premier appel après un redémarrage
+ou une mise à jour ; pour qu'un modèle reste ensuite chaud, lui donner
+`idle_timeout_seconds: 0`. En cluster, le réglage est ignoré : les nœuds
+conservent leurs modèles à travers un redémarrage de l'orchestrateur.
 
 ---
 
@@ -830,6 +1273,12 @@ Le tail complet part dans le journal de la gateway au niveau ERROR. Le client
 reçoit un `503` au message générique, sans stderr ni chemin de fichier : le
 diagnostic se fait donc dans `journalctl -u llm-gateway`.
 
+Un llama-server qui ne peut même pas être lancé (binaire absent, non
+exécutable : `OSError` de `create_subprocess_exec`) suit le même contrat :
+`build_spawn_failure` en fait un `ModelLoadError`, donc un `503` générique côté
+client, et un diagnostic admin qui donne la cause système et renvoie vers
+`LLAMA_SERVER_BIN`, sans chemin (OPS-031).
+
 ---
 
 ## Décision clé : subprocess vs service séparé
@@ -898,7 +1347,7 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 | DoS via modèles | `MAX_LOADED_MODELS` = taille du pool de ports |
 | Accès non autorisé | `require_admin` sur tous les endpoints `/admin/models/*` |
 | Injection model_id | Regex `^[a-z0-9][a-z0-9._-]{0,62}$` sur tous les model_id |
-| GGUF substitué / corrompu | Champ `sha256` optionnel — attestation fail-closed au démarrage puis à chaque transition vers LOADING (SEC-ART-001) |
+| GGUF substitué / corrompu | Champ `sha256` optionnel — attestation fail-closed à chaque transition vers LOADING (SEC-ART-001) ; pré-hachage en tâche de fond au démarrage, qui ne bloque pas l'ouverture du port et journalise un fichier altéré en `CRITICAL` |
 
 ### Isolation de llama-server
 
@@ -907,15 +1356,15 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 | Mesure | Mise en œuvre |
 |--------|---------------|
 | Environnement minimal | `child_env.CHILD_ENV_ALLOWLIST`, plus `CUDA_VISIBLE_DEVICES` et `LLAMA_API_KEY`. Aucun secret de la gateway n'est transmis, y compris pendant la calibration du bootstrap. |
-| Clé interne jamais prévisible | En mode local, un `INTERNAL_API_KEY` vide ou `CHANGE_ME_*` est remplacé au démarrage par une clé aléatoire, valable pour ce processus. |
+| Clé interne jamais prévisible | En mode local, un `INTERNAL_API_KEY` vide, `CHANGE_ME_*` ou de moins de 32 caractères (`SECRET_MIN_LENGTH`, SEC-019) est remplacé au démarrage par une clé aléatoire, valable pour ce processus ; le journal donne la raison et, pour une clé courte, sa longueur, jamais sa valeur. Le contrôle `secrets` de `/ready` et `doctor` applique le même seuil ; dans la gateway en marche, la clé remplacée reste signalée (`warn`) grâce au marqueur posé par le démarrage, la valeur en mémoire étant alors forte. |
 | Appels internes hors proxy | `trust_env=False` sur les clients d'inférence, de sonde, de métriques et de plan de contrôle : un `HTTP_PROXY` ne voit passer ni prompt ni secret. |
 | Sortie toujours drainée | `_drain_stream` lit par blocs et tronque les lignes démesurées : un pipe plein gèlerait le backend. |
 
 **Limite : même utilisateur système.** `llama-server` tourne sous le même UID que
 la gateway. L'allowlist retire les secrets de son propre environnement, mais un
 processus compromis peut encore lire `/proc/<gateway>/environ` et l'EnvironmentFile
-(640 `root:llmservice`), donc `ADMIN_SECRET` et `AGENT_SECRET`. La fermeture de ce
-chemin est suivie dans la [roadmap](../ROADMAP.md) (`SEC-018`).
+(640 `root:llmservice`), donc `ADMIN_SECRET` et `AGENT_SECRET`. Ce chemin n'est
+pas encore fermé.
 
 ### Durcissement de llama.cpp (supply-chain)
 
@@ -1047,7 +1496,16 @@ d'authentification. Les rôles sont séparés parce qu'aiosqlite exécute tout s
 un thread par connexion. Une écriture qui attend le verrou (purge de
 rétention, CLI) ne retarde donc pas l'authentification. Une somme de quota
 (15 ms pour 800 000 lignes sur 30 jours) ne retarde pas non plus les
-authentifications concurrentes, qui passaient sinon de 0,1 ms à 15 ms. La fermeture attend
+authentifications concurrentes, qui passaient sinon de 0,1 ms à 15 ms.
+
+**Total de quota en mémoire.** Cette somme n'est plus refaite à chaque
+requête : `tokens_used_for_quota` la relit au plus toutes les 60 s
+(`QUOTA_CACHE_TTL_SECONDS`) et `log_usage` ajoute chaque ligne écrite au total
+gardé en mémoire. Une ligne écrite pendant une relecture est rajoutée au total
+lu. Le total ne peut donc que surestimer la consommation (lignes sorties de
+la fenêtre ou supprimées depuis la dernière lecture), jamais la sous-estimer :
+le quota n'est jamais assoupli, au pire appliqué un peu tôt pendant 60 s. La
+rétention vide ces totaux après une suppression. La fermeture attend
 les opérations en cours sur chaque connexion (bornée, avec un avertissement
 au-delà) ; une tâche qui survit au flush passe ensuite par une connexion
 dédiée, refermée aussitôt. Tout travail multi-instructions (anonymisation,
@@ -1074,6 +1532,7 @@ usage_log
   id, user_id (FK), api_key_id (FK), timestamp
   model, prompt_tokens, completion_tokens, total_tokens
   duration_ms, status_code, request_id
+  cached_tokens, prompt_ms, predicted_ms, ttft_ms   (migration 6, NULL si non rapportés)
 
 Index : usage_log(user_id, timestamp, total_tokens), usage_log(timestamp),
         api_keys(key_hash), api_keys(user_id)
@@ -1082,6 +1541,25 @@ Index : usage_log(user_id, timestamp, total_tokens), usage_log(timestamp),
 Le champ `model` dans `usage_log` stocke l'ID du modèle tel que résolu
 par le routing (ex : `"llama-3.3-70b-instruct"`), permettant les rapports
 d'usage par modèle.
+
+**Forme de la requête (migration 6).** Quatre entiers nullables, ajoutés par
+`ALTER TABLE` (idempotent, sauvegarde `*.pre-migration.v5.*.bak` comme toute
+migration qui s'applique) : `cached_tokens`, `prompt_ms`, `predicted_ms` et
+`ttft_ms`. Ils viennent de la réponse que le proxy décode déjà — l'objet
+`timings` de llama-server (`cache_n`, `prompt_ms`, `predicted_ms`) : le chunk
+final en streaming, le corps JSON sinon — sans second décodage, sans requête
+ni option ajoutée. `ttft_ms` est le délai du premier delta significatif,
+compté depuis `start_time` comme `duration_ms` (chargement du modèle exclu).
+Chaque valeur est bornée (entier ≥ 0, ≤ 2³¹−1) ; une valeur absente ou mal
+formée devient `NULL` sans erreur, et les lignes d'erreur, de déconnexion
+(499), d'embeddings ou d'un runtime plus ancien restent `NULL`. Dans le
+runtime épinglé, `usage.prompt_tokens` **compte** les tokens servis par le cache
+(`timings.cache_n`, avec `timings.prompt_n` les tokens réellement évalués) :
+la part cachée d'un prompt est `cached_tokens / prompt_tokens`. **Rien d'autre
+n'est stocké** : jamais de prompt, de réponse, de nom d'utilisateur, de clé ni
+de texte libre — des nombres seulement, que l'anonymisation n'a donc rien à
+effacer. Un retour à une version antérieure du code exige, comme pour toute
+migration, de restaurer la base (voir la procédure ci-dessous).
 
 L'index `idx_usage_user_time_tokens` (migration 3) **couvre** le contrôle de
 quota mensuel, exécuté à chaque requête d'un compte limité : la somme des
@@ -1328,9 +1806,23 @@ ligne vide) est relayé en **un seul** chunk et un seul envoi ASGI : lignes
 jointes par `\n`, terminateur `\n\n`. Le relais ligne à ligne émettait deux
 envois par token (la ligne, puis un `\n` isolé), soit trois sauts de ligne
 côté client, et aurait coupé un événement multi-lignes (`event:` + `data:`).
-Seules les lignes `data:` JSON sont réécrites (`model` public, capture de
-`usage`, TTFT) ; un dernier événement sans ligne vide finale est relayé tel
+Seules les lignes `data:` JSON sont lues (`model` public, capture de
+`usage` et de `timings`, TTFT) ; un dernier événement sans ligne vide finale est relayé tel
 quel.
+
+**Relais sans décodage.** llama-server est lancé avec `--alias <id public>` :
+ses chunks portent déjà `"model":"<id>"`. Après le premier token (TTFT), une
+ligne qui ne contient ni `"usage"` ni `"timings"`, et dont le seul `"model"`
+est déjà l'identifiant public, repart **sans** `json.loads` ni `json.dumps`.
+Un guillemet non échappé n'existant dans un JSON qu'autour d'une clé ou d'une
+chaîne, ces tests de sous-chaîne ne peuvent pas manquer une clé ; un doute
+(le mot dans le texte généré, un autre format) mène au décodage. Une ligne
+décodée dont rien n'a changé repart elle aussi avec les octets du backend ;
+seul un `model` différent est réécrit puis réencodé. Même règle en non
+streamé : un corps dont `model` vaut déjà l'identifiant public est relayé tel
+quel, à condition que la clé `"model"` n'y figure qu'une fois (le décodeur ne
+garde que la dernière d'une clé en double) et sans `NaN`/`Infinity`, qui
+gardent le chemin réencodé et son refus.
 
 **Échecs du data-plane.** Un timeout renvoie `504`, une autre erreur de
 transport `502`, comme avant. Mais seul un échec qui **prouve** un backend
@@ -1341,6 +1833,47 @@ injoignable — connexion refusée ou trop lente (`ConnectError`,
 et déclenche évictions et rechargement à froid. Un `ReadTimeout` (génération
 plus longue que `read=600s`) ou un `PoolTimeout` (pool de la gateway saturé)
 ne le déclenchent plus.
+
+**Nœud disparu sans RST (CLU-007).** Les sockets du client partagé portent un
+keepalive TCP court (inactivité 15 s, puis 3 sondes à 5 s : `TCP_KEEPIDLE`
+sous Linux, `TCP_KEEPALIVE` sous macOS). Un nœud gelé ou coupé du réseau est
+ainsi détecté en ~30 s : le noyau ferme la socket, httpx lève une `ReadError`,
+signalée comme ci-dessus, au lieu d'une attente de 600 s modèle pinné. Une
+génération longue n'est pas un faux positif : le noyau d'un nœud vivant
+répond aux sondes même quand `llama-server` n'émet rien.
+
+**Nouvelle tentative avant le premier octet (mode cluster).** Quand l'échec
+signalé survient avant tout octet envoyé au client — pré-flight du stream, ou
+n'importe quel point d'un appel non streamant —, `proxy_request` relâche le
+pin du handle fautif, rappelle `ensure_model_loaded` (le placement vient
+d'être invalidé : une autre copie ou un rechargement ailleurs) et rejoue la
+même requête **une seule fois**. Jamais sur `ReadTimeout`/`PoolTimeout`, sur
+un statut HTTP du backend, ni après le premier octet SSE. Chaque handle est
+pinné et relâché exactement une fois (pin de garde du stream compris), et la
+requête n'écrit qu'une ligne d'usage, celle de son issue finale. Un échec du
+second chargement est mappé comme un premier chargement. Pas de nouvelle
+tentative en mode local : le seul `llama-server` du modèle n'a pas de
+placement de rechange.
+
+Limite résiduelle : une requête déjà en cours vers un `llama-server` **vivant
+mais bloqué** (socket ouverte, plus aucun token) n'est pas interrompue — son
+noyau répond aux sondes keepalive. La sonde data-plane de l'orchestrateur
+retire la route d'une copie qui ne répond plus à `/health` (voir « Sonde
+data-plane, inactivité et queue d'admission ») et protège les requêtes
+suivantes ; la requête en cours reste bornée par le timeout de lecture
+(600 s), modèle pinné, sans annulation anticipée.
+
+**Messages d'erreur de chargement en cluster (SEC-022).** Les erreurs du
+ClusterManager portent l'identifiant du nœud et de l'opération, parfois un
+message d'agent (URL, port, chemin). En mode cluster, tout `503` de
+chargement renvoie donc un message générique ; le détail complet est
+journalisé avec l'identifiant du modèle. Un `503` « aucun placement »
+porte `Retry-After` comme la queue d'admission (COR-019) : refus de capacité
+quand `CAPACITY_QUEUE_ENABLED=false`, ou refus immédiat (aucun nœud en
+ligne, modèle trop gros, ancienne génération en service). Le proxy le
+reconnaît à une `NoPlacementError` directe ou en cause (`__cause__`) de
+l'erreur relayée par le ClusterManager. En mode local, les messages sont
+inchangés.
 
 **Points critiques nginx :**
 ```nginx
@@ -1416,13 +1949,29 @@ contre l'arrivée de `http.disconnect` sur le canal `receive` de la requête
 gagne, la requête httpx est annulée — la connexion fermée libère le slot
 llama.cpp —, une ligne d'usage `499` est écrite comme en streaming, et le pin
 est relâché par le `finally` habituel. Vérifié sous un vrai uvicorn (h11 et
-httptools) avec le middleware HTTP de `main.py` (`BaseHTTPMiddleware`), en
-FastAPI 0.136/Starlette 1.2 comme aux versions verrouillées (0.141/1.3) ;
-le mécanisme dépend du relais de `http.disconnect` par ce middleware, couvert
-par `tests/test_non_stream_proxy.py`.
+httptools) avec le middleware HTTP de `main.py`, couvert par
+`tests/test_non_stream_proxy.py`.
+
+**Middleware ASGI pur.** Le journal d'accès et l'en-tête `X-Request-Id` sont
+posés par `main.RequestLogMiddleware`, un middleware ASGI pur, et non par
+`@app.middleware("http")`. Ce dernier (`BaseHTTPMiddleware`) exécutait la
+route dans une tâche séparée et faisait passer chaque chunk streamé par un
+canal mémoire anyio. Le nouveau ne retouche que le message
+`http.response.start` ; `receive` est celui d'uvicorn, qui livre
+`http.disconnect` sans intermédiaire.
+
+**Threads HTTP de llama-server.** Son serveur HTTP occupe un thread par
+connexion ouverte, connexion keep-alive au repos comprise. Avec
+`threads_http` ≤ `parallel`, une sonde de santé ou une connexion au repos du
+pool suffisait à faire attendre une requête avant sa lecture, slot libre ou
+non. `build_llama_cmd` passe donc au moins `parallel + 4`
+(`model_registry.effective_threads_http`) : un plancher, une valeur plus haute
+du registre est conservée.
 
 **Grosses réponses JSON.** Au-delà de 256 Kio (embeddings), le parse, la
-réécriture de `model` et la sérialisation ne se font plus d'un seul tenant.
+réécriture de `model` et la sérialisation ne se font plus d'un seul tenant
+(la sérialisation n'a plus lieu quand `model` vaut déjà l'identifiant public,
+voir « Relais sans décodage »).
 Le premier niveau du document est parcouru à la main, et chaque tableau de
 premier niveau est traité en appels C bornés. Un tableau de petits éléments
 (`/v1/tokenize`) est découpé en fenêtres d'environ 64 Kio. Un tableau de gros
@@ -1447,6 +1996,11 @@ Les défauts laissent une marge large au-dessus de `MAX_LOADED_MODELS` pour
 absorber le parallélisme par modèle (`parallel` slots × plusieurs modèles).
 Le timeout d'inférence reste distinct (`connect=10s`, `read=600s`, `write=60s`,
 `pool=5s`) pour tolérer les générations longues.
+
+Le client est construit sur un `httpx.AsyncHTTPTransport` explicite, qui porte
+les options socket du keepalive TCP (voir « Échecs du data-plane »). httpx
+n'appliquant pas les `limits` du client à un transport fourni, les bornes
+ci-dessus sont posées sur le transport lui-même ; `trust_env=False` aussi.
 
 Les configurations gateway et node-agent sont validées avant le démarrage :
 valeurs numériques finies, budget VRAM net positif, ports dans `1..65535` sans
@@ -1535,17 +2089,22 @@ absente, l'orphelin n'est pas nettoyé et un warning invite au nettoyage manuel)
 
 ---
 
-## Couche monitoring (dashboard)
+## Couche monitoring (console d'administration)
 
 ### Flux de données — multi-modèles
 
 ```
 Navigateur admin
   │
-  ├─ GET /admin/dashboard ──► HTMLResponse(dashboard.html)
+  ├─ GET /admin/dashboard ──► HTMLResponse(static/admin/index.html)
+  ├─ GET /admin/ui/*      ──► FileResponse(static/admin/*) [assets hashés, CSP stricte]
   │
   └─ GET /admin/metrics/overview
      GET /admin/metrics/llama         ← interroge TOUS les modèles READY
+     POST /admin/models/inspect       ← header GGUF (gguf_meta) + 3 presets (tuning)
+     POST /admin/models/{id}/benchmark ← charge déterministe & calibration VRAM 1-clic
+     POST /admin/models/{id}/experiments ← labo : A/B et auto-tune en exclusivité
+     GET /admin/autotune/schedule     ← état de l'auto-tune planifié (lecture seule)
             │
             ├─ usage_log / users (SQLite)
             │
@@ -1574,15 +2133,21 @@ et le TTFT portent le `node_id` du placement. Les labels sont volontairement
 limités à `model`, `node` et un résultat technique, avec une borne stricte de
 512 séries par histogramme.
 
-### Sécurité du dashboard
+### Sécurité de la console admin
 
-- Pas de contenu de prompt ou de réponse
-- Pas de clé API (ni hash ni préfixe)
-- Token admin dans `sessionStorage` (jamais `localStorage`)
-- Chart.js est vendored et servi par la gateway : le dashboard d'incident ne
-  dépend d'aucun CDN, font provider ou accès Internet.
-- Une CSP et des headers anti-framing/nosniff protègent la page. Le HTML est
-  servi sans auth — les données JSON exigent toujours le bearer token.
+- Pas de contenu de prompt ou de réponse (les benchmarks intégrés utilisent des
+  prompts synthétiques déterministes).
+- Pas de clé API utilisateur persistée côté client (révélation unique à la création).
+- Token admin dans `sessionStorage` uniquement (jamais `localStorage`, jamais en
+  query string), effacé sur 401/403 ou via le verrouillage de session.
+- **Zéro Node.js en production** : le code source React/TypeScript/Vite/Tailwind
+  vit dans `frontend/` et est compilé en bundle statique dans
+  `gateway/static/admin/`. Aucun CDN, aucune police distante ni aucun appel réseau
+  hors `'self'` (invariant `SEC-001` vérifié en CI).
+- **CSP stricte sans `'unsafe-inline'`** : `script-src 'self'; style-src 'self'`
+  et headers anti-framing/nosniff (`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
+  La route `/admin/ui/{asset_path}` applique un contrôle anti-path-traversal fail-closed.
+  Le HTML est servi sans auth — toutes les routes JSON `/admin/*` exigent le bearer token.
 
 ---
 
@@ -1696,6 +2261,28 @@ Le heartbeat reste une lecture mémoire sans sous-processus ; son champ optionne
 l'orchestrateur. L'endpoint protégé `GET /agent/gpus` force au besoin une
 actualisation et expose le diagnostic détaillé.
 
+Le heartbeat porte aussi l'identité de l'agent : `agent_version` (version
+produit, `gateway/version.py`, au lieu d'un `1.0.0` codé en dur) et
+`protocol_version` (`NODE_PROTOCOL_VERSION` de `cluster/node_protocol.py`,
+actuellement `2`). Un agent antérieur n'envoie pas ce champ : il est lu comme
+`0`, donc reconnaissable.
+
+**Garde de protocole (lot 2b).** À chaque heartbeat, la gateway exige
+`protocol_version == NODE_PROTOCOL_VERSION` (égalité stricte, pas de plage).
+Sinon le nœud est **incompatible** : joignable, mais traité comme offline pour
+tout le reste — `online` reste faux, aucun placement, aucune copie distribuée,
+`nodes_online` (donc `/ready`) ne le compte pas, son inventaire n'est plus
+réconcilié et ses copies suivies ne sont pas déchargées (ni idle, ni drain, ni
+unload admin : nœud sauté comme un nœud offline). Ce n'est pas une panne réseau :
+`consecutive_failures` reste à 0 et le seuil offline n'avance pas. La transition
+est journalisée une fois en `ERROR` (nœud, `agent_version`, protocole annoncé,
+protocole attendu) ; le premier health compatible remet le nœud en service
+(sans seuil, réconciliation `status()` comme un retour online) et chaque
+transition réveille les attentes de capacité. `GET /admin/cluster` expose
+`agent_version`, `protocol_version` et `compatible` par nœud. Conséquence
+opérationnelle : mettre à jour les agents **avant** la gateway (voir
+`docs/deployment.md`).
+
 Le registre est central mais les artefacts ne le sont pas : `path` et
 `mmproj_path` doivent résoudre vers des fichiers identiques, aux mêmes chemins
 absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
@@ -1709,12 +2296,18 @@ absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
 2. **Éviction LRU simulée** : si aucun nœud n'a assez de VRAM libre, on simule
    l'éviction des modèles les moins récemment utilisés et on choisit le nœud
    qui doit évincer le moins de VRAM (moins de churn).
-3. **Contrainte de pin** : `pin_to_node` force le placement sur un nœud précis.
+3. **Contrainte de pin** : `pin_to_node` (champ optionnel du registre) force
+   le placement sur un nœud précis ; nœud inconnu, hors ligne ou en drain ⇒
+   refus immédiat, jamais de repli ailleurs.
+4. **Drain** : un nœud en drain (nodes.yaml ou API admin) n'est jamais
+   candidat. Voir « Drain opérable et `pin_to_node` ».
 
 ### Heartbeat robuste & dégradation gracieuse
 
 - Toutes les `CLUSTER_HEALTH_INTERVAL` secondes (défaut 10 s) :
-  `GET /agent/health` vers chaque nœud.
+  `GET /agent/health` vers chaque nœud, et en parallèle `GET /health` direct
+  vers chaque `llama-server` routé (sonde du plan de données, voir « Sonde
+  data-plane, inactivité et queue d'admission »).
 - ≥ `CLUSTER_HEALTH_FAILURES_TO_OFFLINE` (défaut 3) échecs consécutifs →
   nœud marqué `offline`. Plus aucune requête routée vers lui.
 - **Heartbeat robuste** : toute exception inattendue du client (pas seulement
@@ -1722,7 +2315,13 @@ absolus, sur chaque nœud éligible. Le scheduler ne transfère pas les GGUF.
   réellement KO mais qui lève une erreur non prévue resterait `online`
   indéfiniment.
 - Retour à `online` dès qu'un health répond OK (les échecs consécutifs sont
-  remis à zéro).
+  remis à zéro). Un nœud n'est `online` qu'**après** son premier health
+  réussi : au démarrage de l'orchestrateur, un nœud injoignable n'est ni
+  compté dans `nodes_online` (`/admin/cluster`, `/ready`) ni routable.
+- **Le heartbeat n'attend jamais l'`operation_lock` d'un nœud** (quelques
+  dizaines de ms au plus) : un load long ne masque plus la panne des autres
+  nœuds. La réconciliation `status()` du tour est alors différée et rejouée
+  aux tours suivants jusqu'à ce qu'elle soit réellement appliquée.
 - L'orchestrateur **ne recharge pas proactivement** un modèle après le retour
   d'un nœud : le rechargement se fait à la demande (prochaine requête ou
   `POST /admin/models/{id}/load`).
@@ -1784,7 +2383,43 @@ drapeau.
 `POST /admin/models/{id}/unload` décharge **toutes** les copies suivies du
 modèle sur les nœuds online (route primaire, doublon revenu d'un nœud offline,
 copie suspecte ou ancienne génération retirée du placement), et refuse en bloc
-(409) si l'une d'elles traite encore une requête. Les nœuds offline sont
+(409, rien d'annulé ni de déchargé) si l'une d'elles traite encore une requête.
+Un **chargement en cours** de ce modèle sur un nœud online est **annulé**
+(CLU-009, lot 2b) au lieu d'être refusé : sans cela il aboutirait, serait adopté
+par l'inventaire et le modèle reviendrait après l'annonce de VRAM libérée. La
+gateway envoie `unload_model(id, cancel_loading=True)` **avant** d'attendre le
+verrou du modèle, que le chargeur tient pendant tout le chargement (auparavant,
+l'unload attendait donc la fin du chargement qu'il devait interrompre). Le
+chargeur voit l'opération finir `failed` / `cancelled` par son poll habituel :
+la requête qui l'attendait reçoit l'échec de chargement ordinaire (503 côté
+`/v1`), **sans** failover vers un autre nœud, sans cache négatif (le modèle est
+rechargeable aussitôt) et sans événement `load_failed`. Une réservation
+orpheline (demandeur déconnecté) est annulée de la même façon puis purgée.
+Un refus 409 de l'agent (agent antérieur au protocole 2 qui ignore le
+paramètre, ou annulation encore en nettoyage au-delà de 20 s) reste un 409
+admin propre ; une annulation non confirmée (nœud injoignable) répond 503 et
+conserve la réservation. Les appelants internes de l'unload (désactivation d'un
+modèle, changement de paramètres, suppression) passent par le même chemin.
+Une limite demeure : sans quarantaine en mode cluster, une requête déjà en
+attente du verrou du modèle peut relancer un chargement juste après
+l'annulation ; l'unload attend alors ce chargement, puis le décharge ou répond
+409 s'il sert déjà une requête. L'agent refuse de son côté (409) d'arrêter un modèle
+en cours de chargement, sauf si l'appel porte `?cancel_loading=true`
+(protocole 2, CLU-009 ; `NodeClient.unload_model(..., cancel_loading=True)`) :
+il annule alors l'opération par le chemin d'annulation existant (llama-server
+arrêté, port et VRAM rendus), attend au plus 20 s qu'elle retombe (au-delà :
+409, l'annulation continue), puis termine l'unload — y compris si le
+chargement a atteint READY dans la course. L'opération reste consultable via
+`GET /agent/operations/{id}` en `failed` / `error_code: cancelled` /
+`error_status: 409`, et la réponse porte `load_cancelled: true` avec
+`unloaded: true`. Un nettoyage déjà lancé (échéance d'opération : SIGTERM puis
+SIGKILL après 10 s) n'est jamais réinterrompu : l'unload l'attend. L'annulation
+est relue avant le lancement de llama-server, car Python 3.11 peut l'avaler
+(`wait_for`). L'agent ne rend jamais port ni VRAM d'un manager encore
+`UNLOADING` ou dont le processus n'est pas récolté : l'unload répond alors 409.
+Le refus 409 n'est ni une panne de nœud, ni un
+`unload_uncertain`, et ne libère aucune VRAM ; avec plusieurs cibles, les
+suivantes sont quand même déchargées et le refus est signalé à la fin. Les nœuds offline sont
 sautés et journalisés ; leur copie est réconciliée comme doublon évictable à
 leur retour. Avant, seul `_placement` était consulté : une copie suspecte ou
 d'ancienne génération restait en VRAM alors que la route annonçait « VRAM
@@ -1830,6 +2465,162 @@ libérée ».
   `health()` d'un unload admin), et une série d'évictions interrompue le remet
   sur toutes ses victimes. La boucle de placement cède la main à chaque replan
   et s'arrête après 64 tentatives.
+
+### Durcissement de l'orchestrateur (audit cluster 2026-12)
+
+- **Chargement resté en suspens.** Un chargement encore en attente sur un
+  autre nœud (nœud revenu après un failover) ne prend plus la route d'une
+  copie saine déjà placée : à son terme, il est adopté comme doublon évictable
+  et la route ne bouge pas. S'il échoue à la reprise, l'échec est enregistré
+  comme n'importe quel échec de chargement (pas de nouvelle tentative
+  immédiate sur le même nœud).
+- **Nœud occupé.** Le placement attend l'`operation_lock` d'un nœud une courte
+  grâce (1 s) puis replanifie sur un autre nœud. Sans alternative, l'attente
+  est bornée (échéance de chargement + grâce) et échoue en 503 avec un message
+  générique, sans identifiant de nœud.
+- **Route périmée.** Quand l'URL `llama-server` d'une entrée est posée ou
+  rafraîchie, toute autre entrée du même nœud portant la même URL (port
+  réattribué) perd sa route et devient suspecte ; une entrée pinnée est
+  conservée comme suspecte jusqu'à la fin de ses requêtes.
+  `is_model_loaded()` applique le même filtre que `status()` (nœud online,
+  modèle non suspect).
+- **Polling d'un chargement.** Jusqu'à 5 statuts transitoires consécutifs
+  (5xx, 408/425/429) sont tolérés avant de déclarer l'opération incertaine.
+- **`unload-all`.** La remise à zéro du drapeau n'est plus annulable, les
+  erreurs par nœud sont rapportées, et un 4xx d'un agent ne compte plus vers
+  le seuil offline.
+- **Métriques llama.** Une copie en double d'un modèle est exposée sous la clé
+  `model@node` (le label Prometheus `model` reste le modèle) ; un échantillon
+  non fini renvoyé par un agent est ignoré avec un avertissement au lieu de
+  faire échouer `/admin/metrics/prometheus`.
+- **Usage.** Une requête non streamée en échec 502/504 écrit une ligne
+  `usage_log` (zéro token), comme le chemin streaming.
+- **`nodes.yaml` strict.** Le démarrage échoue sur une clé inconnue dans une
+  entrée de nœud (autorisées : `id`, `base_url`, `description`), sur un
+  `base_url` portant identifiants, query ou fragment, sur un port invalide ou
+  nul, et sur deux nœuds désignant le même schéma + hôte + port (casse
+  ignorée, ports par défaut résolus).
+
+### Sonde data-plane, inactivité et queue d'admission (audit cluster 2026-12)
+
+- **Sonde du plan de données (CLU-007).** Le heartbeat ne voit que l'agent.
+  À chaque tour, en parallèle du health, l'orchestrateur envoie
+  `GET <llama_url>/health` à chaque copie READY non suspecte d'un nœud en
+  ligne, avec la clé interne de la copie (même en-tête que le proxy), via un
+  client sans proxy d'environnement ni keep-alive. Seules une erreur de
+  transport ou l'absence de réponse en `CLUSTER_DATA_PLANE_PROBE_TIMEOUT`
+  (5 s) comptent : tout statut HTTP, même 503, prouve que le processus répond.
+  Après `CLUSTER_DATA_PLANE_FAILURES` (3) échecs consécutifs, la copie suit le
+  chemin d'un échec vu par le proxy (route invalidée, copie suspecte) ; un
+  doublon hors route devient seulement suspect. Une réponse remet le compteur à
+  zéro. Aucun lock pendant les I/O ; un tour attend la sonde au plus son
+  timeout. `0` désactive la sonde. Un `llama-server` dont tous les threads HTTP
+  sont occupés plus de trois tours de suite serait vu comme mort : la route est
+  alors reconstruite, sans jamais évincer une copie pinnée.
+- **Inactivité (CLU-008).** Une tâche de l'orchestrateur, au rythme de
+  `IDLE_CHECK_INTERVAL_SECONDS`, décharge toute copie suivie sans requête
+  active depuis son délai effectif (`idle_timeout_seconds` du modèle, `0` =
+  jamais, sinon `IDLE_TIMEOUT_SECONDS`). Même chemin qu'une éviction :
+  `operation_lock` du nœud (jamais attendu : nœud occupé = passage suivant),
+  revérification sous le lock global (copie toujours suivie, non pinnée, hors
+  chargement en cours, pas `unload_uncertain`), `evicting` posé, puis unload.
+  Un unload non confirmé garde la sémantique `unload_uncertain`. Journal
+  `idle_unloaded` (`source=watchdog`, `node`). Sur un nœud en drain, le délai
+  effectif est nul (voir ci-dessous).
+- **Queue d'admission (COR-019).** Un placement refusé pour la seule capacité
+  (copies pinnées ou en chargement sur un nœud qui accueillerait sinon le
+  modèle) attend comme en local : mêmes réglages `CAPACITY_QUEUE_*`, mêmes
+  exceptions `CapacityQueueFull` / `CapacityQueueTimeout` (503 +
+  `Retry-After`). L'attente ne tient ni lock ni pin ; elle est réveillée par un
+  unpin à zéro, un unload confirmé, un chargement terminé ou abandonné, le
+  retour d'un nœud et chaque tour de heartbeat, puis le placement est retenté.
+  Pas d'ordre FIFO strict : chaque attente retente à chaque réveil. Restent
+  immédiats : aucun nœud en ligne, modèle plus gros que tout nœud, échec de
+  chargement récent, ancienne génération encore en service. Le contournement
+  d'un nœud occupé (1 s) est inchangé. `CAPACITY_QUEUE_ENABLED=false` rend le
+  refus immédiat d'avant. `/admin/status` et `/v1/capacity` exposent la queue
+  en cluster aussi ; la métrique d'attente y porte `node="cluster"`.
+
+### Drain opérable et `pin_to_node` (audit cluster 2026-12)
+
+- **Drain.** Valeur de démarrage : clé `draining: true` d'un nœud dans
+  `nodes.yaml` (booléen strict). Bascule à chaud, idempotente :
+  `POST|DELETE /admin/cluster/nodes/{id}/drain`, état runtime non persisté.
+  Un nœud en drain :
+  - n'est jamais candidat au placement (`NodeSnapshot.draining`) ;
+  - ne confie plus ses copies aux nouvelles requêtes : le fast path retire la
+    route primaire comme pour un nœud hors ligne, la réutilisation d'une copie
+    existante et la reprise d'un chargement en suspens l'ignorent ; la requête
+    place donc ailleurs, ou attend dans la queue d'admission si la capacité
+    manque ;
+  - laisse finir les requêtes en vol (pins intacts) ;
+  - voit chaque copie sans requête active déchargée par le chemin
+    d'inactivité, avec un délai effectif nul (même pour `idle_timeout_seconds:
+    0`). La convergence est déclenchée par chaque changement de capacité
+    (unpin à zéro, unload, chargement terminé, tour de heartbeat, bascule de
+    drain) : une seule tâche à la fois, rejouée si un changement survient
+    pendant sa passe. Elle n'attend jamais un `operation_lock` occupé ; le
+    tour de heartbeat suivant la relance. Journal `idle_unloaded` avec
+    `reason=drained`, hors compteur d'évictions (qui mesure une pression VRAM).
+
+  Un chargement accepté avant le drain se termine et sert sa requête, puis la
+  copie part comme les autres. La sortie du drain réveille les attentes de
+  capacité et ne recharge rien ; l'entrée en drain les réveille aussi, et une
+  attente qui n'a plus de nœud candidat échoue aussitôt. Tous les nœuds en
+  ligne en drain ⇒ refus « aucun placement » habituel (503), message
+  mentionnant le drain. `/admin/cluster` expose `draining` et le total
+  `active_requests` par nœud.
+- **`pin_to_node`.** Champ optionnel du registre (id de nœud, même grammaire
+  qu'un id de modèle), persisté et modifiable par `POST`/`PATCH
+  /admin/models` ; ignoré en local. `_pick_locked` le transmet au scheduler et
+  refuse d'abord, en `NoPlacementError` simple (donc jamais une attente de
+  capacité), un nœud épinglé inconnu, hors ligne ou en drain ; le message
+  client ne nomme pas le nœud (journal seulement). Le fast path, la
+  réutilisation et la reprise de chargement n'acceptent qu'une copie du nœud
+  épinglé : après un changement de pin, l'ancienne copie n'est plus jamais
+  routée et redevient un doublon évictable (LRU ou inactivité). Un nœud
+  épinglé simplement plein reste une attente de capacité.
+- **Clés de la gateway hors digest.** Le pin (`pin_to_node`) décrit le
+  placement et le délai d'inactivité (`idle_timeout_seconds`) est appliqué par
+  l'orchestrateur (CLU-008) : aucun ne change le processus lancé.
+  `_runtime_definition()` retire ces `GATEWAY_ONLY_KEYS` de `to_dict()` avant
+  de hacher le digest de déploiement et avant l'envoi à l'agent. Les changer
+  ne périme donc pas la génération (pas de rechargement, pas de 503 « génération
+  en service » pendant un stream, pas de 409 sur une copie pinnée), et un agent
+  pas encore mis à jour, dont le registre refuse toute clé inconnue, continue
+  d'accepter les chargements pendant une mise à jour nœud par nœud. La
+  visibilité d'un changement de pin passe par le routage, pas par l'identité.
+  Mise à jour : une copie chargée par une version antérieure d'un modèle dont
+  `idle_timeout_seconds` est renseigné porte un digest qui l'incluait ; elle
+  est vue comme une ancienne génération et rechargée une fois.
+
+### Durcissement du node-agent (audit cluster 2026-12)
+
+- **Authentification avant lecture du corps.** Un middleware ASGI contrôle le
+  secret avant d'en lire le moindre octet, puis borne le corps à 1 MiB (413).
+  Une requête portant plusieurs en-têtes `Authorization` est refusée (401) ;
+  un appelant non authentifié ne reçoit plus un 422 qui révèle les noms de
+  champs.
+- **Pool de ports FIFO.** Un port libéré est réattribué en dernier : un
+  `llama-server` crashé ne voit plus son port donné aussitôt à un autre
+  modèle.
+- **Renvoi d'un load.** Un `POST /agent/models/load` portant un nouvel
+  `operation_id` pendant qu'un chargement du même modèle (même digest, même
+  génération) est en cours reçoit une réponse immédiate et peut être
+  interrogé sous cet identifiant (8 alias au plus par chargement).
+- **Crash détecté sans attendre le watchdog.** Un `llama-server` sorti est
+  constaté à `health`, `status` et `load` : il n'est plus annoncé prêt, et le
+  load suivant est un vrai rechargement.
+- **Préflight.** `[AVERTISSEMENT]` si le certificat TLS est expiré ou expire
+  sous 30 jours ; le code de sortie ne change pas.
+- **Définition refusée sans arborescence (SEC-020).** Le 422 `Définition de
+  modèle invalide : …` de `POST /agent/models/load` ne cite plus ni le chemin
+  demandé ni `ALLOWED_MODEL_DIRS` : par exemple `[m] path refusé : hors des
+  répertoires autorisés (ALLOWED_MODEL_DIRS)`. Le diagnostic complet est
+  journalisé par l'agent (`Définition de modèle refusée : …`). Les chemins
+  connus (répertoires autorisés, chemins reçus) sont en outre masqués en
+  `<chemin>` dans tout message de refus de définition ; les refus sans chemin
+  (`ctx_size`, `capabilities`…) restent intacts.
 
 ### Protocole de chargement identifié (CLU-003, CLU-005)
 
@@ -1911,7 +2702,9 @@ Conséquences opérationnelles :
   évictable.
 
   ⚠️ `POST /admin/models/{id}/unload` ne purge **pas** une réservation en
-  cours : la purge reste pilotée par les bornes ci-dessus. Une réservation
+  cours : tant qu'un chargement du modèle est en attente sur un nœud online,
+  il répond 409 (réessayer une fois le chargement terminé ; il n'est pas
+  annulé). La purge reste pilotée par les bornes ci-dessus. Une réservation
   orpheline (load annulé) est en revanche purgée par l'inventaire ou par un
   unload confirmé du modèle sur ce nœud (section « Inventaire, pins et
   comptabilité VRAM »).

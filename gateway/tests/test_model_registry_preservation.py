@@ -145,6 +145,52 @@ def test_update_de_llama_params_ne_touche_que_la_ligne_concernee(tmp_path):
     assert relu.get("llama-3.3-70b-instruct").llama_params.ctx_size == 32768
 
 
+def test_update_ajoute_puis_retire_cache_ram_mib(tmp_path):
+    """Réglage optionnel : écrit à l'ajout, commentaires intacts, remis à None au retrait."""
+    registre, chemin = _shipped_registry(tmp_path)
+    avant = chemin.read_text(encoding="utf-8")
+    assert "cache_ram_mib" not in avant
+
+    params = registre.get("gemma-4-26b-a4b").llama_params.__dict__
+    registre.update("gemma-4-26b-a4b", llama_params=params | {"cache_ram_mib": 2048})
+    texte = chemin.read_text(encoding="utf-8")
+    assert "cache_ram_mib: 2048" in texte
+    assert set(_comment_lines(avant)) == set(_comment_lines(texte))
+    assert ModelRegistry(config_path=chemin).get("gemma-4-26b-a4b").llama_params.cache_ram_mib == 2048
+
+    # Le retrait écrit `null` (comme pour n_cpu_moe) : relu, c'est le défaut de llama-server.
+    registre.update("gemma-4-26b-a4b", llama_params=params | {"cache_ram_mib": None})
+    assert "cache_ram_mib: 2048" not in chemin.read_text(encoding="utf-8")
+    assert ModelRegistry(config_path=chemin).get("gemma-4-26b-a4b").llama_params.cache_ram_mib is None
+
+
+def test_update_ajoute_modifie_puis_retire_idle_timeout_seconds(tmp_path):
+    """Réglage de premier niveau : 0 est écrit (pas confondu avec absent), `null` le retire."""
+    registre, chemin = _shipped_registry(tmp_path)
+    avant = chemin.read_text(encoding="utf-8")
+    assert "idle_timeout_seconds" not in avant
+
+    registre.update("gemma-4-26b-a4b", idle_timeout_seconds=900)
+    texte = chemin.read_text(encoding="utf-8")
+    assert "idle_timeout_seconds: 900" in texte
+    assert set(_comment_lines(avant)) == set(_comment_lines(texte))
+    assert ModelRegistry(config_path=chemin).get("gemma-4-26b-a4b").idle_timeout_seconds == 900
+
+    registre.update("gemma-4-26b-a4b", idle_timeout_seconds=0)
+    assert "idle_timeout_seconds: 0" in chemin.read_text(encoding="utf-8")
+    assert ModelRegistry(config_path=chemin).get("gemma-4-26b-a4b").idle_timeout_seconds == 0
+
+    # Une autre mutation (activation) ne perd pas le réglage.
+    registre.set_enabled("gemma-4-26b-a4b", False)
+    assert ModelRegistry(config_path=chemin).get("gemma-4-26b-a4b").idle_timeout_seconds == 0
+
+    registre.update("gemma-4-26b-a4b", idle_timeout_seconds=None)
+    relu = ModelRegistry(config_path=chemin)
+    assert relu.get("gemma-4-26b-a4b").idle_timeout_seconds is None
+    # Les autres entrées n'ont jamais été touchées.
+    assert relu.get("llama-3.3-70b-instruct").idle_timeout_seconds is None
+
+
 def test_update_insere_le_bloc_llama_params_quand_il_est_absent(tmp_path):
     """Entrée écrite à la main qui s'appuie sur les défauts : il n'y a rien à retoucher."""
     registre, chemin = _simple_registry(tmp_path, [_entry()])

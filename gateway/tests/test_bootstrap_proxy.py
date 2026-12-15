@@ -250,6 +250,18 @@ def test_connection_failure_names_the_proxy_or_says_how_to_set_one(tmp_path):
         asyncio.run(direct.open(f"https://{DESTINATION}/a", {}))
 
 
+def test_unresolvable_name_in_direct_mode_says_how_to_set_a_proxy():
+    """Derrière un proxy d'entreprise, le DNS externe ne répond souvent pas : le message mène au proxy."""
+    def no_dns(_host: str, _port: int):
+        raise socket.gaierror(-2, "Name or service not known")
+
+    direct = downloader.UrllibTransport(resolver=no_dns)
+    with pytest.raises(downloader.DownloadError) as exc:
+        asyncio.run(direct.open(f"https://{DESTINATION}/a", {}))
+    assert "résolution DNS impossible" in str(exc.value)
+    assert "DOWNLOAD_PROXY=http://hôte:port" in str(exc.value) and "redémarrez" in str(exc.value)
+
+
 def test_runtime_download_timeout_says_how_to_set_a_proxy(tmp_path: Path):
     """Le cas relevé sur un hôte derrière un proxy : `[Errno 110] Connection timed out`, sans piste."""
     asset = SimpleNamespace(name="llama.tar.gz", url=f"https://{DESTINATION}/llama.tar.gz", size=1, sha256="0" * 64)

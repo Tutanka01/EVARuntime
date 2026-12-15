@@ -16,13 +16,32 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Iterable
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 MAX_PORT = 65535
+
+# Période du watchdog de crash de ServerManager sur l'agent. Ce n'est plus un
+# réglage (CLU-008) : un crash est constaté dès le heartbeat suivant
+# (`reap_crashed()` sur /agent/health et /agent/status), le watchdog n'est
+# qu'un filet. 10 s = la valeur qu'écrivaient env.example et install-agent.sh.
+CRASH_WATCHDOG_INTERVAL_SECONDS = 10
+
+# Réglages retirés (CLU-008) : l'agent force `idle_unload_enabled=False`, le
+# data-plane le contournant. Un EnvironmentFile qui les définit encore reste
+# valide (`extra="ignore"`) ; préflight et démarrage le signalent en une ligne.
+RETIRED_SETTINGS = ("IDLE_TIMEOUT_SECONDS", "IDLE_CHECK_INTERVAL_SECONDS")
+
+
+def retired_settings_in(names: Iterable[str]) -> list[str]:
+    """Réglages retirés présents parmi `names` (insensible à la casse)."""
+    present = {name.upper() for name in names}
+    return [name for name in RETIRED_SETTINGS if name in present]
 
 
 class AgentSettings(BaseSettings):
@@ -49,6 +68,11 @@ class AgentSettings(BaseSettings):
 
     # ── Sécurité ───────────────────────────────────────────────────────────────
     agent_secret: str = "CHANGE_ME_AGENT_SECRET"
+    # Rotation sans coupure (SEC-023) : secret suivant, accepté EN PLUS
+    # d'AGENT_SECRET pendant la bascule de la gateway. Vide = désactivé.
+    # Aucun validateur pydantic ici : son message d'erreur citerait la valeur ;
+    # le contrôle vit dans validate_runtime_security().
+    agent_secret_next: str = ""
 
     # ── llama-server ──────────────────────────────────────────────────────────
     llama_server_bin: Path = Path("/opt/llama.cpp/current/llama-server")
@@ -74,9 +98,13 @@ class AgentSettings(BaseSettings):
     vram_safety_margin: float = 0.03
 
     # ── Lifecycle modèle ───────────────────────────────────────────────────────
-    idle_timeout_seconds: int = Field(default=300, gt=0)
     model_load_timeout_seconds: int = Field(default=180, gt=0)
-    idle_check_interval_seconds: int = Field(default=30, gt=0)
+    # Lus par ServerManager (code partagé avec la gateway) ; ClassVar : jamais
+    # lus depuis l'environnement. Le watchdog ne garde sur l'agent que le
+    # constat de crash, et `idle_timeout_seconds` n'y est jamais appliqué
+    # (`idle_unload_enabled=False`) : 0 = jamais, par cohérence.
+    idle_check_interval_seconds: ClassVar[int] = CRASH_WATCHDOG_INTERVAL_SECONDS
+    idle_timeout_seconds: ClassVar[int] = 0
 
     # ── Sécurité des chemins .gguf ────────────────────────────────────────────
     # L'union conserve la syntaxe CSV de l'EnvironmentFile : une annotation
@@ -111,9 +139,7 @@ class AgentSettings(BaseSettings):
         "vram_safety_margin",
         "gpu_probe_timeout_seconds",
         "gpu_probe_interval_seconds",
-        "idle_timeout_seconds",
         "model_load_timeout_seconds",
-        "idle_check_interval_seconds",
         mode="before",
     )
     @classmethod
@@ -234,11 +260,6 @@ class AgentSettings(BaseSettings):
             errors.append("la plage BASE_LLAMA_PORT + MAX_LOADED_MODELS dépasse 65535")
         if self.base_llama_port <= self.agent_port <= last_llama_port:
             errors.append("AGENT_PORT ne doit pas chevaucher la plage de ports llama-server")
-        if self.idle_check_interval_seconds > self.idle_timeout_seconds:
-            errors.append(
-                "IDLE_CHECK_INTERVAL_SECONDS doit être inférieur ou égal à "
-                "IDLE_TIMEOUT_SECONDS"
-            )
         if (self.agent_tls_cert is None) != (self.agent_tls_key is None):
             errors.append("AGENT_TLS_CERT et AGENT_TLS_KEY doivent être définis ensemble")
         if errors:
@@ -253,9 +274,17 @@ class AgentSettings(BaseSettings):
             - self.total_vram_gb * self.vram_safety_margin
         )
 
+    @staticmethod
+    def _is_placeholder(value: str) -> bool:
+        return not value or value.strip().upper().startswith("CHANGE_ME")
+
     def agent_secret_is_placeholder(self) -> bool:
         """True si AGENT_SECRET est vide ou laissé à sa valeur d'exemple."""
-        return not self.agent_secret or self.agent_secret.strip().upper().startswith("CHANGE_ME")
+        return self._is_placeholder(self.agent_secret)
+
+    def agent_secret_next_enabled(self) -> bool:
+        """True si un AGENT_SECRET_NEXT utilisable est défini (rotation en cours)."""
+        return not self._is_placeholder(self.agent_secret_next)
 
     def internal_api_key_is_placeholder(self) -> bool:
         """True si la clé protégeant le data-plane n'est pas configurée."""
@@ -266,6 +295,19 @@ class AgentSettings(BaseSettings):
         errors: list[str] = []
         if self.agent_secret_is_placeholder() or len(self.agent_secret) < 32:
             errors.append("AGENT_SECRET doit être un secret non-placeholder d'au moins 32 caractères")
+        if self.agent_secret_next:
+            # Mêmes exigences que le secret courant : il le deviendra à l'étape
+            # suivante de la rotation (SEC-023). Messages sans la valeur.
+            if not self.agent_secret_next_enabled() or len(self.agent_secret_next) < 32:
+                errors.append(
+                    "AGENT_SECRET_NEXT, s'il est défini, doit être un secret "
+                    "non-placeholder d'au moins 32 caractères"
+                )
+            elif self.agent_secret_next == self.agent_secret:
+                errors.append(
+                    "AGENT_SECRET_NEXT doit différer d'AGENT_SECRET "
+                    "(retirez-le une fois la rotation terminée)"
+                )
         if self.internal_api_key_is_placeholder() or len(self.internal_api_key) < 32:
             errors.append("INTERNAL_API_KEY doit être une clé non-placeholder d'au moins 32 caractères")
         if self.agent_tls_cert is None or self.agent_tls_key is None:

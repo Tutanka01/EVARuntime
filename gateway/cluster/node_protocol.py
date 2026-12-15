@@ -18,6 +18,16 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
+# Version du protocole orchestrateur ↔ node-agent, annoncée par l'agent dans
+# /agent/health (donc aussi dans /agent/status) :
+#   1 : protocole historique, sans annonce ;
+#   2 : annonce explicite, unload `?cancel_loading=true` / `load_cancelled`.
+# Un agent qui n'annonce rien est lu comme 0 (défaut de `NodeHealth`) : il reste
+# reconnaissable comme incompatible, jamais confondu avec la version courante.
+# À incrémenter à chaque changement que l'autre extrémité doit connaître.
+NODE_PROTOCOL_VERSION = 2
+
+
 def deployment_digest(model: dict) -> str:
     """Retourne le digest stable de la définition runtime complète.
 
@@ -111,6 +121,10 @@ class UnloadResponse(BaseModel):
     unloaded: bool
     freed_vram_gb: float = 0.0
     message: str = ""
+    # Additif (protocole 2, CLU-009) : True si l'unload, demandé avec
+    # `cancel_loading=true`, a annulé un chargement en cours du modèle.
+    # `unloaded` vaut alors True : plus rien de ce modèle ne tourne sur le nœud.
+    load_cancelled: bool = False
 
 
 # ── Health & Status ───────────────────────────────────────────────────────────
@@ -150,7 +164,12 @@ class NodeHealth(BaseModel):
     Doit rester rapide à calculer côté agent (pas de fork, pas d'I/O lourd).
     """
     status: str = "ok"
+    # Version produit de l'agent (gateway/version.py), informative.
     agent_version: str = "1.0.0"
+    # Version de protocole annoncée (cf. NODE_PROTOCOL_VERSION). 0 = agent
+    # antérieur à l'annonce. La gateway exige l'égalité stricte : sinon le
+    # nœud est incompatible, hors service (ClusterManager._mark_incompatible).
+    protocol_version: int = Field(default=0, ge=0)
     total_vram_gb: float
     used_vram_gb: float
     available_vram_gb: float

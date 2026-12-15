@@ -150,7 +150,79 @@ async def test_health_poll_interval_grows_and_is_capped(fake_health) -> None:
 
 def test_health_poll_defaults() -> None:
     assert server_manager_module.HEALTH_POLL_INITIAL_SECONDS <= 0.1
-    assert server_manager_module.HEALTH_POLL_MAX_SECONDS <= 1.0
+    assert server_manager_module.HEALTH_POLL_MAX_SECONDS <= 0.5
+
+
+# ── Réveil de la sonde par la ligne « model loaded » ─────────────────────────
+
+class _LoadedLineClient(_HealthClient):
+    """/health devient « ok » dès que le journal a annoncé la fin du chargement."""
+
+    manager: ServerManager | None = None
+
+    async def get(self, url: str):
+        type(self).calls += 1
+        signal = type(self).manager._loaded_signal
+        if signal is None or not signal.is_set():
+            raise httpx.ConnectError("pas encore prêt")
+        return httpx.Response(200, json={"status": "ok"})
+
+
+@pytest.mark.anyio
+async def test_loaded_line_wakes_health_probe_before_its_pause_ends(monkeypatch) -> None:
+    """
+    Le journal annonce « model loaded » en pleine pause : la sonde suivante part
+    tout de suite au lieu d'attendre la fin de la pause (jusqu'au plafond).
+    La pause est mesurée ici en temps réel, sur une borne large (pause > 30 s).
+    """
+    _LoadedLineClient.calls = 0
+    monkeypatch.setattr(server_manager_module.httpx, "AsyncClient", _LoadedLineClient)
+    monkeypatch.setattr(server_manager_module, "HEALTH_POLL_INITIAL_SECONDS", 60.0)
+    monkeypatch.setattr(server_manager_module, "HEALTH_POLL_MAX_SECONDS", 60.0)
+    mgr = _manager(load_timeout=120)
+    mgr._process = FakeProcess()
+    mgr._loaded_signal = asyncio.Event()
+    mgr._load_parser = server_manager_module.LoadReportParser()
+    _LoadedLineClient.manager = mgr
+
+    async def _announce() -> None:
+        await asyncio.sleep(0.05)
+        mgr._append_tail(b"srv    load_model: model loaded", server_manager_module.log)
+
+    announcer = asyncio.create_task(_announce())
+    await asyncio.wait_for(mgr._wait_for_health(), timeout=5)
+    await announcer
+
+    assert _LoadedLineClient.calls == 2
+    assert mgr._loaded_signal.is_set()
+
+
+@pytest.mark.anyio
+async def test_health_probe_after_loaded_line_stays_short(fake_health) -> None:
+    """Fin de chargement déjà lue : sondes courtes, sans croissance vers le plafond."""
+    fake_health.ready_at_call = 6
+    mgr = _manager()
+    mgr._process = FakeProcess()
+    mgr._loaded_signal = asyncio.Event()
+    mgr._loaded_signal.set()
+
+    await mgr._wait_for_health()
+
+    assert fake_health.requested == pytest.approx(
+        [server_manager_module.HEALTH_POLL_INITIAL_SECONDS] * 5
+    )
+
+
+def test_loaded_signal_ignores_lines_before_the_end_of_loading() -> None:
+    mgr = _manager()
+    mgr._loaded_signal = asyncio.Event()
+    mgr._load_parser = server_manager_module.LoadReportParser()
+
+    mgr._append_tail(b"llama_model_loader: loaded meta data", server_manager_module.log)
+    assert not mgr._loaded_signal.is_set()
+
+    mgr._append_tail(b"main: model loaded", server_manager_module.log)
+    assert mgr._loaded_signal.is_set()
 
 
 # ── Tâches de drainage : référence forte jusqu'à la fin ──────────────────────

@@ -91,7 +91,9 @@ class NodeClient(Protocol):
         deadline_seconds: float,
     ) -> LoadResponse: ...
     async def get_operation_status(self, operation_id: str) -> OperationStatusResponse: ...
-    async def unload_model(self, model_id: str) -> UnloadResponse: ...
+    async def unload_model(
+        self, model_id: str, *, cancel_loading: bool = False
+    ) -> UnloadResponse: ...
     async def unload_all(self) -> None: ...
     async def close(self) -> None: ...
 
@@ -273,13 +275,24 @@ class RemoteNodeClient:
             )
         return trusted_url
 
-    async def unload_model(self, model_id: str) -> UnloadResponse:
+    async def unload_model(
+        self, model_id: str, *, cancel_loading: bool = False
+    ) -> UnloadResponse:
+        """
+        Décharge le modèle du nœud.
+
+        `cancel_loading=True` (protocole 2, CLU-009) : un chargement en cours du
+        modèle est annulé au lieu d'être refusé en 409 ; `load_cancelled` le
+        signale. Un agent antérieur ignore le paramètre et garde son 409.
+        """
         # model_id est validé en amont par ModelRegistry (regex stricte).
         # On évite tout risque d'injection dans l'URL en le passant tel quel —
         # httpx ne fait pas d'encoding ici car il n'y a aucun caractère spécial autorisé.
-        raw = await self._post(
-            f"/agent/models/{model_id}/unload", timeout=self._unload_timeout
-        )
+        kwargs: dict = {"timeout": self._unload_timeout}
+        if cancel_loading:
+            # Sans le drapeau, l'appel reste identique à celui du protocole 1.
+            kwargs["params"] = {"cancel_loading": "true"}
+        raw = await self._post(f"/agent/models/{model_id}/unload", **kwargs)
         return self._parse(UnloadResponse, raw)
 
     async def unload_all(self) -> None:
@@ -305,12 +318,19 @@ class RemoteNodeClient:
         return self._extract_json(resp, path)
 
     async def _post(
-        self, path: str, *, json: dict | None = None, timeout: float | None = None
+        self,
+        path: str,
+        *,
+        json: dict | None = None,
+        timeout: float | None = None,
+        params: dict[str, str] | None = None,
     ) -> dict:
         try:
             kwargs: dict = {}
             if timeout is not None:
                 kwargs["timeout"] = timeout
+            if params:
+                kwargs["params"] = params
             resp = await self._client.post(path, json=json, **kwargs)
         except httpx.RequestError as exc:
             raise NodeUnreachableError(
@@ -458,7 +478,13 @@ class LocalNodeAdapter:
         response = await getter(operation_id)
         return OperationStatusResponse.model_validate(response.model_dump())
 
-    async def unload_model(self, model_id: str) -> UnloadResponse:
+    async def unload_model(
+        self, model_id: str, *, cancel_loading: bool = False
+    ) -> UnloadResponse:
+        # Le drapeau n'est transmis que s'il est demandé : les backends
+        # in-process existants gardent leur signature `unload_model(model_id)`.
+        if cancel_loading:
+            return await self._backend.unload_model(model_id, cancel_loading=True)
         return await self._backend.unload_model(model_id)
 
     async def unload_all(self) -> None:

@@ -52,24 +52,6 @@ class SlidingWindowRateLimiter:
             window.append(now)
             return True
 
-    def current_count(self, user_id: int) -> int:
-        """Nombre de requêtes dans la fenêtre courante (lecture non-lockée, approximatif)."""
-        now = time.monotonic()
-        window_start = now - 60.0
-        window = self._windows.get(user_id, deque())
-        return sum(1 for t in window if t >= window_start)
-
-    async def cleanup_stale(self) -> None:
-        """Purge les users inactifs depuis plus de 5 minutes (évite les fuites mémoire)."""
-        cutoff = time.monotonic() - 300.0
-        async with self._lock:
-            stale = [
-                uid for uid, window in self._windows.items()
-                if not window or window[-1] < cutoff
-            ]
-            for uid in stale:
-                del self._windows[uid]
-
 
 # Instance unique pour toute l'application
 _limiter = SlidingWindowRateLimiter()
@@ -105,7 +87,7 @@ async def check_rate_limit(
     # le dashboard (tokens_30d). 0 = illimité.
     monthly_limit = int(user.get("monthly_token_limit") or 0)
     if monthly_limit > 0:
-        used = await db.tokens_used_last_30_days(user["user_id"])
+        used = await db.tokens_used_for_quota(user["user_id"])
         if used >= monthly_limit:
             raise HTTPException(
                 status_code=429,

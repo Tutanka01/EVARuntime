@@ -7,8 +7,8 @@ Couvre :
     (slot GPU occupé, modèle pinné). La requête upstream est désormais
     annulée, une ligne d'usage 499 écrite, et le pin relâché ;
   - le même scénario sous un VRAI uvicorn, avec le middleware HTTP de
-    main.py (`BaseHTTPMiddleware`), dont le relais de `http.disconnect` a
-    varié selon les versions de Starlette ;
+    main.py (`RequestLogMiddleware`, ASGI pur ; l'ancien `BaseHTTPMiddleware`
+    relayait `http.disconnect` différemment selon les versions de Starlette) ;
   - les grosses réponses JSON (embeddings) : parse/sérialisation par
     tranches, octets identiques à `JSONResponse`, boucle non gelée.
 """
@@ -222,12 +222,82 @@ async def test_unexpected_receive_message_never_cancels(restore_http_client, usa
     assert response.status_code == 200
 
 
+# ── Forme de la requête (`timings` de llama-server) dans usage_log ────────────
+
+async def _shape_row(payload: dict, usage_rows: list[dict]) -> tuple[dict, dict]:
+    _inject(SlowBackend(delay=0.0, payload=payload))
+    response = await proxy.proxy_request(
+        _Request(None), "/v1/chat/completions", USER, _EnsureModelManager(FakeManager())
+    )
+    await _settle()
+    assert response.status_code == 200 and len(usage_rows) == 1
+    return usage_rows[0], json.loads(response.body)
+
+
+_BASE_PAYLOAD = {
+    "model": "upstream", "choices": [{"message": {"content": "ok"}}],
+    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+}
+
+
+@pytest.mark.anyio
+async def test_non_stream_records_request_shape(restore_http_client, usage_rows):
+    timings = {"cache_n": 64, "prompt_n": 36, "prompt_ms": 80.2, "predicted_n": 20, "predicted_ms": 410.7}
+    row, body = await _shape_row({**_BASE_PAYLOAD, "timings": timings}, usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (64, 80, 411)
+    assert row["prompt_tokens"] == 100
+    # Positive control : le corps du client est inchangé (modèle réécrit, timings conservés).
+    assert body == {**_BASE_PAYLOAD, "model": "public-model", "timings": timings}
+
+
+@pytest.mark.anyio
+async def test_non_stream_without_timings_records_none(restore_http_client, usage_rows):
+    """Embeddings, runtime ancien : pas de `timings`, donc NULL (jamais zéro)."""
+    row, body = await _shape_row(dict(_BASE_PAYLOAD), usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (None, None, None)
+    assert "timings" not in body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "timings",
+    [
+        {"cache_n": -1, "prompt_ms": "abc", "predicted_ms": None},
+        {"cache_n": True, "prompt_ms": [1], "predicted_ms": 1e99},
+        [1, 2, 3],
+        "texte",
+        7,
+    ],
+)
+async def test_non_stream_malformed_timings_become_none(restore_http_client, usage_rows, timings):
+    row, body = await _shape_row({**_BASE_PAYLOAD, "timings": timings}, usage_rows)
+    assert (row["cached_tokens"], row["prompt_ms"], row["predicted_ms"]) == (None, None, None)
+    assert row["prompt_tokens"] == 100 and body["timings"] == timings
+
+
+@pytest.mark.anyio
+async def test_client_disconnect_row_carries_no_shape(restore_http_client, usage_rows):
+    backend = SlowBackend()
+    _inject(backend)
+
+    async def receive():
+        await backend.started.wait()
+        return {"type": "http.disconnect"}
+
+    await proxy.proxy_request(
+        _Request(receive), "/v1/chat/completions", USER, _EnsureModelManager(FakeManager())
+    )
+    await _settle()
+    assert [row["status_code"] for row in usage_rows] == [499]
+    assert "cached_tokens" not in usage_rows[0] or usage_rows[0]["cached_tokens"] is None
+
+
 # ── Déconnexion client sous un vrai uvicorn ───────────────────────────────────
 
 def _real_app(manager: FakeManager) -> FastAPI:
     """Même forme que main.app : middleware HTTP de main.py + route proxifiée."""
     app = FastAPI()
-    app.middleware("http")(main.log_requests)
+    app.add_middleware(main.RequestLogMiddleware)
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -419,6 +489,49 @@ async def test_large_body_with_nan_fails_like_jsonresponse(restore_http_client, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("inputs", [1, 64], ids=["small", "large"])
+async def test_public_model_body_is_relayed_without_reencoding(
+    restore_http_client, usage_rows, monkeypatch, inputs,
+):
+    """
+    Backend lancé avec `--alias` : `model` vaut déjà l'id public, les octets
+    du backend repartent tels quels et aucun réencodage n'a lieu.
+    """
+    payload = _embeddings_payload(inputs, 1024)
+    payload["model"] = "public-model"
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+
+    async def _no_dumps(*_args, **_kwargs):
+        raise AssertionError("réencodage inattendu")
+
+    monkeypatch.setattr(proxy, "_dumps_cooperative", _no_dumps)
+    response = await _proxy_body(raw)
+    await _settle()
+
+    assert response.body == raw
+    assert response.headers["content-type"] == "application/json"
+    assert int(response.headers["content-length"]) == len(raw)
+    assert usage_rows[0]["prompt_tokens"] == 12
+
+
+@pytest.mark.anyio
+async def test_other_model_name_is_still_rewritten(restore_http_client, usage_rows):
+    """Contrôle négatif : un autre nom de modèle n'est jamais relayé tel quel."""
+    raw = json.dumps(_embeddings_payload(1, 8)).encode()
+    response = await _proxy_body(raw)
+    assert b"/srv/models/embed.gguf" not in response.body
+    assert json.loads(response.body)["model"] == "public-model"
+
+
+@pytest.mark.anyio
+async def test_public_model_body_with_nan_still_fails(restore_http_client, usage_rows):
+    """NaN n'est pas du JSON : même sous l'id public, pas de relais brut."""
+    raw = b'{"model": "public-model", "data": [NaN], "pad": "' + b"x" * 300_000 + b'"}'
+    with pytest.raises(ValueError):
+        await _proxy_body(raw)
+
+
+@pytest.mark.anyio
 async def test_large_body_does_not_freeze_the_event_loop(restore_http_client, usage_rows):
     """
     Pendant le traitement d'une grosse réponse, les autres tâches avancent.
@@ -552,3 +665,55 @@ async def test_windowed_array_codec_matches_plain_json(monkeypatch, window, payl
         assert data == json.loads(raw)
         data["model"] = "public-model"
         assert await proxy._dumps_cooperative(data) == JSONResponse(content=data).body
+
+
+@pytest.mark.anyio
+async def test_duplicate_model_key_is_never_relayed_raw(restore_http_client, usage_rows):
+    """
+    `json.loads` garde la DERNIÈRE clé en double : un corps dont le dernier
+    `model` est public cacherait un premier `model` interne. Pas de relais brut.
+    """
+    raw = b'{"model":"/srv/models/secret.gguf","object":"list","model":"public-model","data":[]}'
+    response = await _proxy_body(raw)
+    assert b"secret.gguf" not in response.body
+    assert json.loads(response.body)["model"] == "public-model"
+
+
+# ── Échecs upstream : une ligne d'usage par requête ───────────────────────────
+
+def _raising(exc: Exception):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+    return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "handler, expected",
+    [
+        (_raising(httpx.ReadTimeout("timeout")), 504),
+        (_raising(httpx.ConnectError("refused")), 502),
+        (lambda request: httpx.Response(200, content=b"<html>not json"), 502),
+    ],
+    ids=["timeout-504", "request-error-502", "non-json-502"],
+)
+async def test_non_stream_failures_log_one_usage_row(
+    restore_http_client, usage_rows, handler, expected
+):
+    _inject(handler)
+    manager = FakeManager()
+
+    response = await proxy.proxy_request(
+        _Request(None), "/v1/chat/completions", USER, _EnsureModelManager(manager)
+    )
+    await _settle()
+
+    assert response.status_code == expected
+    assert len(usage_rows) == 1
+    row = usage_rows[0]
+    assert row["status_code"] == expected
+    assert row["prompt_tokens"] == row["completion_tokens"] == 0
+    assert row["model"] == "public-model"
+    assert row["user_id"] == 1 and row["key_id"] == 2
+    assert row["request_id"]
+    assert manager.pin_calls == manager.unpin_calls == 1

@@ -333,6 +333,32 @@ def test_prometheus_labels_escaped(client, admin_headers, monkeypatch):
             assert _SAMPLE_RE.match(line), f"Ligne mal formée : {line!r}"
 
 
+def test_prometheus_exposes_runtime_load_signals(client, admin_headers, monkeypatch):
+    """
+    Le runtime épinglé ne publie plus l'occupation KV : les signaux qui la
+    remplacent doivent sortir, et une valeur absente ne produit aucune ligne.
+    """
+    async def fake_collect():
+        return {
+            "m1": {
+                "kv_cache_usage_ratio": None,
+                "tokens_per_second": 40.0,
+                "busy_slots_per_decode": 2.5,
+                "prompt_cache_hit_ratio": 0.61,
+                "speculative_acceptance_ratio": 0.72,
+            }
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    # Contrôle positif : la section llama est bien rendue.
+    assert 'eva_llama_tokens_per_second{model="m1"} 40' in body
+    assert 'eva_llama_busy_slots_per_decode{model="m1"} 2.5' in body
+    assert 'eva_llama_prompt_cache_hit_ratio{model="m1"} 0.61' in body
+    assert 'eva_llama_speculative_acceptance_ratio{model="m1"} 0.72' in body
+    assert "eva_llama_kv_cache_usage_ratio{" not in body
+
+
 # ── Authentification ──────────────────────────────────────────────────────────
 
 def test_prometheus_requires_admin(client):
@@ -481,3 +507,82 @@ def test_health_donne_le_detail_a_un_appelant_privilegie(client, admin_headers):
     assert "models_loaded" in body
     assert "vram_used_gb" in body
     assert "vram_available_gb" in body
+
+
+def test_prometheus_exposes_model_event_counters_per_registry_model(
+    client, admin_headers, monkeypatch,
+):
+    """Une série à 0 par modèle du registre, pour qu'une alerte `increase()` voie le premier incident."""
+    import model_events
+
+    class _Manager:
+        def status(self):
+            return {"vram_budget": {}, "models": [{"id": "calme", "state": "unloaded"},
+                                                  {"id": "fragile", "state": "unloaded"}]}
+
+    async def no_llama_metrics():
+        return {}
+
+    monkeypatch.setattr(metrics_mod, "model_manager", _Manager())
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", no_llama_metrics)
+    model_events.reset()
+    try:
+        for kind in (model_events.CRASHED, model_events.CRASHED, model_events.LOAD_FAILED):
+            model_events.record("fragile", kind, source="watchdog", with_request_id=False)
+        model_events.record("absent-du-registre", model_events.EVICTED, with_request_id=False)
+        body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    finally:
+        model_events.reset()
+
+    for name in ("eva_model_load_failures_total", "eva_model_crashes_total", "eva_model_evictions_total"):
+        assert f"# TYPE {name} counter" in body
+    assert 'eva_model_crashes_total{model="fragile"} 2' in body
+    assert 'eva_model_load_failures_total{model="fragile"} 1' in body
+    assert 'eva_model_crashes_total{model="calme"} 0' in body
+    assert "absent-du-registre" not in body
+
+
+def test_prometheus_skips_non_finite_llama_samples(client, admin_headers, monkeypatch):
+    """
+    Un agent en décalage de version peut envoyer chaîne/dict/None/inf/nan :
+    l'échantillon est ignoré, le reste de l'exposition reste servi (pas de 500).
+    """
+    async def fake_collect():
+        return {
+            "bad": {
+                "tokens_per_second": "fast",
+                "requests_processing": {"x": 1},
+                "requests_deferred": float("inf"),
+                "busy_slots_per_decode": float("nan"),
+                "kv_cache_usage_ratio": None,
+            },
+            "good": {"tokens_per_second": 12.5, "requests_processing": 2},
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    resp = client.get("/admin/metrics/prometheus", headers=admin_headers)
+    assert resp.status_code == 200
+    body = resp.text
+    assert 'eva_llama_tokens_per_second{model="good"} 12.5' in body
+    assert 'eva_llama_requests_processing{model="good"} 2' in body
+    assert 'model="bad"' not in body
+    for line in body.splitlines():
+        if line and not line.startswith("#"):
+            assert _SAMPLE_RE.match(line), f"Ligne mal formée : {line!r}"
+
+
+def test_prometheus_labels_cluster_duplicate_copy_with_real_model(
+    client, admin_headers, monkeypatch
+):
+    """Une copie dupliquée (clé `m1@b`) reste étiquetée model="m1", node="b"."""
+    async def fake_collect():
+        return {
+            "m1": {"tokens_per_second": 10.0, "node": "a"},
+            "m1@b": {"tokens_per_second": 20.0, "node": "b", "model": "m1"},
+        }
+
+    monkeypatch.setattr(metrics_mod, "_collect_llama_metrics", fake_collect)
+    body = client.get("/admin/metrics/prometheus", headers=admin_headers).text
+    assert 'model="m1",node="a"' in body or 'node="a",model="m1"' in body
+    assert 'model="m1",node="b"' in body or 'node="b",model="m1"' in body
+    assert "m1@b" not in body

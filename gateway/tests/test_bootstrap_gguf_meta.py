@@ -28,6 +28,9 @@ from pathlib import Path
 import pytest
 
 from bootstrap import gguf_meta, schema
+from tests.gguf_factory import Spec, kv_bool_array
+from tests.gguf_factory import tensor as _ftensor
+from tests.gguf_factory import vocab as _fvocab
 
 
 # ── Fabrication de GGUF synthétiques ─────────────────────────────────────────
@@ -564,3 +567,73 @@ def test_findings_of_dedoublonne(tmp_path: Path) -> None:
         gguf_meta.inspect_paths([casse]), gguf_meta.inspect_paths([autre])
     ])
     assert [f.code for f in merged] == ["gguf_illisible"]
+
+
+# ── Faits du tokenizer, du template et de l'échantillonnage éditeur ─────────
+
+
+def test_tokenizer_facts_et_empreinte_du_vocabulaire(tmp_path: Path) -> None:
+    header = Spec(add_bos=False).header(tmp_path)
+    tok = header.tokenizer
+    assert tok is not None
+    assert (tok.model, tok.pre, tok.n_tokens) == ("gpt2", "qwen2", 256)
+    assert (tok.bos_id, tok.eos_id, tok.add_bos, tok.add_eos) == (1, 2, False, None)
+    # Une empreinte par taille de la fenêtre [n - 128, n] : la règle de llama.cpp.
+    assert set(tok.prefix_digests) == set(range(256 - 128, 257))
+    assert tok.fingerprint == tok.prefix_digests[256]
+    # Le vocabulaire lui-même n'est jamais conservé.
+    assert "tok42" not in repr(header.to_dict())
+    assert "tok42" not in repr(tok)
+
+
+def test_empreinte_ne_depend_que_du_texte_des_tokens(tmp_path: Path) -> None:
+    a = Spec(name="A", tokens=_fvocab(300)).header(tmp_path, "a.gguf").tokenizer
+    b = Spec(name="B", arch="llama", tokens=_fvocab(300)).header(tmp_path, "b.gguf").tokenizer
+    c = Spec(tokens=_fvocab(300, changed={200: "autre"})).header(tmp_path, "c.gguf").tokenizer
+    # Les 5 premiers tokens sont hors comparaison, comme dans llama.cpp.
+    d = Spec(tokens=_fvocab(300, changed={2: "special"})).header(tmp_path, "d.gguf").tokenizer
+    assert a.fingerprint == b.fingerprint
+    assert a.fingerprint != c.fingerprint
+    assert a.fingerprint == d.fingerprint
+
+
+def test_template_reduit_a_des_booleens(tmp_path: Path) -> None:
+    secret = "MARQUEUR-PRIVE-DU-TEMPLATE"
+    spec = Spec(template="{% if tools %}" + secret + "{% endif %}{{ reasoning_effort }}")
+    header = spec.header(tmp_path)
+    assert header.template is not None
+    assert header.template.to_dict() == {"thinking": False, "reasoning_effort": True, "tools": True}
+    assert secret not in repr(header.to_dict())
+
+
+def test_echantillonnage_editeur_lu_comme_llama_cpp(tmp_path: Path) -> None:
+    header = Spec(sampling={"temp": 0.6, "top_p": 0.95, "top_k": 20}).header(tmp_path)
+    assert header.sampling == {"temp": 0.6, "top_k": 20, "top_p": 0.95}
+
+
+def test_swa_scalaire_et_par_couche(tmp_path: Path) -> None:
+    header = Spec(arch="gemma3", sliding_window=1024, swa_pattern=6).header(tmp_path, "g.gguf")
+    assert (header.sliding_window, header.sliding_window_pattern) == (1024, 6)
+
+    spec = Spec(arch="gemma4", sliding_window=512)
+    payload_kvs = spec.kvs() + [kv_bool_array("gemma4.attention.sliding_window_pattern", [True] * 5 + [False])]
+    path = _write(tmp_path, _build_gguf(kv_blobs=payload_kvs, tensor_blobs=spec.tensor_blobs()), "g4.gguf")
+    assert gguf_meta.inspect_gguf(path).swa_layer_count == 5
+
+
+def test_inventaire_experts_et_couches_kv(tmp_path: Path) -> None:
+    tensors = [
+        _ftensor("token_embd.weight", [64, 256]),
+        _ftensor("blk.0.attn_k.weight", [64, 64]),
+        _ftensor("blk.1.ssm_in.weight", [64, 64]),          # couche récurrente : pas de KV
+        _ftensor("blk.2.attn_kv_a_mqa.weight", [64, 64]),   # MLA
+        _ftensor("blk.0.ffn_up_exps.weight", [64, 32, 4]),
+        _ftensor("blk.0.ffn_gate_up_exps.weight", [64, 32, 4]),
+        _ftensor("blk.0.ffn_up_shexp.weight", [64, 32]),     # expert partagé : reste sur GPU
+    ]
+    header = Spec(experts=4, experts_used=2, tensors=tensors).header(tmp_path)
+    inv = header.tensors
+    assert inv is not None
+    assert inv.kv_layer_count == 2
+    # Q8_0 : 34 octets par bloc de 32 éléments.
+    assert inv.expert_bytes == 2 * (64 * 32 * 4 // 32) * 34

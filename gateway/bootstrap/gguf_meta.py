@@ -68,9 +68,11 @@ planificateur, qui décide quels modèles il retient. Ce module lui fournit
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import mmap
 import os
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -255,6 +257,15 @@ class _Reader:
     def u64(self) -> int:
         return struct.unpack("<Q", self.take(8))[0]
 
+    def _string_length(self) -> int:
+        length = self.u64()
+        if length > MAX_STRING_BYTES:
+            raise GgufError(
+                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
+                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
+            )
+        return length
+
     def string(self) -> str:
         """
         Chaîne GGUF : longueur sur 64 bits puis octets UTF-8.
@@ -262,21 +273,16 @@ class _Reader:
         La longueur est confrontée à deux bornes indépendantes — le plafond fixe
         et la fenêtre restante — avant toute allocation.
         """
-        length = self.u64()
-        if length > MAX_STRING_BYTES:
-            raise GgufError(
-                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
-                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
-            )
+        length = self._string_length()
         return self.take(length).decode("utf-8", errors="replace")
 
+    def raw_string(self) -> bytes:
+        """Octets bruts d'une chaîne GGUF, mêmes bornes que `string`."""
+        length = self._string_length()
+        return self.take(length)
+
     def skip_string(self) -> None:
-        length = self.u64()
-        if length > MAX_STRING_BYTES:
-            raise GgufError(
-                f"chaîne de {length} octets à l'offset {self.pos} : au-delà du plafond "
-                f"de {MAX_STRING_BYTES} — en-tête refusé sans allocation"
-            )
+        length = self._string_length()
         self.skip(length)
 
 
@@ -313,6 +319,12 @@ class TensorInventory:
     bytes_by_type: dict[str, int] = field(default_factory=dict)
     elements_by_type: dict[str, int] = field(default_factory=dict)
     unknown_type_count: int = 0
+    mtp_tensor_count: int = 0
+    # Octets des experts MoE routés (ce que --cpu-moe envoie en RAM hôte) et
+    # nombre de couches porteuses d'un cache KV (≠ block_count pour les
+    # architectures hybrides, dont les couches récurrentes n'en ont pas).
+    expert_bytes: int = 0
+    kv_layer_count: int = 0
 
     @property
     def complete(self) -> bool:
@@ -330,8 +342,102 @@ class TensorInventory:
             "complete": self.complete,
             "total_bytes": self.total_bytes,
             "unknown_type_count": self.unknown_type_count,
+            "expert_bytes": self.expert_bytes,
+            "kv_layer_count": self.kv_layer_count,
             "bytes_by_type": dict(sorted(self.bytes_by_type.items())),
             "elements_by_type": dict(sorted(self.elements_by_type.items())),
+        }
+
+
+# Règle de compatibilité draft/cible de llama.cpp (`common/speculative.cpp`,
+# `common_speculative_are_compatible`) : même type de vocabulaire, mêmes BOS/EOS
+# quand ils sont ajoutés, écart de taille ≤ 128 tokens, et texte identique pour
+# chaque token d'indice 5 jusqu'à la plus petite des deux tailles.
+SPEC_VOCAB_MAX_SIZE_DIFFERENCE = 128
+SPEC_VOCAB_CHECK_START_TOKEN_ID = 5
+_DIGEST_HEX = 16
+
+
+@dataclass(frozen=True)
+class TokenizerFacts:
+    """
+    Ce que llama.cpp compare pour accepter un modèle draft, et rien d'autre.
+
+    Le vocabulaire n'est jamais conservé : seules des empreintes SHA-256
+    tronquées du texte des tokens `[5, i)` le sont, pour chaque `i` de la
+    fenêtre `[n - 128, n]`. Deux GGUF dont les tailles diffèrent de 128 tokens
+    au plus se comparent alors exactement comme llama.cpp le ferait, sans
+    rouvrir aucun des deux fichiers.
+    """
+    model: str | None = None            # tokenizer.ggml.model (llama, gpt2, t5…)
+    pre: str | None = None              # tokenizer.ggml.pre
+    n_tokens: int | None = None
+    bos_id: int | None = None
+    eos_id: int | None = None
+    add_bos: bool | None = None         # None : clé absente, défaut du runtime
+    add_eos: bool | None = None
+    prefix_digests: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def fingerprint(self) -> str | None:
+        """Empreinte du vocabulaire entier (tokens 5 à n), pour l'affichage."""
+        if self.n_tokens is None:
+            return None
+        return self.prefix_digests.get(self.n_tokens)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "pre": self.pre,
+            "n_tokens": self.n_tokens,
+            "bos_id": self.bos_id,
+            "eos_id": self.eos_id,
+            "add_bos": self.add_bos,
+            "add_eos": self.add_eos,
+            "fingerprint": self.fingerprint,
+        }
+
+
+@dataclass(frozen=True)
+class TemplateFacts:
+    """
+    Indices tirés du template de chat, sans jamais le conserver.
+
+    Le template est un texte libre du fichier : seuls des booléens en sortent.
+    """
+    thinking: bool = False          # balises <think> / enable_thinking
+    reasoning_effort: bool = False  # niveaux d'effort (gpt-oss, harmony)
+    tools: bool = False             # appel d'outils prévu par le template
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "thinking": self.thinking,
+            "reasoning_effort": self.reasoning_effort,
+            "tools": self.tools,
+        }
+
+
+@dataclass(frozen=True)
+class ProjectorFacts:
+    """
+    Projecteur multimodal (`mmproj`, architecture `clip`) : ce qu'il encode, et pour qui.
+
+    `projection_dim` est la dimension des embeddings qu'il produit : le
+    convertisseur de llama.cpp y écrit celle du modèle texte apparié, et
+    llama-server refuse de charger un projecteur dont elle diffère (« mismatch
+    between text model and mmproj »). None : non déclarée, donc non vérifiable.
+    """
+    has_vision: bool | None = None
+    has_audio: bool | None = None
+    projection_dim: int | None = None
+    projector_type: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "has_vision": self.has_vision,
+            "has_audio": self.has_audio,
+            "projection_dim": self.projection_dim,
+            "projector_type": self.projector_type,
         }
 
 
@@ -358,11 +464,38 @@ class GgufHeader:
     vocab_size: int | None = None
     file_type: int | None = None
     quantization_version: int | None = None
+    nextn_predict_layers: int | None = None
     tensors: TensorInventory | None = None
+    basename: str | None = None
+    size_label: str | None = None
+    # Éditeur déclaré (`general.organization`) et modèle de base
+    # (`general.base_model.0.repo_url`, réduit à un identifiant `org/nom` validé) :
+    # pistes de la recherche de drafts sur Hugging Face, jamais des URL.
+    organization: str | None = None
+    base_model_repo: str | None = None
+    sliding_window: int | None = None
+    # Motif SWA : entier (une couche globale toutes les N) ou, quand le GGUF
+    # liste couche par couche, nombre de couches à fenêtre glissante.
+    sliding_window_pattern: int | None = None
+    swa_layer_count: int | None = None
+    tokenizer: TokenizerFacts | None = None
+    template: TemplateFacts | None = None
+    # Échantillonnage recommandé par l'éditeur (`general.sampling.*`) :
+    # llama-server l'applique par défaut quand la ligne de commande ne le fixe pas.
+    sampling: dict[str, Any] = field(default_factory=dict)
+    # Projecteur multimodal : None pour un modèle de langage.
+    projector: ProjectorFacts | None = None
 
     @property
     def is_moe(self) -> bool:
         return bool(self.expert_count and self.expert_count > 1)
+
+    @property
+    def has_mtp(self) -> bool:
+        """True si le GGUF déclare ou embarque une tête Multi-Token Prediction."""
+        if self.nextn_predict_layers and self.nextn_predict_layers > 0:
+            return True
+        return bool(self.tensors and self.tensors.mtp_tensor_count > 0)
 
     @property
     def head_dim(self) -> int | None:
@@ -403,10 +536,20 @@ class GgufHeader:
             "expert_count": self.expert_count,
             "expert_used_count": self.expert_used_count,
             "is_moe": self.is_moe,
+            "has_mtp": self.has_mtp,
+            "nextn_predict_layers": self.nextn_predict_layers,
             "vocab_size": self.vocab_size,
             "file_type": self.file_type,
             "quantization_version": self.quantization_version,
             "tensors": self.tensors.to_dict() if self.tensors else None,
+            "basename": self.basename,
+            "size_label": self.size_label,
+            "sliding_window": self.sliding_window,
+            "sliding_window_pattern": self.sliding_window_pattern,
+            "swa_layer_count": self.swa_layer_count,
+            "tokenizer": self.tokenizer.to_dict() if self.tokenizer else None,
+            "template": self.template.to_dict() if self.template else None,
+            "sampling": dict(self.sampling),
         }
 
 
@@ -427,14 +570,65 @@ _ARCH_KEY_SUFFIXES: tuple[str, ...] = (
     "rope.freq_base",
     "expert_count",
     "expert_used_count",
+    "nextn_predict_layers",
+    "attention.sliding_window",
+    "attention.sliding_window_pattern",
 )
 
 _GENERAL_KEYS: frozenset[str] = frozenset({
     "general.architecture",
     "general.name",
+    "general.basename",
+    "general.size_label",
+    "general.organization",
+    "general.base_model.0.repo_url",
     "general.file_type",
     "general.quantization_version",
 })
+
+_TOKENIZER_KEYS: frozenset[str] = frozenset({
+    "tokenizer.ggml.model",
+    "tokenizer.ggml.pre",
+    "tokenizer.ggml.bos_token_id",
+    "tokenizer.ggml.eos_token_id",
+    "tokenizer.ggml.add_bos_token",
+    "tokenizer.ggml.add_eos_token",
+})
+
+# Échantillonnage éditeur lu par llama.cpp (`common/common.cpp`), valeurs
+# numériques seulement ; la séquence de samplers est une liste de noms courts.
+_SAMPLING_NUMERIC_KEYS: frozenset[str] = frozenset({
+    "general.sampling.top_k",
+    "general.sampling.top_p",
+    "general.sampling.min_p",
+    "general.sampling.temp",
+    "general.sampling.xtc_probability",
+    "general.sampling.xtc_threshold",
+    "general.sampling.penalty_last_n",
+    "general.sampling.penalty_repeat",
+    "general.sampling.mirostat",
+    "general.sampling.mirostat_tau",
+    "general.sampling.mirostat_eta",
+})
+_SAMPLING_SEQUENCE_KEY = "general.sampling.sequence"
+# Projecteur multimodal (`gguf-py`, `Keys.Clip*`) : architecture `clip`.
+_PROJECTOR_ARCHITECTURE = "clip"
+_PROJECTOR_KEYS: frozenset[str] = frozenset({
+    "clip.has_vision_encoder",
+    "clip.has_audio_encoder",
+    "clip.projector_type",
+    "clip.vision.projection_dim",
+    "clip.audio.projection_dim",
+})
+_SAMPLING_SEQUENCE_RE = re.compile(r"^[a-z_]{1,24}(;[a-z_]{1,24}){0,15}$")
+_CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
+_SHORT_TEXT_MAX = 64
+
+# `LLM_FFN_EXPS_REGEX` de llama.cpp (`common/common.h`) : les tenseurs que
+# `--cpu-moe` / `--n-cpu-moe` placent en RAM hôte.
+_EXPERT_TENSOR_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")
+# Couches qui portent un cache KV : projection K classique, ou compression MLA.
+_KV_TENSOR_RE = re.compile(r"^blk\.(\d+)\.(attn_k|attn_kv_a_mqa|attn_k_b)\.weight$")
 
 
 def inspect_gguf(path: str | os.PathLike[str]) -> GgufHeader:
@@ -468,7 +662,23 @@ def inspect_gguf(path: str | os.PathLike[str]) -> GgufHeader:
         raise GgufError(f"GGUF illisible ({file_path}) : {exc}") from exc
 
 
-def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
+def parse_header_prefix(data: bytes, file_size: int, label: str) -> GgufHeader:
+    """
+    En-tête d'un GGUF distant dont on ne détient que les premiers octets.
+
+    Sert à dimensionner un modèle AVANT de le télécharger : les métadonnées
+    (architecture, couches, têtes KV) doivent tenir entières dans `data`, sinon
+    `GgufError`. La table des tenseurs, qui les suit, peut manquer : `tensors`
+    vaut alors None, et l'estimation n'en a pas besoin. Mêmes plafonds que
+    `inspect_gguf` : la fenêtre ne dépasse jamais `MAX_HEADER_BYTES`.
+    """
+    if file_size < 24 or len(data) < 24:
+        raise GgufError(f"GGUF trop court pour un en-tête ({min(file_size, len(data))} octets) — {label}")
+    window = min(len(data), file_size, MAX_HEADER_BYTES)
+    return _parse_header(_Reader(memoryview(data), window), label, file_size, tensors_optional=True)
+
+
+def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bool = False) -> GgufHeader:
     magic = reader.take(4)
     if magic == _MAGIC_BE:
         raise GgufError(f"GGUF big-endian non supporté — {path}")
@@ -495,8 +705,14 @@ def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
             f"metadata_kv_count aberrant ({kv_count} > {MAX_KV_COUNT}) — en-tête refusé : {path}"
         )
 
-    scalars, arrays, architecture = _read_metadata(reader, kv_count)
-    tensors = _read_tensor_infos(reader, tensor_count)
+    meta = _read_metadata(reader, kv_count)
+    scalars, arrays, architecture = meta.scalars, meta.arrays, meta.architecture
+    try:
+        tensors: TensorInventory | None = _read_tensor_infos(reader, tensor_count)
+    except GgufError:
+        if not tensors_optional:
+            raise
+        tensors = None
 
     def arch_field(name: str) -> Any:
         return scalars.get(f"{architecture}.{name}") if architecture else None
@@ -524,45 +740,221 @@ def _parse_header(reader: _Reader, path: str, size: int) -> GgufHeader:
         vocab_size=vocab.length if vocab else None,
         file_type=_as_int(scalars.get("general.file_type")),
         quantization_version=_as_int(scalars.get("general.quantization_version")),
+        nextn_predict_layers=_as_int(arch_field("nextn_predict_layers")),
         tensors=tensors,
+        basename=_short_text(scalars.get("general.basename")),
+        size_label=_short_text(scalars.get("general.size_label")),
+        organization=_short_text(scalars.get("general.organization")),
+        base_model_repo=_hf_repo_id(scalars.get("general.base_model.0.repo_url")),
+        sliding_window=_as_int(arch_field("attention.sliding_window")),
+        sliding_window_pattern=_as_int(arch_field("attention.sliding_window_pattern")),
+        swa_layer_count=meta.swa_layer_count,
+        tokenizer=_tokenizer_facts(scalars, vocab, meta.token_digests),
+        template=meta.template,
+        sampling=_sampling_defaults(scalars),
+        projector=_projector_facts(scalars) if architecture == _PROJECTOR_ARCHITECTURE else None,
     )
 
 
-def _read_metadata(
-    reader: _Reader, kv_count: int
-) -> tuple[dict[str, Any], dict[str, ArraySummary], str | None]:
+def _projector_facts(scalars: dict[str, Any]) -> ProjectorFacts:
+    has_vision = _as_bool(scalars.get("clip.has_vision_encoder"))
+    has_audio = _as_bool(scalars.get("clip.has_audio_encoder"))
+    # Un projecteur audio seul déclare sa dimension sous `clip.audio.*`.
+    dim = _as_int(scalars.get("clip.vision.projection_dim"))
+    if dim is None and has_vision is not True:
+        dim = _as_int(scalars.get("clip.audio.projection_dim"))
+    return ProjectorFacts(
+        has_vision=has_vision,
+        has_audio=has_audio,
+        projection_dim=dim if dim and dim > 0 else None,
+        projector_type=_short_text(scalars.get("clip.projector_type")),
+    )
+
+
+def _tokenizer_facts(
+    scalars: dict[str, Any], vocab: ArraySummary | None, digests: dict[int, str]
+) -> TokenizerFacts | None:
+    model = _short_text(scalars.get("tokenizer.ggml.model"))
+    if model is None and vocab is None:
+        return None
+    return TokenizerFacts(
+        model=model,
+        pre=_short_text(scalars.get("tokenizer.ggml.pre")),
+        n_tokens=vocab.length if vocab else None,
+        bos_id=_as_int(scalars.get("tokenizer.ggml.bos_token_id")),
+        eos_id=_as_int(scalars.get("tokenizer.ggml.eos_token_id")),
+        add_bos=_as_bool(scalars.get("tokenizer.ggml.add_bos_token")),
+        add_eos=_as_bool(scalars.get("tokenizer.ggml.add_eos_token")),
+        prefix_digests=digests,
+    )
+
+
+def _sampling_defaults(scalars: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in sorted(_SAMPLING_NUMERIC_KEYS):
+        value = scalars.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if not math.isfinite(float(value)):
+            continue
+        out[key.removeprefix("general.sampling.")] = (
+            value if isinstance(value, int) else round(float(value), 4)
+        )
+    sequence = scalars.get(_SAMPLING_SEQUENCE_KEY)
+    if isinstance(sequence, str) and _SAMPLING_SEQUENCE_RE.match(sequence):
+        out["sequence"] = sequence
+    return out
+
+
+def _short_text(value: Any) -> str | None:
+    text = _as_str(value)
+    if text is None:
+        return None
+    return text[:_SHORT_TEXT_MAX]
+
+
+# `https://huggingface.co/org/nom` → `org/nom` ; toute autre forme est ignorée.
+_HF_REPO_URL_RE = re.compile(
+    r"^https://huggingface\.co/([A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95})/?$"
+)
+
+
+def _hf_repo_id(value: Any) -> str | None:
+    text = _as_str(value)
+    match = _HF_REPO_URL_RE.match(text) if text and len(text) <= 256 else None
+    if match is None or ".." in match.group(1):
+        return None
+    return match.group(1)
+
+
+def _as_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+@dataclass
+class _Metadata:
+    """Ce que le parcours des métadonnées retient (whitelist uniquement)."""
+    scalars: dict[str, Any] = field(default_factory=dict)
+    arrays: dict[str, ArraySummary] = field(default_factory=dict)
+    architecture: str | None = None
+    token_digests: dict[int, str] = field(default_factory=dict)
+    swa_layer_count: int | None = None
+    template: TemplateFacts | None = None
+
+
+def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
     """
     Parcourt les paires clé/valeur. Ne retient que la whitelist et les longueurs.
 
     Les valeurs hors whitelist sont sautées sans être décodées : le coût mémoire
-    du parcours ne dépend donc pas du contenu du fichier.
+    du parcours ne dépend donc pas du contenu du fichier. Deux exceptions,
+    réduites à des nombres : le vocabulaire (empreintes, cf. `TokenizerFacts`)
+    et le template de chat (booléens, cf. `TemplateFacts`).
     """
-    scalars: dict[str, Any] = {}
-    arrays: dict[str, ArraySummary] = {}
-    architecture: str | None = None
+    meta = _Metadata()
 
     for _ in range(kv_count):
         key = reader.string()
         value_type = reader.u32()
 
         if value_type == _T_ARRAY:
-            summary = _read_array_summary(reader)
             if key == "tokenizer.ggml.tokens":
-                arrays[key] = summary
+                summary, digests = _read_token_digests(reader)
+                meta.arrays[key] = summary
+                meta.token_digests = digests
+            elif key.endswith(".attention.sliding_window_pattern"):
+                meta.swa_layer_count = _read_flag_count(reader)
+            else:
+                _read_array_summary(reader)
             continue
 
-        keep = key in _GENERAL_KEYS or any(
-            key.endswith("." + suffix) for suffix in _ARCH_KEY_SUFFIXES
+        if key == _CHAT_TEMPLATE_KEY and value_type == _T_STRING:
+            meta.template = _template_facts(reader.raw_string())
+            continue
+
+        keep = (
+            key in _GENERAL_KEYS
+            or key in _TOKENIZER_KEYS
+            or key in _SAMPLING_NUMERIC_KEYS
+            or key == _SAMPLING_SEQUENCE_KEY
+            or key in _PROJECTOR_KEYS
+            or any(key.endswith("." + suffix) for suffix in _ARCH_KEY_SUFFIXES)
         )
         if not keep:
             _skip_value(reader, value_type)
             continue
 
-        scalars[key] = _read_value(reader, value_type)
+        meta.scalars[key] = _read_value(reader, value_type)
         if key == "general.architecture":
-            architecture = _as_str(scalars[key])
+            meta.architecture = _as_str(meta.scalars[key])
 
-    return scalars, arrays, architecture
+    return meta
+
+
+def _array_header(reader: _Reader) -> tuple[int, int]:
+    """Type d'élément et longueur d'un tableau, longueur bornée avant toute allocation."""
+    element_type = reader.u32()
+    length = reader.u64()
+    if length > MAX_ARRAY_LEN:
+        raise GgufError(
+            f"tableau de {length} éléments à l'offset {reader.pos} : au-delà du plafond "
+            f"de {MAX_ARRAY_LEN} — en-tête refusé sans allocation"
+        )
+    return element_type, length
+
+
+def _read_token_digests(reader: _Reader) -> tuple[ArraySummary, dict[int, str]]:
+    """
+    Franchit le vocabulaire en calculant les empreintes de `TokenizerFacts`.
+
+    Mêmes plafonds que `_read_array_summary` ; chaque token est haché préfixé de
+    sa longueur, ce qui rend la concaténation non ambiguë.
+    """
+    element_type, length = _array_header(reader)
+    summary = ArraySummary(element_type=element_type, length=length)
+    if element_type != _T_STRING:
+        _skip_array_body(reader, element_type, length)
+        return summary, {}
+
+    digest = hashlib.sha256()
+    window_start = max(SPEC_VOCAB_CHECK_START_TOKEN_ID, length - SPEC_VOCAB_MAX_SIZE_DIFFERENCE)
+    digests: dict[int, str] = {}
+    for index in range(length):
+        if index >= window_start:
+            digests[index] = digest.copy().hexdigest()[:_DIGEST_HEX]
+        raw = reader.raw_string()
+        if index >= SPEC_VOCAB_CHECK_START_TOKEN_ID:
+            digest.update(len(raw).to_bytes(8, "little"))
+            digest.update(raw)
+    digests[length] = digest.hexdigest()[:_DIGEST_HEX]
+    return summary, digests
+
+
+def _read_flag_count(reader: _Reader) -> int | None:
+    """Nombre d'éléments vrais d'un tableau de booléens/entiers (motif SWA par couche)."""
+    element_type, length = _array_header(reader)
+    if element_type not in (_T_BOOL, _T_UINT8, _T_INT8, _T_UINT32, _T_INT32):
+        _skip_array_body(reader, element_type, length)
+        return None
+    fmt, width = _SCALAR_FORMATS[element_type]
+    count = 0
+    for _ in range(length):
+        if struct.unpack(fmt, reader.take(width))[0]:
+            count += 1
+    return count
+
+
+_THINK_MARKERS = (b"<think>", b"enable_thinking", b"reasoning_content", b"thinking")
+_EFFORT_MARKERS = (b"reasoning_effort",)
+_TOOLS_MARKERS = (b"tools",)
+
+
+def _template_facts(raw: bytes) -> TemplateFacts:
+    return TemplateFacts(
+        thinking=any(marker in raw for marker in _THINK_MARKERS),
+        reasoning_effort=any(marker in raw for marker in _EFFORT_MARKERS),
+        tools=any(marker in raw for marker in _TOOLS_MARKERS),
+    )
 
 
 def _read_array_summary(reader: _Reader) -> ArraySummary:
@@ -574,14 +966,13 @@ def _read_array_summary(reader: _Reader) -> ArraySummary:
     la fenêtre, donc la boucle ne peut pas dépasser `fenêtre / 8` tours avant
     que `skip_string` ne bute sur la borne et lève.
     """
-    element_type = reader.u32()
-    length = reader.u64()
-    if length > MAX_ARRAY_LEN:
-        raise GgufError(
-            f"tableau de {length} éléments à l'offset {reader.pos} : au-delà du plafond "
-            f"de {MAX_ARRAY_LEN} — en-tête refusé sans allocation"
-        )
+    element_type, length = _array_header(reader)
 
+    _skip_array_body(reader, element_type, length)
+    return ArraySummary(element_type=element_type, length=length)
+
+
+def _skip_array_body(reader: _Reader, element_type: int, length: int) -> None:
     if element_type in _SCALAR_FORMATS:
         _, width = _SCALAR_FORMATS[element_type]
         reader.skip(length * width)
@@ -595,7 +986,6 @@ def _read_array_summary(reader: _Reader) -> ArraySummary:
             f"type d'élément de tableau non franchissable ({element_type}) "
             f"à l'offset {reader.pos} — en-tête refusé"
         )
-    return ArraySummary(element_type=element_type, length=length)
 
 
 def _read_value(reader: _Reader, value_type: int) -> Any:
@@ -624,9 +1014,20 @@ def _read_tensor_infos(reader: _Reader, tensor_count: int) -> TensorInventory:
     bytes_by_type: dict[str, int] = {}
     elements_by_type: dict[str, int] = {}
     unknown = 0
+    mtp_tensors = 0
+    expert_bytes = 0
+    kv_layers: set[int] = set()
 
     for _ in range(tensor_count):
-        reader.skip_string()  # nom du tenseur — non conservé, cf. TensorInventory
+        # Nom lu via le lecteur borné uniquement pour repérer une tête MTP ;
+        # la chaîne n'est jamais conservée (cf. TensorInventory).
+        tensor_name = reader.string()
+        if ".mtp." in tensor_name or tensor_name.startswith("mtp.") or "_mtp." in tensor_name:
+            mtp_tensors += 1
+        is_expert = _EXPERT_TENSOR_RE.search(tensor_name) is not None
+        kv_match = _KV_TENSOR_RE.match(tensor_name)
+        if kv_match and len(kv_layers) < MAX_TENSOR_COUNT:
+            kv_layers.add(int(kv_match.group(1)))
         n_dims = reader.u32()
         if n_dims > MAX_TENSOR_DIMS:
             raise GgufError(
@@ -654,6 +1055,8 @@ def _read_tensor_infos(reader: _Reader, tensor_count: int) -> TensorInventory:
         # blocs entiers, jamais une fraction.
         blocks = (elements + block_elems - 1) // block_elems
         bytes_by_type[name] = bytes_by_type.get(name, 0) + blocks * block_bytes
+        if is_expert:
+            expert_bytes += blocks * block_bytes
 
     return TensorInventory(
         count=tensor_count,
@@ -661,6 +1064,9 @@ def _read_tensor_infos(reader: _Reader, tensor_count: int) -> TensorInventory:
         bytes_by_type=bytes_by_type,
         elements_by_type=elements_by_type,
         unknown_type_count=unknown,
+        mtp_tensor_count=mtp_tensors,
+        expert_bytes=expert_bytes,
+        kv_layer_count=len(kv_layers),
     )
 
 

@@ -73,7 +73,7 @@ vers `evaruntime`.
 | | `eva runtime install [--backend B]` | pose le `llama-server` officiel épinglé (taille et SHA-256 vérifiés) ; ne bascule `current` que si la version répond et, hors CPU, si `--list-devices` voit le GPU ; redémarre le service si le runtime a changé |
 | | `eva runtime build` | compile ce même tag sur l'hôte (CUDA, Metal ou CPU), avec les mêmes vérifications ; liste les prérequis manquants. `eva setup` conserve ensuite ce runtime |
 | Modèles | `eva models list` | catalogue approuvé et modèles installés hors catalogue : taille, estimation mémoire, licence, adéquation à l'hôte, état |
-| | `eva models pull ID [--yes]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) |
+| | `eva models pull ID [--yes] [--vision\|--no-vision]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; projecteur vision (mmproj) du dépôt proposé, installé d'office sans terminal |
 | Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
@@ -283,7 +283,8 @@ Réponse de l'API :
 - **Visibilité.** Un compte anonymisé reste listé par `GET /admin/users` et
   `eva list-users --all`, comme un compte désactivé, avec un `anonymized_at`
   non nul qui le distingue d'une simple désactivation. Il n'est **jamais** compté
-  dans les utilisateurs actifs du dashboard.
+  dans les utilisateurs actifs du dashboard. La console d'administration le masque par
+  défaut ; l'interrupteur « Anonymisés (N) » de la vue Utilisateurs l'affiche.
 - **Rapports.** `GET /admin/usage` et `GET /admin/usage/summary` continuent
   d'inclure ses requêtes, sous le pseudonyme : les totaux de facturation sont
   inchangés. C'est l'objectif même de cette politique.
@@ -408,30 +409,430 @@ ou celui d'une clé déjà révoquée répond `404`.
 
 ## 4. Surveillance du système
 
-### Dashboard de monitoring (recommandé)
+### Console d'administration web (recommandée)
 
-Le gateway embarque un dashboard graphique accessible depuis n'importe quel navigateur
-sur le réseau privé autorisé. C'est le point d'entrée recommandé pour la surveillance quotidienne.
+Le gateway embarque une console d'administration moderne (React + TypeScript + Vite + Tailwind,
+compilée en bundle statique dans `gateway/static/admin/` — sans Node.js en production et sans
+aucune dépendance réseau externe) accessible depuis le réseau privé autorisé.
 
 **Accès :** `https://gateway.example.com/admin/dashboard`
 
-Connexion avec l'`ADMIN_SECRET`. Le token est stocké dans `sessionStorage` et détruit
-à la fermeture de l'onglet.
+Connexion avec l'`ADMIN_SECRET`. Le token est conservé dans `sessionStorage` uniquement
+et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 
-**Ce qui est visible en un coup d'œil :**
-- Requêtes et tokens du jour (avec Δ% par rapport à hier)
-- Taux d'erreur et latence sur 24h (P50/P95/P99)
-- Budget VRAM : total / utilisé / disponible, avec état de chaque modèle chargé
-- Graphiques par heure / par jour sur 24h, 7j ou 30j
-- Tableau de tous les utilisateurs avec leur consommation et leur quota
-- Métriques GPU en direct par modèle : KV cache fill, slots actifs, tokens/s
+**Vues et fonctionnalités principales :**
+- **Overview** : requêtes et tokens 24 h, latences P50/P95/P99, budget VRAM (déclaré vs mesuré `nvidia-smi` + drift), débit live agrégé (`tok/s`), graphiques trafic/tokens et statuts HTTP.
+- **Models & Tuning Studio** :
+  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation des slots (`busy_slots_per_decode` / `parallel`) et requêtes en attente, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
+  - **Diagnostic par modèle** (bouton *Diagnostic*, ou `#/models/<id>`, [détails](#diagnostic-et-conseils-par-modèle)) : ce qui bloque, ce qui est à corriger et ce qui peut être gagné, chaque conseil avec son diff de configuration, son effet mémoire et un bouton *Appliquer* ; empreinte mémoire poste par poste contre le budget ; recherche de drafts compatibles sur disque et sur Hugging Face, vérifiés avant tout téléchargement.
+  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`. Le réglage `cache_ram_mib` et les types `eagle3`/`dflash` se déclarent dans `models.yaml` ou par l'API ; la console ne les propose pas encore.
+  - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
+  - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
+- **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
+- **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
+- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
 
-Dans le tableau des modèles, le bouton **Info** de la colonne Actions ouvre une
-fiche détaillée : capabilities (dont le support des images / vision), contexte
-maximum et contexte par slot, VRAM estimée, état runtime (PID, port, uptime) et
-tous les paramètres `llama.cpp` du modèle.
+La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
 
-Le dashboard se rafraîchit automatiquement toutes les **30 secondes**.
+### Télécharger un modèle depuis Hugging Face
+
+Depuis la console (**Modèles & Tuning → Hugging Face**) ou par l'API. Les
+garanties et les limites sont celles de `eva models pull`
+([détails](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; les
+différences propres à la console sont décrites
+[ici](deployment.md#depuis-la-console-dadministration). Mode local seulement
+(501 en cluster).
+
+```bash
+# 1. Estimer : rien n'est téléchargé ni écrit (l'en-tête GGUF est lu à distance)
+curl -s -X POST "$GW/admin/hub/resolve" -H "Authorization: Bearer $ADMIN_SECRET" \
+  -H "Content-Type: application/json" -d '{"reference": "Qwen/Qwen3-8B", "ctx_size": 16384}'
+# → repo_id, repo_url, revision, kv_bytes_per_token, budget_gb, recommended,
+#   variants[] (label, size_bytes, estimated_gb, fits, max_ctx_size, degraded…),
+#   license, download_dir, download_problem,
+#   vision (available, default_enabled, recommended,
+#           projectors[] : label, file_name, size_bytes, compat, detail)
+
+# 2. Télécharger la quantisation retenue (202 : job de fond)
+curl -s -X POST "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"reference": "Qwen/Qwen3-8B-GGUF:Q4_K_M", "revision": "<revision de l'estimation>",
+       "ctx_size": 16384, "accept_license": true}'
+# Avec la vision : "vision": true (projecteur conseillé), ou "projector": "BF16"
+
+# 3. Suivre, lister, annuler
+curl -s "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s "$GW/admin/hub/pulls" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s -X DELETE "$GW/admin/hub/pulls/pull-0123456789" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+`"purpose": "draft"` télécharge un modèle **draft** pour le speculative decoding :
+le fichier est rangé et attesté de la même façon, mais **pas enregistré** comme
+modèle servi. Le job terminé donne son chemin dans `artifact_path`, à reporter
+dans `speculative.draft_path` du modèle cible (c'est ce que fait la console). La
+vérification « modèle déjà enregistré » ne s'applique pas à ce mode.
+
+`"vision": true` télécharge aussi le **projecteur multimodal** (mmproj) du dépôt
+et enregistre le modèle avec la capability `vision`, `mmproj_path` et
+`mmproj_sha256`. Sans `projector`, c'est celui que l'estimation recommande
+(`vision.recommended`). `compat` vient de l'en-tête distant du projecteur :
+`incompatible` quand sa dimension de sortie diffère de celle du modèle texte
+(llama-server refuserait le couple) ou qu'il n'encode pas d'images ; `unknown`
+quand la dimension n'a pas pu être lue (vérifiée au chargement). Le projecteur
+compte dans l'estimation mémoire. Refusé en 422 : `projector` sans `vision`,
+vision pour un draft ou pour une entrée du catalogue sans vision, dépôt sans
+projecteur, projecteur absent ou incompatible.
+
+Refus avant tout octet téléchargé : révision changée depuis l'estimation (409),
+contexte supérieur à celui du modèle ou estimation au-delà du budget (422),
+licence non acceptée (422), modèle déjà enregistré (409), dossier `hub/` non
+inscriptible par le service (409), autre téléchargement en cours (409). Un dépôt
+sans GGUF de confiance répond 422 avec `candidates`, les conversions de tiers à
+désigner explicitement. La quantisation conseillée est la plus fidèle qui tient
+dans le budget au contexte demandé (F16/BF16 seulement si le dépôt n'a rien
+d'autre). Une annulation conserve le partiel : relancé, le téléchargement le
+reprend. L'historique des jobs (20 derniers) vit en mémoire de la gateway.
+
+### Diagnostic et conseils par modèle
+
+La console ouvre, pour chaque modèle, un espace de travail (`#/models/<id>`) qui
+lit son GGUF, sa configuration, sa dernière mesure de chargement, ses métriques
+live et son trafic des 7 derniers jours, et en tire des **constats actionnables**.
+Mode local seulement (501 en cluster).
+
+```bash
+# Diagnostic complet (rien n'est modifié ni chargé)
+curl -s "$GW/admin/models/qwen3-32b/advice" -H "Authorization: Bearer $ADMIN_SECRET"
+# → gguf (architecture, couches, contexte entraîné, tokenizer, sampling de l'éditeur),
+#   memory (empreinte poste par poste, budget, marge, vram_gb recommandé),
+#   measured (relevé du dernier chargement), live, usage, drafts, findings[], summary
+
+# Chercher des drafts sur Hugging Face : chaque candidat est vérifié sur son
+# en-tête GGUF distant AVANT téléchargement (vocabulaire, taille relative)
+curl -s -X POST "$GW/admin/models/qwen3-32b/drafts/search" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"reference": "Qwen/Qwen3-1.7B"}'     # corps facultatif : dépôt en plus des familles connues
+# → candidates[] (provenance : curated | operator | discovered), problems[],
+#   searched[] (recherches « éditeur · famille »), explanation (pourquoi rien
+#   d'utilisable, sinon null), alternatives[] (constats sans téléchargement)
+```
+
+**Un constat** (`findings[]`) porte :
+
+- une **sévérité** : `blocker` (le modèle ne démarrera pas, ou pas dans le
+  budget), `warning` (comportement inattendu ou risqué), `opportunity` (gain
+  chiffré, qui tient dans le budget), `info` (piste à connaître). Un gain qui
+  ferait sortir du budget est rétrogradé en `info`, avec la raison ;
+- une **confiance** : `measured` (relevé du chargement ou métriques live),
+  `computed` (déduit de l'en-tête GGUF et de la configuration), `heuristic`
+  (règle d'expérience, à confirmer par un benchmark) ;
+- un **patch** facultatif : le diff exact de `llama_params`, `speculative` ou
+  `vram_gb`, au format de `PATCH /admin/models/{id}`. La console l'applique tel
+  quel ; `memory_delta_gb` et `fits_after` donnent son effet sur l'empreinte,
+  recalculée avec le patch appliqué ;
+- une **action** facultative : mesurer maintenant (`benchmark`), mesure de
+  référence en exclusivité (`baseline`), mesurer le gain du patch contre la
+  configuration actuelle (`ab_test`), chercher un draft sur Hugging Face, ou
+  copier une commande de conversion.
+
+Familles de constats :
+
+| Préfixe | Exemples |
+|---|---|
+| `memory.*` | ne tient pas (avec la combinaison la moins coûteuse qui tient : KV `q8_0`, experts MoE en RAM, contexte réduit), `vram_gb` sous- ou sur-déclaré, cache KV `q8_0`, experts MoE à ramener sur le GPU, prompt cache hôte pouvant dépasser le budget en mémoire unifiée (`memory.prompt_cache_ram`) |
+| `context.*` | contexte découpé par slot sans `kv_unified` alors que le trafic dépasse la part d'un slot, contexte au-delà de celui d'entraînement, marge pour un contexte plus long, contexte ramené par llama-server au chargement sous `ctx_size` (`context.reduced_at_load`, d'après `n_ctx` du dernier chargement), contexte au moins double de la plus grande requête vue alors que le modèle est évincé en boucle (`context.oversized_under_pressure`, patch `ctx_size` + `vram_gb` si au moins 1 Gio est libéré) |
+| `throughput.*` | des requêtes qui attendent un slot (attente p95 d'au moins 1 s sur le trafic chronométré, sinon concurrence reconstruite ou `requests_deferred`), trafic dominé par de longs prompts (`ubatch_size`), prompts longs presque entièrement recalculés (`throughput.prompt_cache_low`, information sans patch) |
+| `acceleration.*` | tête MTP présente, draft compatible déjà sur disque, familles de drafts sur Hugging Face, EAGLE-3 publié pour ce modèle (commande de conversion), `ngram-mod` ; pour un draft en place : incompatible (bloquant), trop gros, cache KV en f16, taux d'acceptation bas ou haut (pour un draft séparé : gain estimé, voir ci-dessous) |
+| `quality.*` | échantillonnage qui écrase celui recommandé par l'éditeur du GGUF, raisonnement mélangé au contenu |
+| `measurement.*` | aucune mesure réelle, ou mesure prise avec une autre configuration ; après un changement de `llama_params`, `speculative` ou `mmproj_path`, comparaison du trafic chronométré avant et après (`measurement.config_change`, voir ci-dessous) |
+| `stability.*` | d'après le [journal des incidents](#journal-des-incidents-dun-modèle) des 24 dernières heures : crashs répétés (cause probable d'après le signal : OOM killer pour SIGKILL, allocation refusée pour SIGABRT…), chargements en échec (dernier diagnostic), évictions LRU répétées, modèle déchargé pour inactivité puis rechargé au moins 3 fois (`stability.idle_thrash` : délais, coût de chaque retour, patch `idle_timeout_seconds` ; sans patch si le modèle est aussi évincé) |
+
+**Drafts : compatibilité vérifiée, jamais supposée.** llama-server refuse de
+démarrer si le draft n'a pas le vocabulaire de la cible : même type de
+tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à partir du
+token 5. Le conseiller applique cette règle sur les en-têtes GGUF : les fichiers
+de `ALLOWED_MODEL_DIRS` (sans les projecteurs ni les shards suivants), et, pour
+Hugging Face, l'en-tête lu à distance par plages, avant tout téléchargement. Un
+draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Les
+dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
+aucune conversion de tiers n'est retenue d'office.
+
+**Au-delà des familles connues.** La recherche sur Hugging Face part de trois
+sources, dans cet ordre : le dépôt saisi (`operator`), la table revue des
+familles (`curated`), puis une recherche sur le Hub (`discovered`). Celle-ci lit
+dans l'en-tête GGUF de la cible l'éditeur (`general.base_model.0.repo_url`, puis
+`general.organization`), la famille (nom du modèle de base coupé avant sa
+taille, puis `general.basename`) et la taille (`general.size_label`). Elle
+interroge au plus 3 fois l'API publique (`/api/models?author=…&search=…`, sans
+jeton, par le même transport et le même `DOWNLOAD_PROXY` que les
+téléchargements) : chez l'éditeur, ses dépôts de poids ; chez ggml-org, ses
+conversions GGUF. Les modèles au moins deux fois plus petits que la cible
+passent ensuite par le même chemin que ceux de la table (résolution éditeur
+puis ggml-org, lecture de l'en-tête distant, règle de llama.cpp). Au plus 8
+références sont vérifiées par recherche ; une référence découverte dont le
+fichier dépasse 25 % de la cible n'est pas lue à distance. Un dépôt qui n'existe
+qu'en conversion de tiers est cité dans `problems`, jamais proposé.
+
+**Rien d'utilisable ?** La réponse le dit (`explanation` : vocabulaire différent,
+trop gros, rien de vérifiable, ou aucune piste dans l'en-tête) et rend, dans
+`alternatives`, les accélérations qui ne demandent aucun téléchargement : tête
+MTP du fichier, tête EAGLE-3/DFlash publiée pour cette cible (commande de
+conversion), `ngram-mod`. Ce sont les mêmes constats que ceux du diagnostic,
+avec leur patch ; la console les propose sous la recherche.
+
+**Point d'équilibre d'un draft séparé.** Un taux d'acceptation bas ne condamne
+pas un draft léger, et un taux correct ne sauve pas un draft lourd. Quand le
+speculative est un `draft` dont les deux GGUF donnent leur taille, le conseiller
+estime l'accélération par la formule de Leviathan et al. (2023),
+`(1 - a^(g+1)) / ((1 - a)(g·c + 1))` : `a` est l'acceptation, `g` = `draft_max`,
+`c` le coût d'une passe du draft rapporté à celui de la cible. Il signale
+`acceleration.low_acceptance` quand ce gain est inférieur à 1, même au-dessus de
+35 % d'acceptation, et se tait quand il dépasse 1,05, même en dessous de 35 %
+(entre les deux, le seuil de 35 % reste la règle). `estimated_gain` et
+`cost_ratio` figurent dans `evidence`. **C'est une estimation** : `c` est le
+rapport des tailles de fichier (un proxy, qui sous-estime le coût d'une cible MoE
+dont seuls quelques experts sont lus par token) et `a` le rapport
+acceptés/proposés observé sur `/metrics`. Pour `mtp`, les n-grammes, ou sans
+taille connue, les seuils fixes (35 % et 75 %) restent en vigueur. Le gain réel se
+mesure par un test A/B du laboratoire de performance.
+
+**Cache KV du draft.** llama.cpp donne au draft le **même contexte** que la cible,
+mais garde son cache en f16 quel que soit celui de la cible. Les conseils et la
+console règlent donc `draft_cache_type_k/v` : celui de la cible s'il est
+quantisé, `q8_0` sinon. La cible vérifiant chaque token proposé, ce réglage ne
+change pas la sortie, seulement le taux d'acceptation dans le pire des cas.
+
+#### Journal des incidents d'un modèle
+
+Un échec de chargement ou un crash de llama-server laisse une trace qui survit à
+l'incident : la console affiche **Incidents récents** dans l'espace de travail
+du modèle, et un badge rouge (« a crashé il y a 2 h ») dans la liste des
+modèles, jusqu'à ce qu'un opérateur **acquitte**. Le journal garde aussi les
+chargements réussis (durée), les évictions LRU (au profit de quel modèle), les
+déchargements d'inactivité et les changements de configuration (clés
+modifiées), avec leur origine : `admin` (console), `v1` (requête API),
+`benchmark`, `lab`, `watchdog` (crash ou inactivité constatés hors requête).
+
+```bash
+# Derniers événements, le plus récent d'abord (limit : 1 à 200, défaut 50)
+curl -s "$GW/admin/models/qwen3-32b/events?limit=20" -H "Authorization: Bearer $ADMIN_SECRET"
+# → [{id, created_at, kind, source, detail, data: {returncode, exit, exit_hint,
+#     load_seconds, evicted_for, request_id, changed_keys, idle_seconds, node,
+#     reason}, acknowledged_at}]
+
+# Acquitter : le badge disparaît, les événements restent consultables
+curl -s -X POST "$GW/admin/models/qwen3-32b/events/ack" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+`GET /admin/status` porte, pour chaque modèle, `unacked_incidents` et
+`last_incident` (`kind`, `created_at`), lus en mémoire sans toucher à la base.
+`detail` est le diagnostic déjà assaini de llama-server (chemins et URL
+masqués) ; `request_id` permet de retrouver la requête dans les journaux du
+service. Aucun utilisateur, aucune clé, aucun prompt. Rétention : 90 jours, et
+200 événements par modèle au plus. En cluster, seuls les chargements vus par la
+gateway sont journalisés (succès, échec de placement ou du nœud) : les crashs
+sur un nœud restent dans les journaux du node-agent. Une copie déchargée parce
+que son nœud est en drain est journalisée `idle_unloaded` avec
+`data.reason = "drained"` (et `node`), sans `idle_seconds`.
+
+**Ce que le diagnostic lit, et ce qu'il ne lit pas.** Le trafic vient de
+`usage_log`, limité au modèle : horodatage, durée, tokens, code HTTP et, pour
+les requêtes que llama-server a chronométrées, quatre nombres (tokens du prompt
+servis par le cache, temps de traitement du prompt, temps de génération, délai du
+premier token), jamais l'utilisateur ni la clé, ni un prompt ou une réponse. La mesure de chargement est un relevé chiffré du journal
+de llama-server (tailles de buffers par périphérique), sans chemin ni texte
+libre. Rien n'est écrit tant qu'aucun patch n'est appliqué.
+
+**Forme des requêtes.** Sur au moins 30 requêtes chronométrées, le profil de
+trafic (`usage` de la réponse : `timed_requests`, `cache_hit_ratio`,
+`p50_wait_ms`, `p95_wait_ms`, `prefill_time_share`, `concurrency_from_timings`)
+donne la part du prompt servie par le cache de prompt, l'attente réelle d'une
+requête (durée de bout en bout moins traitement du prompt moins génération :
+slot libre, réseau) et la part du temps de calcul passée sur le prompt.
+`throughput.slots` s'appuie dessus : une requête sur vingt qui attend au moins
+une seconde lève le constat (confiance `measured`, durées p50 et p95 dans le
+texte), et un pic de concurrence reconstruit ne suffit plus quand les requêtes
+n'attendent pas. `throughput.prompt_cache_low` signale des prompts d'au moins
+2 048 tokens (médiane), dont le traitement prend la moitié du temps et que le
+cache sert à moins de 20 % : le préfixe des requêtes change à chaque appel (prompt
+système, outils ou historique instables côté client) ; c'est une information,
+sans patch. `measurement.config_change` compare, après un changement de
+`llama_params`, `speculative` ou `mmproj_path` (ceux qui relancent llama-server),
+le trafic chronométré avant le changement (depuis le changement précédent, au
+plus 7 jours) et après : vitesse de génération (tokens générés par seconde de
+génération), vitesse de prompt (tokens évalués par seconde, cache exclu), attente
+p95 et erreurs serveur (5xx). Il faut 30 requêtes chronométrées de chaque côté,
+sinon le conseiller se tait ; il avertit si la génération a perdu plus de 10 % ou
+si les erreurs serveur ont gagné 5 points (et au moins 3 requêtes), sinon il
+indique l'amélioration ou la stabilité. La mesure porte sur le trafic réel : deux
+périodes ne se ressemblent pas toujours, et le journal ne garde pas les anciennes
+valeurs, donc aucun patch de retour n'est proposé.
+
+**Limites.** Les durées de requête mesurent la latence de bout en bout, pas le
+temps passé dans un slot : sans chronométrage (lignes d'erreur, embeddings,
+runtime ancien, lignes d'avant la migration 6), la concurrence reconstruite est
+un majorant ; pour les lignes chronométrées elle ne compte que le temps réellement
+passé sur le GPU. Les
+gains de vitesse (draft, EAGLE-3, `ngram-mod`, `ubatch_size`) ne sont pas
+chiffrés d'avance : chaque conseil de vitesse porte l'action *Mesurer le gain
+(A/B)*, qui les mesure contre la configuration actuelle.
+
+### Mesure de performance et labo
+
+Deux outils, mode local seulement (501 en cluster) :
+
+| | Benchmark (*Mesurer*) | Labo (*Optimiser*, *Mesurer le gain*) |
+|---|---|---|
+| Route | `POST /admin/models/{id}/benchmark` | `POST /admin/models/{id}/experiments` |
+| Configuration mesurée | celle du registre, telle que servie | celle du registre (A) contre des variantes (B…) |
+| Service | continue : le modèle reste partagé | **interrompu** : modèle réservé, clients en 503 + `Retry-After` |
+| Résultat | débits, latences, VRAM calibrée, écart sur le run précédent | verdict par variante au-delà du bruit, recommandation chiffrée |
+
+**La charge** est la même pour les deux, et déterministe (texte synthétique à
+graine fixe, aucune donnée utilisateur, `cache_prompt: false`, `temperature: 0`,
+fin de génération ignorée) :
+
+1. échauffement (une requête courte, non comptée) ;
+2. génération : 3 passes de 256 tokens d'un flux seul, médiane et dispersion ;
+3. prompt : 2 passes à 512 tokens et à la **taille médiane des prompts du
+   trafic** (7 jours), envoyées en liste de tokens pour une taille exacte ;
+4. concurrence : autant de flux simultanés que de slots (`parallel`, 16 au
+   plus) pour le débit agrégé ; dans le labo, avec un trafic significatif, le
+   p95 de la concurrence observée (arrondi au-dessus, borné par le plus petit
+   `parallel` comparé), indiqué par `workload_spec.concurrency_source` ;
+5. labo seulement : une conversation synthétique de 4 tours, **cache de prompt
+   actif**, exécutée en dernier. `warm_cached_share` (par essai) est la part des
+   tokens resservis par le cache sur les tours suivant le premier. Le benchmark
+   ne la lance pas, pour ne pas évincer le cache des clients du modèle partagé.
+
+Les chiffres viennent des `timings` de llama-server (pas d'une horloge côté
+gateway). Les requêtes clientes servies pendant un benchmark sont comptées et
+signalées : le résultat est alors « perturbé ».
+
+**Le labo** réserve le modèle (drain des requêtes en cours, 409 si elles ne
+finissent pas, sauf `force`), relance llama-server pour chaque essai avec sa
+variante — jamais écrite au registre —, mesure la même charge, puis rend le
+modèle et le recharge avec la configuration du registre s'il servait avant.
+Une variante dont le plan mémoire ne tient pas n'est pas lancée.
+
+- `kind: "baseline"` : la configuration actuelle seule ; produit aussi le relevé
+  mémoire exact du chargement.
+- `kind: "ab"` : 1 à 4 `variants` (`{label, patch}`, le format des patchs du
+  conseiller).
+- `kind: "autotune"` : recherche par coordonnées, dans `max_trials` essais (6
+  par défaut, 12 au plus), sur : speculative (longueur de draft, désactivation,
+  drafts conseillés), experts MoE sur GPU, type du cache KV, Flash Attention,
+  `ubatch_size`, threads (si le CPU calcule), slots (objectif débit). Le
+  meilleur de chaque dimension est gardé pour la suivante.
+
+L'**objectif** décide de ce que « plus rapide » veut dire : `latency` (temps de
+réponse d'une requête type du trafic ; si le trafic rapporte la part de prompt
+servie par le cache, seule la part restante compte, plafonnée à 95 % et exposée
+par `objective.cache_ratio`), `decode`, `prefill`, `throughput` (débit
+agrégé), ou `auto` (débit si le trafic est réellement concurrent, latence
+sinon). Une variante n'est « plus rapide » que si son gain dépasse la somme des
+bruits mesurés de A et de B, et 3 % au moins. Un écart proche de ce seuil
+déclenche une seconde passe de la charge sur le même essai (`resampled`).
+Après les variantes, la configuration actuelle est remesurée (essai de
+**contrôle**, hors budget) : l'écart à la première mesure, `drift_pct`
+(chauffe, voisin GPU), relève le seuil des verdicts finaux, et retire la
+recommandation qu'il couvrirait. Chaque essai passe aussi une épreuve de
+**fidélité** (24 prompts fixes complétés en glouton, comparés aux réponses de
+la configuration actuelle) : `fidelity_pct` par essai, `fidelity_floor_pct`
+(accord de deux passes de la configuration actuelle) sur l'expérience, et
+`alters_output` quand un essai tombe à plus de 5 points sous ce plancher. Une
+variante dont `warm_cached_share` tombe à plus de 10 points sous celle de la
+configuration actuelle est signalée par une note, et l'auto-tune ne la retient
+pas. **Rien n'est appliqué** : la recommandation est un patch, appliqué depuis la
+console par `PATCH /admin/models/{id}`.
+
+```bash
+# Optimiser (6 essais, objectif choisi selon le trafic)
+curl -s -X POST "$GW/admin/models/qwen3-32b/experiments" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"kind": "autotune", "objective": "auto", "max_trials": 6}'
+
+# Mesurer un patch contre la configuration actuelle
+curl -s -X POST "$GW/admin/models/qwen3-32b/experiments" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"kind": "ab", "variants": [{"label": "ubatch 1024",
+       "patch": {"llama_params": {"ubatch_size": 1024}}}]}'
+
+# Suivre, annuler (le modèle est rendu aussitôt, sans rechargement)
+curl -s "$GW/admin/experiments/exp-…" -H "Authorization: Bearer $ADMIN_SECRET"
+curl -s -X POST "$GW/admin/experiments/exp-…/cancel" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+Une seule mesure à la fois sur la gateway (le GPU est partagé). Pendant une
+expérience, modifier, charger, décharger ou supprimer le modèle est refusé en
+409. Benchmarks et expériences (les 50 derniers par modèle et par type) et
+relevés mémoire du chargement sont conservés en SQLite : ils survivent aux
+redémarrages, et le premier benchmark qui suit se compare au dernier persisté.
+
+**Auto-tune planifié** (opt-in, `AUTOTUNE_SCHEDULE_*`, voir
+[deployment.md](deployment.md)). La gateway lance elle-même *Optimiser*
+(`kind: "autotune"`) quand elle est inactive depuis la période calme et que
+l'heure est parmi les plus calmes de la semaine, au plus une expérience à la
+fois, sur le modèle dont le dernier auto-tune réussi est le plus ancien (au
+plus une fois par intervalle, sauf configuration modifiée depuis). Ces
+expériences portent `origin: "scheduled"` dans l'historique ; rien n'est
+appliqué, la recommandation attend l'opérateur comme les autres. Un client qui
+demande le modèle pendant la mesure l'annule : il reçoit une fois 503 +
+`Retry-After`, la requête suivante recharge la configuration du registre.
+
+```bash
+# État : activé, dernière décision et sa raison, prochain modèle, dernier auto-tune par modèle
+curl -s "$GW/admin/autotune/schedule" -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+**Limites.** Le speculative n-gramme (`ngram-*`) n'est pas exploré par
+*Optimiser* : son gain vient des passages répétés du trafic réel, que la charge
+synthétique ne contient pas ; en A/B, il est mesuré avec cette réserve. La
+qualité des réponses n'est pas évaluée, mais leur **changement** est mesuré :
+*Optimiser* ne retient jamais une option qui modifie les réponses gloutonnes
+au-delà du plancher de fidélité (elle reste listée avec sa vitesse, et une note
+la nomme). En A/B, une variante demandée qui les modifie reste recommandée,
+avec cette réserve affichée. L'épreuve couvre 16 tokens sur des prompts
+synthétiques : un écart plus tardif ou propre au trafic réel lui échappe.
+
+### Fiches de configuration mesurées
+
+Chaque mesure du labo est un fait : ce matériel, ce runtime, ce fichier, cette
+configuration, cette vitesse. Une **fiche** l'exporte pour qu'une autre
+installation puisse l'essayer.
+
+```bash
+# Exporter (409 si la configuration actuelle n'a jamais été mesurée)
+curl -s "$GW/admin/models/qwen3-32b/config-card" -H "Authorization: Bearer $ADMIN_SECRET" > fiche.json
+# Essayer sur un autre hôte : lance une expérience A/B à une variante (202)
+curl -s -X POST "$GW/admin/models/qwen3-32b/config-card/trial" \
+  -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" -d @fiche.json
+```
+
+La console les propose dans la carte Performance (*Exporter la fiche*, *Essayer
+une fiche*). Mode local uniquement (501 en cluster), comme le labo.
+
+**Contenu** : `schema_version`, date, version de llama.cpp, résumé matériel (nom
+du GPU, VRAM, mémoire unifiée, cœurs, famille d'OS), identité du GGUF d'après son
+en-tête (architecture, nom publié, quantisation, taille en octets, SHA-256
+seulement s'il est attesté au registre : jamais calculé à la requête),
+configuration (`llama_params`, speculative sans fichier draft, `vram_gb`) et les
+mesures de CETTE configuration (dernier benchmark et dernière expérience :
+vitesses avec dispersion, mémoire relevée, dérive, plancher de fidélité).
+Un speculative à fichier draft porte l'identité du draft d'après son en-tête et
+`requires_draft: true`.
+
+**Jamais** : chemin de fichier, identifiant du modèle chez l'opérateur, nom
+d'hôte, UUID ou numéro de série de GPU, adresse IP, trafic, utilisateur, prompt.
+
+**Essai.** Une fiche importée n'est qu'une variante à mesurer : elle passe par le
+chemin d'un A/B ordinaire (validation du registre, contrôle mémoire,
+réservation), rien n'est écrit au registre, ses chiffres ne sont ni repris ni
+affichés comme vérité locale. Refus en 409 si les deux SHA-256 sont connus et
+diffèrent ; faute de preuve par hash, l'architecture et la taille du fichier
+doivent être identiques. Une fiche dont le speculative exige un draft est
+essayée sans cette partie, et la première note de l'expérience dit ce qui a été
+appliqué et ignoré. Le schéma est strict (champ inconnu refusé, tailles bornées).
 
 ### Registre des modèles (CLI)
 
@@ -565,6 +966,75 @@ La sémantique exacte dépend du mode :
 | Cluster | Durée de l'opération de chargement sur le node-agent, du `POST` initial à son état terminal (réseau et polling inclus), côté orchestrateur — cohérente avec l'histogramme labellisé par nœud |
 | Cluster, modèle déjà chargé sur le nœud | `null` : le chargement d'origine n'a pas été observé par l'orchestrateur, aucune valeur n'est inventée |
 
+### Cluster : nœuds, drain et maintenance
+
+En `CLUSTER_MODE=cluster`, `GET /admin/cluster` décrit chaque nœud : `online`,
+`draining`, `active_requests` (requêtes en vol sur l'ensemble de ses copies),
+`agent_version` et `protocol_version` annoncés par l'agent, `compatible`, VRAM
+annoncée par l'agent, ports libres et `loaded_models[]` (avec l'URL interne du
+`llama-server`, l'identité de génération, `idle_seconds` et `active_requests`
+par copie). En mode local la route répond `200` avec une liste vide.
+
+**Nœud incompatible.** `compatible: false` signale un agent joignable qui
+annonce un autre protocole que celui de la gateway (agent pas encore mis à
+jour : `protocol_version: 0`). Il est hors service comme un nœud hors ligne
+(`online: false`, aucun placement, aucune requête, non compté par `/ready`) mais
+`consecutive_failures` reste à `0` : ce n'est pas une panne réseau. Ses modèles
+chargés restent en place, sans être servis ni déchargés. Mettre l'agent à jour
+(les agents avant la gateway, voir
+[deployment.md](deployment.md#mise-à-jour-orchestrateur-et-agents)) : il revient
+en service au premier heartbeat compatible.
+
+**Drain d'un nœud.** Un nœud en drain ne reçoit plus aucun placement et ses
+copies ne sont plus confiées aux nouvelles requêtes : celles-ci sont servies
+par une copie ailleurs, chargée au besoin (la queue de capacité s'applique si
+aucun autre nœud n'a la place). Les requêtes en vol, streams compris, finissent
+normalement ; chaque copie est déchargée dès qu'elle n'a plus de requête active,
+même si son modèle est réglé `idle_timeout_seconds: 0`. Un chargement déjà
+lancé sur le nœud au moment du drain se termine, sert sa requête, puis est
+déchargé de la même façon.
+
+```bash
+# Mettre en drain (idempotent) : renvoie l'entrée du nœud
+curl -s -X POST "$GW/admin/cluster/nodes/dgx-spark-b/drain" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+# → {"node_id": "dgx-spark-b", "online": true, "draining": true,
+#    "active_requests": 3, "loaded_models": [...], ...}
+
+# Sortir du drain (idempotent) : routage normal, rien n'est rechargé d'avance
+curl -s -X DELETE "$GW/admin/cluster/nodes/dgx-spark-b/drain" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+Nœud inconnu : `404`. Mode local : `501`. La bascule par l'API est un état
+runtime, **perdu au redémarrage de la gateway** ; la forme durable est la clé
+`draining: true` du nœud dans `nodes.yaml` (lue au démarrage, voir
+[deployment.md](deployment.md)). Un cluster dont tous les nœuds en ligne sont
+en drain refuse les requêtes par le `503` habituel « aucun placement » (message
+mentionnant le drain), comme un cluster entièrement hors ligne ; un modèle
+`pin_to_node` sur un nœud en drain est refusé de la même façon.
+
+**Procédure de maintenance d'un nœud** (mise à jour du node-agent, du pilote ou
+du `llama-server`) :
+
+1. `POST /admin/cluster/nodes/<id>/drain`.
+2. Attendre que l'entrée du nœud dans `GET /admin/cluster` affiche
+   `active_requests == 0` **et** `loaded_models` vide. La gateway décharge chaque
+   copie à la fin de sa dernière requête ; une copie qu'elle n'a pas pu
+   décharger (nœud occupé, unload non confirmé) est retentée à chaque
+   heartbeat.
+3. Mettre à jour le nœud (agent, runtime), puis vérifier qu'il revient
+   `online: true`.
+4. `DELETE /admin/cluster/nodes/<id>/drain`.
+
+Depuis la console (**Système & Cluster**), les étapes 1 et 4 sont les boutons
+*Drainer* et *Reprendre* du nœud ; l'étape 2 est atteinte quand son statut passe
+de *En drain* à *Vidé* (la table se rafraîchit seule pendant le drain).
+
+Pour une maintenance qui doit survivre à un redémarrage de la gateway, poser
+`draining: true` dans `nodes.yaml`, redémarrer, puis retirer la clé une fois le
+nœud rétabli.
+
 ### Surveiller la VRAM GPU
 
 ```bash
@@ -609,14 +1079,26 @@ via leur port respectif (localement uniquement) :
 # Port attribué dynamiquement (8081 = premier modèle chargé, 8082 = second, etc.)
 curl http://127.0.0.1:8081/metrics
 
-# Métriques intéressantes :
-# llamacpp:prompt_tokens_total        — tokens en entrée traités
-# llamacpp:tokens_predicted_total     — tokens générés
-# llamacpp:tokens_per_second          — débit en génération
-# llamacpp:kv_cache_usage_ratio       — taux d'utilisation du KV cache (0–1)
-# llamacpp:requests_processing        — requêtes en cours
-# llamacpp:requests_deferred          — requêtes en attente de slot
+# Métriques intéressantes (noms du llama-server épinglé, b13079) :
+# llamacpp:prompt_tokens_total                 — tokens de prompt traités
+# llamacpp:prompt_tokens_cached_total          — tokens de prompt servis par le cache
+# llamacpp:tokens_predicted_total              — tokens générés
+# llamacpp:predicted_tokens_seconds            — débit en génération
+# llamacpp:requests_processing                 — requêtes en cours
+# llamacpp:requests_deferred                   — requêtes en attente de slot
+# llamacpp:n_busy_slots_per_decode             — slots occupés par passe de décodage
+# llamacpp:n_tokens_max                        — plus longue séquence vue
+# llamacpp:spec_decode_num_draft_tokens_total  — tokens draftés (speculative)
+# llamacpp:spec_decode_num_accepted_tokens_total — tokens draftés acceptés
 ```
+
+> `llamacpp:kv_cache_usage_ratio` et `llamacpp:kv_cache_tokens` ne sont plus
+> publiés par le runtime épinglé. La gateway garde les clés JSON
+> `kv_cache_usage_ratio` / `kv_cache_tokens` pour les clients existants, mais
+> elles valent `null` ; `busy_slots_per_decode`, `n_tokens_max` et
+> `requests_deferred` les remplacent pour dimensionner slots et contexte. Les
+> anciens noms (`tokens_per_second`, `n_tokens_drafted_total`…) restent lus en
+> repli pour un runtime plus ancien.
 
 Ces métriques sont également disponibles en JSON via le gateway (indexées par model_id),
 ce qui évite d'avoir à ouvrir un accès direct à llama-server :
@@ -627,16 +1109,24 @@ curl -s "$GW/admin/metrics/llama" \
 # Exemple de réponse avec deux modèles chargés :
 # {
 #   "llama-3.3-70b-instruct": {
-#     "kv_cache_usage_ratio": 0.12,
-#     "kv_cache_tokens": 3932,
+#     "kv_cache_usage_ratio": null,
+#     "kv_cache_tokens": null,
 #     "requests_processing": 1.0,
 #     "requests_deferred": 0.0,
 #     "tokens_per_second": 18.4,
+#     "prompt_tokens_seconds": 912.0,
 #     "prompt_tokens_total": 45230.0,
-#     "tokens_predicted_total": 12880.0
+#     "prompt_tokens_cached_total": 61004.0,
+#     "prompt_cache_hit_ratio": 0.574,
+#     "tokens_predicted_total": 12880.0,
+#     "n_tokens_max": 21342.0,
+#     "busy_slots_per_decode": 1.7,
+#     "speculative_acceptance_ratio": 0.71,
+#     "speculative_drafts_total": 2210.0,
+#     "speculative_mean_accepted": 3.4
 #   },
 #   "llama-3.1-8b-instruct": {
-#     "kv_cache_usage_ratio": 0.05,
+#     "tokens_per_second": 62.1,
 #     ...
 #   }
 # }
@@ -665,10 +1155,14 @@ Métriques exposées (noms exacts) :
 | `eva_gpu_probe_success` | gauge | `node` | Dernier inventaire GPU exploitable (`1`) ou indisponible (`0`) |
 | `eva_gpu_memory_total_bytes` / `eva_gpu_memory_used_bytes` / `eva_gpu_memory_available_bytes` | gauge | `node`, `gpu_uuid` | Mémoire des seuls GPU sélectionnés par `CUDA_VISIBLE_DEVICES` |
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
-| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) |
+| `eva_model_load_failures_total` / `eva_model_crashes_total` / `eva_model_evictions_total` | counter | `model` | Échecs de chargement, crashs de llama-server en service, évictions LRU, depuis le démarrage de la gateway ([journal](#journal-des-incidents-dun-modèle)) |
+| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le runtime épinglé, qui ne la publie plus |
 | `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
 | `eva_llama_requests_deferred` | gauge | `model` (+ `node`) | Requêtes en attente de slot |
+| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage : la concurrence réellement servie, à comparer à `parallel` |
+| `eva_llama_prompt_cache_hit_ratio` | gauge | `model` (+ `node`) | Part des tokens de prompt servis par le cache de prompt (0–1) |
+| `eva_llama_speculative_acceptance_ratio` | gauge | `model` (+ `node`) | Part des tokens draftés acceptés par la cible (0–1), absente sans speculative decoding |
 
 Robuste par construction : chaque source indisponible (aucun modèle, pas de
 `nvidia-smi`, mode cluster, DB vide) est silencieusement omise, sauf le statut
@@ -711,7 +1205,8 @@ eva usage-report --month 2025-03 --summary
 # │ carol        │       15 │        18,200 │         41,022 │      59,222 │            4100 │
 # └──────────────┴──────────┴───────────────┴────────────────┴─────────────┴─────────────────┘
 
-# API REST — résumé mars 2025
+# API REST — résumé mars 2025. Une date de fin seule (`to_date=2025-03-31`)
+# inclut toute la journée (UTC) ; une date-heure reste une borne exacte.
 curl -s "$GW/admin/usage/summary?from_date=2025-03-01&to_date=2025-03-31" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 ```
@@ -841,6 +1336,7 @@ COR-004 pour *toutes* les opérations admin qui déchargent un modèle :
 | `DELETE /admin/models/{id}` | avant la suppression du registre |
 | `PATCH /admin/models/{id}` avec `enabled: false` | oui |
 | `PATCH /admin/models/{id}` avec `llama_params` | oui (hot-reload) |
+| `PATCH /admin/models/{id}` avec `idle_timeout_seconds` seul | non : lu au prochain chargement (local) ; en cluster, appliqué au tour d'inactivité suivant, sans recharger la copie |
 | `POST /admin/unload` | tous les modèles chargés |
 
 Déroulé d'une de ces opérations :
@@ -870,6 +1366,19 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 #           interrompre les générations en cours. Réessayez plus tard, ou passez
 #           force=true pour interrompre explicitement les requêtes actives."}
 ```
+
+En cluster, un chargement du modèle **en cours** sur un nœud en ligne est
+**annulé** par ces routes (CLU-009) : l'agent arrête le `llama-server` en
+démarrage et rend port et VRAM, puis l'unload se termine (`200`). La requête
+qui attendait ce chargement reçoit un `503` de chargement ordinaire, sans
+basculer sur un autre nœud ; le modèle reste rechargeable aussitôt (l'annulation
+n'est pas mémorisée comme un échec du modèle). Un `409` subsiste si l'agent
+refuse l'annulation — agent antérieur au protocole 2, ou annulation encore en
+cours de nettoyage (au-delà de 20 s) : réessayer. Ce refus n'est pas une panne
+de nœud, ne marque pas `unload_uncertain` et ne libère aucune VRAM. Une
+annulation que le nœud ne confirme pas (injoignable) répond `503`. Le même
+comportement s'applique à la désactivation, à la suppression et au changement
+de paramètres d'un modèle, qui le déchargent.
 
 Un `503` sur ces routes garde son sens habituel : échec technique du
 déchargement, pas un conflit. En cluster, un agent qui ne confirme pas la
@@ -1030,8 +1539,16 @@ curl -s -X PATCH "$GW/admin/models/llama-3.3-70b-instruct" \
 | `cache_type_v` | str | `q8_0` | Quantisation du KV cache (V) |
 | `flash_attn` | bool | true | Flash Attention 2 (Ada Lovelace) |
 | `threads` | int | 8 | Threads CPU pour le calcul |
-| `threads_http` | int | 4 | Threads HTTP de llama-server |
+| `threads_http` | int | 4 | Threads HTTP de llama-server ; au moins `parallel + 4` est passé au lancement (plancher, voir `docs/architecture.md`) |
 | `cpu_moe` | bool | false | **MoE uniquement** — déporte les experts FFN sur RAM CPU |
+| `n_cpu_moe` | int \| null | null | **MoE** — experts des N **premières** couches sur CPU (`--n-cpu-moe N`) ; exclusif avec `cpu_moe` |
+| `kv_unified` | bool | false | KV cache partagé entre slots (`--kv-unified`) |
+| `jinja` | bool | false | Force `--jinja`. Jinja est **déjà actif par défaut** dans le llama-server épinglé : `false` ne le désactive pas |
+| `reasoning_format` | str \| null | null | `auto`, `deepseek` ou `none` (`--reasoning-format`) ; null = défaut llama-server (`auto`) |
+| `slot_prompt_similarity` | float \| null | null | Réutilisation de slot de prompt cache, [0, 1] (`--slot-prompt-similarity`) |
+| `cache_ram_mib` | int \| null | null | Plafond du **prompt cache en RAM hôte**, en Mio (`--cache-ram`), de -1 à 1 048 576 ; null = défaut de llama-server (**8192 Mio par instance**, tag b13079), -1 = sans limite, 0 = désactivé. Rempli au fil des requêtes, non compté dans `vram_gb` : sur mémoire unifiée (Apple Silicon, GB10), c'est la même RAM que le modèle |
+| `no_mmap` | bool | false | Chargement sans mmap (`--load-mode none` ; l'ancien `--no-mmap` n'existe plus) |
+| `temp`, `top_p`, `top_k`, `min_p`, `presence_penalty` | nombre \| null | null | Défauts de sampling côté serveur (`--temp`, `--top-p`…), surchargés par la requête cliente |
 
 > **`cpu_moe: true`** est indispensable pour les modèles MoE (Mixtral, Qwen-MoE, MiniMax…)
 > quand les experts ne tiennent pas en VRAM. Sans ce flag, llama-server alloue tous les
@@ -1039,36 +1556,76 @@ curl -s -X PATCH "$GW/admin/models/llama-3.3-70b-instruct" \
 > doit correspondre à l'utilisation **avec** `cpu_moe` (uniquement les couches attention +
 > embeddings restent en GPU).
 
-#### Speculative decoding MTP (`speculative`) — YAML uniquement
+#### Speculative decoding (`speculative`)
 
-Le bloc `speculative` active le **Multi-Token Prediction** (tête intégrée au GGUF,
-sans modèle draft séparé). Il se déclare **par édition manuelle de `models.yaml`** —
-il n'est pas encore exposé via l'API admin (pas de champ `speculative` dans le corps
-POST/PATCH). Après édition, redémarrer le gateway (le registre relit `models.yaml` au
-démarrage) ; le modèle sera lancé avec les nouveaux flags `--spec-*` à son prochain
-chargement (au besoin `POST /admin/models/{id}/unload` puis `/load`).
+Le bloc `speculative` accélère le décodage. Il se déclare dans `models.yaml` ou via
+l'API admin (champ `speculative` de `POST /admin/models` et `PATCH /admin/models/{id}`,
+`null` pour le retirer) et s'applique au **prochain chargement** du modèle.
+
+| `type` | Principe | VRAM en plus |
+|--------|----------|--------------|
+| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM…) | aucune |
+| `draft` | Petit modèle GGUF séparé de la même famille (`draft_path`) | celle du draft |
+| `eagle3` | Tête EAGLE-3 convertie contre la cible (`draft_path`) ; `--spec-type draft-eagle3` | celle de la tête |
+| `dflash` | Tête DFlash convertie contre la cible (`draft_path`) ; `--spec-type draft-dflash` | celle de la tête |
+| `ngram-mod` | N-grammes du contexte ; config de référence de llama.cpp, idéale code et agents | aucune |
+| `ngram-simple` | N-grammes du contexte, version simple | aucune |
+| `ngram-cache` | Cache de n-grammes, **aucun réglage** (8 tokens draftés par étape) | aucune |
+
+**Chaque type n'accepte que les réglages qui ont un effet** sur llama-server. Un
+réglage sans effet pour le type (par ex. `draft_max` avec `ngram-cache`) est refusé
+en 422 au lieu d'être ignoré en silence :
+
+| Champ | Défaut | `mtp` / `draft` | `ngram-mod` | `ngram-simple` |
+|-------|--------|-----------------|-------------|----------------|
+| `draft_max` | 16 | `--spec-draft-n-max` | `--spec-ngram-mod-n-max` (≤ 1024) | — |
+| `draft_min` | 0 | `--spec-draft-n-min` | `--spec-ngram-mod-n-min` | — |
+| `draft_p_min` | 0.0 | `--spec-draft-p-min` | — | — |
+| `ngram_n` | null | — | `--spec-ngram-mod-n-match` (≤ 1024) | `--spec-ngram-simple-size-n` (≤ 1024) |
+| `ngram_m` | null | — | — | `--spec-ngram-simple-size-m` (≤ 1024) |
+| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft` seulement) | — | — |
+
+Spécifiques à `draft`, `eagle3` et `dflash` : `draft_path` (obligatoire, dans
+`ALLOWED_MODEL_DIRS`), `draft_sha256` (attestation fail-closed, recommandée) et
+`draft_gpu_layers` (`--spec-draft-ngl`, défaut 999). La gateway émet
+`--spec-type draft-simple` pour `draft`, `draft-eagle3` pour `eagle3` et
+`draft-dflash` pour `dflash` : sans lui, llama-server charge le fichier **mais ne
+drafte jamais**.
+
+**Têtes EAGLE-3 et DFlash.** Elles se lancent comme dans
+`docs/speculative.md` de llama.cpp au tag épinglé : le GGUF de la tête se passe par
+`--spec-draft-model` (`-md`), après conversion avec
+`convert_hf_to_gguf.py … --target-model-dir <cible HF>`, qui lui fait hériter du
+tokenizer de la cible. La règle de compatibilité de vocabulaire des drafts séparés
+ne s'applique donc pas à elles. Seuls `draft_max` (borné à la taille de bloc de la
+tête pour DFlash), `draft_path`, `draft_sha256`, `draft_gpu_layers` et
+`draft_cache_type_k/v` sont admis : la documentation n'associe ni `draft_min` ni
+`draft_p_min` à ces types, ils sont refusés. **Non éprouvé ici** : le lancement suit
+la documentation du runtime épinglé et les flags sont vérifiés contre son `--help`
+(`test_llama_server_flags_pinned.py`), mais aucune tête convertie n'a été chargée
+avec cette gateway (même réserve que pour MTP, OPS-029). Le conseiller ne les
+propose pas avec un patch : il décrit la conversion, la déclaration reste manuelle.
 
 ```yaml
-    speculative:
-      type: mtp        # seul type supporté
-      draft_max: 16    # --spec-draft-n-max : nb de tokens draftés (défaut 16)
-      draft_min: 0     # --spec-draft-n-min (optionnel, défaut 0)
-      draft_p_min: 0.0 # --spec-draft-p-min (optionnel, défaut 0.0)
+    speculative:              # code et agents, 0 VRAM (preset « Vitesse Max »)
+      type: ngram-mod
+      ngram_n: 24             # --spec-ngram-mod-n-match
+      draft_min: 48           # --spec-ngram-mod-n-min
+      draft_max: 64           # --spec-ngram-mod-n-max
 ```
 
-| Champ | Type | Défaut | Description |
-|-------|------|--------|-------------|
-| `type` | str | `mtp` | Type de speculative (seul `mtp` supporté) |
-| `draft_max` | int | 16 | Nb de tokens draftés par étape (`--spec-draft-n-max`) |
-| `draft_min` | int | 0 | Minimum de draft tokens (`--spec-draft-n-min`) |
-| `draft_p_min` | float | 0.0 | Proba min d'acceptation greedy (`--spec-draft-p-min`) |
-
-> **VRAM inchangée** : la tête MTP est dans le même GGUF, donc `vram_gb` reste
-> l'empreinte du modèle seul (aucun second modèle à charger).
-> **Prérequis** : le binaire `llama-server` doit supporter `--spec-type`
-> (vérifier avec `llama-server --help | grep spec`). En cluster, c'est le binaire
-> de chaque **node** qui doit le supporter. Le bloc `speculative` est visible dans
-> `GET /admin/status` une fois le modèle chargé.
+> **VRAM** : `mtp` et `ngram-*` n'ajoutent rien. Avec `draft`, `eagle3` ou
+> `dflash`, inclure l'empreinte du fichier chargé à part dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
+> contexte de la cible (`ctx_size`), en f16 sauf `draft_cache_type_k/v` (pour une
+> tête, ce KV est estimé d'après son propre en-tête, sans mesure). Le
+> [diagnostic](#diagnostic-et-conseils-par-modèle) chiffre les deux.
+> **Compatibilité llama.cpp** : la correspondance ci-dessus est celle du
+> llama-server épinglé (`gateway/bootstrap/runtime_pins.py`). Les anciens flags
+> `--draft-max`, `--draft-min`, `--spec-ngram-size-n/-m` et `--no-mmap` en ont été
+> retirés et font échouer le démarrage ; le test
+> `tests/test_llama_server_flags_pinned.py` vérifie chaque commande émise contre la
+> sortie `--help` du binaire épinglé. En cluster, chaque **node** doit exécuter la
+> même version. Le bloc `speculative` est visible dans `GET /admin/status`.
 
 ### Ce qu'une mutation admin fait à `models.yaml` (COR-020)
 
@@ -1180,8 +1737,18 @@ curl -s -X POST "$GW/admin/models" \
 - `vram_gb` doit être strictement supérieur à 0 et au plus le budget VRAM net
 - les types sont stricts, les champs inconnus sont refusés et `capabilities` ne
   peut contenir que `text_generation`, `streaming`, `tool_calls`, `vision`, `embeddings`
-- `sha256`, `load_timeout_seconds`, `speculative`, `mmproj_path` et
-  `mmproj_sha256` sont acceptés et persistés comme dans `models.yaml`
+- `sha256`, `load_timeout_seconds`, `idle_timeout_seconds`, `pin_to_node`,
+  `speculative`, `mmproj_path` et `mmproj_sha256` sont acceptés et persistés
+  comme dans `models.yaml`. `idle_timeout_seconds` : absent ou `null` =
+  `IDLE_TIMEOUT_SECONDS`, `0` = jamais déchargé pour inactivité (l'éviction LRU
+  s'applique toujours), sinon de 1 à 86 400 s ; mêmes règles en cluster, où la
+  gateway décharge elle-même les copies inactives sur les nœuds
+- `pin_to_node` (cluster) : id d'un nœud de `nodes.yaml`, même grammaire qu'un id
+  de modèle. Le modèle n'est placé et servi que sur ce nœud ; nœud inconnu, hors
+  ligne ou en drain ⇒ refus immédiat (`503`, jamais d'attente de capacité ni de
+  repli ailleurs). Un `PATCH` le change ou le retire (`null`) sans décharger le
+  modèle : une copie restée sur un autre nœud n'est plus servie et redevient
+  évictable. Ignoré, sans erreur, en mode local
 
 **Pour un modèle vision**, fournir le projecteur et son empreinte via l'API ou
 dans `models.yaml` :
@@ -1262,7 +1829,7 @@ Toutes les routes `/admin/*` sont restreintes aux IP du réseau privé par nginx
 | `POST` | `/admin/users` | Créer un utilisateur |
 | `GET` | `/admin/users` | Lister tous les utilisateurs |
 | `GET` | `/admin/users/{username}` | Détail d'un utilisateur |
-| `PATCH` | `/admin/users/{username}` | Modifier un utilisateur |
+| `PATCH` | `/admin/users/{username}` | Modifier un utilisateur (`email` ou `notes` à `null` ou vide : effacés) |
 | `DELETE` | `/admin/users/{username}` | **Anonymiser** un utilisateur — RGPD, **irréversible**. La ligne et l'historique `usage_log` sont conservés, les données personnelles effacées, les clés révoquées ([détail](#anonymiser-un-utilisateur-droit-à-leffacement-rgpd)) |
 
 ### Clés API
@@ -1320,6 +1887,9 @@ curl -s "$GW/admin/models" \
 | Méthode | Route | Description |
 |---------|-------|-------------|
 | `GET` | `/admin/status` | Budget VRAM + état de tous les modèles |
+| `GET` | `/admin/cluster` | Cluster : état de chaque nœud (`draining`, `active_requests`, copies chargées) |
+| `POST` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : mettre un nœud en drain — idempotent, `404` si inconnu, `501` en local ([procédure](#cluster--nœuds-drain-et-maintenance)) |
+| `DELETE` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : sortir un nœud du drain — idempotent |
 | `POST` | `/admin/unload` | Décharger tous les modèles chargés (`409` si une génération est active) |
 
 ### Endpoints d'inférence exposés aux utilisateurs
@@ -1511,7 +2081,7 @@ Contrôles structurels, partagés avec `GET /ready` (module `readiness.py`) :
 |---|---|---|
 | `models_config` | `models.yaml` présent et lisible | contrôlé |
 | `enabled_models` | au moins un modèle activé | contrôlé |
-| `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
+| `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` comme `INTERNAL_API_KEY` (mode local) d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
 | `llama_server_binary` | binaire présent et exécutable | `skip` (vit sur les nœuds) |
 | `model_files` | GGUF et projecteurs présents et lisibles | `skip` (vivent sur les nœuds) |
 | `database` | répertoire et fichier SQLite inscriptibles | contrôlé |
@@ -2300,9 +2870,10 @@ link-local, réseaux privés, adresses non globales et réponses DNS mixtes sont
 refusés. La connexion TCP est épinglée sur la résolution contrôlée tout en
 gardant le hostname d'origine pour SNI et le certificat TLS. Le transport ne
 consulte pas les variables de proxy de l'environnement : seul un proxy désigné
-par l'appelant est suivi, par tunnel `CONNECT` — `setup`, `runtime install` et
-`models pull` le lisent dans `DOWNLOAD_PROXY`, sinon dans le `https_proxy` de
-l'opérateur, et la résolution des noms revient alors au proxy
+par l'appelant est suivi, par tunnel `CONNECT` — `setup`, `runtime install`,
+`models pull` et la console (`/admin/hub/*`) le lisent dans `DOWNLOAD_PROXY`,
+sinon dans le `https_proxy` du processus, et la résolution des noms revient
+alors au proxy
 ([deployment.md](deployment.md#derrière-un-proxy-sortant)). Une empreinte SHA-256
 reste obligatoire en aval : le contrôle réseau et l'intégrité de l'artefact
 protègent deux risques distincts.

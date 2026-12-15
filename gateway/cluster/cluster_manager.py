@@ -3,15 +3,24 @@ ClusterManager — orchestrateur multi-nœuds.
 
 Responsabilités :
   - Maintenir un état par nœud (online/offline, modèles chargés, VRAM)
-  - Lancer et maintenir le heartbeat de chaque nœud
-  - Choisir le nœud cible via scheduler.pick_node (best-fit + éviction LRU)
-  - Charger / décharger des modèles en délégant aux agents via NodeClient
+  - Lancer et maintenir le heartbeat de chaque nœud, et sonder à chaque tour
+    le plan de données (GET /health direct vers chaque llama-server routé)
+  - Choisir le nœud cible via scheduler.pick_node (best-fit + éviction LRU),
+    avec une queue d'admission bornée quand seule la capacité manque
+  - Charger / décharger des modèles en délégant aux agents via NodeClient,
+    y compris le déchargement d'inactivité (les agents ne voient pas le trafic)
+  - Drain opérable d'un nœud (nodes.yaml ou API admin) et `pin_to_node` :
+    ni placement ni nouvelle requête sur un nœud en drain ou hors pin
+  - Garde de protocole : un agent qui annonce un `protocol_version` différent
+    de NODE_PROTOCOL_VERSION est hors service (traité comme offline, sans
+    compter comme une panne réseau) jusqu'à son premier health compatible
   - Retourner un ClusterModelHandle compatible avec l'interface ServerManager
     attendue par proxy.py (pin/unpin/llama_url/.model)
 
 Interface publique (même forme que LocalModelManager) :
   ensure_model_loaded(model_id)    → ClusterModelHandle
   unload_model(model_id)
+  set_node_draining(node_id, bool) → entrée de cluster_status() (cluster seul)
   shutdown()
   status()
   registry                         → ModelRegistry
@@ -20,29 +29,47 @@ Concurrence :
   - asyncio.Lock global uniquement pour les snapshots/mutations en mémoire ;
   - un lock par nœud sérialise load/unload ;
   - un lock par modèle déduplique les chargements concurrents ;
-  - aucun I/O réseau long n'est effectué sous le lock global.
+  - aucun I/O réseau long n'est effectué sous le lock global ;
+  - ordre de prise : lock modèle → operation_lock du nœud → lock global ;
+    exception voulue : l'unload admin envoie l'annulation d'un chargement en
+    cours (CLU-009) AVANT d'attendre le lock modèle, que le chargeur tient
+    pendant tout le chargement ;
+    la sonde data-plane ne prend aucun lock pendant ses I/O, le déchargement
+    d'inactivité (et la convergence du drain, qui le réutilise) n'attend
+    jamais un operation_lock occupé, et une attente de capacité ne tient ni
+    lock ni pin.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import NoReturn
+from typing import Iterable, NoReturn
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from model_registry import ModelDefinition, ModelRegistry
-from telemetry import MODEL_LOAD_SECONDS
+import httpx
+
+import model_events
+from aio_compat import wait_for
+from capacity_errors import CapacityQueueFull, CapacityQueueTimeout
+from config import settings
+from model_registry import GATEWAY_ONLY_KEYS, ModelDefinition, ModelRegistry
+from server_manager import admin_load_error_message
+from telemetry import CAPACITY_QUEUE_SECONDS, MODEL_LOAD_SECONDS
 
 from .node_client import NodeClient, NodeUnreachableError, NodeProtocolError
 from .node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadResponse,
     ModelStateOnNode,
     NodeHealth,
     deployment_digest,
 )
 from .scheduler import (
+    CapacityUnavailableError,
     EvictionPlan,
     LoadedModelSnapshot,
     ModelToPlace,
@@ -52,6 +79,41 @@ from .scheduler import (
 )
 
 log = logging.getLogger(__name__)
+
+# Série maximale de statuts HTTP transitoires (5xx, 408/425/429) tolérés d'affilée
+# pendant le poll d'une opération : au-delà, l'agent est traité comme incertain
+# (comportement historique) au lieu de tenir les locks jusqu'à l'échéance.
+_POLL_TRANSIENT_STREAK_MAX = 5
+# Attente (s) d'un nœud occupé avant de replanifier ailleurs : un status()
+# réconcilié ne tient le lock que le temps d'un RPC.
+_BUSY_NODE_GRACE_SECONDS = 1.0
+# Le heartbeat ne patiente qu'un instant sur l'operation_lock d'un nœud.
+_HEARTBEAT_LOCK_WAIT_SECONDS = 0.05
+# Libellé `node` de CAPACITY_QUEUE_SECONDS : la queue cluster est globale.
+_QUEUE_METRIC_NODE = "cluster"
+# `agent_version` est une chaîne libre de l'agent : bornée avant d'être
+# conservée, journalisée et exposée par /admin/cluster.
+_AGENT_VERSION_MAX = 64
+
+
+def _runtime_definition(model: ModelDefinition) -> dict:
+    """
+    Définition d'EXÉCUTION envoyée à l'agent et hachée dans le digest de
+    déploiement : `to_dict()` sans les clés propres à la gateway
+    (`GATEWAY_ONLY_KEYS` : `pin_to_node`, `idle_timeout_seconds`).
+
+    Changer le pin ou le délai d'inactivité ne change pas le processus lancé :
+    la copie déjà chargée reste la même génération (aucun rechargement, aucun
+    503 « génération en service » pendant un stream), et une copie hors pin
+    devient un simple doublon évictable. Un agent non encore mis à jour, qui
+    refuse toute clé inconnue, accepte aussi cette définition (mise à jour
+    nœud par nœud).
+    """
+    return {
+        key: value
+        for key, value in model.to_dict().items()
+        if key not in GATEWAY_ONLY_KEYS
+    }
 
 
 class ClusterUnloadUncertainError(RuntimeError):
@@ -105,6 +167,22 @@ class ClusterLoadAbandonedError(RuntimeError):
         )
 
 
+class ClusterLoadCancelledError(RuntimeError):
+    """
+    Chargement annulé par un déchargement admin (CLU-009). Ni échec du modèle
+    (aucun cache négatif), ni panne du nœud, ni motif de failover : la requête
+    qui l'attendait reçoit l'échec de chargement ordinaire (503).
+    """
+
+    def __init__(self, model_id: str, node_id: str) -> None:
+        self.model_id = model_id
+        self.node_id = node_id
+        super().__init__(
+            f"Le chargement du modèle '{model_id}' a été annulé par un "
+            "déchargement administrateur ; réessayez."
+        )
+
+
 # Statuts d'un `failed` agent qui décrivent la capacité du nœud ou une course
 # transitoire, pas le modèle : jamais mémorisés comme échec du modèle.
 _TRANSIENT_FAILURE_STATUSES = frozenset({409, 429, 503})
@@ -144,8 +222,21 @@ class ClusterModelLoadFailedError(RuntimeError):
         return self.error_status not in _TRANSIENT_FAILURE_STATUSES
 
 
+class _UnloadRefused(RuntimeError):
+    """L'agent refuse l'unload (409) : un chargement du modèle est en cours."""
+
+
 class _StaleGenerationBlocked(NoPlacementError):
     """Aucun placement : le seul nœud possible sert encore l'ancienne génération."""
+
+
+class _CapacityBlocked(RuntimeError):
+    """
+    Placement refusé pour la seule capacité (copies pinnées ou en chargement) :
+    il réussirait après un unpin ou un déchargement. `ensure_model_loaded` met
+    alors la demande en queue ; queue désactivée, ce refus remonte tel quel
+    (même message qu'avant la queue).
+    """
 
 
 # ── État interne par modèle chargé sur un nœud ───────────────────────────────
@@ -174,6 +265,9 @@ class _LoadedInfo:
     deployment_digest: str = ""
     generation_id: str = ""
     operation_id: str | None = None
+    # Échecs consécutifs de la sonde data-plane (CLU-007) sur CETTE copie ; une
+    # réponse HTTP quelconque le remet à zéro.
+    data_plane_failures: int = 0
 
     def touch(self) -> None:
         self._last_request = time.monotonic()
@@ -185,6 +279,15 @@ class _LoadedInfo:
     @property
     def active_requests(self) -> int:
         return self._active_requests
+
+
+def _data_plane_headers(info: _LoadedInfo) -> dict[str, str]:
+    """
+    Clé interne du llama-server DISTANT, reçue dans LoadResponse. Chaque nœud a
+    sa propre INTERNAL_API_KEY — jamais celle de l'orchestrateur. Partagée par
+    le proxy (handle) et la sonde data-plane.
+    """
+    return {"Authorization": f"Bearer {info.internal_api_key}"}
 
 
 @dataclass
@@ -204,6 +307,9 @@ class _PendingLoad:
     # 404 ultérieur signifie alors qu'il l'a perdue (redémarrage, purge), et
     # non qu'un POST serait encore en vol.
     acknowledged: bool = False
+    # Un unload admin a demandé l'annulation de ce chargement (CLU-009) : une
+    # issue `failed`/`cancelled` est alors voulue, jamais un échec du modèle.
+    cancel_requested: bool = False
 
 
 # ── État interne par nœud ─────────────────────────────────────────────────────
@@ -212,7 +318,9 @@ class _PendingLoad:
 class _NodeState:
     node_id: str
     client: NodeClient
-    online: bool = True
+    # Un nœud n'est en ligne qu'après un premier health réussi : au boot, un
+    # nœud injoignable ne doit être ni compté ni annoncé prêt.
+    online: bool = False
     consecutive_failures: int = 0
     last_health: NodeHealth | None = None
     # model_id → info sur ce modèle sur CE nœud
@@ -228,6 +336,18 @@ class _NodeState:
     # Empêche une réponse status() lente d'annuler une invalidation plus
     # récente du data-plane ou du heartbeat.
     inventory_revision: int = 0
+    # Réconciliation status() différée : l'operation_lock était tenu (load long)
+    # et le heartbeat ne l'attend jamais. Rejouée au tour suivant.
+    reconcile_pending: bool = False
+    # Drain (maintenance) : aucun placement, aucune copie distribuée à une
+    # nouvelle requête, chaque copie déchargée dès sa dernière requête.
+    draining: bool = False
+    # Versions annoncées par le dernier health (None avant le premier).
+    agent_version: str | None = None
+    protocol_version: int | None = None
+    # Protocole annoncé ≠ NODE_PROTOCOL_VERSION : nœud joignable mais hors
+    # service (`online` reste False), sans compter comme une panne réseau.
+    incompatible: bool = False
 
     def snapshot(self) -> NodeSnapshot:
         """Construit un NodeSnapshot à partir de l'état courant."""
@@ -275,7 +395,7 @@ class _NodeState:
         return NodeSnapshot(
             node_id=self.node_id,
             online=self.online,
-            draining=False,
+            draining=self.draining,
             total_vram_gb=h.total_vram_gb,
             used_vram_gb=h.used_vram_gb,
             reported_available_vram_gb=max(
@@ -318,6 +438,9 @@ class ClusterModelHandle:
         self._info._active_requests = max(0, self._info._active_requests - 1)
         # Fenêtre idle fraîche après la fin d'une requête (cohérent avec ServerManager).
         self._info.touch()
+        if self._info._active_requests == 0:
+            # Copie redevenue évictable : réveiller la queue d'admission.
+            self._manager._notify_capacity_changed()
 
     def llama_url(self, path: str) -> str:
         return self._info.llama_url.rstrip("/") + path
@@ -328,7 +451,7 @@ class ClusterModelHandle:
         Chaque nœud a sa propre INTERNAL_API_KEY — ne pas utiliser celle de
         l'orchestrateur (settings.internal_api_key) pour le canal de données.
         """
-        return {"Authorization": f"Bearer {self._info.internal_api_key}"}
+        return _data_plane_headers(self._info)
 
     @property
     def active_requests(self) -> int:
@@ -377,6 +500,8 @@ class ClusterManager:
         *,
         health_interval: int = 10,
         health_failures_to_offline: int = 3,
+        data_plane_transport: httpx.AsyncBaseTransport | None = None,
+        draining_nodes: Iterable[str] = (),
     ) -> None:
         self._registry = registry
         self._health_interval = health_interval
@@ -387,6 +512,13 @@ class ClusterManager:
             n.node_id: _NodeState(node_id=n.node_id, client=n)
             for n in nodes
         }
+
+        # Drain de boot (clé `draining` de nodes.yaml) ; bascule à chaud par
+        # `set_node_draining`, non persistée.
+        for node_id in draining_nodes:
+            if node_id not in self._nodes:
+                raise ValueError(f"Nœud en drain inconnu : '{node_id}'")
+            self._nodes[node_id].draining = True
 
         # model_id → node_id (vue globale du placement)
         self._placement: dict[str, str] = {}
@@ -411,7 +543,27 @@ class ClusterManager:
         # défaillant bloque un nœud sain momentanément plein.
         self._load_failures: dict[tuple[str, str], tuple[str, float]] = {}
 
+        # Queue d'admission (COR-019) : mêmes réglages que le mode local. Un
+        # changement de capacité (unpin, unload, chargement terminé, nœud de
+        # retour, tour de heartbeat) déclenche l'événement courant puis le
+        # remplace : une attente capture l'événement AVANT sa tentative de
+        # placement, aucun réveil survenu entre-temps n'est donc perdu.
+        self._capacity_event = asyncio.Event()
+        self._capacity_waiters: list[object] = []
+
+        # Sonde du plan de données (CLU-007) : client dédié, sans proxy
+        # d'environnement (le data-plane est un LAN privé) ni keep-alive (une
+        # connexion neuve à chaque tour prouve que le port écoute encore).
+        self._data_plane_transport = data_plane_transport
+        self._data_plane_client: httpx.AsyncClient | None = None
+
         self._monitor_task: asyncio.Task | None = None
+        self._idle_task: asyncio.Task | None = None
+        # Convergence du drain : une passe à la fois, rejouée si un changement
+        # de capacité survient pendant qu'elle tourne.
+        self._drain_task: asyncio.Task | None = None
+        self._drain_rerun = False
+        self._closed = False
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
 
@@ -425,6 +577,7 @@ class ClusterManager:
         # fantômes et des rechargements redondants.
         await self._reconcile_state()
         self._monitor_task = asyncio.create_task(self._health_loop())
+        self._idle_task = asyncio.create_task(self._idle_loop())
         log.info(
             "ClusterManager démarré — %d nœud(s) : %s",
             len(self._nodes),
@@ -457,34 +610,42 @@ class ClusterManager:
             )
         )
 
-    async def _reconcile_node_status(self, state: _NodeState) -> None:
-        """Lit status() hors lock global puis applique un inventaire atomique."""
+    async def _reconcile_node_status(self, state: _NodeState) -> bool:
+        """Réconciliation sous `operation_lock` (attendu). True si appliquée."""
+        async with state.operation_lock:
+            return await self._reconcile_status_locked(state)
+
+    async def _reconcile_status_locked(self, state: _NodeState) -> bool:
+        """
+        Lit status() hors lock global puis applique un inventaire atomique.
+
+        Le caller tient `operation_lock`. Retourne True seulement si
+        l'inventaire a réellement été appliqué (jamais sur nœud injoignable,
+        révision périmée ou erreur) : le heartbeat s'en sert pour rejouer.
+        """
         try:
-            async with state.operation_lock:
-                async with self._lock:
-                    revision = state.inventory_revision
-                node_status = await state.client.status()
-                async with self._lock:
-                    if (
-                        not state.online
-                        or revision != state.inventory_revision
-                    ):
-                        return
-                    state.last_health = node_status.health
-                    self._apply_node_inventory(state, node_status.models)
-                    state.inventory_revision += 1
+            async with self._lock:
+                revision = state.inventory_revision
+            node_status = await state.client.status()
+            async with self._lock:
+                if not state.online or revision != state.inventory_revision:
+                    return False
+                state.last_health = node_status.health
+                self._apply_node_inventory(state, node_status.models)
+                state.inventory_revision += 1
+                return True
         except (NodeUnreachableError, NodeProtocolError) as exc:
             log.warning(
                 "Réconciliation : status() injoignable sur '%s' : %s — nœud sauté.",
                 state.node_id, exc,
             )
-            return
+            return False
         except Exception as exc:  # défensif : ne jamais bloquer le boot/monitor
             log.warning(
                 "Réconciliation : erreur inattendue sur '%s' : %s — nœud sauté.",
                 state.node_id, exc,
             )
-            return
+            return False
 
     def _apply_node_inventory(
         self, state: _NodeState, models: list[ModelStateOnNode]
@@ -552,6 +713,8 @@ class ClusterManager:
                 if model.operation_id:
                     info.operation_id = model.operation_id
 
+            self._invalidate_same_url_locked(state, model_id, info.llama_url)
+
             current_node_id = self._placement.get(model_id)
             current_state = self._nodes.get(current_node_id) if current_node_id else None
             current_is_healthy = bool(
@@ -566,7 +729,7 @@ class ClusterManager:
                 and (
                     not model.deployment_digest
                     or model.deployment_digest
-                    == deployment_digest(desired.to_dict())
+                    == deployment_digest(_runtime_definition(desired))
                 )
             )
             if not desired_matches:
@@ -577,7 +740,7 @@ class ClusterManager:
                 model.deployment_digest
                 and model.generation_id
                 and desired is not None
-                and model.deployment_digest == deployment_digest(desired.to_dict())
+                and model.deployment_digest == deployment_digest(_runtime_definition(desired))
             ):
                 # Après redémarrage de l'orchestrateur, la génération live du
                 # nœud fait autorité pour éviter un rechargement redondant.
@@ -609,14 +772,20 @@ class ClusterManager:
             registry_model = self._registry.get(model_id)
             if registry_model is None:
                 continue
-            if model.deployment_digest != deployment_digest(registry_model.to_dict()):
+            if model.deployment_digest != deployment_digest(_runtime_definition(registry_model)):
                 state.suspect_models.add(model_id)
                 continue
             existing = state.pending_loads.get(model_id)
             if (
                 existing is not None
-                and existing.operation_id == model.operation_id
+                and existing.deployment_digest == model.deployment_digest
+                and existing.generation_id == model.generation_id
             ):
+                # Même définition et même génération : c'est la même opération,
+                # même si l'agent la publie sous un autre operation_id (alias
+                # d'un renvoi de load pendant qu'une opération primaire tourne).
+                # Remplacer la réservation casserait les `is pending` de
+                # l'appelant qui la suit sous son propre id.
                 # Conserver l'identité de l'objet : les comparaisons `is`
                 # d'un appelant qui finalise cette même opération restent vraies.
                 existing.progress = model.progress
@@ -655,6 +824,32 @@ class ClusterManager:
         # modèle absent peut en revanche être rechargé sans ambiguïté. Une
         # entrée disparue mais encore pinnée reste suspecte jusqu'à son unpin.
         state.suspect_models.intersection_update(set(ready) | retained)
+
+    def _invalidate_same_url_locked(
+        self, state: _NodeState, model_id: str, llama_url: str
+    ) -> None:
+        """
+        Une URL llama-server n'appartient qu'à UN modèle par nœud : toute autre
+        entrée qui la porte est périmée (port réattribué par l'agent après la
+        mort de son serveur). Elle perd sa route primaire et devient suspecte ;
+        une entrée pinnée n'est jamais jetée (handles en vol), l'inventaire la
+        retirera une fois les requêtes terminées.
+        """
+        for other_id, other in state.loaded.items():
+            if other_id == model_id or other.llama_url != llama_url:
+                continue
+            if self._placement.get(other_id) == state.node_id:
+                self._placement.pop(other_id, None)
+            state.suspect_models.add(other_id)
+            state.inventory_revision += 1
+            log.warning(
+                "URL %s désormais servie par '%s' sur '%s' : entrée '%s' "
+                "périmée, route invalidée.",
+                llama_url,
+                model_id,
+                state.node_id,
+                other_id,
+            )
 
     def _forget_vanished_locked(
         self, state: _NodeState, model_id: str, source: str
@@ -721,12 +916,21 @@ class ClusterManager:
         gracieux de l'orchestrateur ne doit pas vider tout le cluster. Le mode
         destructif reste disponible explicitement pour les tests/opérations.
         """
-        if self._monitor_task and not self._monitor_task.done():
-            self._monitor_task.cancel()
+        self._closed = True
+        for task in (self._monitor_task, self._idle_task, self._drain_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        if self._data_plane_client is not None:
+            client, self._data_plane_client = self._data_plane_client, None
             try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
+                await client.aclose()
+            except Exception as exc:
+                log.warning("Shutdown : fermeture du client data-plane : %s", exc)
 
         if unload_nodes:
             try:
@@ -764,12 +968,28 @@ class ClusterManager:
             self._unloading_all = True
 
         try:
-            results = await asyncio.gather(
-                *(self._unload_node_all(state) for state in self._nodes.values())
+            outcomes = await asyncio.gather(
+                *(self._unload_node_all(state) for state in self._nodes.values()),
+                return_exceptions=True,
             )
         finally:
-            async with self._lock:
-                self._unloading_all = False
+            # Affectation synchrone, sans lock : un `async with` annulable ici
+            # laisserait le drapeau levé et bloquerait tout load jusqu'au
+            # redémarrage.
+            self._unloading_all = False
+        results: list[str | None] = []
+        for state, outcome in zip(self._nodes.values(), outcomes):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                log.warning(
+                    "Unload-all : erreur inattendue sur '%s' : %s",
+                    state.node_id,
+                    outcome,
+                )
+                results.append(f"{state.node_id}: {outcome}")
+            else:
+                results.append(outcome)
         failures = [result for result in results if result is not None]
         if failures:
             raise RuntimeError(
@@ -786,8 +1006,9 @@ class ClusterManager:
                     state.node_id,
                     exc,
                 )
-                async with self._lock:
-                    self._record_failure_locked(state, exc)
+                if self._counts_as_node_failure(exc):
+                    async with self._lock:
+                        self._record_failure_locked(state, exc)
                 return f"{state.node_id}: {exc}"
 
             try:
@@ -834,6 +1055,7 @@ class ClusterManager:
                 # publie ce modèle. Le heartbeat suivant déclenche status() pour
                 # toute réservation non publiée et purge celles qui ont disparu.
                 state.inventory_revision += 1
+            self._notify_capacity_changed()
             return None
 
     # ── Point d'entrée principal (proxy.py) ───────────────────────────────────
@@ -841,12 +1063,36 @@ class ClusterManager:
     def block_bootstrap_admission(self, model_id: str) -> None:
         """Ferme l'admission synchroniquement, avant tout await de rollback."""
         self._bootstrap_blocked.add(model_id)
+        # Une attente de capacité sur ce modèle échoue dès son réveil.
+        self._notify_capacity_changed()
 
     def unblock_bootstrap_admission(self, model_id: str) -> None:
         self._bootstrap_blocked.discard(model_id)
+        self._notify_capacity_changed()
+
+    def _placed_copy(self, model_id: str) -> tuple[_NodeState, _LoadedInfo] | None:
+        """
+        Copie désignée par `_placement` si elle est routable : nœud en ligne,
+        modèle non suspect, entrée suivie. Prédicat unique de `status()`,
+        `is_model_loaded()` et du fast path (une copie `unload_uncertain` ou en
+        éviction reste « chargée » mais le fast path la refuse en plus).
+        """
+        node_id = self._placement.get(model_id)
+        state = self._nodes.get(node_id) if node_id else None
+        info = state.loaded.get(model_id) if state is not None else None
+        if (
+            state is None
+            or info is None
+            or not state.online
+            or model_id in state.suspect_models
+        ):
+            return None
+        return state, info
 
     def is_model_loaded(self, model_id: str) -> bool:
-        return model_id in self._placement
+        # Une copie sur un nœud offline ou suspect ne compte plus (alignement
+        # sur status()) : elle est réconciliée plus tard comme doublon évictable.
+        return self._placed_copy(model_id) is not None
 
     def _admitted_model(self, model_id: str) -> ModelDefinition:
         if model_id in self._bootstrap_blocked:
@@ -875,6 +1121,27 @@ class ClusterManager:
             self._desired_identities[model_id] = current
         return current
 
+    def _notify_capacity_changed(self) -> None:
+        """
+        Réveille toutes les attentes de capacité (synchrone, sans lock) et,
+        si un nœud est en drain, relance sa convergence : une copie redevenue
+        libre (unpin), un chargement terminé ou un tour de heartbeat sont
+        autant d'occasions de décharger les copies sans requête active.
+        """
+        event, self._capacity_event = self._capacity_event, asyncio.Event()
+        event.set()
+        self._schedule_drain_convergence()
+
+    @staticmethod
+    def _accepts_new_requests(state: _NodeState, model: ModelDefinition) -> bool:
+        """
+        Le nœud peut-il servir une NOUVELLE requête de ce modèle ? Non s'il est
+        en drain, ni s'il n'est pas le nœud épinglé (`pin_to_node`). Les
+        requêtes en vol sur ses copies, elles, ne sont jamais interrompues.
+        """
+        pin = getattr(model, "pin_to_node", None)
+        return not state.draining and (pin is None or state.node_id == pin)
+
     async def ensure_model_loaded(self, model_id: str) -> ClusterModelHandle:
         """
         Garantit qu'un modèle est chargé quelque part dans le cluster.
@@ -884,7 +1151,93 @@ class ClusterManager:
         3. Sous locks courts : placement via scheduler et mutations d'état.
            Les load/unload réseau restent hors du lock global.
         4. Retourne un ClusterModelHandle compatible proxy.py.
+
+        Queue d'admission (COR-019), mêmes réglages et exceptions que le mode
+        local : un placement refusé pour la SEULE capacité (copies pinnées ou
+        en chargement sur des nœuds qui accueilleraient sinon le modèle) attend
+        un changement de capacité puis se retente, au plus
+        `CAPACITY_QUEUE_TIMEOUT_SECONDS`, `CAPACITY_QUEUE_MAX_WAITERS` attentes
+        à la fois. L'attente ne tient ni lock ni pin. Tout autre refus (aucun
+        nœud en ligne, modèle trop gros, échec de chargement récent, ancienne
+        génération en service) reste immédiat. Pas d'ordre FIFO strict : chaque
+        attente retente à chaque réveil.
         """
+        self._admitted_model(model_id)
+
+        ticket: object | None = None
+        queue_started_at: float | None = None
+        queue_outcome = "success"
+        deadline = 0.0
+        try:
+            while True:
+                # Capturé avant la tentative : un unpin pendant celle-ci a déjà
+                # déclenché CET événement, l'attente ci-dessous ne le manque pas.
+                capacity_changed = self._capacity_event
+                try:
+                    return await self._ensure_model_loaded_once(model_id)
+                except _CapacityBlocked:
+                    if not settings.capacity_queue_enabled:
+                        raise
+                if ticket is None:
+                    if len(self._capacity_waiters) >= settings.capacity_queue_max_waiters:
+                        CAPACITY_QUEUE_SECONDS.observe(
+                            0.0,
+                            model=model_id,
+                            node=_QUEUE_METRIC_NODE,
+                            outcome="full",
+                        )
+                        raise CapacityQueueFull(
+                            f"Impossible de charger '{model_id}' : queue VRAM pleine "
+                            f"({settings.capacity_queue_max_waiters} requêtes en attente). "
+                            "Réessayez dans quelques secondes."
+                        )
+                    ticket = object()
+                    queue_started_at = time.monotonic()
+                    deadline = queue_started_at + settings.capacity_queue_timeout_seconds
+                    self._capacity_waiters.append(ticket)
+                    log.info(
+                        "Requête pour '%s' mise en attente de capacité cluster "
+                        "(position=%d/%d, timeout=%ss)",
+                        model_id,
+                        len(self._capacity_waiters),
+                        settings.capacity_queue_max_waiters,
+                        settings.capacity_queue_timeout_seconds,
+                    )
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    # Pas `asyncio.wait_for` : en 3.11, une annulation reçue
+                    # au tour même du réveil y est avalée, et cette requête
+                    # abandonnée évincerait puis chargerait (aio_compat).
+                    await wait_for(capacity_changed.wait(), timeout=remaining)
+                except TimeoutError:
+                    queue_outcome = "timeout"
+                    raise CapacityQueueTimeout(
+                        f"Impossible de charger '{model_id}' : capacité VRAM indisponible "
+                        f"après {settings.capacity_queue_timeout_seconds}s d'attente. "
+                        "Réessayez dans quelques secondes."
+                    ) from None
+        except asyncio.CancelledError:
+            queue_outcome = "cancelled"
+            raise
+        except Exception:
+            if queue_outcome == "success":
+                queue_outcome = "error"
+            raise
+        finally:
+            if queue_started_at is not None:
+                CAPACITY_QUEUE_SECONDS.observe(
+                    max(0.0, time.monotonic() - queue_started_at),
+                    model=model_id,
+                    node=_QUEUE_METRIC_NODE,
+                    outcome=queue_outcome,
+                )
+            if ticket is not None:
+                self._capacity_waiters.remove(ticket)
+
+    async def _ensure_model_loaded_once(self, model_id: str) -> ClusterModelHandle:
+        """Une tentative d'admission ; `_CapacityBlocked` si seule la capacité manque."""
         self._admitted_model(model_id)
 
         model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
@@ -892,7 +1245,7 @@ class ClusterManager:
             # Le registre ou le gate bootstrap peuvent changer pendant l'attente
             # du lock. Ce recheck ferme la course rollback/admission.
             model = self._admitted_model(model_id)
-            model_digest = deployment_digest(model.to_dict())
+            model_digest = deployment_digest(_runtime_definition(model))
             refresh_state: _NodeState | None = None
             pending_to_resume: tuple[_NodeState, _PendingLoad] | None = None
             async with self._lock:
@@ -918,11 +1271,36 @@ class ClusterManager:
                             f"Le modèle '{model_id}' possède déjà une opération "
                             "de chargement pour une autre définition."
                         )
-                    if pending_node is not None:
+                    if pending_node is not None and self._accepts_new_requests(
+                        pending_node, model
+                    ):
+                        # Un chargement sur un nœud en drain ou hors pin n'est
+                        # pas repris : il se termine côté agent et l'inventaire
+                        # le réconcilie en doublon (déchargé par le drain).
                         pending_to_resume = (pending_node, pending)
                 node_id = self._placement.get(model_id)
                 node_state = self._nodes.get(node_id) if node_id else None
                 info = node_state.loaded.get(model_id) if node_state else None
+                if (
+                    pending_to_resume is not None
+                    and info is not None
+                    and node_state is not None
+                    and pending_to_resume[0] is not node_state
+                    and self._placed_copy(model_id) is not None
+                    and self._accepts_new_requests(node_state, model)
+                    and not info.unload_uncertain
+                    and not info.evicting
+                    and (
+                        not info.deployment_digest
+                        or info.deployment_digest == model_digest
+                    )
+                ):
+                    # Une copie saine sert déjà la route : l'opération restée
+                    # en suspens sur un autre nœud (nœud revenu après un
+                    # failover) ne bloque pas les requêtes et ne vole pas la
+                    # route. À son terme, l'inventaire la réconcilie comme
+                    # doublon évictable.
+                    pending_to_resume = None
                 if pending_to_resume is None and info and node_state:
                     if info.unload_uncertain:
                         # L'unload précédent n'est toujours pas résolu. Ne pas
@@ -958,6 +1336,13 @@ class ClusterManager:
                             model_id,
                             node_state.node_id,
                         )
+                    elif not self._accepts_new_requests(node_state, model):
+                        # Nœud en drain ou hors du nœud épinglé : la copie reste
+                        # suivie (requêtes en vol, VRAM comptée) mais n'est plus
+                        # distribuée. Le drain la décharge après sa dernière
+                        # requête ; hors pin, c'est un doublon évictable.
+                        if self._placement.get(model_id) == node_state.node_id:
+                            self._placement.pop(model_id, None)
                     elif info.evicting:
                         # L'éviction de ce modèle est décidée (unload en cours
                         # pour placer un autre modèle sur ce nœud) : elle ne
@@ -1002,6 +1387,32 @@ class ClusterManager:
                     except BaseException:
                         await self._clear_pending_load(pending_node, pending)
                         raise
+                if response is not None and response.state in {
+                    "failed", "deadline_exceeded"
+                } and self._cancelled_by_unload(pending, response.error_code):
+                    # CLU-009 : annulé par un unload admin, pas de replacement.
+                    await self._clear_pending_load(pending_node, pending)
+                    raise ClusterLoadCancelledError(model_id, pending_node.node_id)
+                if response is not None and response.state in {
+                    "failed", "deadline_exceeded"
+                }:
+                    # Même comptabilité qu'un échec vu dans `_place_and_load` :
+                    # sans trace, le replacement retenterait aussitôt ce nœud.
+                    failure = ClusterModelLoadFailedError(
+                        model_id, pending_node.node_id, response
+                    )
+                    async with self._lock:
+                        if failure.is_model_failure:
+                            self._remember_load_failure(
+                                model_id, pending_node.node_id, model_digest
+                            )
+                    log.warning(
+                        "Chargement repris de '%s' échoué sur '%s' (%s) — "
+                        "nouveau placement.",
+                        model_id,
+                        pending_node.node_id,
+                        failure,
+                    )
                 await self._clear_pending_load(pending_node, pending)
 
             refreshed_nodes: set[str] = set()
@@ -1021,9 +1432,36 @@ class ClusterManager:
                 self._admitted_model(model_id)
                 return reused
 
-            handle = await self._place_and_load(model)
+            started_at = time.monotonic()
+            try:
+                handle = await self._place_and_load(model)
+            except (_CapacityBlocked, ClusterLoadCancelledError):
+                # Attente de capacité ou annulation par un unload admin : pas
+                # un incident du modèle (comme le refus de capacité local,
+                # jamais journalisé `load_failed`).
+                raise
+            except Exception as exc:
+                # Échec vu par la gateway (nœud en erreur, placement épuisé).
+                # Les événements internes au node-agent ne remontent pas ici.
+                model_events.record(
+                    model_id, model_events.LOAD_FAILED,
+                    detail=admin_load_error_message(exc),
+                )
+                raise
+            model_events.record(
+                model_id, model_events.LOAD_OK,
+                data={
+                    "load_seconds": round(time.monotonic() - started_at, 2),
+                    "node": handle.telemetry_node,
+                },
+            )
             self._admitted_model(model_id)
             return handle
+
+    @staticmethod
+    def _cancelled_by_unload(pending: _PendingLoad, error_code: str | None) -> bool:
+        """L'opération a fini `cancelled` après une annulation admin demandée."""
+        return pending.cancel_requested and error_code == "cancelled"
 
     def _recent_failure_nodes(self, model_id: str, digest: str) -> set[str]:
         """Nœuds écartés pour cette définition (échec récent propre au modèle)."""
@@ -1096,6 +1534,7 @@ class ClusterManager:
                     info is None
                     or state.node_id in exclude
                     or not state.online
+                    or not self._accepts_new_requests(state, model)
                     or state.last_health is None
                     or model.id not in state.last_health.loaded_model_ids
                     or model.id in state.pending_loads
@@ -1217,6 +1656,7 @@ class ClusterManager:
             )
 
         deadline = min(time.monotonic() + budget, expires_at)
+        transient_streak = 0
         while True:
             now = time.monotonic()
             if now >= expires_at:
@@ -1232,7 +1672,11 @@ class ClusterManager:
                     pending.model_id, node_state.node_id, pending.operation_id
                 )
             try:
-                response = await asyncio.wait_for(
+                # Pas `asyncio.wait_for` : en 3.11, une annulation reçue au
+                # tour où le GET aboutit y est avalée, et cette boucle tournait
+                # jusqu'à l'échéance du chargement (5 min par défaut) en gardant
+                # operation_lock et le lock du modèle.
+                response = await wait_for(
                     getter(pending.operation_id), timeout=min(remaining, 1.0)
                 )
             except asyncio.CancelledError:
@@ -1253,10 +1697,23 @@ class ClusterManager:
                         raise abandon("opération inconnue du nœud") from exc
                     await asyncio.sleep(min(0.2, max(0.0, remaining)))
                     continue
+                transient_streak += 1
+                if (
+                    transient_streak <= _POLL_TRANSIENT_STREAK_MAX
+                    and exc.status_code is not None
+                    and (exc.status_code >= 500 or not exc.is_rejection)
+                ):
+                    # 5xx / 408 / 425 / 429 : panne passagère de l'agent ou d'un
+                    # intermédiaire, pas un verdict sur l'opération. Retenté, mais
+                    # sur une série bornée : un 500 déterministe ne doit pas
+                    # tenir les locks jusqu'à l'échéance.
+                    await asyncio.sleep(min(0.2, max(0.0, remaining)))
+                    continue
                 raise ClusterLoadUncertainError(
                     pending.model_id, node_state.node_id, pending.operation_id
                 ) from exc
 
+            transient_streak = 0
             self._validate_load_identity(response, pending)
             pending.acknowledged = True
             async with self._lock:
@@ -1278,7 +1735,7 @@ class ClusterManager:
         """Démarre l'opération `pending` sur le nœud et en résout l'issue."""
         try:
             initial = await node_state.client.start_load_model(
-                model.to_dict(),
+                _runtime_definition(model),
                 deployment_digest=pending.deployment_digest,
                 generation_id=pending.generation_id,
                 operation_id=pending.operation_id,
@@ -1320,6 +1777,8 @@ class ClusterManager:
             if node_state.pending_loads.get(pending.model_id) is pending:
                 node_state.pending_loads.pop(pending.model_id, None)
                 node_state.inventory_revision += 1
+                # Réservation rendue : VRAM et port libres pour une attente.
+                self._notify_capacity_changed()
 
     async def _finish_pending_load(
         self,
@@ -1363,12 +1822,19 @@ class ClusterManager:
                 )
                 info.vram_gb = model.vram_gb
                 info.unload_uncertain = False
+                # Les échecs de sonde comptés visaient l'ancien processus :
+                # sans remise à zéro, la nouvelle copie serait déclarée
+                # suspecte avant d'avoir atteint le seuil.
+                info.data_plane_failures = 0
             if not response.already_loaded:
                 info.last_load_seconds = load_seconds
             info.deployment_digest = pending.deployment_digest
             info.generation_id = pending.generation_id
             info.operation_id = pending.operation_id
             info.touch()
+            self._invalidate_same_url_locked(
+                node_state, model.id, info.llama_url
+            )
             node_state.suspect_models.discard(model.id)
             self._placement[model.id] = node_state.node_id
             self._load_failures.pop((model.id, node_state.node_id), None)
@@ -1376,6 +1842,8 @@ class ClusterManager:
                 node_state, model, already_loaded=response.already_loaded
             )
             node_state.inventory_revision += 1
+        # Le chargement terminé n'est plus une réservation non évictable.
+        self._notify_capacity_changed()
         log.info(
             "Modèle '%s' chargé sur nœud '%s' (%.1f GB VRAM, url=%s)",
             model.id,
@@ -1385,12 +1853,66 @@ class ClusterManager:
         )
         return ClusterModelHandle(info, model, self)
 
+    @asynccontextmanager
+    async def _bounded_operation_lock(
+        self,
+        state: _NodeState,
+        model: ModelDefinition,
+        *,
+        grace: float | None = None,
+    ):
+        """
+        Prend `operation_lock` avec une attente bornée.
+
+        `grace=None` : budget d'un load + grâce ; une opération distante tient
+        ce lock au plus ce temps, au-delà mieux vaut un échec explicite qu'une
+        requête suspendue sans limite (message client générique, détail dans
+        les logs). `grace=<s>` : courte attente ; sur dépassement, rend False
+        (le caller replanifie) au lieu de lever.
+        """
+        strict = grace is None
+        wait = (
+            self._load_deadline_seconds(model, state.client)
+            + self._operation_grace_seconds
+            if strict
+            else grace
+        )
+        acquired = False
+        try:
+            async with asyncio.timeout(wait):
+                await state.operation_lock.acquire()
+            acquired = True
+        except TimeoutError:
+            if strict:
+                log.warning(
+                    "Nœud '%s' occupé par une autre opération depuis plus de "
+                    "%.0fs : chargement de '%s' abandonné.",
+                    state.node_id,
+                    wait,
+                    model.id,
+                )
+                raise RuntimeError(
+                    f"Le modèle '{model.id}' n'a pas pu être chargé : "
+                    "l'infrastructure est occupée, réessayer."
+                ) from None
+        if not acquired:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            state.operation_lock.release()
+
     async def _place_and_load(self, model: ModelDefinition) -> ClusterModelHandle:
         """Placement + chargement avec failover, sans I/O sous le lock global."""
         failed_nodes: set[str] = set()
         failures: list[str] = []
         suspect_exclusions: set[str] = set()
-        model_digest = deployment_digest(model.to_dict())
+        # Nœuds dont l'operation_lock est pris par une autre opération : écartés
+        # temporairement POUR CETTE DEMANDE tant qu'une alternative existe.
+        busy_skipped: set[str] = set()
+        wait_on_busy = False
+        model_digest = deployment_digest(_runtime_definition(model))
 
         async with self._lock:
             _, generation_id = self._identity_for_model_locked(model.id, model_digest)
@@ -1433,8 +1955,16 @@ class ClusterManager:
                 await asyncio.sleep(0)
             async with self._lock:
                 try:
-                    chosen_snapshot, _ = self._pick_locked(model, failed_nodes)
+                    chosen_snapshot, _ = self._pick_locked(
+                        model, failed_nodes | busy_skipped
+                    )
                 except NoPlacementError as exc:
+                    if busy_skipped:
+                        # Aucune alternative libre : attendre (borné) le nœud
+                        # occupé plutôt que d'échouer.
+                        busy_skipped.clear()
+                        wait_on_busy = True
+                        continue
                     if suspect_exclusions:
                         # Les nœuds sains ont la priorité, mais un suspect ne
                         # doit pas être banni si les alternatives n'ont pas la
@@ -1449,7 +1979,17 @@ class ClusterManager:
                 chosen_state = self._nodes[chosen_snapshot.node_id]
 
             # Ne jamais attendre le lock d'un nœud en conservant le lock global.
-            async with chosen_state.operation_lock:
+            async with self._bounded_operation_lock(
+                chosen_state,
+                model,
+                grace=None if wait_on_busy else _BUSY_NODE_GRACE_SECONDS,
+            ) as acquired:
+                if not acquired:
+                    # Une autre opération (load/unload d'un autre modèle) tient
+                    # ce nœud au-delà de la courte grâce : replanifier sans lui
+                    # plutôt que d'attendre sa fin.
+                    busy_skipped.add(chosen_state.node_id)
+                    continue
                 evictions: list[tuple[str, _LoadedInfo]] = []
                 async with self._lock:
                     # La capacité peut avoir changé pendant l'attente : recalcul
@@ -1457,7 +1997,7 @@ class ClusterManager:
                     # recommence plutôt que d'appliquer un plan obsolète.
                     try:
                         current_choice, eviction_plan = self._pick_locked(
-                            model, failed_nodes
+                            model, failed_nodes | busy_skipped
                         )
                     except NoPlacementError as exc:
                         if suspect_exclusions:
@@ -1498,7 +2038,16 @@ class ClusterManager:
                 eviction_failed = False
                 try:
                     for victim_id, info in evictions:
-                        if not await self._do_unload(chosen_state, victim_id, info):
+                        try:
+                            confirmed = await self._do_unload(
+                                chosen_state, victim_id, info
+                            )
+                        except _UnloadRefused as exc:
+                            # Refus de l'agent : victime toujours chargée, nœud
+                            # sain. Ce nœud est écarté pour cette demande.
+                            failures.append(f"{chosen_state.node_id}: {exc}")
+                            confirmed = False
+                        if not confirmed:
                             eviction_failed = True
                             break
                 finally:
@@ -1560,6 +2109,17 @@ class ClusterManager:
                     await self._clear_pending_load(chosen_state, pending)
                     raise
                 except Exception as exc:
+                    if isinstance(
+                        exc, ClusterModelLoadFailedError
+                    ) and self._cancelled_by_unload(pending, exc.error_code):
+                        # CLU-009 : annulation voulue par un unload admin. Le
+                        # failover rechargerait ailleurs ce que l'opérateur
+                        # décharge ; ni panne du nœud ni échec du modèle.
+                        load_outcome = "cancelled"
+                        await self._clear_pending_load(chosen_state, pending)
+                        raise ClusterLoadCancelledError(
+                            model.id, chosen_state.node_id
+                        ) from exc
                     # Inclut ClusterLoadAbandonedError, les refus 4xx et les
                     # échecs rapportés : l'agent ne produira pas ce résultat,
                     # la réservation est purgée.
@@ -1634,16 +2194,23 @@ class ClusterManager:
                 model.id,
                 "; ".join(failures),
             )
+            # Pas `from exc` : le proxy lit `__cause__` et classerait un échec
+            # de chargement (GGUF absent partout) comme une capacité épuisée
+            # (503 + Retry-After) alors qu'il est définitif.
             raise RuntimeError(
                 f"Le modèle '{model.id}' n'a pas pu être chargé sur les nœuds "
                 "disponibles (détail dans les logs)."
-            ) from exc
+            ) from None
         if isinstance(exc, _StaleGenerationBlocked):
             raise ClusterLoadConflictError(
                 f"Une génération précédente du modèle '{model.id}' traite encore "
                 "des requêtes ; la nouvelle définition sera chargée après leur "
                 "fin. Réessayez dans quelques secondes."
             ) from exc
+        if isinstance(exc, CapacityUnavailableError):
+            # Aucun échec de chargement, seulement des copies pinnées ou en
+            # chargement : `ensure_model_loaded` peut attendre (COR-019).
+            raise _CapacityBlocked(str(exc)) from exc
         raise RuntimeError(str(exc)) from exc
 
     @staticmethod
@@ -1661,7 +2228,10 @@ class ClusterManager:
     ) -> tuple[NodeSnapshot, EvictionPlan]:
         if self._unloading_all:
             raise RuntimeError("Déchargement global en cours, réessayer.")
-        digest = deployment_digest(model.to_dict())
+        pin = getattr(model, "pin_to_node", None)
+        if pin is not None:
+            self._raise_if_pinned_node_unavailable_locked(model.id, pin)
+        digest = deployment_digest(_runtime_definition(model))
         snapshots: list[NodeSnapshot] = []
         blocked: list[str] = []
         for state in self._nodes.values():
@@ -1694,12 +2264,39 @@ class ClusterManager:
             snapshots.append(snapshot)
         try:
             return pick_node(
-                ModelToPlace(id=model.id, vram_gb=model.vram_gb), snapshots
+                ModelToPlace(id=model.id, vram_gb=model.vram_gb, pin_to_node=pin),
+                snapshots,
             )
         except NoPlacementError as exc:
             if blocked:
                 raise _StaleGenerationBlocked(str(exc)) from exc
             raise
+
+    def _raise_if_pinned_node_unavailable_locked(
+        self, model_id: str, pin: str
+    ) -> None:
+        """
+        Refus immédiat (jamais une attente de capacité) si le nœud épinglé est
+        inconnu, hors ligne ou en drain : aucun autre nœud ne peut servir. Le
+        nom du nœud reste dans les journaux, hors du message client.
+        """
+        state = self._nodes.get(pin)
+        if state is None:
+            reason = "inconnu de la gateway (absent de nodes.yaml)"
+        elif not state.online:
+            reason = "hors ligne"
+        elif state.draining:
+            reason = "en drain"
+        else:
+            return
+        log.warning(
+            "Modèle '%s' épinglé au nœud '%s' %s — placement refusé.",
+            model_id, pin, reason,
+        )
+        raise NoPlacementError(
+            f"Le modèle '{model_id}' est épinglé (pin_to_node) à un nœud {reason}. "
+            "Vérifier /admin/cluster et le registre des modèles."
+        )
 
     def _account_load_locked(
         self,
@@ -1744,7 +2341,7 @@ class ClusterManager:
         clé interne + l'URL de confiance. En cas d'échec, on invalide l'entrée et
         on retombe sur un placement frais sur un autre nœud.
         """
-        model_digest = deployment_digest(model.to_dict())
+        model_digest = deployment_digest(_runtime_definition(model))
         async with self._lock:
             _, generation_id = self._identity_for_model_locked(model.id, model_digest)
         pending = _PendingLoad(
@@ -1811,10 +2408,14 @@ class ClusterManager:
                     # READY confirmé par l'agent pour cette entrée : même
                     # règle que _finish_pending_load.
                     info.unload_uncertain = False
+                    info.data_plane_failures = 0
                 info.deployment_digest = model_digest
                 info.generation_id = generation_id
                 info.operation_id = pending.operation_id
                 node_state.suspect_models.discard(model.id)
+                self._invalidate_same_url_locked(
+                    node_state, model.id, info.llama_url
+                )
                 self._placement[model.id] = node_state.node_id
                 self._load_failures.pop((model.id, node_state.node_id), None)
                 # No-op si le health courant compte déjà ce modèle ; couvre un
@@ -1836,10 +2437,34 @@ class ClusterManager:
         revenu d'un nœud offline ou une ancienne génération retirée du
         placement après un changement de définition. Ne regarder que
         `_placement` laissait ces copies en VRAM pendant que la route admin
-        annonçait « VRAM libérée ». Refus global (aucun unload partiel) si une
-        copie traite encore des requêtes. Les nœuds offline sont sautés : leur
-        copie éventuelle est réconciliée comme doublon évictable à leur retour.
+        annonçait « VRAM libérée ». Refus global (rien d'annulé ni de
+        déchargé) si une copie traite encore des requêtes.
+
+        Un chargement du modèle en cours sur un nœud en ligne est annulé
+        (CLU-009, `cancel_loading=true`) au lieu d'être refusé : sinon il
+        aboutirait, serait adopté par l'inventaire et le modèle reviendrait
+        après l'annonce de VRAM libérée. L'annulation part AVANT l'attente du
+        lock modèle, que le chargeur tient pendant tout le chargement ; il voit
+        l'opération finir `failed`/`cancelled` par son poll habituel et rend un
+        échec ordinaire, sans failover ni cache négatif. Un refus 409 de
+        l'agent (agent antérieur au protocole 2, annulation encore en cours de
+        nettoyage) reste un refus : rien n'est annoncé libéré.
+
+        Un refus de l'agent ou un unload incertain sur une copie chargée
+        n'interrompt pas les suivantes : toutes sont traitées, puis l'erreur
+        est levée une fois. Les nœuds offline (ou incompatibles) sont sautés :
+        leur copie éventuelle est réconciliée comme doublon évictable à leur
+        retour.
         """
+        async with self._lock:
+            self._raise_if_unload_busy_locked(model_id)
+            in_flight = [
+                (state, state.pending_loads[model_id])
+                for state in self._nodes.values()
+                if state.online and model_id in state.pending_loads
+            ]
+        confirmed = await self._cancel_pending_loads(model_id, in_flight)
+
         model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
         async with model_lock:
             async with self._lock:
@@ -1863,16 +2488,26 @@ class ClusterManager:
                     placement_state = self._nodes.get(placement_node)
                     if placement_state is None or model_id not in placement_state.loaded:
                         self._placement.pop(model_id, None)
-                active = sum(
-                    state.loaded[model_id].active_requests for state in targets
-                )
-                if active > 0:
-                    raise RuntimeError(
-                        f"Le modèle '{model_id}' traite encore {active} "
-                        "requête(s) et ne peut pas être déchargé."
-                    )
+                self._raise_if_unload_busy_locked(model_id)
+                # Sous le lock modèle, aucun chargeur ne suit plus ces
+                # réservations : orphelines (demandeur déconnecté, issue
+                # incertaine) ou annulées ci-dessus sans avoir été purgées.
+                orphans = [
+                    (state, state.pending_loads[model_id])
+                    for state in self._nodes.values()
+                    if state.online and model_id in state.pending_loads
+                ]
+            to_cancel = [
+                (state, pending)
+                for state, pending in orphans
+                if not any(pending is done for done in confirmed)
+            ]
+            await self._cancel_pending_loads(model_id, to_cancel)
+            for state, pending in orphans:
+                await self._clear_pending_load(state, pending)
 
             uncertain: ClusterUnloadUncertainError | None = None
+            refused: list[str] = []
             for node_state in targets:
                 async with node_state.operation_lock:
                     async with self._lock:
@@ -1888,13 +2523,104 @@ class ClusterManager:
                         info.evicting = True
                     # `_do_unload` remet `evicting` à False sur toute issue,
                     # annulation comprise (finally).
-                    confirmed = await self._do_unload(node_state, model_id, info)
-                if not confirmed and uncertain is None:
+                    try:
+                        confirmed_unload = await self._do_unload(
+                            node_state, model_id, info
+                        )
+                    except _UnloadRefused:
+                        refused.append(node_state.node_id)
+                        continue
+                if not confirmed_unload and uncertain is None:
                     uncertain = ClusterUnloadUncertainError(
                         model_id, node_state.node_id
                     )
+            if refused:
+                raise _UnloadRefused(
+                    f"Le modèle '{model_id}' est en cours de chargement sur "
+                    f"'{', '.join(refused)}' et ne peut pas être déchargé ; "
+                    "réessayer une fois le chargement terminé."
+                )
             if uncertain is not None:
                 raise uncertain
+
+    def _raise_if_unload_busy_locked(self, model_id: str) -> None:
+        """INVARIANT : une copie qui traite une requête n'est jamais déchargée."""
+        active = sum(
+            state.loaded[model_id].active_requests
+            for state in self._nodes.values()
+            if state.online and model_id in state.loaded
+        )
+        if active > 0:
+            raise RuntimeError(
+                f"Le modèle '{model_id}' traite encore {active} "
+                "requête(s) et ne peut pas être déchargé."
+            )
+
+    async def _cancel_pending_loads(
+        self,
+        model_id: str,
+        pendings: list[tuple[_NodeState, _PendingLoad]],
+    ) -> list[_PendingLoad]:
+        """
+        Annule côté agent chaque chargement en cours (CLU-009) et retourne les
+        réservations dont l'annulation est confirmée. Tous les nœuds sont
+        traités ; un refus 409 (agent antérieur au protocole 2, annulation
+        encore en nettoyage) lève ensuite `_UnloadRefused` (409 admin), toute
+        autre erreur une RuntimeError (503 admin) : issue inconnue, rien n'est
+        annoncé libéré.
+        """
+        confirmed: list[_PendingLoad] = []
+        refused: list[str] = []
+        failure: Exception | None = None
+        for state, pending in pendings:
+            # Posé avant le RPC : l'issue `cancelled` peut atteindre le poll du
+            # chargeur avant la réponse de l'agent.
+            pending.cancel_requested = True
+            try:
+                response = await state.client.unload_model(
+                    model_id, cancel_loading=True
+                )
+            except NodeProtocolError as exc:
+                if exc.status_code == 409:
+                    log.warning(
+                        "Annulation du chargement de '%s' refusée par '%s' "
+                        "(409) : %s",
+                        model_id, state.node_id, exc,
+                    )
+                    refused.append(state.node_id)
+                    continue
+                failure = failure or exc
+                continue
+            except NodeUnreachableError as exc:
+                failure = failure or exc
+                continue
+            if response.model_id != model_id:
+                failure = failure or NodeProtocolError(
+                    f"réponse pour '{response.model_id}'"
+                )
+                continue
+            log.info(
+                "Chargement de '%s' annulé sur '%s' par un déchargement admin "
+                "(chargement interrompu : %s).",
+                model_id, state.node_id, response.load_cancelled,
+            )
+            confirmed.append(pending)
+        if refused:
+            raise _UnloadRefused(
+                f"Le modèle '{model_id}' est en cours de chargement sur "
+                f"'{', '.join(refused)}' et ne peut pas être déchargé ; "
+                "réessayer une fois le chargement terminé."
+            )
+        if failure is not None:
+            log.warning(
+                "Annulation du chargement de '%s' non confirmée : %s",
+                model_id, failure,
+            )
+            raise RuntimeError(
+                f"L'annulation du chargement en cours de '{model_id}' n'a pas "
+                "été confirmée par le nœud ; réessayer."
+            ) from failure
+        return confirmed
 
     async def _do_unload(
         self,
@@ -1927,19 +2653,24 @@ class ClusterManager:
     ) -> bool:
         try:
             resp = await node_state.client.unload_model(model_id)
-        except (NodeUnreachableError, NodeProtocolError) as exc:
-            # Nœud flaky : l'unload a peut-être échoué → le llama-server tourne
-            # peut-être encore et occupe toujours sa VRAM. On NE purge PAS l'état
-            # de façon optimiste (cela sur-réserverait au prochain placement).
-            # Choix le plus sûr : re-synchroniser immédiatement via health() et
-            # ne libérer localement QUE si le nœud confirme que le modèle est bien
-            # parti. Sinon on laisse l'entrée en place (VRAM considérée occupée).
-            log.warning(
-                "Impossible de décharger '%s' de '%s' : %s — re-synchronisation health().",
-                model_id, node_state.node_id, exc,
-            )
-            return await self._resync_after_failed_unload(
-                node_state, model_id, expected_info
+        except NodeProtocolError as exc:
+            if exc.status_code != 409:
+                return await self._unload_failed_resync(
+                    node_state, model_id, expected_info, exc
+                )
+            # Refus explicite de l'agent (chargement en cours pour ce modèle) :
+            # rien n'a été déchargé, l'état du nœud est connu — ni échec de
+            # nœud, ni `unload_uncertain`, ni VRAM libérée.
+            async with self._lock:
+                expected_info.evicting = False
+            raise _UnloadRefused(
+                f"Le modèle '{model_id}' est en cours de chargement sur "
+                f"'{node_state.node_id}' et ne peut pas être déchargé ; "
+                "réessayer une fois le chargement terminé."
+            ) from exc
+        except NodeUnreachableError as exc:
+            return await self._unload_failed_resync(
+                node_state, model_id, expected_info, exc
             )
         except asyncio.CancelledError:
             async with self._lock:
@@ -2028,7 +2759,29 @@ class ClusterManager:
                     }
                 )
             node_state.inventory_revision += 1
+        self._notify_capacity_changed()
         return True
+
+    async def _unload_failed_resync(
+        self,
+        node_state: _NodeState,
+        model_id: str,
+        expected_info: _LoadedInfo,
+        exc: Exception,
+    ) -> bool:
+        # Nœud flaky : l'unload a peut-être échoué → le llama-server tourne
+        # peut-être encore et occupe toujours sa VRAM. On NE purge PAS l'état
+        # de façon optimiste (cela sur-réserverait au prochain placement).
+        # Choix le plus sûr : re-synchroniser immédiatement via health() et
+        # ne libérer localement QUE si le nœud confirme que le modèle est bien
+        # parti. Sinon on laisse l'entrée en place (VRAM considérée occupée).
+        log.warning(
+            "Impossible de décharger '%s' de '%s' : %s — re-synchronisation health().",
+            model_id, node_state.node_id, exc,
+        )
+        return await self._resync_after_failed_unload(
+            node_state, model_id, expected_info
+        )
 
     async def _resync_after_failed_unload(
         self,
@@ -2071,6 +2824,7 @@ class ClusterManager:
                     self._placement.pop(model_id, None)
                 node_state.pending_loads.pop(model_id, None)
                 node_state.inventory_revision += 1
+                self._notify_capacity_changed()
                 log.info(
                     "Re-sync '%s' sur '%s' : modèle absent côté nœud — état local purgé.",
                     model_id, node_state.node_id,
@@ -2091,7 +2845,379 @@ class ClusterManager:
     async def _health_loop(self) -> None:
         while True:
             await asyncio.sleep(self._health_interval)
-            await self._check_all_nodes()
+            await self._heartbeat_round()
+
+    async def _heartbeat_round(self) -> None:
+        """
+        Un tour de heartbeat : plan de contrôle (agents) et plan de données
+        (llama-server) en parallèle. La sonde ne retarde jamais l'application
+        du health et rend la main au plus `CLUSTER_DATA_PLANE_PROBE_TIMEOUT`
+        après le début du tour.
+        """
+        outcomes = await asyncio.gather(
+            self._check_all_nodes(),
+            self._probe_data_plane(),
+            return_exceptions=True,
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                log.warning("Heartbeat : erreur inattendue (%s) : %s",
+                            outcome.__class__.__name__, outcome)
+        # Filet de sécurité de la queue d'admission : inventaire réconcilié,
+        # nœud passé offline, health rafraîchi… chaque attente retente une
+        # fois par tour même sans signal plus précis.
+        self._notify_capacity_changed()
+
+    # ── Sonde du plan de données (CLU-007) ────────────────────────────────────
+
+    def _get_data_plane_client(self) -> httpx.AsyncClient:
+        if self._data_plane_client is None:
+            self._data_plane_client = httpx.AsyncClient(
+                transport=self._data_plane_transport,
+                trust_env=False,
+                limits=httpx.Limits(max_keepalive_connections=0),
+                timeout=settings.cluster_data_plane_probe_timeout,
+            )
+        return self._data_plane_client
+
+    @staticmethod
+    def _probe_eligible_locked(
+        state: _NodeState, model_id: str, info: _LoadedInfo
+    ) -> bool:
+        """Copie suivie, READY et routable sur un nœud en ligne (sous `_lock`)."""
+        return (
+            state.online
+            and state.loaded.get(model_id) is info
+            and model_id not in state.suspect_models
+            and model_id not in state.pending_loads
+            and not info.evicting
+            and not info.unload_uncertain
+            and bool(info.llama_url)
+        )
+
+    async def _probe_data_plane(self) -> None:
+        """
+        GET `<llama_url>/health` vers chaque copie READY non suspecte d'un nœud
+        en ligne, avec la même authentification que le proxy. Le heartbeat ne
+        voit que l'agent : un `llama-server` bloqué ou un nœud disparu sans RST
+        restait routé jusqu'au timeout de lecture du proxy (600 s).
+
+        Seule une erreur de transport ou l'absence de réponse compte ; un statut
+        HTTP, même 5xx, prouve que le processus répond (un serveur saturé n'est
+        pas une panne). Après `CLUSTER_DATA_PLANE_FAILURES` échecs consécutifs,
+        même chemin qu'un échec vu par le proxy (`_report_backend_failure`).
+        Aucun lock pendant les I/O ; nœuds offline ignorés (le plan de contrôle
+        les couvre déjà).
+        """
+        threshold = settings.cluster_data_plane_failures
+        if threshold <= 0:
+            return
+        async with self._lock:
+            targets = [
+                (
+                    state,
+                    model_id,
+                    info,
+                    info.llama_url,
+                    # Entrée réconciliée pas encore rafraîchie : clé vide. httpx
+                    # refuse localement `Bearer ` (en-tête invalide), ce qui
+                    # compterait comme une panne ; `/health` est public côté
+                    # llama-server et un 401 prouverait de toute façon la vie.
+                    _data_plane_headers(info) if info.internal_api_key else {},
+                )
+                for state in self._nodes.values()
+                for model_id, info in state.loaded.items()
+                if self._probe_eligible_locked(state, model_id, info)
+            ]
+        if not targets:
+            return
+        client = self._get_data_plane_client()
+        alive = await asyncio.gather(
+            *(self._probe_copy(client, url, headers) for _, _, _, url, headers in targets)
+        )
+
+        to_report: list[_LoadedInfo] = []
+        async with self._lock:
+            for (state, model_id, info, url, _), responded in zip(targets, alive):
+                if (
+                    not self._probe_eligible_locked(state, model_id, info)
+                    or info.llama_url != url
+                ):
+                    # État changé pendant la sonde (rechargement, éviction,
+                    # nœud offline) : résultat périmé, ignoré.
+                    continue
+                if responded:
+                    info.data_plane_failures = 0
+                    continue
+                info.data_plane_failures += 1
+                if info.data_plane_failures < threshold:
+                    continue
+                info.data_plane_failures = 0
+                log.warning(
+                    "Sonde data-plane : '%s' sur '%s' sans réponse %d fois de "
+                    "suite — copie suspecte.",
+                    model_id,
+                    state.node_id,
+                    threshold,
+                )
+                if self._placement.get(model_id) == state.node_id:
+                    to_report.append(info)
+                else:
+                    # Doublon hors route : même conséquence moins la route
+                    # (`_report_backend_failure` ne touche que la route
+                    # primaire). Il n'est plus préféré par la réutilisation.
+                    state.suspect_models.add(model_id)
+                    state.inventory_revision += 1
+        for info in to_report:
+            # Même chemin qu'un échec vu par le proxy (hors `_lock`, qu'il prend).
+            await self._report_backend_failure(info)
+
+    @staticmethod
+    async def _probe_copy(
+        client: httpx.AsyncClient, llama_url: str, headers: dict[str, str]
+    ) -> bool:
+        """True si le llama-server a répondu (n'importe quel statut HTTP)."""
+        timeout = settings.cluster_data_plane_probe_timeout
+        try:
+            # Borne murale en plus des timeouts httpx (par phase) : une réponse
+            # au goutte-à-goutte ne retient pas le tour au-delà du délai.
+            async with asyncio.timeout(timeout):
+                async with client.stream(
+                    "GET",
+                    llama_url.rstrip("/") + "/health",
+                    headers=headers,
+                    timeout=timeout,
+                ):
+                    # Statut et en-têtes reçus : le processus répond, le corps
+                    # n'est pas lu.
+                    return True
+        except (httpx.LocalProtocolError, httpx.UnsupportedProtocol) as exc:
+            # Requête refusée AVANT l'envoi (en-tête ou URL invalide) : rien
+            # n'est prouvé sur le serveur, jamais compté comme une panne.
+            log.debug("Sonde data-plane %s non envoyée : %s", llama_url, exc)
+            return True
+        except (httpx.TransportError, TimeoutError):
+            return False
+        except Exception as exc:  # défensif : une erreur locale ne prouve pas une panne
+            log.debug("Sonde data-plane %s : erreur inattendue %s", llama_url, exc)
+            return True
+
+    # ── Déchargement d'inactivité (CLU-008) ───────────────────────────────────
+
+    async def _idle_loop(self) -> None:
+        while True:
+            await asyncio.sleep(settings.idle_check_interval_seconds)
+            try:
+                await self._unload_idle_copies()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Déchargement d'inactivité : erreur inattendue")
+
+    def _idle_timeout_for(self, model_id: str) -> float | None:
+        """
+        Délai effectif, mêmes règles que le moniteur local : réglage du modèle
+        s'il existe (0 = jamais), sinon `IDLE_TIMEOUT_SECONDS`. Lu dans le
+        registre courant. None = jamais déchargé pour inactivité.
+        """
+        model = self._registry.get(model_id)
+        model_timeout = getattr(model, "idle_timeout_seconds", None)
+        if model_timeout == 0:
+            return None
+        return settings.idle_timeout_seconds if model_timeout is None else model_timeout
+
+    def _idle_for_locked(
+        self, state: _NodeState, model_id: str, info: _LoadedInfo
+    ) -> float | None:
+        """
+        Inactivité (s) d'une copie à décharger maintenant, sinon None (sous
+        `_lock`). Nœud en drain : délai effectif nul, y compris pour un modèle
+        réglé à « jamais » (0) — le drain doit converger.
+        """
+        if (
+            self._unloading_all
+            or not state.online
+            or state.loaded.get(model_id) is not info
+            # INVARIANT : une copie qui traite une requête n'est jamais déchargée.
+            or info.active_requests > 0
+            or info.evicting
+            or info.unload_uncertain
+            or model_id in state.pending_loads
+        ):
+            return None
+        if state.draining:
+            return info.idle_seconds
+        timeout = self._idle_timeout_for(model_id)
+        if timeout is None:
+            return None
+        idle = info.idle_seconds
+        return idle if idle >= timeout else None
+
+    async def _unload_idle_copies(self, *, draining_only: bool = False) -> None:
+        """
+        Décharge les copies inactives au-delà de leur délai, nœud par nœud en
+        parallèle. Le trafic d'inférence ne passe pas par les agents : seule la
+        gateway (pin/unpin des handles) sait qu'une copie est inactive.
+        `draining_only` : passe de convergence du drain (nœuds en drain seuls).
+        """
+        async with self._lock:
+            by_node: dict[str, list[tuple[str, _LoadedInfo]]] = {}
+            for state in self._nodes.values():
+                if draining_only and not state.draining:
+                    continue
+                for model_id, info in state.loaded.items():
+                    if self._idle_for_locked(state, model_id, info) is not None:
+                        by_node.setdefault(state.node_id, []).append((model_id, info))
+        if not by_node:
+            return
+        outcomes = await asyncio.gather(
+            *(
+                self._unload_idle_on_node(self._nodes[node_id], copies)
+                for node_id, copies in by_node.items()
+            ),
+            return_exceptions=True,
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                log.warning("Déchargement d'inactivité : erreur inattendue : %s", outcome)
+
+    async def _unload_idle_on_node(
+        self, state: _NodeState, copies: list[tuple[str, _LoadedInfo]]
+    ) -> None:
+        for model_id, info in copies:
+            await self._unload_idle_copy(state, model_id, info)
+
+    async def _unload_idle_copy(
+        self, state: _NodeState, model_id: str, info: _LoadedInfo
+    ) -> None:
+        """
+        Même chemin qu'une éviction : `operation_lock` du nœud, revérification
+        sous `_lock` (toujours suivie, sans requête active, hors chargement),
+        `evicting` posé atomiquement puis `_do_unload`. Le fast path refuse une
+        copie `evicting` : aucun handle neuf n'est distribué pendant l'unload.
+        Un nœud occupé (load long) est sauté jusqu'au passage suivant.
+        """
+        try:
+            async with asyncio.timeout(_HEARTBEAT_LOCK_WAIT_SECONDS):
+                await state.operation_lock.acquire()
+        except TimeoutError:
+            return
+        try:
+            async with self._lock:
+                idle = self._idle_for_locked(state, model_id, info)
+                if idle is None:
+                    return
+                drained = state.draining
+                info.evicting = True
+            if drained:
+                log.info(
+                    "Nœud '%s' en drain : '%s' sans requête active — déchargement.",
+                    state.node_id,
+                    model_id,
+                )
+            else:
+                log.info(
+                    "Inactivité détectée sur '%s' (nœud '%s', %.0fs sans requête) "
+                    "— déchargement.",
+                    model_id,
+                    state.node_id,
+                    idle,
+                )
+            try:
+                confirmed = await self._do_unload(state, model_id, info)
+            except _UnloadRefused:
+                # L'agent charge ce modèle (409) : rien n'a été déchargé.
+                return
+        finally:
+            state.operation_lock.release()
+        if confirmed:
+            # Drain : même genre d'événement (copie déchargée faute de requête,
+            # hors compteur d'évictions qui signale une pression VRAM), cause
+            # distincte dans `reason`.
+            model_events.record(
+                model_id,
+                model_events.IDLE_UNLOADED,
+                source="watchdog",
+                with_request_id=False,
+                data=(
+                    {"reason": "drained", "node": state.node_id}
+                    if drained
+                    else {"idle_seconds": round(idle, 1), "node": state.node_id}
+                ),
+            )
+
+    # ── Drain d'un nœud (maintenance) ─────────────────────────────────────────
+
+    async def set_node_draining(self, node_id: str, draining: bool) -> dict:
+        """
+        Met un nœud en drain ou l'en sort, à chaud et de façon idempotente.
+        KeyError si le nœud est inconnu. Retourne son entrée de
+        `cluster_status()`.
+
+        En drain : aucun placement (scheduler), aucune copie distribuée à une
+        nouvelle requête (fast path, réutilisation, reprise de chargement), les
+        requêtes en vol finissent normalement (pins intacts) et chaque copie
+        est déchargée dès qu'elle n'a plus de requête active. Sortie du drain :
+        routage normal, rien n'est rechargé de façon proactive. État runtime
+        non persisté : la clé `draining` de nodes.yaml en est la forme durable.
+        """
+        state = self._nodes.get(node_id)
+        if state is None:
+            raise KeyError(node_id)
+        async with self._lock:
+            changed = state.draining != draining
+            state.draining = draining
+            copies = len(state.loaded)
+            active = sum(info.active_requests for info in state.loaded.values())
+        if changed:
+            log.warning(
+                "Nœud '%s' %s (%d copie(s), %d requête(s) active(s)).",
+                node_id,
+                "mis en drain" if draining else "sorti du drain",
+                copies,
+                active,
+            )
+        # Les attentes de capacité retentent : un nœud qui revient libère de la
+        # place, un nœud qui part transforme l'attente en refus explicite.
+        # Lance aussi la convergence du drain.
+        self._notify_capacity_changed()
+        return self._node_status_entry(node_id, state)
+
+    def _schedule_drain_convergence(self) -> None:
+        """
+        Planifie (sans attendre) une passe de déchargement des copies libres
+        des nœuds en drain. Synchrone : appelé depuis `unpin()`. Sans boucle
+        asyncio active, la passe est laissée au moniteur d'inactivité.
+        """
+        if self._closed or not any(s.draining for s in self._nodes.values()):
+            return
+        if self._drain_task is not None and not self._drain_task.done():
+            self._drain_rerun = True
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._drain_rerun = False
+        self._drain_task = loop.create_task(self._converge_drain())
+
+    async def _converge_drain(self) -> None:
+        """Passes de drain jusqu'à ce qu'aucun changement ne les ait invalidées."""
+        while True:
+            self._drain_rerun = False
+            try:
+                await self._unload_idle_copies(draining_only=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Convergence du drain : erreur inattendue")
+                return
+            if not self._drain_rerun:
+                return
 
     async def _check_all_nodes(self) -> None:
         results = await asyncio.gather(
@@ -2134,11 +3260,19 @@ class ClusterManager:
                 self._record_failure_locked(state, exc)
             return
 
+        if health.protocol_version != NODE_PROTOCOL_VERSION:
+            await self._mark_incompatible(state, health)
+            return
+
         # Succès
         needs_status = False
         async with self._lock:
             was_offline = not state.online
+            was_incompatible = state.incompatible
             previous_failures = state.consecutive_failures
+            state.incompatible = False
+            state.agent_version = health.agent_version[:_AGENT_VERSION_MAX]
+            state.protocol_version = health.protocol_version
             state.online = True
             state.consecutive_failures = 0
             stale = revision != state.inventory_revision
@@ -2158,7 +3292,8 @@ class ClusterManager:
                     self._forget_vanished_locked(state, model_id, "Heartbeat")
                     state.inventory_revision += 1
                 needs_status = bool(
-                    (reported - set(state.loaded))
+                    state.reconcile_pending
+                    or (reported - set(state.loaded))
                     or (state.suspect_models & reported)
                     # Seul status() porte la génération qui lève un
                     # `unload_uncertain` resté READY côté nœud.
@@ -2182,13 +3317,77 @@ class ClusterManager:
                 )
 
         if was_offline:
-            log.info(
-                "Nœud '%s' revient ONLINE (était offline depuis %d échecs).",
-                state.node_id,
-                previous_failures,
-            )
+            if was_incompatible:
+                log.warning(
+                    "Nœud '%s' de nouveau compatible (agent %r, protocole %d) : "
+                    "remis en service.",
+                    state.node_id,
+                    state.agent_version,
+                    NODE_PROTOCOL_VERSION,
+                )
+            else:
+                log.info(
+                    "Nœud '%s' revient ONLINE (était offline depuis %d échecs).",
+                    state.node_id,
+                    previous_failures,
+                )
+            # Nouvelle capacité candidate pour les attentes en queue.
+            self._notify_capacity_changed()
         if needs_status:
-            await self._reconcile_node_status(state)
+            # Le heartbeat n'attend jamais l'opération d'un nœud :
+            # `_check_all_nodes` ne rend la main qu'une fois TOUS les nœuds
+            # traités, un load long ici masquerait la panne des autres.
+            applied = False
+            try:
+                async with asyncio.timeout(_HEARTBEAT_LOCK_WAIT_SECONDS):
+                    await state.operation_lock.acquire()
+            except TimeoutError:
+                log.debug(
+                    "Nœud '%s' : opération en cours, réconciliation différée.",
+                    state.node_id,
+                )
+            else:
+                try:
+                    applied = await self._reconcile_status_locked(state)
+                finally:
+                    state.operation_lock.release()
+            # Rejouée au tour suivant tant qu'elle n'a pas été appliquée.
+            state.reconcile_pending = not applied
+
+    async def _mark_incompatible(self, state: _NodeState, health: NodeHealth) -> None:
+        """
+        Garde de protocole : l'agent répond mais annonce un `protocol_version`
+        différent de NODE_PROTOCOL_VERSION (égalité stricte, 0 = agent antérieur
+        à l'annonce). Il est traité comme offline pour tout le reste (ni
+        placement, ni copie distribuée, ni déchargement de ses copies suivies,
+        inventaire gelé), mais ce n'est pas une panne réseau : aucun échec
+        compté vers le seuil offline. Journalisé en erreur une fois par
+        transition ; le premier health compatible le remet en service.
+        """
+        agent_version = health.agent_version[:_AGENT_VERSION_MAX]
+        async with self._lock:
+            transition = not state.incompatible
+            announced = (agent_version, health.protocol_version)
+            changed = announced != (state.agent_version, state.protocol_version)
+            was_online = state.online
+            state.incompatible = True
+            state.online = False
+            state.consecutive_failures = 0
+            state.agent_version, state.protocol_version = announced
+        if transition or changed:
+            log.error(
+                "Nœud '%s' INCOMPATIBLE : l'agent %r annonce le protocole %d, "
+                "la gateway attend %d. Nœud hors service (ni placement ni "
+                "routage, copies conservées) jusqu'à un agent compatible : "
+                "mettre à jour les agents avant la gateway.",
+                state.node_id,
+                agent_version,
+                health.protocol_version,
+                NODE_PROTOCOL_VERSION,
+            )
+        if was_online:
+            # Un candidat disparaît : les attentes de capacité réévaluent.
+            self._notify_capacity_changed()
 
     @staticmethod
     def _counts_as_node_failure(exc: Exception) -> bool:
@@ -2254,44 +3453,61 @@ class ClusterManager:
 
     def cluster_status(self) -> list[dict]:
         """Retourne l'état de chaque nœud pour GET /admin/cluster."""
-        result = []
-        for node_id, state in self._nodes.items():
-            h = state.last_health
-            result.append({
-                "node_id": node_id,
-                "base_url": state.client.base_url,
-                "online": state.online,
-                "consecutive_failures": state.consecutive_failures,
-                "total_vram_gb": h.total_vram_gb if h else None,
-                "used_vram_gb": h.used_vram_gb if h else None,
-                "available_vram_gb": h.available_vram_gb if h else None,
-                "free_ports": h.free_ports if h else None,
-                "gpu_measurement": (
-                    h.gpu_measurement.model_dump(mode="json")
-                    if h and h.gpu_measurement is not None
-                    else None
-                ),
-                "loaded_models": [
-                    {
-                        "model_id": mid,
-                        "llama_url": info.llama_url,
-                        "vram_gb": info.vram_gb,
-                        "state": (
-                            "unload_uncertain"
-                            if info.unload_uncertain
-                            else "ready"
-                        ),
-                        "deployment_digest": info.deployment_digest,
-                        "generation_id": info.generation_id,
-                        "operation_id": info.operation_id,
-                        "progress": 1.0,
-                        "idle_seconds": round(info.idle_seconds, 1),
-                        "active_requests": info.active_requests,
-                    }
-                    for mid, info in state.loaded.items()
-                ],
-            })
-        return result
+        return [
+            self._node_status_entry(node_id, state)
+            for node_id, state in self._nodes.items()
+        ]
+
+    @staticmethod
+    def _node_status_entry(node_id: str, state: _NodeState) -> dict:
+        """
+        Entrée d'un nœud. `draining` + `active_requests` (somme des requêtes
+        en vol sur ses copies) disent à l'opérateur quand un nœud drainé est
+        vide : `active_requests == 0` et `loaded_models` vide.
+        """
+        h = state.last_health
+        return {
+            "node_id": node_id,
+            "base_url": state.client.base_url,
+            "online": state.online,
+            "draining": state.draining,
+            "agent_version": state.agent_version,
+            "protocol_version": state.protocol_version,
+            # False seulement si le dernier health annonçait un autre protocole.
+            "compatible": not state.incompatible,
+            "active_requests": sum(
+                info.active_requests for info in state.loaded.values()
+            ),
+            "consecutive_failures": state.consecutive_failures,
+            "total_vram_gb": h.total_vram_gb if h else None,
+            "used_vram_gb": h.used_vram_gb if h else None,
+            "available_vram_gb": h.available_vram_gb if h else None,
+            "free_ports": h.free_ports if h else None,
+            "gpu_measurement": (
+                h.gpu_measurement.model_dump(mode="json")
+                if h and h.gpu_measurement is not None
+                else None
+            ),
+            "loaded_models": [
+                {
+                    "model_id": mid,
+                    "llama_url": info.llama_url,
+                    "vram_gb": info.vram_gb,
+                    "state": (
+                        "unload_uncertain"
+                        if info.unload_uncertain
+                        else "ready"
+                    ),
+                    "deployment_digest": info.deployment_digest,
+                    "generation_id": info.generation_id,
+                    "operation_id": info.operation_id,
+                    "progress": 1.0,
+                    "idle_seconds": round(info.idle_seconds, 1),
+                    "active_requests": info.active_requests,
+                }
+                for mid, info in state.loaded.items()
+            ],
+        }
 
     async def collect_llama_metrics(self) -> dict:
         """
@@ -2313,7 +3529,7 @@ class ClusterManager:
                 if state.online
             ]
 
-        result: dict = {}
+        collected: list[tuple[str, str, dict]] = []
         # Nœuds interrogés en parallèle : un nœud lent ne retarde plus les
         # autres de son timeout de health.
         responses = await asyncio.gather(
@@ -2341,7 +3557,22 @@ class ClusterManager:
             for model_id, m in node_metrics.items():
                 entry = dict(m) if isinstance(m, dict) else {}
                 entry["node"] = node_id
+                collected.append((model_id, node_id, entry))
+
+        # Clé = model_id (forme historique de l'API) ; un modèle présent sur
+        # plusieurs nœuds (doublon) garde sa clé sur le nœud du placement, les
+        # autres copies sont suffixées `model@node` et portent le `model` réel.
+        holders: dict[str, int] = {}
+        for model_id, _node, _entry in collected:
+            holders[model_id] = holders.get(model_id, 0) + 1
+        result: dict = {}
+        for model_id, node_id, entry in collected:
+            # Posé ici, jamais repris de l'agent : sert de label Prometheus.
+            entry["model"] = model_id
+            if holders[model_id] == 1 or self._placement.get(model_id) == node_id:
                 result[model_id] = entry
+            else:
+                result[f"{model_id}@{node_id}"] = entry
         return result
 
     def status(self) -> dict:
@@ -2370,17 +3601,22 @@ class ClusterManager:
 
         models_status = []
         for model in self._registry.list_all():
-            node_id = self._placement.get(model.id)
-            if node_id and node_id in self._nodes:
-                state = self._nodes[node_id]
-                info = (
-                    state.loaded.get(model.id)
-                    if state.online and model.id not in state.suspect_models
-                    else None
-                )
-            else:
-                info = None
-                node_id = None
+            placed = self._placed_copy(model.id)
+            info = placed[1] if placed else None
+            node_id = placed[0].node_id if placed else None
+
+            model_dict = (
+                model.to_dict()
+                if hasattr(model, "to_dict") and getattr(model, "llama_params", None) is not None
+                else {}
+            )
+            common_meta = {
+                "llama_params": model_dict.get("llama_params"),
+                "speculative": model_dict.get("speculative"),
+                "mmproj_path": str(model.mmproj_path) if getattr(model, "mmproj_path", None) else None,
+                "load_timeout_seconds": getattr(model, "load_timeout_seconds", None),
+                "sha256_configured": bool(getattr(model, "sha256", None)),
+            }
 
             if info:
                 entry = {
@@ -2411,7 +3647,7 @@ class ClusterManager:
                     "pid": None,
                     "port": None,
                     "uptime_seconds": None,
-                    "llama_params": None,
+                    **common_meta,
                 }
             else:
                 entry = {
@@ -2434,8 +3670,9 @@ class ClusterManager:
                     "pid": None,
                     "port": None,
                     "uptime_seconds": None,
-                    "llama_params": None,
+                    **common_meta,
                 }
+            entry.update(model_events.incident_summary(model.id))
             models_status.append(entry)
 
         return {
@@ -2449,6 +3686,13 @@ class ClusterManager:
                 "nodes_online": sum(1 for s in self._nodes.values() if s.online),
             },
             "models": models_status,
+            # Même forme qu'en local : `/admin/status` et `/v1/capacity`.
+            "capacity_queue": {
+                "enabled": settings.capacity_queue_enabled,
+                "waiters": len(self._capacity_waiters),
+                "max_waiters": settings.capacity_queue_max_waiters,
+                "timeout_seconds": settings.capacity_queue_timeout_seconds,
+            },
         }
 
     @property

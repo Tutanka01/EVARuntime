@@ -43,3 +43,7 @@ CLAUDE.md
 # Audit local détaillé — ne pas committer (contient cartographie infra)
 AUDIT.md
 AUDIT-verification.md
+
+# Frontend build toolchain (le bundle statique compilé vit dans gateway/static/admin/)
+frontend/node_modules/
+frontend/.vite/

@@ -164,7 +164,7 @@ snapshot_installed_code() {
     for req_file in requirements.txt requirements.lock; do
         [[ ! -f "$src/$req_file" ]] || cp -p "$src/$req_file" "$dst/"
     done
-    for sub_dir in cluster bootstrap static deploy; do
+    for sub_dir in cluster bootstrap advisor static deploy; do
         [[ ! -d "$src/$sub_dir" ]] || cp -Rp "$src/$sub_dir" "$dst/$sub_dir"
     done
 }
@@ -172,7 +172,7 @@ snapshot_installed_code() {
 restore_installed_code() {
     local snapshot="$1" target="$2"
     rm -f "$target"/*.py "$target/requirements.txt" "$target/requirements.lock"
-    rm -rf "$target/cluster" "$target/bootstrap" "$target/static" "$target/deploy"
+    rm -rf "$target/cluster" "$target/bootstrap" "$target/advisor" "$target/static" "$target/deploy"
     cp -Rp "$snapshot/." "$target/"
     deploy_set_file_permissions "$target"
 }

@@ -23,6 +23,7 @@ import secrets
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,15 +48,20 @@ if str(_GATEWAY_DIR.parent) not in sys.path:
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security.utils import get_authorization_scheme_param
 
 # Chargé APRÈS avoir ajusté sys.path
-from config import settings  # → node_agent/config.py
+from aio_compat import wait_for  # → gateway/aio_compat.py
+from config import retired_settings_in, settings  # → node_agent/config.py
 from gpu_inventory import GpuVramMeasurement, probe_gpu_memory
 from integrity import attest_model_artifacts
+import llama_metrics
 from llama_version import enforce_llama_min_build
-from model_registry import IntegrityError, ModelRegistry
+from model_registry import IntegrityError, ModelPathError, ModelRegistry
 from server_manager import ModelState, ServerManager, format_url_host
+from version import VERSION as PRODUCT_VERSION  # → gateway/version.py
 from cluster.node_protocol import (
+    NODE_PROTOCOL_VERSION,
     LoadRequest,
     LoadResponse,
     ModelStateOnNode,
@@ -72,9 +78,11 @@ _bearer = HTTPBearer(auto_error=True)
 
 # ── Authentification ──────────────────────────────────────────────────────────
 
-def require_agent_secret(
-    creds: HTTPAuthorizationCredentials = Depends(_bearer),
-) -> None:
+def _agent_secret_error(token: str | None) -> tuple[int, str] | None:
+    """
+    Contrôle du secret, partagé par la dépendance et le middleware ASGI.
+    Retourne (statut, detail) en cas de refus, None si le jeton est valide.
+    """
     # Fail-closed : l'agent écoute sur le réseau (0.0.0.0 par défaut) — un
     # secret laissé à sa valeur d'exemple équivaudrait à aucune authentification.
     if settings.agent_secret_is_placeholder():
@@ -82,15 +90,128 @@ def require_agent_secret(
             "Requête refusée : AGENT_SECRET non configuré (vide ou CHANGE_ME_*). "
             "Définissez un secret fort identique sur l'orchestrateur et l'agent."
         )
-        raise HTTPException(
-            status_code=503,
-            detail="Agent désactivé : AGENT_SECRET non configuré.",
+        return 503, "Agent désactivé : AGENT_SECRET non configuré."
+    # Comparaisons constant-time — évitent les attaques par timing sur le
+    # secret. Rotation (SEC-023) : AGENT_SECRET_NEXT est aussi accepté. Les
+    # DEUX comparaisons sont toujours évaluées et combinées sans court-circuit
+    # (`|`, `&`) : la durée ne révèle ni lequel a été présenté, ni qu'un secret
+    # suivant existe.
+    presented = (token or "").encode()
+    matches_current = secrets.compare_digest(presented, settings.agent_secret.encode())
+    matches_next = secrets.compare_digest(
+        presented, settings.agent_secret_next.encode()
+    )
+    if not (matches_current | (matches_next & settings.agent_secret_next_enabled())):
+        return 401, "Agent secret invalide."
+    return None
+
+
+def require_agent_secret(
+    creds: HTTPAuthorizationCredentials = Depends(_bearer),
+) -> None:
+    error = _agent_secret_error(creds.credentials)
+    if error is not None:
+        raise HTTPException(status_code=error[0], detail=error[1])
+
+
+# Les requêtes de l'orchestrateur sont de petits documents JSON : au-delà, on
+# refuse sans lire (Content-Length) ou dès que le flux dépasse la borne.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+
+
+# Ré-émissions (nouveaux operation_id) acceptées pendant un même chargement.
+_MAX_ALIASES_PER_OPERATION = 8
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class AuthAndBodyLimitMiddleware:
+    """
+    Middleware ASGI pur (pas de BaseHTTPMiddleware, qui bufferise) : contrôle
+    le secret puis la taille du corps AVANT toute lecture d'octet du corps.
+    Sans lui, FastAPI lit et décode tout le corps avant d'évaluer
+    `Depends(require_agent_secret)` : DoS mémoire non authentifié.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    @staticmethod
+    async def _reject(
+        scope, receive, send, status: int, detail: str, headers: dict[str, str] | None = None
+    ) -> None:
+        response = JSONResponse(
+            status_code=status, content={"detail": detail}, headers=headers
         )
-    # Comparaison constant-time — évite les attaques par timing sur le secret
-    if not secrets.compare_digest(
-        creds.credentials.encode(), settings.agent_secret.encode()
-    ):
-        raise HTTPException(status_code=401, detail="Agent secret invalide.")
+        await response(scope, receive, send)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = scope.get("headers", [])
+        raw = {k.lower(): v for k, v in headers}
+        # Deux en-têtes Authorization sont ambigus (le dernier gagnerait) : refus.
+        if sum(1 for k, _ in headers if k.lower() == b"authorization") > 1:
+            await self._reject(
+                scope, receive, send, 401, "Not authenticated",
+                {"WWW-Authenticate": "Bearer"},
+            )
+            return
+
+        authorization = raw.get(b"authorization", b"").decode("latin-1")
+        scheme, token = get_authorization_scheme_param(authorization)
+        if not authorization or scheme.lower() != "bearer":
+            # Même corps que HTTPBearer(auto_error=True).
+            await self._reject(
+                scope, receive, send, 401, "Not authenticated", {"WWW-Authenticate": "Bearer"}
+            )
+            return
+        error = _agent_secret_error(token)
+        if error is not None:
+            await self._reject(scope, receive, send, error[0], error[1])
+            return
+
+        declared = raw.get(b"content-length")
+        if declared is not None:
+            try:
+                length = int(declared)
+            except ValueError:
+                await self._reject(scope, receive, send, 400, "Content-Length invalide.")
+                return
+            if length > MAX_REQUEST_BODY_BYTES:
+                await self._reject(scope, receive, send, 413, "Corps de requête trop volumineux.")
+                return
+
+        received = 0
+        too_large = False
+
+        async def limited_receive():
+            nonlocal received, too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_REQUEST_BODY_BYTES:
+                    too_large = True
+                    raise _BodyTooLarge
+            return message
+
+        async def guarded_send(message) -> None:
+            # FastAPI convertit toute exception de lecture en 400 : la réponse
+            # de l'application est écartée et remplacée par un 413.
+            if not too_large:
+                await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except _BodyTooLarge:
+            pass
+        if too_large:
+            await self._reject(
+                scope, receive, send, 413, "Corps de requête trop volumineux."
+            )
 
 
 # ── Registre de validation ────────────────────────────────────────────────────
@@ -133,6 +254,9 @@ def _validate_model_files(model) -> None:
     files = [("GGUF", model.path)]
     if model.mmproj_path is not None:
         files.append(("projecteur multimodal", model.mmproj_path))
+    spec = getattr(model, "speculative", None)
+    if spec is not None and getattr(spec, "draft_path", None) is not None:
+        files.append(("modèle draft", spec.draft_path))
     for label, path in files:
         if not path.is_file():
             log.error(
@@ -154,6 +278,74 @@ def _validate_model_files(model) -> None:
             )
 
 
+def _definition_error_detail(
+    exc: Exception,
+    model_dict: object,
+    allowed_dirs: Iterable[object] = (),
+) -> str:
+    """Message HTTP d'une définition de modèle refusée, sans chemin (SEC-020).
+
+    Le registre partagé cite, pour un chemin refusé, le chemin demandé et la
+    liste des répertoires autorisés : utile à l'opérateur de la gateway, mais
+    renvoyé tel quel par l'agent il exposait l'arborescence du nœud jusqu'aux
+    routes admin de l'orchestrateur. Le diagnostic complet reste dans le
+    journal de l'agent (voir `_parse_model`).
+
+    Deux barrières : un `ModelPathError` fournit sa forme publique, sans chemin ;
+    tout message passe ensuite par le masquage des chemins connus (répertoires
+    autorisés du nœud, chemins reçus), au cas où un message futur du registre
+    citerait un chemin hors de `ModelPathError`.
+    """
+    if isinstance(exc, ModelPathError):
+        message = exc.public_message
+    else:
+        message = str(exc)
+
+    # `allowed_dirs` : ceux du validateur, déjà résolus — exactement les chaînes
+    # que cite le registre, sans nouvel appel au système de fichiers.
+    candidates: set[str] = {str(d) for d in allowed_dirs}
+    if isinstance(model_dict, dict):
+        raw_values = [model_dict.get("path"), model_dict.get("mmproj_path")]
+        spec = model_dict.get("speculative")
+        if isinstance(spec, dict):
+            raw_values.append(spec.get("draft_path"))
+        candidates.update(v for v in raw_values if isinstance(v, str))
+    # Plus long d'abord : `/models/a` doit partir avant `/models`. Seules les
+    # valeurs qui ressemblent à un chemin sont masquées : `path: "path"` ne doit
+    # pas effacer le nom du champ, et « / » seul hacherait tout le texte.
+    for raw in sorted(candidates, key=len, reverse=True):
+        if len(raw) > 1 and "/" in raw:
+            message = message.replace(raw, "<chemin>")
+    return message
+
+
+def _sanitize_integrity_error(model, exc: IntegrityError) -> str:
+    """Retire les chemins du système de fichiers du nœud avant retour HTTP.
+
+    Le message complet (avec chemin résolu) reste journalisé côté agent ; le
+    corps HTTP ne divulgue pas l'arborescence locale du nœud GPU.
+    """
+    message = str(exc)
+    candidates = [getattr(model, "path", None), getattr(model, "mmproj_path", None)]
+    spec = getattr(model, "speculative", None)
+    if spec is not None:
+        candidates.append(getattr(spec, "draft_path", None))
+    raw_paths: set[str] = set()
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        p = Path(candidate)
+        raw_paths.add(str(p))
+        try:
+            raw_paths.add(str(p.resolve()))
+        except OSError:
+            pass
+    for raw in sorted(raw_paths, key=len, reverse=True):
+        if raw:
+            message = message.replace(raw, "<artefact>")
+    return message
+
+
 # ── État de l'agent ───────────────────────────────────────────────────────────
 
 
@@ -161,6 +353,38 @@ _LOAD_DEADLINE_MAX_SECONDS = 86_400.0
 _OPERATION_RETENTION_SECONDS = 600.0
 _MAX_RETAINED_OPERATIONS = 256
 _GPU_MEASUREMENT_CACHE_SECONDS = 5.0
+_TERMINAL_OPERATION_STATES = frozenset(
+    {"ready", "failed", "conflict", "deadline_exceeded"}
+)
+# Attente bornée d'un chargement annulé par un unload `cancel_loading`
+# (CLU-009) : le chemin d'annulation arrête llama-server (SIGTERM, 10 s de
+# grâce, puis SIGKILL et reap). Au-delà, l'unload répond 409 et l'annulation se
+# poursuit ; la borne reste sous CLUSTER_UNLOAD_TIMEOUT (30 s par défaut).
+_LOAD_CANCEL_SETTLE_SECONDS = 20.0
+_UNLOAD_CANCEL_DETAIL = (
+    "Chargement annulé : déchargement du modèle demandé par l'orchestrateur."
+)
+
+
+async def _run_to_completion(coro) -> None:
+    """
+    Exécute `coro` jusqu'au bout même si la tâche appelante est annulée, puis
+    propage l'annulation. Réservé au nettoyage d'un chargement : interrompu
+    entre SIGTERM et SIGKILL, il laisserait vivant un llama-server qui ignore
+    SIGTERM, hors de toute comptabilité de ports et de VRAM.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.done():
+                raise  # le nettoyage lui-même a été annulé (boucle arrêtée)
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
 
 
 @dataclass
@@ -183,6 +407,33 @@ class _LoadOperation:
     # que CE manager reste le manager READY du modèle : après un unload, le
     # port est rendu au pool et réattribué au prochain modèle chargé.
     manager: object | None = None
+    # Annulation demandée par un unload `cancel_loading` (CLU-009). Relue par
+    # `_run_load` à chaque étape : Python 3.11 peut avaler une annulation
+    # (`wait_for`), le drapeau la rend tout de même effective.
+    cancel_requested: bool = False
+    # Nettoyage commencé (échéance ou annulation) : plus jamais de
+    # `task.cancel()`, il interromprait l'arrêt de llama-server à mi-chemin.
+    cleanup_started: bool = False
+    # Statut et message de l'état terminal `cancelled` ; par défaut, l'arrêt
+    # de l'agent (503, comportement historique).
+    cancel_status: int = 503
+    cancel_detail: str = "Opération interrompue pendant l'arrêt de l'agent."
+
+
+def _failure_response(operation: _LoadOperation, error_code: str) -> LoadResponse:
+    """Réponse terminale d'une opération en échec (état et statut déjà posés)."""
+    return LoadResponse(
+        model_id=operation.model_id,
+        deployment_digest=operation.deployment_digest,
+        generation_id=operation.generation_id,
+        operation_id=operation.operation_id,
+        state=operation.state,
+        progress=operation.progress,
+        deadline_seconds=operation.deadline_seconds,
+        error_code=error_code,
+        error_status=operation.error_status,
+        message=operation.error_detail,
+    )
 
 
 def _build_llama_metrics_client() -> httpx.AsyncClient:
@@ -219,6 +470,10 @@ class _AgentState:
         # conservé pour les réponses tardives/polling.
         self._operations: dict[str, _LoadOperation] = {}
         self._active_operations: dict[str, str] = {}
+        # operation_id d'une ré-émission pendant qu'un chargement du même modèle
+        # est actif -> operation_id de l'opération primaire. Le polling de l'alias
+        # répond sous l'identifiant demandé (l'orchestrateur valide l'identité).
+        self._operation_aliases: dict[str, str] = {}
         self._manager_identity: dict[str, tuple[str, str, str]] = {}
         self._closing = False
         # Client de collecte des métriques, partagé entre les appels
@@ -308,11 +563,34 @@ class _AgentState:
         """Retourne le dernier snapshot sans I/O (utile pour /status)."""
         return self._gpu_measurement
 
+    @staticmethod
+    def _is_dead(mgr) -> bool:
+        """llama-server sorti alors que l'état est encore READY (lecture mémoire)."""
+        return bool(getattr(mgr, "process_exited", False))
+
+    async def reap_crashed(self, model_id: str | None = None) -> None:
+        """
+        Constate sans attendre le watchdog (30 s) les llama-server morts :
+        état UNLOADED, port et VRAM rendus via `on_unload`, comme le mode local.
+        Aucun verrou tenu : `reap_if_crashed` dort brièvement pour vider stderr.
+        """
+        dead = [
+            mgr
+            for mid, mgr in list(self._managers.items())
+            if (model_id is None or mid == model_id) and self._is_dead(mgr)
+        ]
+        for mgr in dead:
+            try:
+                await mgr.reap_if_crashed()
+            except Exception as exc:
+                log.warning("Constat de crash '%s' échoué : %s", mgr.model.id, exc)
+
     def _used_vram(self) -> float:
         return sum(
             mgr.model.vram_gb
             for mgr in self._managers.values()
             if mgr.state in (ModelState.READY, ModelState.LOADING)
+            and not self._is_dead(mgr)
         )
 
     def _available_vram(self) -> float:
@@ -336,13 +614,28 @@ class _AgentState:
         return min(_LOAD_DEADLINE_MAX_SECONDS, max(1.0, float(timeout) + 10.0))
 
     def _parse_model(self, model_dict: dict):
-        """Parse sans I/O la définition avant d'enregistrer l'opération."""
+        """Parse sans I/O la définition avant d'enregistrer l'opération.
+
+        Le refus détaillé (chemin demandé, répertoires autorisés) est journalisé
+        ici ; la réponse HTTP n'en garde que la règle violée (SEC-020).
+        """
         try:
             model = self._validator._parse_entry(model_dict)
         except (ValueError, KeyError) as exc:
+            # %r : le message peut reprendre du texte de l'appelant (clé
+            # inconnue…) ; échappé, un saut de ligne ne forge pas une fausse
+            # ligne de journal.
+            log.warning("Définition de modèle refusée : %r", str(exc))
             raise HTTPException(
                 status_code=422,
-                detail=f"Définition de modèle invalide : {exc}",
+                detail=(
+                    "Définition de modèle invalide : "
+                    + _definition_error_detail(
+                        exc,
+                        model_dict,
+                        getattr(self._validator, "_allowed_dirs", ()),
+                    )
+                ),
             ) from exc
 
         return model
@@ -350,16 +643,26 @@ class _AgentState:
     async def _validate_model_runtime(self, model) -> None:
         """Contrôles coûteux exécutés après l'acceptation HTTP."""
         _validate_model_files(model)
+        spec = getattr(model, "speculative", None)
+        has_draft_sha = spec is not None and getattr(spec, "draft_sha256", None) is not None
         if (
             model.sha256 is not None
             or "vision" in getattr(model, "capabilities", ())
+            or has_draft_sha
         ):
             try:
                 await attest_model_artifacts(model)
             except IntegrityError as exc:
+                log.error(
+                    "Vérification d'intégrité échouée pour '%s' : %s",
+                    model.id, exc,
+                )
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Vérification d'intégrité échouée : {exc}",
+                    detail=(
+                        "Vérification d'intégrité échouée : "
+                        f"{_sanitize_integrity_error(model, exc)}"
+                    ),
                 ) from exc
 
     def _operation_still_serving(self, operation: _LoadOperation) -> bool:
@@ -368,6 +671,7 @@ class _AgentState:
             manager is not None
             and manager is operation.manager
             and manager.state == ModelState.READY
+            and not self._is_dead(manager)
         )
 
     def _snapshot_operation(self, operation: _LoadOperation) -> LoadResponse:
@@ -408,9 +712,44 @@ class _AgentState:
             deadline_seconds=operation.deadline_seconds,
         )
 
+    def _resolve_operation_locked(
+        self, operation_id: str
+    ) -> _LoadOperation | None:
+        primary_id = self._operation_aliases.get(operation_id, operation_id)
+        return self._operations.get(primary_id)
+
+    def _snapshot_for(
+        self, operation: _LoadOperation, requested_id: str | None
+    ) -> LoadResponse:
+        snapshot = self._snapshot_operation(operation)
+        if requested_id and requested_id != operation.operation_id:
+            snapshot = snapshot.model_copy(update={"operation_id": requested_id})
+        return snapshot
+
+    def _attach_to_active_locked(
+        self, active: _LoadOperation, operation_id: str | None
+    ) -> LoadResponse:
+        """Répond à une ré-émission en s'accrochant au chargement actif."""
+        if (
+            operation_id
+            and operation_id != active.operation_id
+            and operation_id not in self._operation_aliases
+        ):
+            attached = sum(
+                1 for p in self._operation_aliases.values() if p == active.operation_id
+            )
+            if attached >= _MAX_ALIASES_PER_OPERATION:
+                # Même conflit typé que pour une autre opération déjà active.
+                raise self._identity_conflict(active.model_id)
+            self._operation_aliases[operation_id] = active.operation_id
+        return self._snapshot_for(active, operation_id)
+
     def _prune_operations_locked(self) -> None:
+        for alias, primary in list(self._operation_aliases.items()):
+            if primary not in self._operations:
+                self._operation_aliases.pop(alias, None)
         now = time.monotonic()
-        terminal = {"ready", "failed", "conflict", "deadline_exceeded"}
+        terminal = _TERMINAL_OPERATION_STATES
         for operation_id, operation in list(self._operations.items()):
             finished_at = operation.completed_at
             if (
@@ -462,7 +801,7 @@ class _AgentState:
         # première requête était encore en train d'attester un GGUF volumineux.
         if operation_id is not None:
             async with self._lock:
-                existing = self._operations.get(operation_id)
+                existing = self._resolve_operation_locked(operation_id)
                 if existing is not None:
                     if (
                         model_dict.get("id") != existing.model_id
@@ -476,7 +815,7 @@ class _AgentState:
                         )
                     ):
                         raise self._identity_conflict(existing.model_id)
-                    return self._snapshot_operation(existing)
+                    return self._snapshot_for(existing, operation_id)
 
         model = self._parse_model(model_dict)
         computed_digest = compute_deployment_digest(model_dict)
@@ -489,6 +828,25 @@ class _AgentState:
                 detail=f"Digest de déploiement incohérent pour '{model.id}'.",
             )
         digest = deployment_digest or computed_digest
+        # Chemin rapide : un chargement de ce modèle est en cours. `_run_load`
+        # tient `model_lock` pendant tout le démarrage de llama-server (des
+        # minutes) : l'attendre ferait dépasser le timeout RPC de l'orchestrateur.
+        # L'état d'une opération active ne dépend que de `self._lock`.
+        async with self._lock:
+            active_id = self._active_operations.get(model.id)
+            active = self._operations.get(active_id) if active_id else None
+            if active is not None:
+                if generation_id is None and active.deployment_digest == digest:
+                    generation_id = active.generation_id
+                if (
+                    active.deployment_digest != digest
+                    or active.generation_id != generation_id
+                ):
+                    raise self._identity_conflict(model.id)
+                return self._attach_to_active_locked(active, operation_id)
+        # Un llama-server mort reste READY jusqu'au watchdog : le constater ici,
+        # sinon l'idempotence répondrait `already_loaded` avec un port mort.
+        await self.reap_crashed(model.id)
         model_lock = self._model_locks.setdefault(model.id, asyncio.Lock())
         async with model_lock:
             async with self._lock:
@@ -532,10 +890,14 @@ class _AgentState:
                         or active.generation_id != generation_id
                     ):
                         raise self._identity_conflict(model.id)
-                    return self._snapshot_operation(active)
+                    return self._attach_to_active_locked(active, operation_id)
 
                 manager = self._managers.get(model.id)
-                if manager is not None and manager.state == ModelState.READY:
+                if (
+                    manager is not None
+                    and manager.state == ModelState.READY
+                    and not self._is_dead(manager)
+                ):
                     if identity is not None and identity[0] != digest:
                         raise self._identity_conflict(model.id)
                     port = self._allocated_ports[model.id]
@@ -595,17 +957,93 @@ class _AgentState:
         # lorsqu'aucun client ne repolle l'opération.
         task.exception()
 
-    async def _cancel_model_load(self, model_id: str) -> None:
+    async def _cancel_model_load(
+        self, model_id: str, *, reason: str = "deadline d'opération"
+    ) -> None:
         async with self._lock:
             manager = self._managers.get(model_id)
         if manager is None:
             return
         try:
-            await manager.unload(reason="deadline d'opération")
+            await manager.unload(reason=reason)
         except Exception as exc:
             log.warning("Nettoyage du chargement '%s' échoué : %s", model_id, exc)
         async with self._lock:
             self._release_manager(model_id, manager)
+
+    async def _abort_load(
+        self, operation: _LoadOperation, load_task: asyncio.Task, reason: str
+    ) -> None:
+        """Arrête le chargement en vol puis llama-server ; à lancer via _run_to_completion."""
+        load_task.cancel()
+        await asyncio.wait({load_task})
+        if not load_task.cancelled():
+            load_task.exception()  # consommée : l'échec est déjà remplacé
+        await self._cancel_model_load(operation.model_id, reason=reason)
+
+    @staticmethod
+    def _raise_if_cancel_requested(operation: _LoadOperation) -> None:
+        if operation.cancel_requested:
+            raise asyncio.CancelledError()
+
+    def _mark_cancelled_locked(self, operation: _LoadOperation) -> None:
+        """État terminal `cancelled` (arrêt de l'agent ou unload qui annule)."""
+        if self._active_operations.get(operation.model_id) == operation.operation_id:
+            self._active_operations.pop(operation.model_id, None)
+        operation.state = "failed"
+        operation.completed_at = time.monotonic()
+        operation.error_status = operation.cancel_status
+        operation.error_detail = operation.cancel_detail
+        operation.response = _failure_response(operation, "cancelled")
+
+    async def _cancel_active_load(
+        self, model_id: str
+    ) -> tuple[_LoadOperation, float] | None:
+        """
+        Annule le chargement actif du modèle et attend qu'il soit retombé (CLU-009).
+
+        L'annulation passe par le chemin existant de `_run_load` : llama-server
+        arrêté, port et VRAM rendus (`_cancel_model_load`). Retourne l'opération
+        annulée et la VRAM qu'elle réservait, ou None sans chargement actif.
+        """
+        async with self._lock:
+            operation_id = self._active_operations.get(model_id)
+            operation = self._operations.get(operation_id) if operation_id else None
+            if operation is None or operation.task is None:
+                return None
+            manager = self._managers.get(model_id)
+            reserved = manager.model.vram_gb if manager is not None else 0.0
+            if not operation.cancel_requested:
+                operation.cancel_requested = True
+                operation.cancel_status = 409
+                operation.cancel_detail = _UNLOAD_CANCEL_DETAIL
+            if not operation.cleanup_started:
+                # Redemandée à chaque appel tant que rien n'est nettoyé : une
+                # annulation avalée (Python 3.11) ne doit pas bloquer les
+                # unloads suivants. Une fois le nettoyage lancé (échéance ou
+                # annulation), on se contente de l'attendre.
+                operation.task.cancel()
+            task = operation.task
+        done, _ = await asyncio.wait({task}, timeout=_LOAD_CANCEL_SETTLE_SECONDS)
+        if not done:
+            # Nettoyage encore en cours (arrêt lent de llama-server) : rien n'est
+            # annoncé déchargé, l'orchestrateur réessaiera.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Annulation du chargement de '{model_id}' en cours; réessayez."
+                ),
+            )
+        async with self._lock:
+            if operation.state not in _TERMINAL_OPERATION_STATES:
+                # Tâche annulée avant sa première étape : son gestionnaire
+                # d'annulation n'a jamais tourné, l'opération resterait active.
+                self._mark_cancelled_locked(operation)
+        log.info(
+            "Chargement de '%s' annulé par un déchargement (opération %s).",
+            model_id, operation.operation_id,
+        )
+        return operation, reserved
 
     async def _run_load(self, operation: _LoadOperation) -> None:
         load_task: asyncio.Task | None = None
@@ -624,7 +1062,7 @@ class _AgentState:
                     ),
                 )
             try:
-                await asyncio.wait_for(
+                await wait_for(
                     self._validate_model_runtime(operation.model), timeout=remaining
                 )
             except asyncio.TimeoutError as exc:
@@ -635,10 +1073,13 @@ class _AgentState:
                         "a dépassé l'échéance négociée."
                     ),
                 ) from exc
+            self._raise_if_cancel_requested(operation)
             async with self._lock:
                 operation.progress = 0.25
             model_lock = self._model_locks.setdefault(operation.model_id, asyncio.Lock())
             async with model_lock:
+                # Dernier point avant de lancer llama-server.
+                self._raise_if_cancel_requested(operation)
                 remaining = deadline_at - time.monotonic()
                 if remaining <= 0:
                     raise HTTPException(
@@ -650,14 +1091,15 @@ class _AgentState:
                     )
                 load_task = asyncio.create_task(self._load_serialized(operation.model))
                 try:
-                    response = await asyncio.wait_for(
+                    response = await wait_for(
                         asyncio.shield(load_task),
                         timeout=remaining,
                     )
                 except asyncio.TimeoutError as exc:
-                    load_task.cancel()
-                    await asyncio.gather(load_task, return_exceptions=True)
-                    await self._cancel_model_load(operation.model_id)
+                    operation.cleanup_started = True
+                    await _run_to_completion(
+                        self._abort_load(operation, load_task, "deadline d'opération")
+                    )
                     raise HTTPException(
                         status_code=504,
                         detail=(
@@ -666,9 +1108,10 @@ class _AgentState:
                         ),
                     ) from exc
                 except asyncio.CancelledError:
-                    load_task.cancel()
-                    await asyncio.gather(load_task, return_exceptions=True)
-                    await self._cancel_model_load(operation.model_id)
+                    operation.cleanup_started = True
+                    await _run_to_completion(
+                        self._abort_load(operation, load_task, "chargement annulé")
+                    )
                     raise
 
             response = response.model_copy(
@@ -696,24 +1139,7 @@ class _AgentState:
                     self._active_operations.pop(operation.model_id, None)
         except asyncio.CancelledError:
             async with self._lock:
-                if self._active_operations.get(operation.model_id) == operation.operation_id:
-                    self._active_operations.pop(operation.model_id, None)
-                operation.state = "failed"
-                operation.completed_at = time.monotonic()
-                operation.error_status = 503
-                operation.error_detail = "Opération interrompue pendant l'arrêt de l'agent."
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state="failed",
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code="cancelled",
-                    error_status=operation.error_status,
-                    message=operation.error_detail,
-                )
+                self._mark_cancelled_locked(operation)
             raise
         except HTTPException as exc:
             async with self._lock:
@@ -724,21 +1150,10 @@ class _AgentState:
                 operation.progress = 1.0 if operation.state == "deadline_exceeded" else operation.progress
                 operation.error_status = exc.status_code
                 operation.error_detail = str(exc.detail)
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state=operation.state,
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code=operation.state,
-                    # 422 artefact/définition, 503 capacité du nœud, 504
-                    # échéance… : l'orchestrateur distingue ainsi un échec du
-                    # modèle d'une capacité transitoire.
-                    error_status=exc.status_code,
-                    message=operation.error_detail,
-                )
+                # error_status : 422 artefact/définition, 503 capacité du nœud,
+                # 504 échéance… : l'orchestrateur distingue ainsi un échec du
+                # modèle d'une capacité transitoire.
+                operation.response = _failure_response(operation, operation.state)
                 if self._active_operations.get(operation.model_id) == operation.operation_id:
                     self._active_operations.pop(operation.model_id, None)
         except Exception as exc:
@@ -750,29 +1165,18 @@ class _AgentState:
                 operation.error_detail = (
                     f"Échec du chargement du modèle '{operation.model_id}' sur le nœud."
                 )
-                operation.response = LoadResponse(
-                    model_id=operation.model_id,
-                    deployment_digest=operation.deployment_digest,
-                    generation_id=operation.generation_id,
-                    operation_id=operation.operation_id,
-                    state="failed",
-                    progress=operation.progress,
-                    deadline_seconds=operation.deadline_seconds,
-                    error_code="load_failed",
-                    error_status=operation.error_status,
-                    message=operation.error_detail,
-                )
+                operation.response = _failure_response(operation, "load_failed")
                 if self._active_operations.get(operation.model_id) == operation.operation_id:
                     self._active_operations.pop(operation.model_id, None)
 
     async def operation_status(self, operation_id: str) -> OperationStatusResponse:
         async with self._lock:
             self._prune_operations_locked()
-            operation = self._operations.get(operation_id)
+            operation = self._resolve_operation_locked(operation_id)
             if operation is None:
                 raise HTTPException(status_code=404, detail="Opération inconnue.")
             return OperationStatusResponse.model_validate(
-                self._snapshot_operation(operation).model_dump()
+                self._snapshot_for(operation, operation_id).model_dump()
             )
 
     async def _load_serialized(self, model) -> LoadResponse:
@@ -780,7 +1184,11 @@ class _AgentState:
         already_loaded = False
         async with self._lock:
             existing = self._managers.get(model.id)
-            if existing and existing.state == ModelState.READY:
+            if (
+                existing
+                and existing.state == ModelState.READY
+                and not self._is_dead(existing)
+            ):
                 port = self._allocated_ports[model.id]
                 return LoadResponse(
                     model_id=model.id,
@@ -867,20 +1275,80 @@ class _AgentState:
             already_loaded=already_loaded,
         )
 
-    async def unload(self, model_id: str) -> UnloadResponse:
+    async def unload(
+        self,
+        model_id: str,
+        *,
+        reject_if_loading: bool = False,
+        cancel_loading: bool = False,
+    ) -> UnloadResponse:
+        cancelled: tuple[_LoadOperation, float] | None = None
+        if cancel_loading:
+            # CLU-009 : annuler le chargement en cours au lieu de le refuser.
+            # Le chemin d'annulation rend port et VRAM avant la suite.
+            cancelled = await self._cancel_active_load(model_id)
+        elif reject_if_loading:
+            # Un unload ne doit ni attendre la fin d'un chargement (verrou tenu
+            # pendant tout le démarrage) ni répondre « déchargé » alors qu'il
+            # continue : conflit typé, l'orchestrateur réessaiera.
+            async with self._lock:
+                loading = model_id in self._active_operations
+            if loading:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Le modèle '{model_id}' est en cours de chargement; réessayez.",
+                )
         model_lock = self._model_locks.setdefault(model_id, asyncio.Lock())
         async with model_lock:
             async with self._lock:
+                if reject_if_loading and model_id in self._active_operations:
+                    # Un load s'est enregistré entre le contrôle et le verrou
+                    # (avec cancel_loading : plus récent que celui annulé).
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Le modèle '{model_id}' est en cours de chargement; réessayez.",
+                    )
                 mgr = self._managers.get(model_id)
+            cancel_message = (
+                f"Chargement en cours annulé (opération {cancelled[0].operation_id})."
+                if cancelled is not None
+                else ""
+            )
             if mgr is None:
+                if cancelled is not None:
+                    # Le chargement annulé a déjà rendu sa réservation : rien
+                    # de ce modèle ne tourne plus sur le nœud.
+                    return UnloadResponse(
+                        model_id=model_id,
+                        unloaded=True,
+                        freed_vram_gb=cancelled[1],
+                        message=cancel_message,
+                        load_cancelled=True,
+                    )
                 return UnloadResponse(model_id=model_id, unloaded=False, message="Modèle non chargé.")
+            # Course : le chargement annulé avait déjà atteint READY ; il est
+            # arrêté ici comme un modèle chargé.
             vram = mgr.model.vram_gb
             await mgr.unload(reason="orchestrateur request")
             async with self._lock:
                 # Le vrai ServerManager appelle déjà le callback; ce fallback
                 # couvre un backend custom/idempotent sans callback.
                 self._release_manager(model_id, mgr)
-            return UnloadResponse(model_id=model_id, unloaded=True, freed_vram_gb=vram)
+                still_stopping = self._managers.get(model_id) is mgr
+            if still_stopping:
+                # `ServerManager.unload` rend la main sans attendre quand un
+                # autre arrêt est en cours : rien n'est confirmé arrêté.
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Le modèle '{model_id}' est en cours de déchargement; réessayez.",
+                )
+            return UnloadResponse(
+                model_id=model_id,
+                unloaded=True,
+                freed_vram_gb=vram,
+                message=cancel_message,
+                load_cancelled=cancelled is not None,
+            )
 
     async def shutdown(self) -> None:
         """Arrête les opérations acceptées avant de libérer les processus."""
@@ -923,6 +1391,14 @@ class _AgentState:
             if isinstance(result, BaseException):
                 raise result
 
+    @staticmethod
+    def _may_still_run(mgr) -> bool:
+        """Arrêt en cours, ou processus llama-server pas encore récolté."""
+        if getattr(mgr, "state", None) == ModelState.UNLOADING:
+            return True
+        process = getattr(mgr, "_process", None)
+        return process is not None and getattr(process, "returncode", 0) is None
+
     def _on_unloaded(self, model_id: str, expected: ServerManager | None) -> None:
         self._release_manager(model_id, expected)
 
@@ -931,10 +1407,20 @@ class _AgentState:
         current = self._managers.get(model_id)
         if expected is None or current is not expected:
             return
+        if self._may_still_run(expected):
+            # Port et VRAM ne sont rendus qu'une fois l'arrêt confirmé : sinon
+            # un nouveau llama-server pourrait recevoir ce port ou cette VRAM
+            # alors que l'ancien tourne encore.
+            log.warning(
+                "Arrêt de '%s' non confirmé : port et VRAM conservés.", model_id
+            )
+            return
         port = self._allocated_ports.pop(model_id, None)
         if port is not None and port not in self._port_pool:
+            # FIFO : le port libéré passe EN DERNIER. Un llama-server crashé
+            # ne doit pas voir son port réattribué au modèle suivant avant que
+            # l'orchestrateur n'ait oublié sa route périmée.
             self._port_pool.append(port)
-            self._port_pool.sort()
         self._managers.pop(model_id, None)
         self._manager_identity.pop(model_id, None)
 
@@ -942,37 +1428,22 @@ class _AgentState:
         used = self._used_vram()
         return NodeHealth(
             status="ok",
-            agent_version="1.0.0",
+            # Version produit réelle (plus de "1.0.0" codé en dur) et version
+            # du protocole parlé : la gateway pourra refuser un agent décalé.
+            agent_version=PRODUCT_VERSION,
+            protocol_version=NODE_PROTOCOL_VERSION,
             total_vram_gb=settings.total_vram_gb,
             used_vram_gb=round(used, 2),
             available_vram_gb=round(max(0.0, self._available_vram()), 2),
-            loaded_model_ids=list(self._managers),
+            loaded_model_ids=[
+                mid for mid, mgr in self._managers.items() if not self._is_dead(mgr)
+            ],
             free_ports=len(self._port_pool),
             # Additif : les versions du protocole qui ne connaissent pas
             # encore `gpu_measurement` ignorent ce champ, tandis que les
             # versions mises à jour reçoivent l'inventaire UUID complet.
             gpu_measurement=self._gpu_measurement.to_dict(),
         )
-
-    @staticmethod
-    def _parse_prometheus(text: str) -> dict[str, float]:
-        """
-        Parse minimaliste du format texte Prometheus des llama-server locaux.
-        Extrait les métriques scalaires sans labels (cohérent avec le parseur
-        de la gateway, gateway/metrics.py::_parse_prometheus).
-        """
-        result: dict[str, float] = {}
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "{" in line:
-                continue
-            parts = line.split()
-            if len(parts) == 2:
-                try:
-                    result[parts[0]] = float(parts[1])
-                except ValueError:
-                    pass
-        return result
 
     async def agent_metrics(self) -> dict:
         """
@@ -1014,16 +1485,7 @@ class _AgentState:
             )
             if resp.status_code != 200:
                 return None
-            raw = self._parse_prometheus(resp.text)
-            return {
-                "kv_cache_usage_ratio": raw.get("llamacpp:kv_cache_usage_ratio"),
-                "kv_cache_tokens": raw.get("llamacpp:kv_cache_tokens"),
-                "requests_processing": raw.get("llamacpp:requests_processing"),
-                "requests_deferred": raw.get("llamacpp:requests_deferred"),
-                "tokens_per_second": raw.get("llamacpp:tokens_per_second"),
-                "prompt_tokens_total": raw.get("llamacpp:prompt_tokens_total"),
-                "tokens_predicted_total": raw.get("llamacpp:tokens_predicted_total"),
-            }
+            return llama_metrics.shape(llama_metrics.parse_prometheus(resp.text))
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RequestError):
             return None
         except Exception:
@@ -1033,6 +1495,8 @@ class _AgentState:
     def node_status(self) -> NodeStatus:
         models = []
         for mid, mgr in self._managers.items():
+            if self._is_dead(mgr):
+                continue
             identity = self._manager_identity.get(mid)
             active_operation_id = self._active_operations.get(mid)
             operation = (
@@ -1108,6 +1572,13 @@ async def lifespan(app: FastAPI):
     # L'agent et ses llama-server écoutent le réseau : contrairement au mode
     # local, démarrer avec une clé d'exemple créerait une exposition immédiate.
     settings.validate_runtime_security()
+    retired = retired_settings_in(os.environ)
+    if retired:
+        log.warning(
+            "Réglage(s) ignoré(s) : %s (CLU-008, pas d'idle unload sur l'agent) ; "
+            "retirez-les de l'EnvironmentFile.",
+            ", ".join(retired),
+        )
     log.info(
         "Budget VRAM : %.1f GB total → %.1f GB net",
         settings.total_vram_gb, settings.effective_vram_budget_gb(),
@@ -1150,12 +1621,13 @@ logging.basicConfig(
 app = FastAPI(
     title="LLM Gateway — Node Agent",
     description="Agent de contrôle d'un nœud GPU. Accès réservé à l'orchestrateur.",
-    version="1.0.0",
+    version=PRODUCT_VERSION,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
 )
+app.add_middleware(AuthAndBodyLimitMiddleware)
 
 
 def _get_state() -> _AgentState:
@@ -1171,6 +1643,7 @@ async def health(
     _: None = Depends(require_agent_secret),
     state: _AgentState = Depends(_get_state),
 ) -> NodeHealth:
+    await state.reap_crashed()
     return state.health()
 
 
@@ -1179,6 +1652,7 @@ async def status(
     _: None = Depends(require_agent_secret),
     state: _AgentState = Depends(_get_state),
 ) -> NodeStatus:
+    await state.reap_crashed()
     return state.node_status()
 
 
@@ -1245,10 +1719,19 @@ async def operation_status(
 @app.post("/agent/models/{model_id}/unload", response_model=UnloadResponse)
 async def unload_model(
     model_id: str,
+    cancel_loading: bool = False,
     _: None = Depends(require_agent_secret),
     state: _AgentState = Depends(_get_state),
 ) -> UnloadResponse:
-    return await state.unload(model_id)
+    """
+    Sans `cancel_loading`, un chargement en cours du modèle répond 409 (contrat
+    historique, conservé pour les appelants qui ignorent le drapeau). Avec
+    `?cancel_loading=true` (protocole 2, CLU-009), ce chargement est annulé
+    puis l'unload terminé ; `load_cancelled` le signale dans la réponse.
+    """
+    return await state.unload(
+        model_id, reject_if_loading=True, cancel_loading=cancel_loading
+    )
 
 
 @app.post("/agent/unload-all")

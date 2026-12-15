@@ -829,6 +829,14 @@ def test_un_document_intact_est_valide():
     assert ir.validate_install_document(document) == ()
 
 
+def test_un_niveau_non_hachable_dans_le_journal_est_une_erreur_pas_un_plantage():
+    document = json.loads(ir.render_install_json(rapport_complet()))
+    assert ir.validate_install_document(document) == ()  # contrôle positif
+    document["execution"]["results"][0]["findings"] = [{"code": "c", "level": ["warn"], "message": "m"}]
+    erreurs = ir.validate_install_document(document)
+    assert any("findings[0].level invalide : ['warn']" in e for e in erreurs)
+
+
 def test_rejette_des_conditions_falsifiees():
     plan = plan_document(actions=(sc.ACTION_INSTALL_RUNTIME,))
     rapport = ir.build_install_report(

@@ -1,15 +1,22 @@
-# Third-party dashboard assets
+# Third-party Admin Console assets
 
-## Chart.js
+The EVARuntime Admin Console is built from `frontend/` into self-contained static
+assets under `gateway/static/admin/` so production servers require **zero Node.js**
+and **zero outbound Internet access** (`SEC-001`).
 
-- Version: 4.4.4
-- File: `chart.umd.js`
-- Upstream: `https://www.npmjs.com/package/chart.js/v/4.4.4`
-- Published jsDelivr SHA-256 (base64):
-  `/tanOfjQ8GhxdN5s0UdF/A/HgJFEqxE9IpCKJr8Nf+o=`
-- Local SHA-256 (hex):
-  `fed6a739f8d0f0687174de6cd14745fc0fc7809144ab113d22908a26bf0d7fea`
-- License: MIT (the upstream license notice is preserved in the asset).
+All frontend dependencies are pinned in `frontend/pnpm-lock.yaml`:
 
-The dashboard serves this vendored file from its own `/admin/assets/` origin.
-Updating it requires updating both hashes and the regression test.
+- **React 19** (MIT) — UI component framework (automatic XSS escaping, no `innerHTML`)
+- **Chart.js 4** (MIT) — Canvas charting (zero inline styles required, strict `style-src 'self'`)
+- **Lucide React** (ISC) — tree-shaken inline SVG icons
+- **Tailwind CSS v4** (MIT) — static compiled CSS utility classes
+- **Vite 6** (MIT) — build-time bundler only (not shipped to production)
+
+To rebuild `gateway/static/admin/` after editing `frontend/`:
+
+```bash
+cd frontend
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm build
+```

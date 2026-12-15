@@ -39,6 +39,7 @@ import json
 import json.decoder
 import json.scanner
 import logging
+import socket
 import time
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -50,9 +51,16 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import database as db
+import model_events
 from background import fire_and_forget
+from cluster.scheduler import NoPlacementError
 from config import settings
-from model_manager import CapacityQueueFull, CapacityQueueTimeout, ModelManager
+from model_manager import (
+    CapacityQueueFull,
+    CapacityQueueTimeout,
+    ModelManager,
+    ModelReservedError,
+)
 from request_context import REQUEST_ID_HEADER, current_or_new_request_id
 from server_manager import ServerManager
 from telemetry import TTFT_SECONDS
@@ -77,6 +85,40 @@ _INFERENCE_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=5.
 # set_http_client() (MockTransport).
 _http_client: httpx.AsyncClient | None = None
 
+# Keepalive TCP du data-plane (CLU-007). Un nœud qui disparaît sans RST
+# (coupure réseau, hôte gelé, VM suspendue) n'envoie plus rien : sans sondes,
+# une requête en attente de réponse pendait jusqu'au timeout de lecture
+# (600 s), modèle pinné donc non évinçable. Avec ces valeurs, le noyau ferme la
+# socket après ~30 s de silence du PAIR (15 + 3 × 5) et httpx lève une
+# ReadError, déjà traitée comme « backend injoignable ». Une génération longue
+# n'est pas un faux positif : le noyau d'un nœud vivant répond aux sondes même
+# quand llama-server n'émet rien.
+_TCP_KEEPALIVE_IDLE_SECONDS = 15
+_TCP_KEEPALIVE_INTERVAL_SECONDS = 5
+_TCP_KEEPALIVE_PROBES = 3
+
+
+def _keepalive_socket_options() -> list[tuple[int, int, int]]:
+    """
+    Options socket du keepalive, limitées à ce que la plateforme expose.
+
+    Le délai d'inactivité s'appelle TCP_KEEPIDLE sous Linux et TCP_KEEPALIVE
+    sous macOS ; une option absente du module `socket` n'est pas posée (le
+    keepalive reste alors actif avec la valeur du système).
+    """
+    idle = getattr(socket, "TCP_KEEPIDLE", None)
+    if idle is None:
+        idle = getattr(socket, "TCP_KEEPALIVE", None)
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for option, value in (
+        (idle, _TCP_KEEPALIVE_IDLE_SECONDS),
+        (getattr(socket, "TCP_KEEPINTVL", None), _TCP_KEEPALIVE_INTERVAL_SECONDS),
+        (getattr(socket, "TCP_KEEPCNT", None), _TCP_KEEPALIVE_PROBES),
+    ):
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    return options
+
 
 def _build_http_client() -> httpx.AsyncClient:
     """Construit le client partagé avec un pool dimensionné sur la config."""
@@ -86,6 +128,10 @@ def _build_http_client() -> httpx.AsyncClient:
         max_keepalive_connections=settings.httpx_max_keepalive or None,
         keepalive_expiry=settings.httpx_keepalive_expiry,
     )
+    # Transport explicite pour porter les options socket. httpx n'applique
+    # PAS les `limits` du client à un transport fourni : ils sont posés ici,
+    # sinon le pool redeviendrait illimité sans bruit.
+    #
     # trust_env=False : sans lui, httpx lit HTTP_PROXY/HTTPS_PROXY/ALL_PROXY et
     # y route AUSSI les URL loopback. Sur un hôte configuré avec un proxy
     # d'environnement (proxy campus, Environment= dans l'unité), chaque prompt
@@ -93,8 +139,14 @@ def _build_http_client() -> httpx.AsyncClient:
     # Authorization qui ouvre tous les llama-server. Le « loopback seulement »
     # n'était alors qu'une convention. Le téléchargement des modèles applique
     # déjà cette règle (SEC-014) ; le data-plane d'inférence doit la suivre.
+    # Posé aussi sur le transport, comme le faisait le transport par défaut.
+    transport = httpx.AsyncHTTPTransport(
+        limits=limits,
+        trust_env=False,
+        socket_options=_keepalive_socket_options(),
+    )
     return httpx.AsyncClient(
-        timeout=_INFERENCE_TIMEOUT, limits=limits, trust_env=False
+        transport=transport, timeout=_INFERENCE_TIMEOUT, trust_env=False
     )
 
 
@@ -244,15 +296,111 @@ async def _discard_opened(opened: _OpenedStream) -> None:
         log.debug("Fermeture du stream upstream ignorée : %s", exc)
 
 
+# Délai au-delà duquel un stream pré-ouvert que le générateur n'a jamais
+# réclamé (déconnexion immédiate) est rendu au pool et son pin de garde relâché.
+_STREAM_GUARD_SECONDS = 30.0
+
+
+class _StreamGuard:
+    """
+    Pin de garde d'UN handle, du pré-flight au démarrage du générateur.
+
+    Le pin couvre d'abord tout le pré-flight, sans limite de durée :
+    llama-server n'envoie les en-têtes d'un stream qu'avec son premier
+    résultat (attente d'un slot, prefill), et la requête est servie pendant
+    ce temps. Il couvre ensuite l'intervalle entre le return de
+    `proxy_request` et le démarrage effectif du générateur par Starlette, où
+    le modèle n'est pas encore pinné par le stream et pourrait être évincé.
+    Le pin est relâché dès que le générateur démarre (`release`, passé en
+    `on_start`), à l'échec du pré-flight (annulation comprise), ou par le
+    timer que `arm` pose après un pré-flight réussi si le générateur ne
+    démarre jamais, pour ne pas bloquer l'éviction indéfiniment.
+
+    Un garde par tentative : une nouvelle tentative sur un autre handle
+    (mode cluster) pose le sien après avoir relâché le précédent, si bien que
+    chaque handle est pinné et relâché exactement une fois.
+    """
+
+    def __init__(self, manager: ServerManager) -> None:
+        self._manager = manager
+        self._released = False
+        self._timer: asyncio.TimerHandle | None = None
+        self.opened: _OpenedStream | None = None
+        manager.pin()
+
+    def arm(self, opened: _OpenedStream) -> None:
+        """Pré-flight réussi : le générateur a `_STREAM_GUARD_SECONDS` pour démarrer."""
+        self.opened = opened
+        self._timer = asyncio.get_running_loop().call_later(
+            _STREAM_GUARD_SECONDS, self._close_unclaimed
+        )
+
+    def release(self) -> None:
+        """Relâche le pin de garde. Idempotent."""
+        if self._released:
+            return
+        self._released = True
+        if self._timer is not None:
+            self._timer.cancel()
+        self._manager.unpin()
+
+    def _close_unclaimed(self) -> None:
+        """Timer : le générateur n'a jamais démarré (jamais itéré).
+
+        Le stream ouvert en pré-flight est alors orphelin — le générateur
+        ne le réclamera jamais et son finally ne le fermera pas. On le
+        rend au pool ici, sinon la connexion resterait ouverte jusqu'au
+        GC. Quand le générateur a démarré, `release` a déjà annulé ce
+        timer : le stream réclamé n'est jamais fermé ici (pas de double
+        fermeture possible).
+        """
+        if self._released:
+            return
+        if self.opened is not None:
+            orphan, self.opened = self.opened, None
+            fire_and_forget(_discard_opened(orphan), name="discard_stream")
+        self.release()
+
+
+# Borne des nombres de « forme de requête » (tokens, millisecondes) : au-delà,
+# la valeur est jugée aberrante et ignorée plutôt que stockée.
+_SHAPE_MAX = 2**31 - 1
+
+
+def _bounded_int(value: object) -> int | None:
+    """Entier positif ou nul borné, ou None : une valeur mal formée n'est jamais une erreur."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not 0 <= value <= _SHAPE_MAX:  # NaN et infinis échouent aussi ce test
+        return None
+    return int(round(value))
+
+
+def _request_shape(timings: object) -> dict[str, int | None]:
+    """
+    Nombres rapportés par llama-server pour UNE requête (objet `timings` de la
+    réponse déjà décodée) : tokens du prompt servis par le cache (`cache_n`),
+    durée de traitement du prompt et durée de génération, en millisecondes.
+    Rien d'autre n'est conservé : ni texte, ni contenu.
+    """
+    data = timings if isinstance(timings, dict) else {}
+    return {
+        "cached_tokens": _bounded_int(data.get("cache_n")),
+        "prompt_ms": _bounded_int(data.get("prompt_ms")),
+        "predicted_ms": _bounded_int(data.get("predicted_ms")),
+    }
+
+
 def _schedule_usage_log(
     *,
     user: dict,
     model_id: str,
     request_id: str,
-    prompt_tokens: int,
-    completion_tokens: int,
     status_code: int,
     start_time: float,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    shape: dict[str, int | None] | None = None,
 ) -> asyncio.Task:
     """
     Planifie la ligne d'usage terminale d'une requête streaming, en
@@ -260,7 +408,8 @@ def _schedule_usage_log(
     pré-flight (échec avant tout octet envoyé), soit dans le finally du
     générateur — y compris sur déconnexion client (GeneratorExit), sinon la
     ligne était perdue : rien après le finally d'un générateur fermé ne
-    s'exécute jamais.
+    s'exécute jamais. Sert aussi à l'échec du rechargement d'une nouvelle
+    tentative, streaming ou non.
 
     Retourne la tâche pour que l'appelant puisse l'attendre sous annulation
     (voir le finally de _stream_proxy).
@@ -274,6 +423,7 @@ def _schedule_usage_log(
         duration_ms=int((time.monotonic() - start_time) * 1000),
         status_code=status_code,
         request_id=request_id,
+        **(shape or {}),
     ), name="log_usage_stream")
 
 
@@ -372,6 +522,155 @@ def _resolve_model_id(body: dict, model_manager: ModelManager) -> str:
     return ""
 
 
+# ── Chargement du modèle et mapping de ses erreurs ───────────────────────────
+
+# Message client d'un 503 de chargement en mode cluster (SEC-022).
+_CLUSTER_UNAVAILABLE_MESSAGE = "Le modèle est momentanément indisponible ; réessayez plus tard."
+
+
+def _client_load_message(exc: Exception) -> str:
+    """
+    Message client d'un 503 de chargement.
+
+    Mode cluster (SEC-022) : les erreurs du ClusterManager portent l'identifiant
+    du nœud et de l'opération, voire un message relayé d'un agent (URL, port,
+    chemin GGUF) — la topologie interne n'a rien à faire chez un utilisateur
+    ordinaire. Le client reçoit un message générique ; l'appelant a journalisé
+    le détail avec l'identifiant du modèle. Mode local : message inchangé, sûr
+    par construction (server_manager._wait_for_health).
+    """
+    if settings.cluster_mode == "local":
+        return str(exc)
+    return _CLUSTER_UNAVAILABLE_MESSAGE
+
+
+def _is_no_placement(exc: BaseException) -> bool:
+    """
+    Aucun nœud n'a la capacité : `NoPlacementError` directe, ou relayée par le
+    ClusterManager (`raise RuntimeError(...) from NoPlacementError`).
+    """
+    return isinstance(exc, NoPlacementError) or isinstance(exc.__cause__, NoPlacementError)
+
+
+def _capacity_unavailable(model_id: str, exc: Exception) -> JSONResponse:
+    """503 de capacité temporairement épuisée : le client sait quand réessayer."""
+    log.warning("Capacité indisponible pour '%s' : %s", model_id, exc)
+    return _openai_error(
+        503,
+        _client_load_message(exc),
+        "server_error",
+        headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
+    )
+
+
+async def _load_model(
+    model_manager: ModelManager, model_id: str
+) -> ServerManager | JSONResponse:
+    """
+    `ensure_model_loaded`, ou la réponse d'erreur OpenAI qui correspond à son
+    échec. Partagé par le chargement initial et la nouvelle tentative.
+    """
+    try:
+        return await model_manager.ensure_model_loaded(model_id)
+    except LookupError as exc:
+        return _openai_error(404, str(exc), "model_not_found")
+    except PermissionError as exc:
+        return _openai_error(403, str(exc), "model_disabled")
+    except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
+        # Modèle réservé par le labo de performance : indisponibilité brève et
+        # voulue, même contrat qu'une capacité pleine (le client réessaie).
+        return _capacity_unavailable(model_id, exc)
+    except TimeoutError as exc:
+        # Le message local est sûr par construction (server_manager.
+        # _wait_for_health) : ni stderr, ni chemin, ni URL interne. On le
+        # journalise côté serveur pour corrélation avec le détail technique
+        # (OPS-004).
+        log.error("Chargement de '%s' impossible (timeout) : %s", model_id, exc)
+        return _openai_error(503, _client_load_message(exc), "server_error")
+    except RuntimeError as exc:
+        if _is_no_placement(exc):
+            # COR-019 : aucun placement possible, temporaire comme la queue
+            # d'admission locale — même Retry-After.
+            return _capacity_unavailable(model_id, exc)
+        log.error("Chargement de '%s' impossible : %s", model_id, exc)
+        return _openai_error(503, _client_load_message(exc), "server_error")
+    except Exception:
+        log.exception("Erreur inattendue lors du chargement du modèle '%s'", model_id)
+        return _openai_error(500, "Erreur interne du serveur.", "server_error")
+
+
+# ── Nouvelle tentative avant le premier octet (mode cluster) ─────────────────
+#
+# Un backend injoignable (`_BACKEND_UNREACHABLE_ERRORS`) AVANT que le moindre
+# octet ne soit parti vers le client — pré-flight du stream, ou n'importe quel
+# point d'un appel non streamant — a déjà été signalé : le ClusterManager a
+# retiré ce placement. Un second `ensure_model_loaded` bascule alors sur une
+# autre copie, ou recharge ailleurs, et la même requête est rejouée UNE fois.
+#
+# Jamais sur `ReadTimeout`/`PoolTimeout` (le backend travaille, ou le pool de
+# la gateway est plein), jamais sur un statut HTTP reçu du backend, jamais
+# après le premier octet SSE. En mode local, le seul llama-server du modèle
+# n'a pas de placement de rechange : rejouer doublerait la latence de l'échec.
+
+def _retry_before_first_byte_enabled() -> bool:
+    return settings.cluster_mode != "local"
+
+
+async def _reload_for_retry(
+    model_manager: ModelManager,
+    model_id: str,
+    request_id: str,
+    exc: BaseException,
+) -> ServerManager | JSONResponse:
+    """Nouveau handle pour l'unique nouvelle tentative, ou l'erreur mappée de son chargement."""
+    log.warning(
+        "Backend de '%s' injoignable avant le premier octet (%s) : nouvelle "
+        "tentative unique sur un nouveau placement (rid=%s).",
+        model_id, type(exc).__name__, request_id,
+    )
+    return await _load_model(model_manager, model_id)
+
+
+def _stream_preflight_failure(
+    exc: Exception,
+    manager: ServerManager,
+    user: dict,
+    request_id: str,
+    start_time: float,
+) -> JSONResponse:
+    """
+    Réponse d'un pré-flight de stream en échec, sans nouvelle tentative, et sa
+    ligne d'usage — aucun octet n'a encore été envoyé au client. Le pin de
+    garde est déjà relâché et l'échec déjà signalé par l'appelant.
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        response = _openai_error(
+            504, "Timeout : le modèle n'a pas répondu à temps.", "server_error"
+        )
+    elif isinstance(exc, httpx.RequestError):
+        log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
+        response = _openai_error(
+            502, "Impossible de joindre le backend d'inférence.", "server_error"
+        )
+    else:
+        # Ni timeout ni erreur transport : panne inattendue du client HTTP
+        # (client fermé au shutdown, StreamClosed…). On reflète le catch-all
+        # du chargement de modèle plutôt que de laisser fuir le pin de garde
+        # et la ligne d'usage dans un 500 framework nu.
+        log.error(
+            "Ouverture du stream impossible pour '%s'", manager.model.id, exc_info=exc
+        )
+        response = _openai_error(500, "Erreur interne du serveur.", "server_error")
+    _schedule_usage_log(
+        user=user,
+        model_id=manager.model.id,
+        request_id=request_id,
+        status_code=response.status_code,
+        start_time=start_time,
+    )
+    return response
+
+
 # ── Handler principal ─────────────────────────────────────────────────────────
 
 async def proxy_request(
@@ -388,7 +687,8 @@ async def proxy_request(
     - Lit le body et résout le modèle cible
     - Refuse la requête si la route exige une capability non déclarée
     - Assure que le modèle est chargé (charge si nécessaire, évinçe LRU si besoin)
-    - Proxy la requête vers le bon llama-server
+    - Proxy la requête vers le bon llama-server (mode cluster : une nouvelle
+      tentative si le backend est injoignable avant le premier octet)
     - Log l'usage
 
     required_capability : capability que le modèle doit déclarer pour cette
@@ -439,31 +739,11 @@ async def proxy_request(
             return refusal
 
     # ── Charger le modèle ─────────────────────────────────────────────────────
-    try:
-        manager = await model_manager.ensure_model_loaded(model_id)
-    except LookupError as exc:
-        return _openai_error(404, str(exc), "model_not_found")
-    except PermissionError as exc:
-        return _openai_error(403, str(exc), "model_disabled")
-    except (CapacityQueueFull, CapacityQueueTimeout) as exc:
-        return _openai_error(
-            503,
-            str(exc),
-            "server_error",
-            headers={"Retry-After": str(settings.capacity_queue_retry_after_seconds)},
-        )
-    except TimeoutError as exc:
-        # Le message est sûr par construction (server_manager._wait_for_health) :
-        # ni stderr, ni chemin, ni URL interne. On le journalise côté serveur
-        # pour corrélation avec le détail technique (OPS-004).
-        log.error("Chargement de '%s' impossible (timeout) : %s", model_id, exc)
-        return _openai_error(503, str(exc), "server_error")
-    except RuntimeError as exc:
-        log.error("Chargement de '%s' impossible : %s", model_id, exc)
-        return _openai_error(503, str(exc), "server_error")
-    except Exception:
-        log.exception("Erreur inattendue lors du chargement du modèle '%s'", model_id)
-        return _openai_error(500, "Erreur interne du serveur.", "server_error")
+    model_events.set_load_source("v1")
+    loaded = await _load_model(model_manager, model_id)
+    if isinstance(loaded, Response):
+        return loaded
+    manager = loaded
 
     if allow_streaming:
         is_streaming = body.get("stream", False)
@@ -490,103 +770,45 @@ async def proxy_request(
         # transport) est donc converti en vraie réponse HTTP AVANT le premier
         # octet SSE, au lieu d'être relayé comme un flux 200 contenant un JSON
         # d'erreur brut. Le générateur ne fait plus que relayer les chunks.
-        #
-        # Pin de garde : entre le return de cette fonction et le démarrage
-        # effectif du générateur par Starlette, le modèle n'est pas encore
-        # pinné par le stream et pourrait être évincé par une requête
-        # concurrente. On pose donc un pin temporaire, relâché dès que le
-        # générateur démarre (on_start) — ou par timer si le générateur ne
-        # démarre jamais (déconnexion immédiate), pour ne pas bloquer
-        # l'éviction indéfiniment.
-        manager.pin()
-        guard_released = False
-        opened: _OpenedStream | None = None
-
-        def _release_stream_guard() -> None:
-            nonlocal guard_released
-            if guard_released:
-                return
-            guard_released = True
-            guard_timer.cancel()
-            manager.unpin()
-
-        def _close_unclaimed_stream() -> None:
-            """Timer 30 s : le générateur n'a jamais démarré (jamais itéré).
-
-            Le stream ouvert en pré-flight est alors orphelin — le générateur
-            ne le réclamera jamais et son finally ne le fermera pas. On le
-            rend au pool ici, sinon la connexion resterait ouverte jusqu'au
-            GC. Quand le générateur a démarré, `_release_stream_guard` a déjà
-            annulé ce timer et posé `guard_released` : le stream réclamé n'est
-            jamais fermé ici (pas de double fermeture possible).
-            """
-            nonlocal opened
-            if guard_released:
-                return
-            if opened is not None:
-                orphan, opened = opened, None
-                fire_and_forget(_discard_opened(orphan), name="discard_stream")
-            _release_stream_guard()
-
-        guard_timer = asyncio.get_running_loop().call_later(
-            30.0, _close_unclaimed_stream
-        )
-
+        # Chaque tentative pose son propre pin de garde (`_StreamGuard`).
         body_with_usage = {**body, "stream_options": {"include_usage": True}}
+        retry_allowed = _retry_before_first_byte_enabled()
 
-        try:
-            opened = await _open_upstream_stream(
-                manager, path, body_with_usage, request_id
-            )
-        except httpx.TimeoutException as exc:
-            _release_stream_guard()
-            await _report_if_unreachable(manager, exc)
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=504,
-                start_time=request_start_time,
-            )
-            return _openai_error(
-                504, "Timeout : le modèle n'a pas répondu à temps.", "server_error"
-            )
-        except httpx.RequestError as exc:
-            _release_stream_guard()
-            await _report_if_unreachable(manager, exc)
-            log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=502,
-                start_time=request_start_time,
-            )
-            return _openai_error(
-                502, "Impossible de joindre le backend d'inférence.", "server_error"
-            )
-        except Exception:
-            # Ni timeout ni erreur transport : panne inattendue du client HTTP
-            # (client fermé au shutdown, StreamClosed…). On reflète le
-            # catch-all du chargement de modèle ci-dessus plutôt que de
-            # laisser fuir le pin de garde et la ligne d'usage dans un 500
-            # framework nu.
-            log.exception("Ouverture du stream impossible pour '%s'", manager.model.id)
-            _release_stream_guard()
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
-                status_code=500,
-                start_time=request_start_time,
-            )
-            return _openai_error(500, "Erreur interne du serveur.", "server_error")
+        while True:
+            guard = _StreamGuard(manager)
+            try:
+                opened = await _open_upstream_stream(
+                    manager, path, body_with_usage, request_id
+                )
+            except BaseException as exc:
+                # Échec ou annulation (client parti, arrêt) : aucun timer
+                # n'est armé, le pin de garde est rendu ici, une fois.
+                guard.release()
+                if not isinstance(exc, Exception):
+                    raise
+                await _report_if_unreachable(manager, exc)
+                if not (retry_allowed and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS)):
+                    return _stream_preflight_failure(
+                        exc, manager, user, request_id, request_start_time
+                    )
+                failure = exc
+            else:
+                break
+            # Aucun octet n'est parti : unique nouvelle tentative sur le
+            # placement que retient le gestionnaire après le signalement.
+            retry_allowed = False
+            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+            if isinstance(loaded, Response):
+                # Issue finale de la requête : sa ligne d'usage, une seule.
+                _schedule_usage_log(
+                    user=user,
+                    model_id=manager.model.id,
+                    request_id=request_id,
+                    status_code=loaded.status_code,
+                    start_time=request_start_time,
+                )
+                return loaded
+            manager = loaded
 
         upstream_status = opened.response.status_code
         if upstream_status >= 400:
@@ -610,7 +832,7 @@ async def proxy_request(
                 # pool et pin de garde relâché — jamais de fuite, même si la
                 # lecture du corps a échoué.
                 await _discard_opened(opened)
-                _release_stream_guard()
+                guard.release()
             try:
                 data = json.loads(raw_body) if raw_body is not None else None
             except ValueError:
@@ -628,8 +850,6 @@ async def proxy_request(
                     user=user,
                     model_id=manager.model.id,
                     request_id=request_id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
                     status_code=upstream_status,
                     start_time=request_start_time,
                 )
@@ -642,13 +862,14 @@ async def proxy_request(
                 user=user,
                 model_id=manager.model.id,
                 request_id=request_id,
-                prompt_tokens=0,
-                completion_tokens=0,
                 status_code=502,
                 start_time=request_start_time,
             )
             return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
+        # Aucun await d'ici au return : le timer ne court qu'à partir du
+        # moment où seul le démarrage du générateur reste attendu.
+        guard.arm(opened)
         return StreamingResponse(
             _stream_proxy(
                 user=user,
@@ -656,7 +877,7 @@ async def proxy_request(
                 start_time=start_time,
                 manager=manager,
                 opened=opened,
-                on_start=_release_stream_guard,
+                on_start=guard.release,
                 telemetry_start_time=request_start_time,
             ),
             media_type="text/event-stream",
@@ -667,14 +888,36 @@ async def proxy_request(
             },
         )
     else:
-        manager.pin()
-        try:
-            return await _non_stream_proxy(
-                path, body, user, request_id, start_time, manager,
-                request=request,
-            )
-        finally:
-            manager.unpin()
+        retry_allowed = _retry_before_first_byte_enabled()
+        while True:
+            manager.pin()
+            try:
+                return await _non_stream_proxy(
+                    path, body, user, request_id, start_time, manager,
+                    request=request, raise_unreachable=retry_allowed,
+                )
+            except _BACKEND_UNREACHABLE_ERRORS as exc:
+                # Relevée seulement si `raise_unreachable` : déjà signalée,
+                # et aucune réponse client n'existe encore.
+                failure = exc
+            finally:
+                manager.unpin()
+            # Pin de cette tentative relâché : le placement fautif reste
+            # évinçable pendant le rechargement.
+            retry_allowed = False
+            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+            if isinstance(loaded, Response):
+                # Issue finale de la requête : sa ligne d'usage, une seule,
+                # comme pour un échec de transport sans nouvelle tentative.
+                _schedule_usage_log(
+                    user=user,
+                    model_id=manager.model.id,
+                    request_id=request_id,
+                    status_code=loaded.status_code,
+                    start_time=start_time,
+                )
+                return loaded
+            manager = loaded
 
 
 # ── Proxy non-streaming ───────────────────────────────────────────────────────
@@ -691,9 +934,9 @@ async def _wait_for_disconnect(request: Request) -> bool:
     Le corps a déjà été lu par `proxy_request` : le prochain message ASGI ne
     peut être que `http.disconnect`, émis par uvicorn à la fermeture de la
     socket (ou, sous TestClient/ASGITransport, après la réponse — la tâche
-    est annulée avant). Le `receive` vu ici traverse le
-    `@app.middleware("http")` de main.py (`BaseHTTPMiddleware`), qui relaie
-    ce message une fois le corps consommé.
+    est annulée avant). Le `receive` vu ici est celui d'uvicorn : le
+    middleware de main.py (`RequestLogMiddleware`, ASGI pur) le transmet
+    sans intermédiaire.
 
     Tout autre résultat (message inattendu, pas de canal `receive`, erreur)
     rend False : on ne sait rien, et la requête upstream suit son cours
@@ -735,6 +978,7 @@ async def _non_stream_proxy(
     manager: ServerManager,
     *,
     request: Request | None = None,
+    raise_unreachable: bool = False,
 ) -> Response:
     """
     Relaie une requête non streamante.
@@ -747,6 +991,10 @@ async def _non_stream_proxy(
     upstream contre la déconnexion ; si elle gagne, l'appel est annulé (la
     connexion fermée libère le slot llama.cpp) et une ligne d'usage 499 est
     écrite. Le pin reste relâché par le finally de `proxy_request`.
+
+    raise_unreachable : une erreur de `_BACKEND_UNREACHABLE_ERRORS` est
+    signalée puis relevée au lieu d'être convertie en 502/504, pour que
+    `proxy_request` rejoue la requête sur un nouveau placement (mode cluster).
     """
     # Client partagé : on emprunte une connexion keep-alive du pool. Ne
     # jamais fermer ce client ici — il vit toute la durée du processus.
@@ -759,6 +1007,20 @@ async def _non_stream_proxy(
     watcher: asyncio.Task | None = None
     if request is not None and getattr(request, "receive", None) is not None:
         watcher = asyncio.ensure_future(_wait_for_disconnect(request))
+
+    def _log_failure(status_code: int) -> None:
+        # Échec sans réponse exploitable : une ligne d'usage, zéro token.
+        fire_and_forget(db.log_usage(
+            user_id=user["user_id"],
+            key_id=user["key_id"],
+            model=manager.model.id,
+            prompt_tokens=0,
+            completion_tokens=0,
+            duration_ms=int((time.monotonic() - start_time) * 1000),
+            status_code=status_code,
+            request_id=request_id,
+        ), name="log_usage")
+
     try:
         if watcher is not None:
             await asyncio.wait({upstream, watcher}, return_when=asyncio.FIRST_COMPLETED)
@@ -773,16 +1035,7 @@ async def _non_stream_proxy(
                     "upstream annulée (rid=%s).",
                     manager.model.id, request_id,
                 )
-                fire_and_forget(db.log_usage(
-                    user_id=user["user_id"],
-                    key_id=user["key_id"],
-                    model=manager.model.id,
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                    status_code=_CLIENT_CLOSED_STATUS,
-                    request_id=request_id,
-                ), name="log_usage")
+                _log_failure(_CLIENT_CLOSED_STATUS)
                 # Personne ne lira cette réponse ; elle ne sert qu'au journal
                 # d'accès du middleware.
                 return _openai_error(
@@ -791,12 +1044,17 @@ async def _non_stream_proxy(
                     "invalid_request_error",
                 )
         response = await upstream
-    except httpx.TimeoutException as exc:
-        await _report_if_unreachable(manager, exc)
-        return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
     except httpx.RequestError as exc:
         await _report_if_unreachable(manager, exc)
+        if raise_unreachable and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS):
+            # Aucune ligne d'usage ici : la nouvelle tentative écrira celle de
+            # l'issue finale de la requête.
+            raise
+        if isinstance(exc, httpx.TimeoutException):
+            _log_failure(504)
+            return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
         log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
+        _log_failure(502)
         return _openai_error(502, "Impossible de joindre le backend d'inférence.", "server_error")
     finally:
         if watcher is not None and not watcher.done():
@@ -818,11 +1076,29 @@ async def _non_stream_proxy(
             "Réponse non-JSON de llama-server '%s' (HTTP %d)",
             manager.model.id, response.status_code,
         )
+        _log_failure(502)
         return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
     usage: dict = {}
+    shape: dict[str, int | None] = {}
+    # Le backend répond déjà sous l'identifiant public (`--alias`) : ses octets
+    # repartent tels quels, sans second encodage (la moitié du coût d'une
+    # grosse réponse d'embeddings, PERF-009). `NaN`/`Infinity`, que le décodeur
+    # Python accepte mais que JSON n'admet pas, gardent le chemin réencodé et
+    # son refus : le relais brut ne doit pas transmettre un corps invalide.
+    # Une seule clé `"model"` exigée : le décodeur ne garde que la dernière
+    # d'une clé en double, l'autre partirait telle quelle chez le client.
+    relay_raw = (
+        isinstance(data, dict)
+        and data.get("model") == manager.model.id
+        and response.content.count(b'"model"') == 1
+        and b"NaN" not in response.content
+        and b"Infinity" not in response.content
+    )
     if isinstance(data, dict):
         data["model"] = manager.model.id
+        # Forme de la requête, lue dans le corps déjà décodé (aucun second parse).
+        shape = _request_shape(data.get("timings"))
 
         # Supporte le format OpenAI {"usage": {...}} ET le format natif llama.cpp
         # /completion qui retourne {"tokens_predicted": N, "tokens_evaluated": M}.
@@ -840,8 +1116,15 @@ async def _non_stream_proxy(
         duration_ms=duration_ms,
         status_code=response.status_code,
         request_id=request_id,
+        **shape,
     ), name="log_usage")
 
+    if relay_raw:
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+        )
     if large:
         # Mêmes octets que `JSONResponse(content=data)` (verrouillé par
         # test_large_non_stream_body_is_byte_identical_to_jsonresponse).
@@ -1119,9 +1402,14 @@ async def _stream_proxy(
     terminal_logged = False
     ttft_recorded = False
     ttft_start = start_time if telemetry_start_time is None else telemetry_start_time
+    # Forme de la requête pour `usage_log` : `timings` du dernier chunk qui en
+    # porte (llama-server le pose sur le chunk final), et délai du premier
+    # token depuis `start_time` (comme `duration_ms`, chargement du modèle exclu).
+    timings: object = None
+    ttft_ms: int | None = None
 
     def _record_ttft(chunk: dict) -> None:
-        nonlocal ttft_recorded
+        nonlocal ttft_recorded, ttft_ms
         if ttft_recorded:
             return
         meaningful = any(
@@ -1132,16 +1420,42 @@ async def _stream_proxy(
         )
         if not meaningful:
             return
+        now = time.monotonic()
         TTFT_SECONDS.observe(
-            max(0.0, time.monotonic() - ttft_start),
+            max(0.0, now - ttft_start),
             model=manager.model.id,
             node=getattr(manager, "telemetry_node", "local"),
         )
+        ttft_ms = _bounded_int((now - start_time) * 1000)
         ttft_recorded = True
 
+    # Champ `model` tel que llama-server l'écrit quand il répond déjà sous
+    # l'identifiant public (`--alias`, JSON compact sans espace).
+    public_model_field = '"model":' + json.dumps(manager.model.id)
+
+    def _relay_unparsed(line: str) -> bool:
+        """
+        Vrai si `line` peut être relayée sans décodage : rien à lire ni à
+        réécrire dedans. C'est le cas de presque tous les tokens d'un stream.
+
+        Un guillemet non échappé n'existe dans un JSON qu'autour d'une clé ou
+        d'une valeur chaîne : `"usage"` ou `"timings"` absents, la ligne ne
+        porte ni usage ni timings ; `"model"` absent, ou présent une seule fois
+        et déjà sous l'identifiant public, il n'y a rien à réécrire. Un doute
+        (le mot dans le texte généré, un autre format) mène au décodage : le
+        chemin lent reste le seul juge, jamais l'inverse.
+        """
+        if not ttft_recorded or '"usage"' in line or '"timings"' in line:
+            return False
+        if '"model"' not in line:
+            return True
+        return line.count('"model"') == 1 and public_model_field in line
+
     def _rewrite_line(line: str) -> str:
-        nonlocal prompt_tokens, completion_tokens
+        nonlocal prompt_tokens, completion_tokens, timings
         if not line.startswith("data: ") or line == "data: [DONE]":
+            return line
+        if _relay_unparsed(line):
             return line
         try:
             chunk = json.loads(line[6:])
@@ -1149,12 +1463,19 @@ async def _stream_proxy(
             return line
         if not isinstance(chunk, dict):
             return line
-        if "model" in chunk:
+        rewritten = False
+        if "model" in chunk and chunk["model"] != manager.model.id:
             chunk["model"] = manager.model.id
+            rewritten = True
         if usage := chunk.get("usage"):
             prompt_tokens = usage.get("prompt_tokens", 0)
             completion_tokens = usage.get("completion_tokens", 0)
+        if chunk.get("timings") is not None:
+            timings = chunk["timings"]
         _record_ttft(chunk)
+        if not rewritten:
+            # Rien de modifié : les octets du backend, sans réencodage.
+            return line
         return "data: " + json.dumps(chunk, ensure_ascii=False)
 
     # Un événement SSE = ses lignes non vides, terminées par une ligne vide.
@@ -1237,6 +1558,7 @@ async def _stream_proxy(
                     completion_tokens=completion_tokens,
                     status_code=status_code,
                     start_time=start_time,
+                    shape={**_request_shape(timings), "ttft_ms": ttft_ms},
                 )
                 # Sous annulation, la tâche fire-and-forget risque de ne jamais
                 # tourner (loop en cours d'arrêt, task group en teardown) : on

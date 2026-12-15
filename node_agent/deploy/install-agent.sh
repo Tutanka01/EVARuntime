@@ -241,7 +241,6 @@ BASE_LLAMA_PORT=$BASE_LLAMA_PORT
 MAX_LOADED_MODELS=$MAX_LOADED_MODELS
 LLAMA_SERVER_MIN_BUILD=$LLAMA_SERVER_MIN_BUILD
 MODEL_LOAD_TIMEOUT_SECONDS=180
-IDLE_CHECK_INTERVAL_SECONDS=10
 
 TOTAL_VRAM_GB=120.0
 VRAM_OVERHEAD_GB=4.0
@@ -275,7 +274,6 @@ else
     # Les configurations antérieures à ce correctif ne portent pas la clé :
     # sans cette migration, le préflight bloque toute mise à jour du nœud.
     append_env_if_missing ALLOWED_MODEL_DIRS /models
-    append_env_if_missing IDLE_CHECK_INTERVAL_SECONDS 10
     append_env_if_missing GPU_PROBE_TIMEOUT_SECONDS 5.0
     append_env_if_missing GPU_PROBE_INTERVAL_SECONDS 60.0
     if [[ -n "$PROVIDED_AGENT_SECRET" ]]; then

@@ -77,7 +77,6 @@ LOAD_TIMEOUT_GRACE_SECONDS = 10
 REASON_OK = "ok"
 REASON_LOAD_FAILED = "model_load_failed"
 REASON_WARMUP_TIMEOUT = "warmup_timeout"
-REASON_NOT_SERVING = "serving_readiness_missing"
 REASON_NO_PROBE = "generation_not_probed"
 REASON_PROBE_FAILED = "generation_failed"
 REASON_READY_UNREACHABLE = "ready_unreachable"
@@ -345,13 +344,11 @@ class WarmupOutcome:
         )
 
     def findings(self) -> tuple[schema.Finding, ...]:
-        constats: list[schema.Finding] = []
-        for stage in self.stages:
-            if stage.status == STAGE_FAIL:
-                constats.append(schema.Finding(code=stage.code, level="fail", message=stage.message))
-            elif stage.status == STAGE_WARN:
-                constats.append(schema.Finding(code=stage.code, level="warn", message=stage.message))
-        return tuple(constats)
+        return tuple(
+            schema.Finding(code=stage.code, level=stage.status, message=stage.message)
+            for stage in self.stages
+            if stage.status in (STAGE_FAIL, STAGE_WARN)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
