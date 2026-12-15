@@ -20,6 +20,7 @@ async def test_cluster_startup_delegates_binary_and_gguf_validation(monkeypatch)
     model = SimpleNamespace(id="remote-model", sha256="a" * 64)
 
     await main._validate_inference_runtime([model])
+    await main._attest_startup_artifacts([model])
 
     enforce.assert_not_awaited()
     attest.assert_not_awaited()
@@ -41,6 +42,10 @@ async def test_local_startup_attests_every_model_with_declared_digest(monkeypatc
     unstamped = SimpleNamespace(id="no-digest", sha256=None)
 
     await main._validate_inference_runtime([stamped, unstamped])
+    # Le chemin bloquant du démarrage ne hache rien : uvicorn n'ouvre son port
+    # qu'après le lifespan, et /ready expirait pendant le hachage à froid.
+    attest.assert_not_awaited()
+    await main._attest_startup_artifacts([stamped, unstamped])
 
     enforce.assert_awaited_once_with(
         main.settings.llama_server_bin,
@@ -63,8 +68,12 @@ async def test_local_startup_refuses_outdated_llama_binary(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_local_startup_refuses_tampered_gguf(monkeypatch):
-    """Un échec d'attestation au démarrage reste fail-closed (RuntimeError)."""
+async def test_local_startup_logs_tampered_gguf_without_refusing(monkeypatch, caplog):
+    """
+    Le pré-hachage de démarrage tourne en tâche de fond : un GGUF altéré est
+    signalé en critique sans arrêter la gateway. Le refus fail-closed se fait
+    au chargement (test_preload_integrity).
+    """
     monkeypatch.setattr(main.settings, "cluster_mode", "local")
     monkeypatch.setattr(main, "enforce_llama_min_build", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -74,5 +83,6 @@ async def test_local_startup_refuses_tampered_gguf(monkeypatch):
     )
     model = SimpleNamespace(id="local-model", sha256="b" * 64)
 
-    with pytest.raises(RuntimeError, match="démarrage refusé"):
-        await main._validate_inference_runtime([model])
+    await main._attest_startup_artifacts([model])
+
+    assert "Intégrité GGUF compromise" in caplog.text
