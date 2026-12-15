@@ -283,7 +283,8 @@ Réponse de l'API :
 - **Visibilité.** Un compte anonymisé reste listé par `GET /admin/users` et
   `eva list-users --all`, comme un compte désactivé, avec un `anonymized_at`
   non nul qui le distingue d'une simple désactivation. Il n'est **jamais** compté
-  dans les utilisateurs actifs du dashboard.
+  dans les utilisateurs actifs du dashboard. La console d'administration le masque par
+  défaut ; l'interrupteur « Anonymisés (N) » de la vue Utilisateurs l'affiche.
 - **Rapports.** `GET /admin/usage` et `GET /admin/usage/summary` continuent
   d'inclure ses requêtes, sous le pseudonyme : les totaux de facturation sont
   inchangés. C'est l'objectif même de cette politique.
