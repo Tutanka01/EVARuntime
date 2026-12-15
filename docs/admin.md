@@ -285,7 +285,7 @@ Réponse de l'API :
   non nul qui le distingue d'une simple désactivation. Il n'est **jamais** compté
   dans les utilisateurs actifs du dashboard. La console d'administration le masque par
   défaut ; l'interrupteur « Anonymisés (N) » de la vue Utilisateurs l'affiche.
-- **Rapports.** `GET /admin/usage` et `GET /admin/usage/summary` continuent
+- **Rapports.** `GET /admin/usage`, `/admin/usage/summary` et `/admin/usage/daily` continuent
   d'inclure ses requêtes, sous le pseudonyme : les totaux de facturation sont
   inchangés. C'est l'objectif même de cette politique.
 - **Journaux.** L'opération ne journalise que l'`id` technique — ni le nom, ni
@@ -1232,6 +1232,21 @@ curl -s "$GW/admin/usage?username=alice&from_date=2025-03-01&to_date=2025-03-31"
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 ```
 
+### Agrégat quotidien par modèle
+
+`GET /admin/usage/daily` accepte les mêmes filtres que le journal (`username`,
+`from_date`, `to_date`) et renvoie une ligne par jour UTC et par modèle :
+`day`, `model`, `request_count`, `prompt_tokens`, `completion_tokens`,
+`total_tokens`, `error_count` (statut HTTP renseigné et différent de 200, comme
+au dashboard). Il n'a pas de limite de lignes, contrairement au journal : c'est
+lui qui alimente les graphiques de la vue *Usage & Exports* de la console. Les
+jours sans requête sont absents de la réponse.
+
+```bash
+curl -s "$GW/admin/usage/daily?from_date=2025-03-01&to_date=2025-03-31" \
+  -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
+```
+
 ### Exporter pour un tableur
 
 ```bash
@@ -1949,6 +1964,7 @@ curl -s "$GW/admin/status" \
 |---------|-------|------------|
 | `GET` | `/admin/usage` | `username`, `from_date`, `to_date`, `limit` |
 | `GET` | `/admin/usage/summary` | `from_date`, `to_date` |
+| `GET` | `/admin/usage/daily` | `username`, `from_date`, `to_date` |
 
 ### Métriques dashboard
 

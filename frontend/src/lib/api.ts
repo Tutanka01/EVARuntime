@@ -28,6 +28,7 @@ import type {
   SystemHardwareResponse,
   TimeseriesBucket,
   UsageEntry,
+  UsageDailyEntry,
   UsageSummaryEntry,
   UserAnonymizeResponse,
   UserCreatePayload,
@@ -439,6 +440,15 @@ export const api = {
     if (params.limit) qs.set("limit", String(params.limit));
     const query = qs.toString();
     return request<UsageEntry[]>(`/admin/usage${query ? `?${query}` : ""}`);
+  },
+
+  getUsageDaily: (params: { username?: string; from_date?: string; to_date?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.username) qs.set("username", params.username);
+    if (params.from_date) qs.set("from_date", params.from_date);
+    if (params.to_date) qs.set("to_date", params.to_date);
+    const query = qs.toString();
+    return request<UsageDailyEntry[]>(`/admin/usage/daily${query ? `?${query}` : ""}`);
   },
 
   getUsageSummary: (params: { from_date?: string; to_date?: string }) => {
