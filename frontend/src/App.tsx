@@ -304,7 +304,7 @@ export function App() {
           <UsersView refreshTick={refreshTick} onNotify={notify} />
         )}
         {route === "usage" && (
-          <UsageView refreshTick={refreshTick} onNotify={notify} />
+          <UsageView theme={theme} refreshTick={refreshTick} onNotify={notify} />
         )}
         {route === "system" && (
           <SystemView

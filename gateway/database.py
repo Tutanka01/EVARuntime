@@ -1498,6 +1498,56 @@ async def get_usage_summary(
         return [dict(r) for r in rows]
 
 
+async def get_usage_daily(
+    user_id: int | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> list[dict]:
+    """
+    Agrégat par jour (UTC) et par modèle, mêmes filtres que le journal.
+
+    Alimente les graphiques de la vue Usage : calculés sur le journal, ils
+    seraient faux dès que celui-ci est tronqué par sa limite. Les jours sans
+    requête ne sont pas renvoyés ; au client de combler les trous.
+    """
+    conditions: list[str] = []
+    params: list[object] = []
+
+    if user_id is not None:
+        conditions.append("l.user_id = ?")
+        params.append(user_id)
+    if from_date:
+        conditions.append("l.timestamp >= ?")
+        params.append(from_date)
+    if to_date:
+        conditions.append(_to_date_condition(to_date))
+        params.append(to_date)
+
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    async with get_db() as db:
+        rows = await (await db.execute(
+            f"""
+            SELECT
+                date(l.timestamp)                       AS day,
+                l.model,
+                COUNT(*)                                AS request_count,
+                COALESCE(SUM(l.prompt_tokens), 0)       AS prompt_tokens,
+                COALESCE(SUM(l.completion_tokens), 0)   AS completion_tokens,
+                COALESCE(SUM(l.total_tokens), 0)        AS total_tokens,
+                -- Même définition de l'erreur que le dashboard (get_timeseries).
+                COUNT(CASE WHEN l.status_code IS NOT NULL
+                           AND l.status_code != 200 THEN 1 END) AS error_count
+            FROM usage_log l
+            {where}
+            GROUP BY day, l.model
+            ORDER BY day ASC, total_tokens DESC
+            """,
+            params,
+        )).fetchall()
+        return [dict(r) for r in rows]
+
+
 # ── Dashboard analytics ───────────────────────────────────────────────────────
 
 async def get_overview_stats() -> dict:

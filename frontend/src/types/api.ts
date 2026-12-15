@@ -666,6 +666,17 @@ export interface UsageSummaryEntry {
   last_request: string | null;
 }
 
+/** Une ligne par jour UTC et par modèle (`GET /admin/usage/daily`). */
+export interface UsageDailyEntry {
+  day: string;
+  model: string;
+  request_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  error_count: number;
+}
+
 // ── Readiness & Cluster ──────────────────────────────────────────────────────
 
 export interface ReadinessCheckDetail {

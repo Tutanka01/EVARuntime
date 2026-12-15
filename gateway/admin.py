@@ -58,6 +58,7 @@ from schemas import (
     ModelStatusResponse,
     SystemHardwareResponse,
     UsageEntry,
+    UsageDailyEntry,
     UsageSummaryEntry,
     UserAnonymizeResponse,
     UserCreate,
@@ -1894,6 +1895,16 @@ async def revoke_key(
 
 # ── Rapports d'usage ──────────────────────────────────────────────────────────
 
+async def _usage_user_id(username: Optional[str]) -> int | None:
+    """Filtre utilisateur des rapports : 404 explicite plutôt qu'un rapport vide."""
+    if not username:
+        return None
+    user = await db.get_user_by_username(username)
+    if not user:
+        raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
+    return user["id"]
+
+
 @router.get("/usage", response_model=list[UsageEntry])
 async def get_usage(
     username: Optional[str] = Query(None, description="Filtrer par utilisateur"),
@@ -1903,15 +1914,8 @@ async def get_usage(
     _: None = Depends(require_admin),
 ) -> list[dict]:
     """Journal d'usage détaillé (une ligne par requête)."""
-    user_id: int | None = None
-    if username:
-        user = await db.get_user_by_username(username)
-        if not user:
-            raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
-        user_id = user["id"]
-
     return await db.get_usage_report(
-        user_id=user_id,
+        user_id=await _usage_user_id(username),
         from_date=from_date,
         to_date=to_date,
         limit=limit,
@@ -1926,3 +1930,18 @@ async def get_usage_summary(
 ) -> list[dict]:
     """Résumé agrégé par utilisateur — idéal pour le reporting mensuel."""
     return await db.get_usage_summary(from_date=from_date, to_date=to_date)
+
+
+@router.get("/usage/daily", response_model=list[UsageDailyEntry])
+async def get_usage_daily(
+    username: Optional[str] = Query(None, description="Filtrer par utilisateur"),
+    from_date: Optional[str] = Query(None, description="Date de début ISO 8601"),
+    to_date: Optional[str] = Query(None, description="Date de fin ISO 8601"),
+    _: None = Depends(require_admin),
+) -> list[dict]:
+    """Agrégat par jour (UTC) et par modèle, pour les graphiques de la console."""
+    return await db.get_usage_daily(
+        user_id=await _usage_user_id(username),
+        from_date=from_date,
+        to_date=to_date,
+    )
