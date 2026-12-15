@@ -40,6 +40,8 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [metricsByUser, setMetricsByUser] = useState<Record<string, UserPeriodMetric>>({});
   const [query, setQuery] = useState("");
+  // Comptes anonymisés (DEC-001) masqués par défaut : conservés en base, visibles à la demande.
+  const [showAnon, setShowAnon] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Create/Edit modal
@@ -97,14 +99,17 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return users;
-    return users.filter(
+    const visible = showAnon ? users : users.filter((u) => !u.anonymized_at);
+    if (!q) return visible;
+    return visible.filter(
       (u) =>
         u.username.toLowerCase().includes(q) ||
         (u.email ?? "").toLowerCase().includes(q) ||
         (u.notes ?? "").toLowerCase().includes(q)
     );
-  }, [users, query]);
+  }, [users, query, showAnon]);
+
+  const anonCount = useMemo(() => users.filter((u) => u.anonymized_at).length, [users]);
 
   const activeCount = useMemo(
     () => users.filter((u) => u.is_active && !u.anonymized_at).length,
@@ -311,8 +316,16 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
             />
           </div>
           <span className="hidden sm:inline font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {activeCount} actif(s) / {users.length}
+            {activeCount} actif(s) / {users.length - anonCount}
           </span>
+          {anonCount > 0 && (
+            <Switch
+              size="sm"
+              checked={showAnon}
+              onChange={setShowAnon}
+              label={`Anonymisés (${anonCount})`}
+            />
+          )}
         </div>
 
         <Button variant="primary" size="sm" onClick={openCreate}>
