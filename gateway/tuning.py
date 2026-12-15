@@ -23,6 +23,7 @@ import platform
 from dataclasses import dataclass
 from typing import Any
 
+from advisor.rules import MTP_DRAFT_MAX
 from bootstrap.gguf_meta import GgufHeader
 
 _GIB = 1024 ** 3
@@ -272,7 +273,10 @@ def build_tuning_presets(
 
     # ── Preset 1 : Équilibré (recommandé par défaut) ──────────────────────────
     bal_ctx, bal_vram = ctx_and_vram(65536 if hw.budget_net_gb >= 64.0 else 32768, "q8_0")
-    bal_spec = {"type": "mtp", "draft_max": 12, "draft_min": 0, "draft_p_min": 0.0} if header.has_mtp else None
+    # Draft MTP court (défaut llama.cpp, comme le conseiller) : un draft long gaspille
+    # du calcul quand l'acceptation baisse ; le laboratoire mesure les longueurs supérieures.
+    mtp_spec = {"type": "mtp", "draft_max": MTP_DRAFT_MAX, "draft_min": 0, "draft_p_min": 0.0}
+    bal_spec = dict(mtp_spec) if header.has_mtp else None
     bal_warnings = list(moe_warnings)
     if bal_vram > hw.budget_net_gb:
         bal_warnings.append(
@@ -320,13 +324,8 @@ def build_tuning_presets(
     # ── Preset 2 : Vitesse Max / Agents ───────────────────────────────────────
     spd_ctx, spd_vram = ctx_and_vram(32768, "q8_0")
     if header.has_mtp:
-        spd_spec: dict[str, Any] | None = {
-            "type": "mtp",
-            "draft_max": 16,
-            "draft_min": 0,
-            "draft_p_min": 0.0,
-        }
-        spd_spec_label = "MTP intégré (draft_max=16)"
+        spd_spec: dict[str, Any] | None = dict(mtp_spec)
+        spd_spec_label = f"MTP intégré (draft_max={MTP_DRAFT_MAX})"
     else:
         # Configuration de référence de llama.cpp (--spec-default) : ngram-mod,
         # lookup de 24 tokens, drafts de 48 à 64 tokens.

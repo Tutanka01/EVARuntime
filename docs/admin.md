@@ -720,10 +720,16 @@ Une variante dont le plan mémoire ne tient pas n'est pas lancée.
 - `kind: "ab"` : 1 à 4 `variants` (`{label, patch}`, le format des patchs du
   conseiller).
 - `kind: "autotune"` : recherche par coordonnées, dans `max_trials` essais (6
-  par défaut, 12 au plus), sur : speculative (longueur de draft, désactivation,
-  drafts conseillés), experts MoE sur GPU, type du cache KV, Flash Attention,
+  par défaut, 12 au plus), sur : speculative (drafts conseillés, longueur de
+  draft, désactivation), experts MoE sur GPU, type du cache KV, Flash Attention,
   `ubatch_size`, threads (si le CPU calcule), slots (objectif débit). Le
-  meilleur de chaque dimension est gardé pour la suivante.
+  meilleur de chaque dimension est gardé pour la suivante. La longueur de draft
+  se cherche par montée (doublée ou divisée par deux, entre 2 et 16) depuis la
+  meilleure configuration speculative, conseillée ou non, jusqu'au premier pas
+  qui ne gagne pas ; la
+  désactivation est mesurée ensuite, contre la meilleure longueur. Quand le
+  prompt pèse au moins la moitié de la requête type (objectif `latency` mesuré
+  sur la configuration actuelle, ou `prefill`), `ubatch_size` passe en premier.
 
 L'**objectif** décide de ce que « plus rapide » veut dire : `latency` (temps de
 réponse d'une requête type du trafic ; si le trafic rapporte la part de prompt
