@@ -137,6 +137,25 @@ def test_la_mesure_remplace_l_estimation_poste_par_poste(tmp_path: Path) -> None
     assert {c.key: c for c in q8.components}["kv"].source == "computed"
 
 
+def test_buffers_de_calcul_mesures_transposes_au_prorata_du_ubatch(tmp_path: Path) -> None:
+    header = Spec().header(tmp_path)
+    measured = _measured(_PARAMS, compute_device_mib=4000.0)
+    ubatch = int(_PARAMS.get("ubatch_size", 512))
+
+    compute = {c.key: c for c in _plan(
+        header, {**_PARAMS, "ubatch_size": ubatch * 4, "batch_size": ubatch * 4}, measured=measured,
+    ).components}["compute"]
+    assert compute.source == "estimated"
+    assert compute.device_gb == pytest.approx(4 * 4000 / 1024)
+
+    # Contrôle positif : ubatch inchangé, batch modifié, la mesure vaut telle quelle.
+    same = {c.key: c for c in _plan(
+        header, {**_PARAMS, "batch_size": ubatch * 8}, measured=measured,
+    ).components}["compute"]
+    assert same.source == "measured"
+    assert same.device_gb == pytest.approx(4000 / 1024)
+
+
 def test_max_ctx_tient_compte_de_la_part_fixe() -> None:
     kv = memory.KvCost(per_token_bytes=100_000, fixed_bytes=1_000_000_000, source="computed")
     ctx = memory.max_ctx_for(kv, 5 * GIB)
