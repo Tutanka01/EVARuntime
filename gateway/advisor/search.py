@@ -9,13 +9,24 @@ retenue que si elle gagne au-delà du bruit de mesure ; on passe ensuite à la
 dimension suivante. Le coût reste linéaire en nombre d'options (chaque essai
 est un rechargement de llama-server), là où une grille complète serait
 exponentielle. Les dimensions sont ordonnées par gain attendu, pour que le
-budget d'essais serve d'abord aux leviers qui comptent.
+budget d'essais serve d'abord aux leviers qui comptent ; une fois la
+configuration actuelle mesurée, le labo passe le batch en tête quand le
+traitement du prompt pèse au moins la moitié de la requête type.
 
 Les options viennent de deux sources :
 - les constats du conseiller qui portent un patch de vitesse (action
   `ab_test`) et tiennent en mémoire (`fits_after` non faux) ;
 - les alternatives connues de llama.cpp pour les réglages que le conseiller
-  ne chiffre pas (ubatch, Flash Attention, threads, longueur de draft).
+  ne chiffre pas (ubatch, Flash Attention, threads).
+
+La longueur de draft n'est pas une liste fixe : `draft_step` double ou divise
+par deux la longueur, entre 2 et 16, comme les règles du conseiller, à partir
+de la meilleure configuration speculative du moment, celle du registre ou celle
+qu'une option du conseiller vient de faire adopter (3 -> 6 -> 12 -> 16, ou
+3 -> 2). Un pas de +1 tomberait souvent dans le bruit de mesure. Le labo monte
+tant que le pas gagne, descend si le premier pas vers le haut ne gagne pas, et
+s'arrête au premier pas qui ne gagne pas. La désactivation du speculative est mesurée en dernier,
+contre la meilleure longueur trouvée.
 
 `ngram-mod` est exclu de l'auto-tune : son gain dépend des répétitions du
 trafic (code, RAG), que la charge synthétique ne reproduit pas. Il reste
@@ -29,9 +40,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .rules import _DRAFTING_TYPES
+
 _FULL_PRECISION = ("f32", "f16", "bf16")
 _UBATCH = (512, 1024, 2048)
-_DRAFT_MAX = (4, 8, 16)
 
 # Constats du conseiller dont le patch vise la vitesse, par dimension.
 _ADVISOR_DIMENSIONS = {
@@ -112,21 +124,25 @@ def _speculative_options(
 ) -> list[Option]:
     if objective == "prefill" or not speculative:
         return []
-    spec = dict(speculative)
-    out: list[Option] = []
-    if spec.get("type") in ("draft", "mtp", "eagle3", "dflash"):
-        current = int(spec.get("draft_max") or 16)
-        for n in _DRAFT_MAX:
-            if n == current:
-                continue
-            draft_min = min(int(spec.get("draft_min") or 0), n)
-            out.append(Option(
-                f"draft_max {n}", {"speculative": {**spec, "draft_max": n, "draft_min": draft_min}},
-                "search",
-            ))
     # Le speculative ralentit parfois : sa désactivation est toujours mesurée.
-    out.append(Option("speculative désactivé", {"speculative": None}, "search"))
-    return out
+    return [Option("speculative désactivé", {"speculative": None}, "search")]
+
+
+def draft_step(
+    speculative: Mapping[str, Any] | None, objective: str, *, up: bool,
+) -> Option | None:
+    """Longueur de draft doublée (`up`) ou divisée par deux, entre 2 et 16 ; None si elle ne bouge pas."""
+    if objective == "prefill" or not speculative or speculative.get("type") not in _DRAFTING_TYPES:
+        return None
+    spec = dict(speculative)
+    current = int(spec.get("draft_max") or 16)
+    n = min(16, 2 * current) if up else max(2, current // 2)
+    if (n <= current) if up else (n >= current):
+        return None
+    draft_min = min(int(spec.get("draft_min") or 0), n)
+    return Option(
+        f"draft_max {n}", {"speculative": {**spec, "draft_max": n, "draft_min": draft_min}}, "search",
+    )
 
 
 def dimensions(

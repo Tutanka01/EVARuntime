@@ -193,6 +193,8 @@ class Experiment:
     # Prompts de fidélité et réponses de t0 : internes, jamais sérialisés.
     fidelity_prompts: list[str] = field(default_factory=list, repr=False)
     fidelity_reference: list[_Output] | None = field(default=None, repr=False)
+    # Part du prompt dans la requête type, mesurée sur t0 : interne (ordre de l'auto-tune).
+    prompt_share: float | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -791,6 +793,8 @@ class PerfLab:
         trial.score = exp.objective.score(result)
         trial.noise_pct = _noise_pct(exp.objective.key, result)
         trial.warm_cached_share = (result.conversation or {}).get("warm_cached_share")
+        if trial is exp.trials[0]:
+            exp.prompt_share = exp.objective.prompt_share(result)
 
     @staticmethod
     def _breaks_cache(exp: Experiment, trial: Trial, consequence: str = "") -> bool:
@@ -879,9 +883,17 @@ class PerfLab:
         # Libellés des options retenues : la recommandation les nomme toutes.
         chosen: list[str] = []
         option_of: dict[str, str] = {}
-        for dim in dims:
+        dims = list(dims)
+        # Le prompt pèse au moins la moitié de la requête type : le batch d'abord.
+        if exp.prompt_share is not None and exp.prompt_share >= 0.5:
+            dims.sort(key=lambda d: d.key != "batch")
+        exp.plan = [d.to_dict() for d in dims]
+
+        async def best_of(dim: search.Dimension, options: Sequence[search.Option]) -> Trial | None:
+            """Mesure les options contre `current` : la plus rapide retenable, ou None."""
+            nonlocal budget, exhausted
             best: Trial | None = None
-            for option in dim.options:
+            for option in options:
                 if budget <= 0:
                     exhausted = True
                     break
@@ -917,9 +929,47 @@ class PerfLab:
                     continue
                 if trial.verdict == "faster" and (best is None or (trial.score or 0) > (best.score or 0)):
                     best = trial
-            if best is not None:
-                current, current_patch = best, best.patch
-                chosen.append(option_of[best.trial_id])
+            return best
+
+        def adopt(trial: Trial | None) -> bool:
+            nonlocal current, current_patch
+            if trial is None:
+                return False
+            current, current_patch = trial, trial.patch
+            chosen.append(option_of[trial.trial_id])
+            return True
+
+        for i, dim in enumerate(dims):
+            if dim.key != "speculative":
+                adopt(await best_of(dim, dim.options))
+            else:
+                # Options du conseiller, puis longueur de draft par montée depuis
+                # la meilleure configuration, puis désactivation contre elle.
+                mark = len(chosen)
+                last = [o for o in dim.options if o.patch == {"speculative": None}]
+                first = [o for o in dim.options if o not in last]
+                adopt(await best_of(dim, first))
+                climbed: list[search.Option] = []
+                length: str | None = None  # dernière longueur retenue, seule nommée
+                for up in (True, False):  # on ne descend que si monter n'a rien gagné
+                    while not exhausted:
+                        spec = search.effective(base_params, base_spec, current_patch)[1]
+                        step = search.draft_step(spec, exp.objective.key, up=up)
+                        if step is None:
+                            break
+                        climbed.append(step)
+                        dims[i] = replace(dim, options=(*first, *climbed, *last))
+                        exp.plan = [d.to_dict() for d in dims]
+                        won = await best_of(dim, [step])
+                        if won is None:
+                            break
+                        current, current_patch, length = won, won.patch, step.label
+                    if length is not None or exhausted:
+                        break
+                if length is not None:
+                    chosen.append(length)
+                if adopt(await best_of(dim, last)):
+                    del chosen[mark:-1]  # sans speculative, les choix de longueur ne valent plus
             if exhausted:
                 exp.notes.append(
                     f"Budget de {exp.max_trials} essais atteint : dimensions restantes non "

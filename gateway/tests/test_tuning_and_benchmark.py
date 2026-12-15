@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import admin
 import benchmark
 import main
+from advisor.rules import MTP_DRAFT_MAX
 from bootstrap.gguf_meta import GgufHeader, TensorInventory, inspect_gguf
 from config import settings
 from gpu_inventory import GpuVramMeasurement, GpuVramSample
@@ -125,9 +126,11 @@ def test_tuning_presets_valid_for_dgx_spark_and_mtp():
         assert lp.kv_unified is True
         assert lp.jinja is True
         assert lp.flash_attn is True
-        if preset["speculative"] is not None:
-            sp = SpeculativeParams(**preset["speculative"])
-            assert sp.type == "mtp"
+        # Avec une tête MTP, chaque preset porte un bloc MTP à la longueur du conseiller.
+        sp = SpeculativeParams(**preset["speculative"])
+        assert sp.type == "mtp"
+        assert sp.draft_max == MTP_DRAFT_MAX
+    assert f"draft_max={MTP_DRAFT_MAX}" in presets[1]["summary"]
 
 
 def test_tuning_presets_suggest_partial_or_full_cpu_moe_when_oversized():
