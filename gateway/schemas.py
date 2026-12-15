@@ -157,6 +157,16 @@ class UsageSummaryEntry(BaseModel):
     last_request: Optional[str]
 
 
+class UsageDailyEntry(BaseModel):
+    day: str
+    model: str
+    request_count: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    error_count: int
+
+
 # ── Registre des modèles ──────────────────────────────────────────────────────
 
 class LlamaParamsSchema(BaseModel):
