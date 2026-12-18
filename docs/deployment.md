@@ -93,7 +93,7 @@ Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
 4. **`evaruntime setup`.** Les questions d'abord (modèle, licence, premier
    utilisateur), puis tout le reste sans intervention, une ligne ✓ ou ✗ par
    étape :
-   - **runtime `llama.cpp` épinglé `b13079`** : binaire officiel du projet
+   - **runtime `llama.cpp` épinglé `b13468`** : binaire officiel du projet
      llama.cpp, taille et SHA-256 vérifiés avant extraction. Le choix est
      automatique : CUDA 13.5 si le pilote est ≥ 580 et chaque GPU de compute
      capability ≥ 7.5, sinon CUDA 12.8 si le pilote est ≥ 570 (x86_64
@@ -380,7 +380,7 @@ compiler le même tag sur l'hôte. Il vérifie d'abord la chaîne de compilation
 la commande d'installation ; rien n'est compilé sans un `y` — ou `--yes`. Un
 `--backend` explicite n'est jamais remplacé par une compilation, et sans
 terminal ni `--yes` rien n'est demandé : `setup` s'arrête alors à l'étape
-« Runtime llama.cpp b13079 », comme lorsqu'un binaire installé ne voit pas le
+« Runtime llama.cpp b13468 », comme lorsqu'un binaire installé ne voit pas le
 GPU à `llama-server --list-devices` (bibliothèques CUDA, pilote). Après une mise
 à jour du pilote ou de l'OS, relancez `eva setup`. La compilation se lance aussi
 à la main ; `setup` garde ensuite le runtime compilé tant qu'il passe les mêmes
@@ -388,7 +388,7 @@ vérifications (version, GPU visible) et poursuit avec le modèle et le premier
 utilisateur.
 
 ```bash
-eva runtime build             # compile llama.cpp b13079 (CUDA, Metal ou CPU) ; liste ce qui manque
+eva runtime build             # compile llama.cpp b13468 (CUDA, Metal ou CPU) ; liste ce qui manque
 eva setup                     # runtime compilé conservé, puis modèle, premier token, utilisateur
 ```
 
@@ -1005,7 +1005,7 @@ une valeur propre à un autre GPU.
 `install.sh` installe la gateway, mais ne télécharge ni ne compile
 `llama-server`. Si vous n'avez pas besoin de votre propre build, sautez cette
 étape : après l'étape 4, `sudo evaruntime runtime install` pose le binaire
-officiel épinglé (`b13079`, SHA-256 vérifié). Sinon, ne passez pas à l’étape
+officiel épinglé (`b13468`, SHA-256 vérifié). Sinon, ne passez pas à l’étape
 suivante tant que le dernier `test` ci-dessous ne réussit pas.
 
 ```bash
@@ -1383,7 +1383,7 @@ automatisé et copiable se trouve en [§4](#parcours-production-complet--mode-lo
 ## 2. Installation de llama.cpp
 
 Sur une installation posée par `install.sh`, le chemin court est
-`sudo evaruntime runtime install` : binaire officiel épinglé (`b13079`), taille
+`sudo evaruntime runtime install` : binaire officiel épinglé (`b13468`), taille
 et SHA-256 vérifiés, publié sous `/opt/llama.cpp/releases/` derrière le lien
 `current`. Quand ce binaire ne peut pas tourner (pilote, glibc, architecture),
 `sudo evaruntime runtime build` compile le même tag sur l'hôte et le publie au
@@ -2304,7 +2304,7 @@ Service
   URL             : http://127.0.0.1:8000
   /health         : OK
   /ready          : prête
-  Runtime         : /opt/llama.cpp/releases/b13079-cuda-13.5
+  Runtime         : /opt/llama.cpp/releases/b13468-cuda-13.5
 
 Configuration VRAM
   Total GPU       : 48.0 GB

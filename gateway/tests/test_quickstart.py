@@ -91,12 +91,12 @@ class FakeTransport:
 
 
 def two_archive_pin(version_line: str = GOOD_VERSION, backend: str = rp.BACKEND_CPU, devices: str = ALL_DEVICES):
-    main = make_tarball("llama-b13079-bin-test", {
+    main = make_tarball("llama-b13468-bin-test", {
         "llama-server": _script(version_line, devices),
         "libllama.so": os.urandom(2048),
         "LICENSE": b"MIT\n",
     })
-    cudart = make_tarball("cudart-llama-b13079-bin-test", {"libcudart.so.13": os.urandom(4096)})
+    cudart = make_tarball("cudart-llama-b13468-bin-test", {"libcudart.so.13": os.urandom(4096)})
     bodies = {"llama-test.tar.gz": main, "cudart-test.tar.gz": cudart}
     pin = rp.RuntimePin(
         backend, rp.SYSTEM_LINUX, rp.ARCH_X64,
@@ -139,12 +139,12 @@ def test_install_flattens_both_archives_and_switches_current(tmp_path, extract_s
 
     outcome = qs.install_prebuilt(pin, root, probe=qs.run_probe, transport=transport)
 
-    release = root / "releases" / "b13079-cpu"
+    release = root / "releases" / "b13468-cpu"
     assert outcome.release == release and outcome.installed and outcome.switched
     assert outcome.version == GOOD_VERSION
     assert sorted(p.name for p in release.iterdir()) == ["LICENSE", "libcudart.so.13", "libllama.so", "llama-server"]
     current = root / "current"
-    assert current.is_symlink() and os.readlink(current) == "releases/b13079-cpu"
+    assert current.is_symlink() and os.readlink(current) == "releases/b13468-cpu"
     assert _mode(release / "llama-server") == 0o755
     assert _mode(release) == 0o755 and _mode(root / "releases") == 0o755
     assert _mode(release / "libllama.so") == 0o644
@@ -172,14 +172,14 @@ def test_switch_keeps_previous_release(tmp_path):
     vulkan_pin, vulkan_bodies = two_archive_pin(backend=rp.BACKEND_VULKAN)
     qs.install_prebuilt(cpu_pin, root, probe=qs.run_probe, transport=FakeTransport(cpu_bodies))
     qs.install_prebuilt(vulkan_pin, root, probe=qs.run_probe, transport=FakeTransport(vulkan_bodies))
-    assert os.readlink(root / "current") == "releases/b13079-vulkan"
-    assert (root / "releases" / "b13079-cpu" / "llama-server").is_file()
+    assert os.readlink(root / "current") == "releases/b13468-vulkan"
+    assert (root / "releases" / "b13468-cpu" / "llama-server").is_file()
 
     silent = FakeTransport({})
     back = qs.install_prebuilt(cpu_pin, root, probe=qs.run_probe, transport=silent)
 
     assert back.switched and not back.installed and silent.urls == []
-    assert os.readlink(root / "current") == "releases/b13079-cpu"
+    assert os.readlink(root / "current") == "releases/b13468-cpu"
 
 
 def test_sha_mismatch_refuses_before_extraction(tmp_path, extract_spy):
@@ -214,14 +214,14 @@ def test_release_reporting_build_1_is_refused_and_current_untouched(tmp_path):
     with pytest.raises(qs.QuickstartError, match="clone git superficiel"):
         qs.install_prebuilt(shallow, root, probe=qs.run_probe, transport=FakeTransport(bodies))
 
-    assert os.readlink(root / "current") == "releases/b13079-cpu"
-    assert not (root / "releases" / "b13079-vulkan").exists()
+    assert os.readlink(root / "current") == "releases/b13468-cpu"
+    assert not (root / "releases" / "b13468-vulkan").exists()
     assert _leftovers(root) == []
 
 
 def test_broken_existing_release_is_replaced(tmp_path):
     root = tmp_path / "llama.cpp"
-    stale = root / "releases" / "b13079-cpu"
+    stale = root / "releases" / "b13468-cpu"
     stale.mkdir(parents=True)
     (stale / "llama-server").write_bytes(_script("version: 1.0.0 (build 12000, commit deadbeef)"))
     os.chmod(stale / "llama-server", 0o755)
@@ -333,7 +333,7 @@ def _release_with(tmp_path: Path, output: str) -> tuple[Path, object]:
     [
         ("version: 1.1.1-dev (build 1, commit b8d5e84)", "clone git superficiel"),
         ("version: 1.1.1-dev (build 13078, commit b8d5e8434)", "13078"),
-        ("version: 1.1.1-dev (build 13079, commit 0123456)", "0123456"),
+        ("version: 1.1.1-dev (build 13468, commit 0123456)", "0123456"),
         ("dyld: Library not loaded: libcudart.so.13", "runtime build"),
     ],
 )
@@ -461,8 +461,8 @@ def test_release_without_gpu_device_is_refused_and_current_untouched(tmp_path):
     with pytest.raises(qs.QuickstartError, match="aucun périphérique Vulkan"):
         qs.install_prebuilt(fallback, root, probe=qs.run_probe, transport=FakeTransport(bodies))
 
-    assert os.readlink(root / "current") == "releases/b13079-cpu"
-    assert not (root / "releases" / "b13079-vulkan").exists()
+    assert os.readlink(root / "current") == "releases/b13468-cpu"
+    assert not (root / "releases" / "b13468-vulkan").exists()
     assert _leftovers(root) == []
 
 
@@ -597,8 +597,8 @@ def test_build_from_source_installs_like_a_release(tmp_path):
     assert f"-DLLAMA_BUILD_NUMBER={rp.RELEASE_BUILD}" in configure
     build = next(c for c in runner.commands if c[:2] == ["cmake", "--build"])
     assert build[build.index("--target") + 1] == "llama-server"
-    assert outcome.release.name == "b13079-metal-local" and outcome.installed and outcome.switched
-    assert os.readlink(root / "current") == "releases/b13079-metal-local"
+    assert outcome.release.name == "b13468-metal-local" and outcome.installed and outcome.switched
+    assert os.readlink(root / "current") == "releases/b13468-metal-local"
     assert _mode(outcome.release / "llama-server") == 0o755
     assert (outcome.release / "LICENSE").is_file()
     assert not (root / f".src-{rp.RELEASE_TAG}").exists()
@@ -627,7 +627,7 @@ def test_local_build_without_gpu_device_is_refused(tmp_path):
     with pytest.raises(qs.QuickstartError, match="aucun périphérique MTL"):
         qs.build_from_source(root, qs.BUILD_METAL, probe=qs.run_probe, run=FakeRunner(devices=NO_DEVICE))
     assert not (root / "current").is_symlink()
-    assert not (root / "releases" / "b13079-metal-local").exists()
+    assert not (root / "releases" / "b13468-metal-local").exists()
     cpu = qs.build_from_source(root, qs.BUILD_CPU, probe=qs.run_probe, run=FakeRunner(devices=NO_DEVICE))
     assert cpu.switched                                                     # contrôle positif : CPU sans GPU
 
@@ -706,7 +706,7 @@ def place_release(root: Path, name: str, script: bytes, *, current: bool = True)
 
 def test_current_local_build_is_kept(tmp_path):
     root = tmp_path / "rt"
-    release = place_release(root, "b13079-cuda-local", _script(GOOD_VERSION))
+    release = place_release(root, "b13468-cuda-local", _script(GOOD_VERSION))
     kept = qs.current_release(root, qs.run_probe)
     assert kept is not None and kept.release == release.resolve()
     assert not kept.installed and not kept.switched
@@ -716,10 +716,10 @@ def test_current_local_build_is_kept(tmp_path):
 @pytest.mark.parametrize(
     ("name", "script"),
     [
-        ("b13079-cuda-local", _script(GOOD_VERSION, NO_DEVICE)),             # repli CPU
-        ("b13079-metal", _script("version: 1.1.1-dev (build 1, commit b8d5e84)")),
+        ("b13468-cuda-local", _script(GOOD_VERSION, NO_DEVICE)),             # repli CPU
+        ("b13468-metal", _script("version: 1.1.1-dev (build 1, commit b8d5e84)")),
         ("b12000-cuda-local", _script(GOOD_VERSION)),                        # autre tag
-        ("b13079-rocm-local", _script(GOOD_VERSION)),                        # backend inconnu
+        ("b13468-rocm-local", _script(GOOD_VERSION)),                        # backend inconnu
     ],
 )
 def test_current_that_fails_verification_is_not_kept(tmp_path, name, script):
@@ -731,7 +731,7 @@ def test_current_that_fails_verification_is_not_kept(tmp_path, name, script):
 def test_no_current_means_nothing_to_keep(tmp_path):
     root = tmp_path / "rt"
     assert qs.current_release(root, qs.run_probe) is None
-    place_release(root, "b13079-cpu", _script(GOOD_VERSION), current=False)
+    place_release(root, "b13468-cpu", _script(GOOD_VERSION), current=False)
     assert qs.current_release(root, qs.run_probe) is None
 
 
