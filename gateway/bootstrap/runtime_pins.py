@@ -65,15 +65,33 @@ BUILD_HINT = "compilez localement : evaruntime runtime build"
 
 
 @dataclass(frozen=True)
+class Release:
+    """Une release officielle de llama.cpp : tag `bNNNNN`, build, commit."""
+    tag: str
+    build: int
+    commit: str     # SHA-1 complet ; "" = inconnu (release locale d'un tag non épinglé)
+
+    @property
+    def download_url(self) -> str:
+        return f"{RELEASE_REPOSITORY}/releases/download/{self.tag}/"
+
+
+# La release épinglée : socle de `setup` et de `runtime install`, plancher de
+# sécurité (LLAMA_SERVER_MIN_BUILD). `runtime update` peut installer plus récent.
+PINNED = Release(RELEASE_TAG, RELEASE_BUILD, RELEASE_COMMIT)
+
+
+@dataclass(frozen=True)
 class Asset:
     """Une archive de la release, avec ce que GitHub en publie."""
     name: str
     size: int
     sha256: str
+    tag: str = RELEASE_TAG
 
     @property
     def url(self) -> str:
-        return RELEASE_DOWNLOAD_URL + self.name
+        return f"{RELEASE_REPOSITORY}/releases/download/{self.tag}/{self.name}"
 
 
 @dataclass(frozen=True)
@@ -92,10 +110,11 @@ class RuntimePin:
     build_glibc: tuple[int, int] | None = None
     min_driver: int | None = None
     min_compute: tuple[int, int] | None = None
+    release: Release = PINNED
 
     @property
     def release_name(self) -> str:
-        return f"{RELEASE_TAG}-{self.backend}"
+        return f"{self.release.tag}-{self.backend}"
 
     @property
     def download_bytes(self) -> int:
@@ -169,8 +188,10 @@ PINS: tuple[RuntimePin, ...] = (
 )
 
 
-def find_pin(system: str, arch: str, backend: str) -> RuntimePin | None:
-    for pin in PINS:
+def find_pin(
+    system: str, arch: str, backend: str, pins: Sequence[RuntimePin] = PINS,
+) -> RuntimePin | None:
+    for pin in pins:
         if (pin.system, pin.arch, pin.backend) == (system, arch, backend):
             return pin
     return None
@@ -240,11 +261,14 @@ def select_runtime(
     allow_no_gpu: bool = False,
     gpu_probe_failed: bool = False,
     requested: str = BACKEND_AUTO,
+    pins: Sequence[RuntimePin] = PINS,
 ) -> Selection:
     """
     Choisit le binaire épinglé pour cet hôte, ou refuse en disant quoi faire.
 
     `driver_major` vaut None quand aucun GPU NVIDIA n'est visible.
+    `pins` : la table épinglée par défaut, ou celle d'une release plus récente
+    dérivée par `runtime_update` (mêmes contraintes de build, autres archives).
     `compute_capabilities` ne liste que les GPU visibles ; vide = inconnu.
     Règle `auto` (Linux NVIDIA) : pilote ≥ 580 et toutes les compute capabilities
     connues ≥ 7.5 → CUDA 13.5 ; sinon pilote ≥ 570 → CUDA 12.8 ; sinon refus.
@@ -266,7 +290,9 @@ def select_runtime(
                 f"Mac {machine or '?'} : llama.cpp ne publie de binaire macOS que pour "
                 f"Apple Silicon — {BUILD_HINT}"
             )
-        pin = find_pin(SYSTEM_DARWIN, ARCH_ARM64, BACKEND_METAL)
+        pin = find_pin(SYSTEM_DARWIN, ARCH_ARM64, BACKEND_METAL, pins)
+        if pin is None:
+            return _refuse(f"aucun binaire metal publié pour macOS arm64 — {BUILD_HINT}")
         return Selection(pin, "Apple Silicon → Metal")
 
     if system != SYSTEM_LINUX:
@@ -307,7 +333,7 @@ def select_runtime(
     else:
         backend, why = requested, f"--backend {requested}"
 
-    pin = find_pin(SYSTEM_LINUX, arch, backend)
+    pin = find_pin(SYSTEM_LINUX, arch, backend, pins)
     if pin is None:
         return _refuse(f"aucun binaire {backend} publié pour Linux {arch} — {BUILD_HINT}")
 
@@ -347,10 +373,12 @@ __all__ = [
     "BACKENDS",
     "BACKEND_CHOICES",
     "EVIDENCE",
+    "PINNED",
     "PINS",
     "RELEASE_BUILD",
     "RELEASE_COMMIT",
     "RELEASE_TAG",
+    "Release",
     "RuntimePin",
     "Selection",
     "find_pin",

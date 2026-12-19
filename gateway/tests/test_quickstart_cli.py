@@ -123,7 +123,7 @@ def wired(monkeypatch, tmp_path):
         release = root / "releases" / pin.release_name
         return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
     monkeypatch.setattr(qs, "install_prebuilt", install)
-    monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b: False)
+    monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b, *, min_build=None: False)
 
     def persist(env_file, proxy):
         state.persisted.append((env_file, str(proxy)))
@@ -176,7 +176,7 @@ def test_register_places_commands_in_their_panels():
     assert groups == {"runtime": "Installation", "models": "Modèles"}
     runtime = {c.name for c in qc.runtime_app.registered_commands}
     models = {c.name for c in qc.models_app.registered_commands}
-    assert runtime == {"install", "build"} and models == {"list", "pull"}
+    assert runtime == {"install", "build", "update", "rollback"} and models == {"list", "pull"}
 
 
 # ── setup : parcours complet ──────────────────────────────────────────────────

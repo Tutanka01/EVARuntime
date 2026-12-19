@@ -966,6 +966,59 @@ class SystemHardwareResponse(BaseModel):
     vram_budget: VramBudgetResponse
 
 
+# ── Runtime llama.cpp (/admin/runtime*) ───────────────────────────────────────
+
+class RuntimeReleaseInfo(BaseModel):
+    """Une release sous `releases/` désignée par `current` ou `previous`."""
+    name: str = Field(..., description="Répertoire de la release, ex. b13468-cuda-13.5")
+    tag: str
+    build: int
+    backend: str
+    local: bool = Field(..., description="Compilée sur l'hôte (`runtime build`) plutôt que binaire officiel")
+
+
+class RuntimeJobStatus(BaseModel):
+    """Dernière opération demandée depuis la console, telle que publiée par l'unité root."""
+    action: Literal["update", "rollback"]
+    state: Literal["running", "succeeded", "failed"]
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    message: str = ""
+    steps: list[str] = Field(default_factory=list)
+
+
+class RuntimeStatusResponse(BaseModel):
+    current: Optional[RuntimeReleaseInfo] = None
+    previous: Optional[RuntimeReleaseInfo] = None
+    llama_build: Optional[int] = Field(None, description="Build annoncé par le binaire servi (--version)")
+    pinned_tag: str = Field(..., description="Release épinglée : socle de setup et plancher de sécurité")
+    console_updates: bool = Field(
+        ..., description="L'unité evaruntime-runtime-update est installée : la console peut déclencher",
+    )
+    pending: bool = Field(..., description="Une demande attend d'être prise en charge par l'unité")
+    job: Optional[RuntimeJobStatus] = None
+    command: str = Field(..., description="Commande équivalente sur l'hôte")
+
+
+class RuntimeLatestResponse(BaseModel):
+    tag: str
+    build: int
+    published_at: str
+    backends: list[str] = Field(..., description="Binaires publiés, « backend/architecture »")
+    newer: bool = Field(..., description="Plus récente que la release servie")
+
+
+class RuntimeActionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    action: Literal["update", "rollback"]
+
+
+class RuntimeActionResponse(BaseModel):
+    action: Literal["update", "rollback"]
+    requested_at: str
+
+
 # ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────
 
 class HubResolveRequest(BaseModel):

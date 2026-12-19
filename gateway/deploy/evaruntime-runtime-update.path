@@ -1,0 +1,13 @@
+[Unit]
+Description=Demande de mise à jour du runtime llama.cpp déposée par la console EVARuntime
+Documentation=https://github.com/Tutanka01/EVARuntime
+
+# La gateway (llmservice, ProtectSystem=strict) ne peut pas écrire dans le
+# runtime : elle dépose request.json, cette unité lance la mise à jour en root.
+# install.sh / update.sh remplacent /var/lib/llm-gateway/runtime-update par RUNTIME_UPDATE_DIR.
+[Path]
+PathExists=/var/lib/llm-gateway/runtime-update/request.json
+Unit=evaruntime-runtime-update.service
+
+[Install]
+WantedBy=multi-user.target

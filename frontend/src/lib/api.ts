@@ -24,6 +24,9 @@ import type {
   ModelInspectResponse,
   ModelStatus,
   ReadinessResponse,
+  RuntimeActionResponse,
+  RuntimeLatest,
+  RuntimeStatus,
   StatusCodeStat,
   SystemHardwareResponse,
   TimeseriesBucket,
@@ -209,6 +212,16 @@ export const api = {
     request<SystemHardwareResponse>("/admin/system/hardware"),
 
   getCluster: () => request<ClusterResponse>("/admin/cluster"),
+
+  getRuntime: () => request<RuntimeStatus>("/admin/runtime"),
+
+  getRuntimeLatest: () => request<RuntimeLatest>("/admin/runtime/latest"),
+
+  requestRuntimeAction: (action: "update" | "rollback") =>
+    request<RuntimeActionResponse>("/admin/runtime/actions", {
+      method: "POST",
+      body: { action },
+    }),
 
   /** Met un nœud en drain (true) ou l'en sort (false). Idempotent ; renvoie l'entrée du nœud. */
   setNodeDraining: (nodeId: string, draining: boolean) =>

@@ -744,6 +744,49 @@ export interface ClusterResponse {
   info?: string;
 }
 
+// ── Runtime llama.cpp (/admin/runtime*) ─────────────────────────────────────
+
+export interface RuntimeRelease {
+  name: string;
+  tag: string;
+  build: number;
+  backend: string;
+  local: boolean;
+}
+
+export interface RuntimeJob {
+  action: "update" | "rollback";
+  state: "running" | "succeeded" | "failed";
+  started_at: string | null;
+  finished_at: string | null;
+  message: string;
+  steps: string[];
+}
+
+export interface RuntimeStatus {
+  current: RuntimeRelease | null;
+  previous: RuntimeRelease | null;
+  llama_build: number | null;
+  pinned_tag: string;
+  console_updates: boolean;
+  pending: boolean;
+  job: RuntimeJob | null;
+  command: string;
+}
+
+export interface RuntimeLatest {
+  tag: string;
+  build: number;
+  published_at: string;
+  backends: string[];
+  newer: boolean;
+}
+
+export interface RuntimeActionResponse {
+  action: "update" | "rollback";
+  requested_at: string;
+}
+
 // ── Hugging Face depuis la console (/admin/hub/*) ───────────────────────────
 
 export interface HubLicenseRef {

@@ -5118,6 +5118,256 @@
         "title": "ModelStatusResponse",
         "type": "object"
       },
+      "RuntimeActionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "RuntimeActionRequest",
+        "type": "object"
+      },
+      "RuntimeActionResponse": {
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "requested_at": {
+            "title": "Requested At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "requested_at"
+        ],
+        "title": "RuntimeActionResponse",
+        "type": "object"
+      },
+      "RuntimeJobStatus": {
+        "description": "Dernière opération demandée depuis la console, telle que publiée par l'unité root.",
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "succeeded",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "action",
+          "state"
+        ],
+        "title": "RuntimeJobStatus",
+        "type": "object"
+      },
+      "RuntimeLatestResponse": {
+        "properties": {
+          "backends": {
+            "description": "Binaires publiés, « backend/architecture »",
+            "items": {
+              "type": "string"
+            },
+            "title": "Backends",
+            "type": "array"
+          },
+          "build": {
+            "title": "Build",
+            "type": "integer"
+          },
+          "newer": {
+            "description": "Plus récente que la release servie",
+            "title": "Newer",
+            "type": "boolean"
+          },
+          "published_at": {
+            "title": "Published At",
+            "type": "string"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag",
+          "build",
+          "published_at",
+          "backends",
+          "newer"
+        ],
+        "title": "RuntimeLatestResponse",
+        "type": "object"
+      },
+      "RuntimeReleaseInfo": {
+        "description": "Une release sous `releases/` désignée par `current` ou `previous`.",
+        "properties": {
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "build": {
+            "title": "Build",
+            "type": "integer"
+          },
+          "local": {
+            "description": "Compilée sur l'hôte (`runtime build`) plutôt que binaire officiel",
+            "title": "Local",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Répertoire de la release, ex. b13468-cuda-13.5",
+            "title": "Name",
+            "type": "string"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "tag",
+          "build",
+          "backend",
+          "local"
+        ],
+        "title": "RuntimeReleaseInfo",
+        "type": "object"
+      },
+      "RuntimeStatusResponse": {
+        "properties": {
+          "command": {
+            "description": "Commande équivalente sur l'hôte",
+            "title": "Command",
+            "type": "string"
+          },
+          "console_updates": {
+            "description": "L'unité evaruntime-runtime-update est installée : la console peut déclencher",
+            "title": "Console Updates",
+            "type": "boolean"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeReleaseInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeJobStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llama_build": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Build annoncé par le binaire servi (--version)",
+            "title": "Llama Build"
+          },
+          "pending": {
+            "description": "Une demande attend d'être prise en charge par l'unité",
+            "title": "Pending",
+            "type": "boolean"
+          },
+          "pinned_tag": {
+            "description": "Release épinglée : socle de setup et plancher de sécurité",
+            "title": "Pinned Tag",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeReleaseInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "pinned_tag",
+          "console_updates",
+          "pending",
+          "command"
+        ],
+        "title": "RuntimeStatusResponse",
+        "type": "object"
+      },
       "SearchDimensionResponse": {
         "properties": {
           "key": {
@@ -8350,6 +8600,107 @@
         "summary": "Unload Model",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/admin/runtime": {
+      "get": {
+        "description": "Release llama.cpp servie, précédente, et dernière opération lancée depuis la console.",
+        "operationId": "get_runtime_admin_runtime_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Runtime",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
+    "/admin/runtime/actions": {
+      "post": {
+        "description": "Demande une mise à jour (dernière release officielle) ou un retour à la\nrelease précédente. Exécutée par l'unité root, qui redémarre la gateway.",
+        "operationId": "post_runtime_action_admin_runtime_actions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Runtime Action",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
+    "/admin/runtime/latest": {
+      "get": {
+        "description": "Dernière release officielle de llama.cpp sur GitHub, comparée à celle servie.",
+        "operationId": "get_runtime_latest_admin_runtime_latest_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeLatestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Runtime Latest",
+        "tags": [
+          "runtime"
         ]
       }
     },
