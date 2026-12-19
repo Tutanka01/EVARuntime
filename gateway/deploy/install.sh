@@ -685,6 +685,93 @@ else
     info "Commande installée : $BIN_DIR/evaruntime (alias eva non créé)."
 fi
 
+# ── 10b. Mise à jour du runtime depuis la console ────────────────────────────
+# La gateway ne peut pas écrire dans /opt/llama.cpp (ProtectSystem=strict) :
+# elle dépose une demande dans $RUNTIME_UPDATE_DIR, que l'unité root
+# evaruntime-runtime-update exécute (`evaruntime runtime update --from-console`).
+# Placée APRÈS l'étape 10 pour que le shim $BIN_DIR/evaruntime existe déjà.
+# Mode local seulement : en cluster, le runtime vit sur les nœuds. Non fatal.
+
+# Échappe &, | et \ pour une chaîne de remplacement sed utilisant « | ».
+sed_escape() {
+    printf '%s\n' "$1" | sed -e 's/[&|\\]/\\&/g'
+}
+
+# Dérive le répertoire du canal runtime-update depuis DB_PATH de l'env
+# (même règle que runtime_channel.channel_dir et uninstall.sh), sinon DATA_DIR.
+resolve_runtime_update_dir() {
+    local configured_db_path data_dir
+    configured_db_path="$(deploy_env_value "$CONFIG_FILE" DB_PATH)"
+    data_dir="$DATA_DIR"
+    [[ -z "$configured_db_path" ]] || data_dir="$(dirname "$configured_db_path")"
+    printf '%s/runtime-update\n' "${data_dir%/}"
+}
+
+# Rend le canal non inscriptible par la gateway (lecture seule : le statut
+# historique reste lisible, mais runtime_channel.available() renvoie False).
+lock_runtime_update_dir() {
+    local channel_dir="$1"
+    if [[ -L "$channel_dir" ]]; then
+        warn "Canal runtime-update ignoré (lien symbolique refusé) : $channel_dir"
+        return 0
+    fi
+    if [[ -d "$channel_dir" ]]; then
+        chown root:"$SERVICE_USER" "$channel_dir"
+        chmod 0750 "$channel_dir"
+    fi
+}
+
+RUNTIME_UPDATE_DIR="$(resolve_runtime_update_dir)"
+if [[ "$EFFECTIVE_MODE" == "cluster" ]]; then
+    info "Mode cluster : mise à jour du runtime depuis la console non installée."
+    disabled_runtime_unit=false
+    for unit in evaruntime-runtime-update.path evaruntime-runtime-update.service; do
+        if [[ -e "/etc/systemd/system/$unit" || -L "/etc/systemd/system/$unit" ]] \
+           || systemctl is-enabled --quiet "$unit" 2>/dev/null \
+           || systemctl is-active --quiet "$unit" 2>/dev/null; then
+            systemctl stop "$unit" 2>/dev/null || true
+            systemctl disable "$unit" 2>/dev/null || true
+            info "Unité existante arrêtée et désactivée (mode cluster) : $unit"
+            disabled_runtime_unit=true
+        fi
+    done
+    if [[ "$disabled_runtime_unit" == true ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    lock_runtime_update_dir "$RUNTIME_UPDATE_DIR"
+elif [[ -L "$RUNTIME_UPDATE_DIR" ]]; then
+    warn "Canal runtime-update refusé (lien symbolique) : $RUNTIME_UPDATE_DIR — unité non installée."
+else
+    # État AVANT copie : distingue « jamais installé » de « désactivé par l'opérateur ».
+    RUNTIME_UPDATE_STATE="$(systemctl is-enabled evaruntime-runtime-update.path 2>/dev/null || true)"
+    install -d -m 0750 -o root -g "$SERVICE_USER" "$RUNTIME_UPDATE_DIR"
+    ESCAPED_RUNTIME_UPDATE_DIR="$(sed_escape "$RUNTIME_UPDATE_DIR")"
+    ESCAPED_BIN_DIR="$(sed_escape "$BIN_DIR")"
+    for unit in evaruntime-runtime-update.path evaruntime-runtime-update.service; do
+        sed -e "s|/var/lib/llm-gateway/runtime-update|${ESCAPED_RUNTIME_UPDATE_DIR}|g" \
+            -e "s|/usr/local/bin|${ESCAPED_BIN_DIR}|g" \
+            "$SCRIPT_DIR/deploy/$unit" > "/etc/systemd/system/$unit"
+        chmod 644 "/etc/systemd/system/$unit"
+    done
+    systemctl daemon-reload
+    case "$RUNTIME_UPDATE_STATE" in
+        disabled|masked)
+            lock_runtime_update_dir "$RUNTIME_UPDATE_DIR"
+            warn "evaruntime-runtime-update.path désactivé (choix opérateur) — canal laissé en lecture seule."
+            ;;
+        *)
+            if systemctl_enable_now evaruntime-runtime-update.path; then
+                chown "$SERVICE_USER:$SERVICE_USER" "$RUNTIME_UPDATE_DIR"
+                chmod 0750 "$RUNTIME_UPDATE_DIR"
+                info "Mise à jour du runtime depuis la console activée (evaruntime-runtime-update.path)."
+            else
+                lock_runtime_update_dir "$RUNTIME_UPDATE_DIR"
+                warn "evaruntime-runtime-update.path NON activé (canal laissé en lecture seule) : sudo systemctl enable --now evaruntime-runtime-update.path"
+            fi
+            ;;
+    esac
+fi
+
 # ── 11. Démarrage du service (mode local) ────────────────────────────────────
 # `evaruntime setup` parle à la gateway : elle doit tourner. /health répond
 # sans runtime ni modèle ; /ready reste rouge tant que setup n'a rien prouvé.

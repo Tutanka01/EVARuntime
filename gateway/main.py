@@ -36,6 +36,7 @@ from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
 import perf_api
+import runtime_api
 from perf_scheduler import scheduler as autotune_scheduler
 from model_manager import model_manager
 from model_registry import IntegrityError
@@ -460,6 +461,7 @@ app.include_router(advisor_router)
 app.include_router(events_api.router)
 app.include_router(perf_api.router)
 app.include_router(config_cards_api.router)
+app.include_router(runtime_api.router)
 app.include_router(metrics_router)
 
 

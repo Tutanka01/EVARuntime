@@ -58,10 +58,12 @@ from .runtime_pins import (
     BACKEND_METAL,
     BACKEND_VULKAN,
     BUILD_HINT,
+    PINNED,
     RELEASE_BUILD,
     RELEASE_COMMIT,
     RELEASE_REPOSITORY,
     RELEASE_TAG,
+    Release,
     RuntimePin,
     Selection,
     parse_driver_major,
@@ -79,6 +81,7 @@ LINUX_MODELS_DIR = Path("/models")
 
 BINARY_NAME = "llama-server"
 CURRENT_LINK = "current"
+PREVIOUS_LINK = "previous"
 RELEASES_DIR = "releases"
 
 _GIB = 1024 ** 3
@@ -258,7 +261,10 @@ def detect_host(models_dir: Path, *, cuda_visible_devices: str | None = None) ->
     return facts_from_profile(profile, system=os.uname().sysname, glibc=host_glibc())
 
 
-def select_for_host(host: HostFacts, requested: str, *, allow_no_gpu: bool) -> Selection:
+def select_for_host(
+    host: HostFacts, requested: str, *, allow_no_gpu: bool, pins: Sequence[RuntimePin] | None = None,
+) -> Selection:
+    extra = {} if pins is None else {"pins": pins}
     return select_runtime(
         system=host.system,
         machine=host.machine,
@@ -268,6 +274,7 @@ def select_for_host(host: HostFacts, requested: str, *, allow_no_gpu: bool) -> S
         allow_no_gpu=allow_no_gpu,
         gpu_probe_failed=host.gpu_probe_failed,
         requested=requested,
+        **extra,
     )
 
 
@@ -415,10 +422,11 @@ def check_devices(binary: Path, probe: Probe, backend: str) -> str:
     )
 
 
-def verify_release(release: Path, probe: Probe, backend: str) -> str:
+def verify_release(release: Path, probe: Probe, backend: str, expected: Release = PINNED) -> str:
     """
-    Le binaire de la release répond-il exactement le build épinglé, et voit-il le
-    GPU de son backend ? Rend sa ligne de version, suivie du périphérique trouvé.
+    Le binaire de la release répond-il exactement le build attendu (l'épinglé par
+    défaut, celui d'une release plus récente pour `runtime update`), et voit-il
+    le GPU de son backend ? Rend sa ligne de version, suivie du périphérique trouvé.
     """
     binary = release / BINARY_NAME
     if binary.is_symlink() or not binary.is_file():
@@ -435,13 +443,13 @@ def verify_release(release: Path, probe: Probe, backend: str) -> str:
             f"{BINARY_NAME} se déclare build {build} : signature d'un clone git superficiel "
             "sans numéro de build injecté, pas d'un binaire ancien"
         )
-    if build != RELEASE_BUILD:
+    if build != expected.build:
         raise QuickstartError(
-            f"{BINARY_NAME} annonce le build {build} alors que {RELEASE_BUILD} est épinglé"
+            f"{BINARY_NAME} annonce le build {build} alors que {expected.build} est attendu"
         )
-    if commit and not RELEASE_COMMIT.startswith(commit.lower()):
+    if commit and expected.commit and not expected.commit.startswith(commit.lower()):
         raise QuickstartError(
-            f"{BINARY_NAME} annonce le commit {commit}, {RELEASE_COMMIT[:12]} est épinglé"
+            f"{BINARY_NAME} annonce le commit {commit}, {expected.commit[:12]} est attendu"
         )
     version = next(
         (line.strip() for line in output.splitlines() if "build" in line and "version" in line.lower()),
@@ -460,17 +468,18 @@ def check_floor(current_floor: int) -> None:
         )
 
 
-def publish_runtime_env(env_file: Path, binary: Path) -> bool:
+def publish_runtime_env(env_file: Path, binary: Path, *, min_build: int | None = None) -> bool:
     """
-    LLAMA_SERVER_BIN → `current/llama-server` et LLAMA_SERVER_MIN_BUILD → build épinglé.
+    LLAMA_SERVER_BIN → `current/llama-server` et LLAMA_SERVER_MIN_BUILD → `max(min_build, RELEASE_BUILD)`.
 
     `service_env` ne réécrit que ces deux clés, atomiquement, en conservant mode,
     propriétaire et tout le reste du fichier ; rien n'est écrit si rien ne change.
     Le plancher est sûr : la release publiée ET `runtime build` (qui injecte le
-    numéro de build) répondent tous deux exactement ce build.
+    numéro de build) répondent tous deux au moins le build épinglé.
     """
+    floor = RELEASE_BUILD if min_build is None else max(int(min_build), RELEASE_BUILD)
     try:
-        update = service_env.harden_runtime_environment(env_file, binary=binary, min_build=RELEASE_BUILD)
+        update = service_env.harden_runtime_environment(env_file, binary=binary, min_build=floor)
     except service_env.ServiceEnvError as exc:
         raise QuickstartError(f"{env_file} non modifié : {exc}") from exc
     return update.changed
@@ -499,16 +508,59 @@ def _points_to(link: Path, target: Path) -> bool:
     return link.is_symlink() and (link.parent / os.readlink(link)).resolve() == target.resolve()
 
 
+def set_link(root: Path, name: str, target: Path) -> bool:
+    """Pointe `root/name` vers `target` par lien temporaire + renommage atomique. False si déjà fait."""
+    link = root / name
+    if _points_to(link, target):
+        return False
+    temporary = root / f".{name}.{os.getpid()}.tmp"
+    temporary.unlink(missing_ok=True)
+    os.symlink(os.path.relpath(target, root), temporary)
+    os.replace(temporary, link)
+    return True
+
+
 def switch_current(root: Path, target: Path) -> bool:
     """Bascule `current` vers `target` par lien temporaire + renommage atomique. False si déjà fait."""
+    return set_link(root, CURRENT_LINK, target)
+
+
+def switch_keeping_previous(root: Path, target: Path) -> bool:
+    """
+    Bascule `current` vers `target` et garde l'ancienne cible dans `previous`.
+
+    `runtime rollback` repart de `previous` : deux retours successifs alternent
+    entre les deux releases. `previous` n'est posé que vers une release reconnue.
+    """
     current = root / CURRENT_LINK
     if _points_to(current, target):
         return False
-    temporary = root / f".{CURRENT_LINK}.{os.getpid()}.tmp"
-    temporary.unlink(missing_ok=True)
-    os.symlink(os.path.relpath(target, root), temporary)
-    os.replace(temporary, current)
-    return True
+    found = release_link(root)
+    if found is not None and found[0] != target.resolve():
+        set_link(root, PREVIOUS_LINK, found[0])
+    return switch_current(root, target)
+
+
+def prune_releases(root: Path) -> list[str]:
+    """
+    Supprime les releases OFFICIELLES ni `current` ni `previous` ; rend leurs noms.
+
+    Une release CUDA pèse près d'1 Gio : sans ménage, chaque mise à jour en
+    ajoute une. Les compilations locales (`-local`) et tout répertoire au nom
+    inconnu ne sont jamais touchés.
+    """
+    keep = {found[0] for link in (CURRENT_LINK, PREVIOUS_LINK) if (found := release_link(root, link))}
+    releases = root / RELEASES_DIR
+    removed: list[str] = []
+    for entry in sorted(releases.iterdir()) if releases.is_dir() else ():
+        name = parse_release_name(entry.name)
+        if name is None or name.local or entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.resolve() in keep:
+            continue
+        shutil.rmtree(entry)
+        removed.append(entry.name)
+    return removed
 
 
 def _normalize_modes(release: Path) -> None:
@@ -531,16 +583,16 @@ def _normalize_modes(release: Path) -> None:
         )
 
 
-def _reusable(release: Path, probe: Probe, backend: str) -> str | None:
+def _reusable(release: Path, probe: Probe, backend: str, expected: Release = PINNED) -> str | None:
     if release.is_symlink() or not release.is_dir():
         return None
     try:
-        return verify_release(release, probe, backend)
+        return verify_release(release, probe, backend, expected)
     except QuickstartError:
         return None
 
 
-def _promote(incoming: Path, target: Path, probe: Probe, backend: str) -> str:
+def _promote(incoming: Path, target: Path, probe: Probe, backend: str, expected: Release = PINNED) -> str:
     """Renomme la release préparée à sa place définitive, puis la vérifie depuis là."""
     previous: Path | None = None
     if target.exists() or target.is_symlink():
@@ -549,7 +601,7 @@ def _promote(incoming: Path, target: Path, probe: Probe, backend: str) -> str:
         os.replace(target, previous)
     os.replace(incoming, target)
     try:
-        version = verify_release(target, probe, backend)
+        version = verify_release(target, probe, backend, expected)
     except QuickstartError:
         shutil.rmtree(target, ignore_errors=True)
         if previous is not None:
@@ -666,18 +718,22 @@ def install_prebuilt(
     *,
     probe: Probe,
     transport: Any | None = None,
+    switch: bool = True,
 ) -> RuntimeOutcome:
     """
     Pose `releases/<tag>-<backend>` depuis les archives épinglées, puis bascule `current`.
 
     Idempotent : une release déjà présente et qui répond le bon build n'est ni
     retéléchargée ni réécrite ; seule la bascule est (re)faite si besoin.
+    `switch=False` (`runtime update`) : la release est posée et vérifiée, la
+    bascule reste à l'appelant, qui contrôle d'abord les flags.
     """
     releases = _prepare_runtime_root(runtime_root)
     target = releases / pin.release_name
-    version = _reusable(target, probe, pin.backend)
+    version = _reusable(target, probe, pin.backend, pin.release)
     if version is not None:
-        return RuntimeOutcome(target, version, installed=False, switched=switch_current(runtime_root, target))
+        switched = switch_current(runtime_root, target) if switch else False
+        return RuntimeOutcome(target, version, installed=False, switched=switched)
 
     _require_space(runtime_root, 4 * pin.download_bytes + 512 * _MIB, f"le runtime {pin.backend}")
     transport = transport if transport is not None else runtime_installer.UrllibTransport()
@@ -690,36 +746,69 @@ def install_prebuilt(
             _extract_flat(archive, incoming, staging / f"extract-{index}", asset.size)
             archive.unlink()
         _normalize_modes(incoming)
-        version = _promote(incoming, target, probe, pin.backend)
+        version = _promote(incoming, target, probe, pin.backend, pin.release)
         incoming = None
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         if incoming is not None:
             shutil.rmtree(incoming, ignore_errors=True)
-    return RuntimeOutcome(target, version, installed=True, switched=switch_current(runtime_root, target))
+    switched = switch_current(runtime_root, target) if switch else False
+    return RuntimeOutcome(target, version, installed=True, switched=switched)
+
+
+@dataclass(frozen=True)
+class ReleaseName:
+    """Nom d'un répertoire `releases/<tag>-<backend>[-local]` décomposé."""
+    release: Release
+    backend: str
+    local: bool
+
+
+_RELEASE_DIR_RE = re.compile(r"^b(?P<build>\d{1,9})-(?P<backend>[a-z0-9.]+(?:-[0-9.]+)?)(?P<local>-local)?$")
+
+
+def parse_release_name(name: str) -> ReleaseName | None:
+    """`b13468-cuda-13.5` → (release b13468, cuda-13.5, officielle) ; None si inconnu."""
+    match = _RELEASE_DIR_RE.match(name)
+    if match is None:
+        return None
+    backend = match.group("backend")
+    if backend != BACKEND_CPU and backend not in DEVICE_KINDS:
+        return None
+    build = int(match.group("build"))
+    commit = RELEASE_COMMIT if build == RELEASE_BUILD else ""
+    return ReleaseName(Release(f"b{build}", build, commit), backend, bool(match.group("local")))
+
+
+def release_link(runtime_root: Path, link: str = CURRENT_LINK) -> tuple[Path, ReleaseName] | None:
+    """Cible d'un lien (`current`, `previous`) si c'est une release reconnue sous `releases/`."""
+    path = runtime_root / link
+    if not path.is_symlink():
+        return None
+    target = path.resolve()
+    name = parse_release_name(target.name)
+    if target.parent != (runtime_root / RELEASES_DIR).resolve() or name is None:
+        return None
+    return target, name
 
 
 def current_release(runtime_root: Path, probe: Probe) -> RuntimeOutcome | None:
     """
-    La release que désigne `current`, si elle est du tag épinglé et passe encore `verify_release`.
+    La release que désigne `current`, si elle est du tag épinglé ou plus récente
+    et passe encore `verify_release`.
 
     `setup --backend auto` la garde au lieu de resélectionner le binaire officiel :
     après un `runtime build` réussi (glibc trop ancienne, pilote sous 570, Jetson),
-    ce binaire serait refusé de nouveau et `setup` s'arrêterait là (COR-034).
+    ce binaire serait refusé de nouveau et `setup` s'arrêterait là (COR-034) ;
+    après un `runtime update`, `setup` reviendrait sinon à la release épinglée.
     """
-    current = runtime_root / CURRENT_LINK
-    if not current.is_symlink():
+    found = release_link(runtime_root)
+    if found is None:
         return None
-    target = current.resolve()
-    prefix = f"{RELEASE_TAG}-"
-    backend = target.name.removeprefix(prefix).removesuffix("-local")
-    if (
-        target.parent != (runtime_root / RELEASES_DIR).resolve()
-        or not target.name.startswith(prefix)
-        or (backend != BACKEND_CPU and backend not in DEVICE_KINDS)
-    ):
+    target, name = found
+    if name.release.build < RELEASE_BUILD:
         return None
-    version = _reusable(target, probe, backend)
+    version = _reusable(target, probe, name.backend, name.release)
     return None if version is None else RuntimeOutcome(target, version, installed=False, switched=False)
 
 

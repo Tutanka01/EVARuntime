@@ -1452,6 +1452,62 @@ l'AST de tous les modules de `gateway/` et `node_agent/` — tests exclus — et
 échoue à la première occurrence. Il porte deux contrôles positifs : le scanner
 sait voir un `assert` imbriqué, et son périmètre couvre bien les deux composants.
 
+#### Mises à jour du runtime `llama.cpp` (séparation de privilèges et confiance)
+
+`runtime update` et `runtime rollback` suivent la dernière release officielle
+`bNNNNN` de `ggml-org/llama.cpp` (le tag épinglé dans `runtime_pins.py` reste
+le socle de `setup`/`runtime install` et le plancher de sécurité). Trois
+modules séparent la résolution, la frontière de privilèges et l'API admin :
+
+- **Résolution et vérification (`gateway/bootstrap/runtime_update.py`)** :
+  - Une seule origine : l'API GitHub anonyme de `ggml-org/llama.cpp` (URL fixe,
+    sans jeton ; redirections limitées à `api.github.com` en HTTPS, réponse
+    bornée à 16 Mio).
+  - La taille et le SHA-256 de chaque archive proviennent du champ `digest`
+    calculé par GitHub à la publication ; l'URL de téléchargement doit
+    correspondre exactement au tag sur `github.com`.
+  - Plancher monotone : aucune release inférieure à `RELEASE_BUILD` (ou à
+    `LLAMA_SERVER_MIN_BUILD`) n'est retenue ; `publish_runtime_env` préserve
+    `max(LLAMA_SERVER_MIN_BUILD, RELEASE_BUILD)`.
+  - Avant toute bascule, le binaire installé côte à côte est sondé sur l'hôte
+    (`--version`, `--list-devices` hors CPU, puis `--help` confronté aux
+    commandes générées pour tous les modèles enregistrés). En cas d'échec du
+    redémarrage ou de `/health`, `current`, `previous` et l'env sont rétablis
+    automatiquement.
+
+- **Canal privilégié (`gateway/bootstrap/runtime_channel.py`)** :
+  - La gateway (`llmservice`, `ProtectSystem=strict`) n'écrit jamais dans le
+    runtime ni dans l'`EnvironmentFile`. Elle dépose une demande dans
+    `<dirname(DB_PATH)>/runtime-update/request.json`, surveillée par
+    `evaruntime-runtime-update.path`, qui déclenche
+    `evaruntime-runtime-update.service` en `root`
+    (`evaruntime runtime update --from-console <canal>`).
+  - La demande ne porte qu'une action parmi `("update", "rollback")` — jamais
+    de version, d'URL ni de chemin.
+  - Toutes les opérations sur le canal ouvrent le répertoire avec
+    `O_NOFOLLOW | O_DIRECTORY` et agissent via `dir_fd`, sous verrou `flock`
+    (`.channel.lock`), avec fichiers bornés (`request.json` ≤ 1 Kio,
+    `status.json` ≤ 64 Kio) et écritures atomiques (fichier temporaire exclusif
+    `O_EXCL | O_NOFOLLOW` + `os.replace`).
+  - `take_request_and_start` lit, supprime la demande et passe atomiquement
+    `status.json` à `running` **avant** toute exécution : une demande invalide
+    ou un échec ne relance jamais l'unité en boucle (`PathExists=`).
+  - Les étapes sont publiées en direct dans `status.json` ; un état `running`
+    orphelin (processus tué) expire automatiquement après 50 minutes
+    (`TimeoutStartSec=45min` + marge).
+  - Lorsque l'unité `.path` est désactivée ou masquée par l'opérateur, le
+    répertoire passe en `0750 root:llmservice` : la console continue de lire
+    l'historique `status.json`, mais renvoie `console_updates: false` et
+    affiche la commande CLI.
+
+- **API et sérialisation (`gateway/runtime_api.py`, `gateway/quickstart_cli.py`)** :
+  - `GET /admin/runtime`, `GET /admin/runtime/latest` (cache 10 min pour
+    respecter le quota GitHub anonyme) et `POST /admin/runtime/actions`
+    (`202 Accepted`) sont réservés au mode local (`501` en cluster) derrière
+    `ADMIN_SECRET`.
+  - La CLI et l'unité console partagent le verrou `.update.lock` (`flock`) sous
+    le répertoire du runtime : une seule opération s'exécute à la fois.
+
 ### Isolation réseau
 
 ```
