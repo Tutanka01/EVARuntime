@@ -1143,8 +1143,8 @@ le premier token SSE. Ajoutez TLS/nginx uniquement après ce succès local.
 
 #### Première requête authentifiée
 
-`smoke_test.sh` a prouvé un premier token avec une **identité éphémère**,
-créée puis retirée par la recette. Pour un usage réel, créez un utilisateur et
+`smoke_test.sh` a prouvé un premier token avec une **clé éphémère**, créée puis
+révoquée par la recette. Pour un usage réel, créez un utilisateur et
 une clé API **pérennes**, puis adressez la première requête *authentifiée* sur
 le chemin local direct `http://127.0.0.1:8000`.
 
@@ -2292,8 +2292,8 @@ public, lancer la recette du premier token :
 sudo evaruntime smoke --base-url https://gateway.example.com
 ```
 
-Elle crée une identité éphémère, charge le modèle, génère, vérifie le log
-d'usage puis retire l'identité. Détails, options et exit codes :
+Elle crée une clé éphémère, charge le modèle, génère, vérifie le log d'usage
+puis révoque la clé. Détails, options et exit codes :
 [Recette du premier token](#recette-du-premier-token-smoke_testsh).
 
 ### Vérifier le service et le registre des modèles (CLI)
@@ -2649,7 +2649,8 @@ Séquence exécutée :
 
 1. liveness `GET /health` sur le chemin public ;
 2. readiness structurelle `GET /ready` sur le plan de contrôle ;
-3. création d'un **utilisateur et d'une clé éphémères** ;
+3. compte technique permanent `evaruntime-smoke` (créé à la première
+   exécution, réutilisé ensuite) et création d'une **clé éphémère** ;
 4. chargement **explicite** du modèle (`POST /admin/models/{id}/load`), sauf
    s'il est déjà chargé — dans ce cas la recette ne le **décharge** jamais en
    fin de parcours (sujet #28) ;
@@ -2660,8 +2661,9 @@ Séquence exécutée :
 8. attente de `[DONE]` ;
 9. contrôle de l'enveloppe (`chat.completion.chunk`), du modèle annoncé et de
    l'`usage` ;
-10. vérification de l'écriture du log d'usage (`GET /admin/usage`) ;
-11. révocation de la clé et **anonymisation** de l'utilisateur éphémère ;
+10. vérification de l'écriture du log d'usage (`GET /admin/usage`) : seule une
+    entrée postérieure à un repère pris avant la génération compte ;
+11. révocation de la clé éphémère (le compte technique est conservé) ;
 12. déchargement du modèle si (et seulement si) la recette l'a chargé
     elle-même ;
 13. rapport, sans aucune clé ni contenu généré.
@@ -2749,7 +2751,7 @@ et la comptabilisation.
 | 2 | Erreur d'usage (option inconnue, dépendance manquante, configuration inexploitable) | **Rollback** |
 | 3 | Préflight : liveness ou readiness structurelle en échec | **Rollback** |
 | 4 | TTFT au-dessus du seuil **avec** `--fail-on-ttft` | **Rollback** (demandé explicitement) |
-| 5 | Identité éphémère non créée, ou non nettoyée | Version **conservée**, `update.sh` sort en erreur |
+| 5 | Compte technique ou clé éphémère non créés, ou clé non révoquée | Version **conservée**, `update.sh` sort en erreur |
 | 6 | Modèle chargé par la recette mais **non déchargé** (échec de `unload`) | Version **conservée**, `update.sh` sort en erreur |
 
 ##### Ce que chaque URL de base couvre — et ne couvre pas
@@ -2776,9 +2778,12 @@ et la comptabilisation.
   transitent par des fichiers de configuration `curl` en mode 600, dans un
   répertoire temporaire 700. Ils n'apparaissent ni dans `ps`, ni dans
   `/proc/*/cmdline`, ni dans le rapport.
-- L'identité éphémère est nettoyée par un `trap` sur `EXIT`/`INT`/`TERM`/`HUP` :
-  échec, erreur ou `Ctrl-C`, elle est toujours révoquée puis anonymisée. Le
-  nettoyage est idempotent (un 404 est toléré).
+- La clé éphémère est révoquée par un `trap` sur `EXIT`/`INT`/`TERM`/`HUP` :
+  échec, erreur ou `Ctrl-C`. Le nettoyage est idempotent (un 404 est toléré), et
+  la clé expire de toute façon après 24 h si le `trap` n'a pas pu s'exécuter.
+- Le compte `evaruntime-smoke` est réservé aux recettes et n'a aucune clé active
+  entre deux exécutions. Chaque recette le réactive et remet ses limites
+  (60 req/min, sans quota mensuel) : ne l'utilisez pas pour un usage réel.
 - Le rapport ne contient ni clé, ni préfixe de clé, ni contenu généré :
   seulement des compteurs et des durées.
 

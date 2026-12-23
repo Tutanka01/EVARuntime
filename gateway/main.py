@@ -480,8 +480,8 @@ _USER_PATH_PREFIX = "/admin/users/"
 # jamais personnels. Tout le reste est rédigé (SEC-010). La liste est une
 # autorisation explicite, pas une interdiction : un paramètre ajouté demain est
 # rédigé par défaut, et c'est le bon sens de la faute. `GET /admin/usage`
-# accepte `username`, employé par `deploy/smoke_test.sh` — le nom y est éphémère
-# et généré, mais un opérateur qui interroge la route avec un vrai nom écrirait
+# accepte `username`, employé par `deploy/smoke_test.sh` — le nom y est celui
+# d'un compte technique, mais un opérateur qui interroge la route avec un vrai nom écrirait
 # ce nom au journal, ce que SEC-008 interdit.
 _LOGGABLE_QUERY_PARAMS = frozenset({
     "from_date", "to_date", "limit", "force", "period",

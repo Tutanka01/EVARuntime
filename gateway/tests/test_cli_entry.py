@@ -275,6 +275,7 @@ def test_doctor_defaults_to_the_declared_env_file(tmp_path, monkeypatch):
 def test_database_commands_are_the_contract_list():
     assert cli.DB_COMMANDS == {
         "add-user", "list-users", "disable-user", "enable-user", "anonymize-user",
+        "merge-smoke-users",
         "create-key", "list-keys", "revoke-key", "usage-report", "purge-usage",
     }
 
@@ -304,6 +305,7 @@ class _Dropped(Exception):
 @pytest.mark.parametrize("argv", [
     ["add-user", "alice"], ["list-users"], ["disable-user", "alice"],
     ["enable-user", "alice"], ["anonymize-user", "alice", "--yes"],
+    ["merge-smoke-users", "--yes"],
     ["create-key", "alice"], ["list-keys", "alice"], ["revoke-key", "llmgw-abc"],
     ["usage-report"], ["purge-usage", "--older-than-days", "30"],
 ])

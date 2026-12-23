@@ -1392,13 +1392,13 @@ _SMOKE_EXIT_MEANING = {
     2: "erreur d'usage ou configuration inexploitable",
     3: "préflight /health ou /ready en échec",
     4: "TTFT au-dessus du seuil",
-    5: "identité éphémère non créée ou non nettoyée",
+    5: "compte technique ou clé éphémère non créés, ou clé non révoquée",
     6: "modèle de recette non déchargé",
 }
 
 
-# Le piège de smoke_test.sh enchaîne au plus trois appels d'administration
-# (révocation de la clé éphémère, anonymisation, déchargement), chacun borné par
+# Le piège de smoke_test.sh enchaîne au plus deux appels d'administration
+# (révocation de la clé éphémère, déchargement), chacun borné par
 # ADMIN_TIMEOUT (30 s par défaut) : on lui laisse de quoi les mener à terme.
 SMOKE_ADMIN_TIMEOUT_S = 30.0
 SMOKE_CLEANUP_GRACE_S = 4 * SMOKE_ADMIN_TIMEOUT_S
@@ -1423,8 +1423,9 @@ def _stop(proc: "subprocess.Popen[bytes]", grace: float) -> bool:
 def _smoke_residue() -> str:
     tmp = os.environ.get("TMPDIR") or "/tmp"
     return (
-        "recette arrêtée de force, nettoyage peut-être inachevé : retirez tout utilisateur "
-        "evaruntime-smoke-* (evaruntime list-users, puis evaruntime anonymize-user NOM) et "
+        "recette arrêtée de force, nettoyage peut-être inachevé : révoquez la clé active du compte "
+        "evaruntime-smoke (evaruntime list-keys evaruntime-smoke, puis evaruntime revoke-key "
+        "PRÉFIXE ; elle expire sinon sous 24 h) et "
         f"supprimez {tmp.rstrip('/')}/evaruntime-smoke.* (il contient ADMIN_SECRET)"
     )
 
@@ -1438,9 +1439,9 @@ def run_smoke_test(
     """
     La recette éprouvée de `deploy/` ; ADMIN_SECRET y est lu dans l'EnvironmentFile, jamais passé en argv.
 
-    Son piège (EXIT/INT/TERM) révoque la clé éphémère, anonymise l'utilisateur,
-    décharge le modèle (sauf `--no-unload`) et détruit le répertoire temporaire
-    qui porte `admin.curl` : il doit pouvoir finir. Pas de `subprocess.run`, qui
+    Son piège (EXIT/INT/TERM) révoque la clé éphémère, décharge le modèle (sauf
+    `--no-unload`) et détruit le répertoire temporaire qui porte `admin.curl` :
+    il doit pouvoir finir. Pas de `subprocess.run`, qui
     tue l'enfant par SIGKILL 0,25 s après un Ctrl-C et aussitôt après un
     dépassement. L'enfant reste dans notre groupe de processus — le Ctrl-C du
     terminal lui parvient — et on attend la fin de son nettoyage ; un second
@@ -1474,7 +1475,7 @@ def run_smoke_test(
             return SmokeResult(124, output() + note)
         except KeyboardInterrupt:
             say(
-                f"Interruption : la recette nettoie son identité éphémère (jusqu'à "
+                f"Interruption : la recette révoque sa clé éphémère (jusqu'à "
                 f"{SMOKE_CLEANUP_GRACE_S:.0f} s). Ctrl-C de nouveau pour forcer l'arrêt."
             )
             try:
