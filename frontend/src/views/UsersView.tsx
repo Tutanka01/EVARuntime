@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
+  BarChart3,
   UserPlus,
   KeyRound,
   Pencil,
@@ -18,6 +19,7 @@ import {
   formatDateTime,
   formatShortDate,
 } from "../lib/format";
+import { parseUserHash, userHref } from "../lib/userUsage";
 import type {
   KeyCreateResponse,
   KeyRecord,
@@ -30,19 +32,31 @@ import { Field, Input, Textarea } from "../components/Field";
 import { Modal } from "../components/Modal";
 import { ProgressBar } from "../components/ProgressBar";
 import { Switch } from "../components/Switch";
+import { UserWorkspace } from "./UserWorkspace";
 
 interface UsersViewProps {
+  theme: "dark" | "light";
   refreshTick: number;
   onNotify: (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 }
 
-export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
+export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [metricsByUser, setMetricsByUser] = useState<Record<string, UserPeriodMetric>>({});
   const [query, setQuery] = useState("");
   // Comptes anonymisés (DEC-001) masqués par défaut : conservés en base, visibles à la demande.
   const [showAnon, setShowAnon] = useState(false);
   const [loading, setLoading] = useState(true);
+  // « #/users/<nom>?p=7 » : utilisateur et période ouverts, portés par l'URL.
+  const [focus, setFocus] = useState(() => parseUserHash(window.location.hash));
+  // Incrémenté après une modification du compte : ses statistiques sont relues.
+  const [changes, setChanges] = useState(0);
+
+  useEffect(() => {
+    const onHash = () => setFocus(parseUserHash(window.location.hash));
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   // Create/Edit modal
   const [formOpen, setFormOpen] = useState(false);
@@ -180,6 +194,7 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
         onNotify("success", `Utilisateur « ${uname} » créé.`);
       }
       setFormOpen(false);
+      setChanges((n) => n + 1);
       loadAll();
     } catch (err) {
       onNotify(
@@ -275,6 +290,10 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
       );
       setAnonUser(null);
       setAnonConfirm("");
+      // L'ancien nom n'existe plus : la page suit le pseudonyme.
+      if (focus?.username === anonUser.username) {
+        window.location.replace(userHref(res.anonymized_username, focus.period));
+      }
       loadAll();
     } catch (err) {
       onNotify(
@@ -300,8 +319,41 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
     }, fail);
   }
 
+  const focusUser = focus ? users.find((u) => u.username === focus.username) ?? null : null;
+
+  function closeKeys() {
+    setKeysUser(null);
+    setRevealedKey(null);
+    setRevokeArmed(null);
+    setChanges((n) => n + 1);
+  }
+
   return (
     <div className="space-y-4">
+      {focus && focusUser ? (
+        <UserWorkspace
+          key={focusUser.id}
+          user={focusUser}
+          period={focus.period}
+          theme={theme}
+          refreshTick={refreshTick + changes}
+          onOpenKeys={() => openKeys(focusUser)}
+          onEdit={() => openEdit(focusUser)}
+          onAnonymize={() => {
+            setAnonUser(focusUser);
+            setAnonConfirm("");
+          }}
+          onNotify={onNotify}
+        />
+      ) : focus && loading ? (
+        <div className="py-24 text-center text-xs text-[var(--text-muted)]">Chargement…</div>
+      ) : (
+      <>
+      {focus && users.length > 0 && (
+        <div className="rounded-lg border border-[var(--signal-warn-border)] bg-[var(--signal-warn-soft)] px-4 py-2.5 text-xs text-[var(--signal-warn-text)]">
+          L&apos;utilisateur « {focus.username} » n&apos;existe pas ou a été anonymisé.
+        </div>
+      )}
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 flex-1 min-w-[240px]">
@@ -371,14 +423,24 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                   return (
                     <tr
                       key={u.id}
-                      className={`hover:bg-[var(--bg-subtle)] transition-colors ${
+                      // Confort souris ; au clavier, le nom est un vrai lien.
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement).closest("a, button")) return;
+                        if (window.getSelection()?.toString()) return;
+                        window.location.hash = userHref(u.username);
+                      }}
+                      className={`group cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors ${
                         isAnon ? "opacity-60" : ""
                       }`}
                     >
                       <td className="px-4 py-3">
-                        <div className="font-mono font-semibold text-[var(--text-primary)]">
+                        <a
+                          href={userHref(u.username)}
+                          title={`Voir les statistiques de ${u.username}`}
+                          className="font-mono font-semibold text-[var(--text-primary)] underline-offset-2 group-hover:underline"
+                        >
                           {u.username}
-                        </div>
+                        </a>
                         <div className="text-[11px] text-[var(--text-muted)]">
                           {u.email ? `${u.email} · ` : ""}
                           créé le {formatShortDate(u.created_at)}
@@ -453,6 +515,16 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
                           <Button
                             variant="secondary"
                             size="xs"
+                            onClick={() => {
+                              window.location.hash = userHref(u.username);
+                            }}
+                          >
+                            <BarChart3 className="w-3 h-3" />
+                            <span>Statistiques</span>
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="xs"
                             onClick={() => openKeys(u)}
                           >
                             <KeyRound className="w-3 h-3" />
@@ -496,6 +568,8 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
           </table>
         </div>
       </section>
+      </>
+      )}
 
       {/* Create / Edit User Modal */}
       <Modal
@@ -594,11 +668,7 @@ export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
       {/* API Keys Modal */}
       <Modal
         open={keysUser !== null}
-        onClose={() => {
-          setKeysUser(null);
-          setRevealedKey(null);
-          setRevokeArmed(null);
-        }}
+        onClose={closeKeys}
         // Clé brute affichée : elle serait perdue sur un Échap ou un clic à côté.
         dismissible={revealedKey === null}
         title={`Clés API — ${keysUser?.username ?? ""}`}

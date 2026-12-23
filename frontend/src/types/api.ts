@@ -677,6 +677,89 @@ export interface UsageDailyEntry {
   error_count: number;
 }
 
+export interface UsageCounters {
+  request_count: number;
+  error_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export interface UsagePercentiles {
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+}
+
+export interface UserUsagePoint extends UsageCounters {
+  /** « YYYY-MM-DD » ou « YYYY-MM-DD HH:00 » (UTC), selon `bucket`. */
+  bucket: string;
+  peak_rpm: number;
+}
+
+export interface UserUsageModel extends UsageCounters {
+  model: string;
+  avg_duration_ms: number | null;
+  tokens_per_second: number | null;
+  last_request: string | null;
+}
+
+export interface UserUsageKey extends UsageCounters {
+  key_prefix: string | null;
+  name: string | null;
+  is_active: boolean | null;
+  expires_at: string | null;
+  last_request: string | null;
+}
+
+export interface UserUsageStatus {
+  status_code: number | null;
+  request_count: number;
+  last_request: string | null;
+}
+
+export interface UserUsageHeatCell {
+  /** 0 = lundi … 6 = dimanche (UTC). */
+  weekday: number;
+  hour: number;
+  request_count: number;
+  total_tokens: number;
+}
+
+/** Statistiques d'un utilisateur (`GET /admin/users/{username}/usage`). */
+export interface UserUsage {
+  from_date: string | null;
+  to_date: string;
+  bucket: "hour" | "day";
+  totals: UsageCounters & {
+    active_days: number;
+    first_request: string | null;
+    last_request: string | null;
+    tokens_per_second: number | null;
+    cache_hit_ratio: number | null;
+  };
+  previous: (UsageCounters & { from_time: string; to_time: string }) | null;
+  duration_ms: UsagePercentiles;
+  ttft_ms: UsagePercentiles;
+  rate: {
+    rpm_limit: number;
+    current_rpm: number;
+    peak_rpm: number;
+    peak_rpm_at: string | null;
+  };
+  quota: {
+    monthly_token_limit: number;
+    used_30d: number;
+    used_7d: number;
+    in_flight_tokens: number;
+  };
+  series: UserUsagePoint[];
+  by_model: UserUsageModel[];
+  by_key: UserUsageKey[];
+  status_codes: UserUsageStatus[];
+  heatmap: UserUsageHeatCell[];
+}
+
 // ── Readiness & Cluster ──────────────────────────────────────────────────────
 
 export interface ReadinessCheckDetail {

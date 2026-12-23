@@ -1249,6 +1249,43 @@ curl -s "$GW/admin/usage/daily?from_date=2025-03-01&to_date=2025-03-31" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 ```
 
+### Statistiques d'un utilisateur
+
+Dans la console, un clic sur un utilisateur (vue *Utilisateurs & Clés*, tableaux
+de *Usage & Exports*, ou palette `⌘K`) ouvre sa page `#/users/<nom>` : quota et
+débit du moment, puis, pour la période choisie, tokens, requêtes, taux d'erreur,
+pic de débit, latence et vitesse, courbe, modèles, clés, codes HTTP, rythme
+hebdomadaire et journal. Un clic sur une barre ouvre la journée heure par heure.
+La période est portée par l'URL (`?p=7`, `?du=2025-03-01&au=2025-03-31`) : le lien
+se partage et le bouton Précédent du navigateur fonctionne. Chaque tableau
+s'exporte en CSV.
+
+Ces chiffres viennent d'une seule route, `GET /admin/users/{username}/usage` :
+
+```bash
+curl -s "$GW/admin/users/alice/usage?from_date=2025-03-01&to_date=2025-03-31" \
+  -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
+```
+
+`from_date` et `to_date` sont des jours UTC inclus, tous deux facultatifs (tout
+l'historique conservé, jusqu'à aujourd'hui). À savoir pour lire la réponse :
+
+| Champ | Définition |
+|-------|------------|
+| `series` | Une ligne par heure jusqu'à deux jours, par jour au-delà (`bucket`). Les tranches sans requête sont absentes |
+| `previous` | Mêmes compteurs sur la période précédente, **à durée écoulée égale** : la journée en cours est comparée à la veille à la même heure. `null` sans `from_date`, ou si `USAGE_RETENTION_DAYS` a pu purger une partie de cette période |
+| `error_count` | Statut HTTP renseigné et différent de 200, comme les autres rapports |
+| `duration_ms`, `ttft_ms` | Percentiles exacts (p50, p95, p99) des seules requêtes réussies. `ttft_ms` (premier token) n'existe qu'en streaming |
+| `tokens_per_second`, `cache_hit_ratio` | Calculés sur les seules requêtes où llama.cpp a rapporté la mesure, sinon `null` |
+| `rate.peak_rpm` | Plus grand nombre de requêtes arrivées sur 60 secondes glissantes, la fenêtre du limiteur, comparé à la limite **actuelle** |
+| `rate.current_rpm` | Fenêtre du limiteur à l'instant de l'appel (mémoire de la gateway, remise à zéro au redémarrage) |
+| `quota` | Toujours sur 30 jours glissants, quelle que soit la période. `in_flight_tokens` : réservations des requêtes en cours |
+| `heatmap` | `weekday` de 0 (lundi) à 6 (dimanche), `hour` en UTC |
+
+> Une requête refusée par la limite de débit, ou par un quota déjà épuisé à son
+> arrivée, reçoit un `429` **sans ligne dans `usage_log`** : ces refus ne figurent
+> dans aucun rapport d'usage. Un pic de débit égal à la limite en est l'indice.
+
 ### Exporter pour un tableur
 
 ```bash
@@ -1970,6 +2007,7 @@ curl -s "$GW/admin/status" \
 | `GET` | `/admin/usage` | `username`, `from_date`, `to_date`, `limit` |
 | `GET` | `/admin/usage/summary` | `from_date`, `to_date` |
 | `GET` | `/admin/usage/daily` | `username`, `from_date`, `to_date` |
+| `GET` | `/admin/users/{username}/usage` | `from_date`, `to_date` : statistiques complètes d'un utilisateur |
 
 ### Métriques dashboard
 
