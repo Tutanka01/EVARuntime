@@ -1564,13 +1564,20 @@ rétention, CLI) ne retarde donc pas l'authentification. Une somme de quota
 (15 ms pour 800 000 lignes sur 30 jours) ne retarde pas non plus les
 authentifications concurrentes, qui passaient sinon de 0,1 ms à 15 ms.
 
-**Total de quota en mémoire.** Cette somme n'est plus refaite à chaque
+**Total de quota en mémoire et suivi en vol.** Cette somme n'est plus refaite à chaque
 requête : `tokens_used_for_quota` la relit au plus toutes les 60 s
 (`QUOTA_CACHE_TTL_SECONDS`) et `log_usage` ajoute chaque ligne écrite au total
 gardé en mémoire. Une ligne écrite pendant une relecture est rajoutée au total
 lu. Le total ne peut donc que surestimer la consommation (lignes sorties de
 la fenêtre ou supprimées depuis la dernière lecture), jamais la sous-estimer :
-le quota n'est jamais assoupli, au pire appliqué un peu tôt pendant 60 s. La
+le quota n'est jamais assoupli, au pire appliqué un peu tôt pendant 60 s.
+Pour les comptes avec `monthly_token_limit > 0`, `rate_limiter.QuotaLease`
+complète ce cache par un registre des tokens en vol : avant le chargement du
+modèle, la gateway estime le prompt, rejette en 429 si le budget restant ne
+suffit plus, plafonne `max_tokens`/`n_predict` au solde restant, réserve le
+plafond en non-streaming (libéré à la consommation réelle) et compte les tokens
+SSE au fil de l'eau avant envoi afin de couper le flux et fermer la connexion
+upstream dès que la limite est atteinte. La
 rétention vide ces totaux après une suppression. La fermeture attend
 les opérations en cours sur chaque connexion (bornée, avec un avertissement
 au-delà) ; une tâche qui survit au flush passe ensuite par une connexion
