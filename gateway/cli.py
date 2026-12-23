@@ -745,6 +745,7 @@ def start():
 def stop():
     """Arrête la gateway (les modèles chargés sont déchargés)."""
     _install_context()
+    console.print(f"[dim]{ops.STOP_NOTICE}[/dim]")
     try:
         ops.service_stop()
     except ops.OpsError as exc:
@@ -755,6 +756,7 @@ def stop():
 @app.command("restart", rich_help_panel=PANEL_SERVICE)
 def restart():
     """Redémarre la gateway et attend qu'elle réponde."""
+    console.print(f"[dim]{ops.STOP_NOTICE}[/dim]")
     _service_action(ops.service_restart, "redémarrée")
 
 

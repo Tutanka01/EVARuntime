@@ -65,6 +65,20 @@ systemctl_start() {
     systemctl start "$unit"
 }
 
+# Arrêt d'une version REJETÉE (rollback). L'arrêt normal laisse plusieurs minutes
+# aux générations en cours (TimeoutStopSec) ; une version qui ne répond plus ne
+# doit pas retarder d'autant le retour à la précédente. Passé ce délai, le cgroup
+# entier est tué, puis `stop` attend la fin effective.
+ROLLBACK_STOP_TIMEOUT_S=60
+
+systemctl_stop_rejected() {
+    local unit="$1"
+    timeout "$ROLLBACK_STOP_TIMEOUT_S" systemctl stop "$unit" && return 0
+    warn "$unit toujours en arrêt après ${ROLLBACK_STOP_TIMEOUT_S} s : arrêt forcé."
+    systemctl kill -s SIGKILL "$unit" 2>/dev/null || true
+    systemctl stop "$unit" || true
+}
+
 systemctl_restart() {
     local unit="$1"
     systemctl reset-failed "$unit" 2>/dev/null || true
@@ -206,7 +220,7 @@ NGINX_LINK="/etc/nginx/sites-enabled/llm-gateway"
 # Même convention déclarative que `install.sh` : source unique, dérivée par
 # `gateway/tests/test_deploy_required_commands.py` et documentée en
 # `docs/deployment.md` §1. Aucun `command -v <nom littéral>` ailleurs.
-UPDATE_REQUIRED_COMMANDS=(awk chmod chown cp curl find git mkdir mktemp mv systemctl)
+UPDATE_REQUIRED_COMMANDS=(awk chmod chown cp curl find git mkdir mktemp mv systemctl timeout)
 # Mode local uniquement : l'orchestrateur cluster n'a pas de GPU.
 UPDATE_REQUIRED_COMMANDS_LOCAL=(nvidia-smi)
 # Exigée seulement quand la recette du premier token est jouée (COR-006).
@@ -552,7 +566,7 @@ rollback_deployed_release() {
         restore_code_snapshot "$CODE_SNAPSHOT"
         restore_previous_service_unit "$PREVIOUS_MODE"
         systemctl daemon-reload
-        systemctl stop llm-gateway || true
+        systemctl_stop_rejected llm-gateway
         # Mode, code, venv et unité sont restaurés : plus rien n'est en attente.
         # Un échec de démarrage ici est une indisponibilité, pas un avertissement.
         systemctl_start llm-gateway || \
@@ -571,7 +585,7 @@ rollback_deployed_release() {
     restore_code_snapshot "$CODE_SNAPSHOT"
     restore_previous_service_unit "$EFFECTIVE_MODE"
     systemctl daemon-reload
-    systemctl stop llm-gateway || true
+    systemctl_stop_rejected llm-gateway
     # Snapshot, venv et unité sont restaurés : plus rien n'est en attente.
     # Un échec de démarrage ici est une indisponibilité, pas un avertissement.
     systemctl_start llm-gateway || \
@@ -892,8 +906,10 @@ MODE_ACTIVATED=true
 install_gateway_service_unit "$EFFECTIVE_MODE"
 systemctl daemon-reload
 
-# Arrêt propre (laisse le temps à llama-server de se terminer)
-info "Arrêt du service (max 30s)…"
+# Arrêt propre : l'unité rechargée ci-dessus s'applique déjà à cet arrêt-ci, y
+# compris quand le service tourne encore sous une version antérieure.
+info "Arrêt du service : les réponses en cours ont jusqu'à 5 min pour se terminer…"
+info "(nouvelles requêtes refusées pendant ce temps ; immédiat si rien n'est en cours)"
 SERVICE_RESTART_STARTED=true
 systemctl stop llm-gateway || true
 activate_staged_venv

@@ -47,6 +47,8 @@ source "$SCRIPT_DIR/deploy-macos/code-layout-lib.sh"
 # shellcheck source=deploy-macos/env-template-lib.sh
 source "$SCRIPT_DIR/deploy-macos/env-template-lib.sh"
 # Source unique Linux/macOS (deploy/) : génération du shim `evaruntime`.
+# shellcheck source=deploy-macos/launchd-lib.sh
+source "$SCRIPT_DIR/deploy-macos/launchd-lib.sh"
 # shellcheck source=deploy/cli-shim-lib.sh
 source "$SCRIPT_DIR/deploy/cli-shim-lib.sh"
 
@@ -148,6 +150,7 @@ fi
 # ── Fonctions de redémarrage et rollback transactionnel ───────────────────────
 
 CODE_MUTATED=false
+PLIST_MUTATED=false
 VENV_MUTATED=false
 SERVICE_RESTARTED=false
 SNAPSHOT_CODE=""
@@ -178,17 +181,12 @@ restore_installed_code() {
 }
 
 restart_launchd_service() {
-    info "Arrêt du service…"
-    if ! sudo launchctl bootout system/com.evaruntime.gateway 2>/dev/null; then
-        warn "Échec de l'arrêt du service via launchctl bootout."
-        if ! sudo launchctl unload "$PLIST_PATH" 2>/dev/null; then
-            warn "Impossible d'arrêter le service via launchctl unload."
-            return 1
-        fi
+    local stop_wait="${1:-$DEPLOY_LAUNCHD_STOP_WAIT_S}"
+    info "Arrêt du service : les réponses en cours se terminent d'abord (au plus $stop_wait s)…"
+    if ! deploy_launchd_stop system/com.evaruntime.gateway "$PLIST_PATH" "$stop_wait"; then
+        warn "Le service n'est pas arrêté."
+        return 1
     fi
-
-    # Petit délai pour libérer le port
-    sleep 2
 
     info "Démarrage du service…"
     if ! sudo launchctl bootstrap system "$PLIST_PATH" 2>/dev/null; then
@@ -219,17 +217,21 @@ rollback_update() {
     set +e
     warn "ROLLBACK transactionnel : $reason"
     if [[ "$CODE_MUTATED" == true && -d "$SNAPSHOT_CODE" ]]; then
-        info "Restauration du code précédent depuis $SNAPSHOT_CODE…"
+        info "Restauration du code précédent depuis ${SNAPSHOT_CODE}…"
         restore_installed_code "$SNAPSHOT_CODE" "$INSTALL_DIR"
     fi
     if [[ "$VENV_MUTATED" == true && -d "$SNAPSHOT_VENV" ]]; then
-        info "Restauration du venv précédent depuis $SNAPSHOT_VENV…"
+        info "Restauration du venv précédent depuis ${SNAPSHOT_VENV}…"
         rm -rf "$INSTALL_DIR/venv"
         cp -Rp "$SNAPSHOT_VENV" "$INSTALL_DIR/venv"
     fi
+    if [[ "$PLIST_MUTATED" == true && -f "$SNAPSHOT_PLIST" ]]; then
+        info "Restauration du plist launchd précédent…"
+        sudo cp "$SNAPSHOT_PLIST" "$PLIST_PATH" || warn "Plist non restauré : $SNAPSHOT_PLIST"
+    fi
     if [[ "$SERVICE_RESTARTED" == true ]]; then
         info "Redémarrage du service sur la version restaurée…"
-        if restart_launchd_service; then
+        if restart_launchd_service "$DEPLOY_LAUNCHD_ROLLBACK_WAIT_S"; then
             if wait_for_ready "$GATEWAY_PORT"; then
                 warn "Version précédente restaurée et opérationnelle (/ready OK)."
             else
@@ -251,6 +253,7 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_NAME="pre_update_${TIMESTAMP}"
 SNAPSHOT_CODE="$BACKUP_DIR/$BACKUP_NAME/code"
 SNAPSHOT_VENV="$BACKUP_DIR/$BACKUP_NAME/venv"
+SNAPSHOT_PLIST="$BACKUP_DIR/$BACKUP_NAME/com.evaruntime.gateway.plist"
 
 mkdir -p "$BACKUP_DIR/$BACKUP_NAME"
 
@@ -307,6 +310,26 @@ else
     warn "requirements.lock introuvable — les dépendances ne sont pas modifiées."
 fi
 
+# ── 3b. Plist launchd : réglages d'arrêt propre ──────────────────────────────
+# Le plist n'est écrit que par install.sh : sans cette étape, une installation
+# existante garderait les 20 s par défaut de launchd et ses streams coupés.
+
+if [[ -f "$PLIST_PATH" ]]; then
+    PLIST_RC=0
+    deploy_upgraded_plist "$INSTALL_DIR/venv/bin/python" \
+        "$SCRIPT_DIR/deploy-macos/com.evaruntime.gateway.plist" "$PLIST_PATH" \
+        "$BACKUP_DIR/$BACKUP_NAME/plist.new" || PLIST_RC=$?
+    if [[ "$PLIST_RC" -eq 0 ]]; then
+        cp "$PLIST_PATH" "$SNAPSHOT_PLIST"
+        PLIST_MUTATED=true
+        # cp sur le fichier existant : propriétaire root:wheel et mode conservés.
+        sudo cp "$BACKUP_DIR/$BACKUP_NAME/plist.new" "$PLIST_PATH"
+        info "Plist launchd complété (arrêt propre des réponses en cours)."
+    elif [[ "$PLIST_RC" -ne 3 ]]; then
+        warn "Plist launchd non mis à niveau ($PLIST_PATH illisible) : les réponses longues seront coupées à l'arrêt."
+    fi
+fi
+
 # ── 4. Redémarrage du service ────────────────────────────────────────────────
 
 section "Redémarrage du service…"
@@ -346,10 +369,9 @@ if [[ "$SERVICE_WAS_LOADED" != true ]]; then
 elif [[ -f "$SMOKE_TEST_SCRIPT" ]]; then
     info "Exécution de la recette du premier token…"
     SMOKE_RC=0
-    set +e
-    bash "$SMOKE_TEST_SCRIPT" --env-file "$CONFIG_FILE"
-    SMOKE_RC=$?
-    set -e
+    # `|| …` et pas `set +e` : set +e ne désarme pas le trap ERR, qui lançait le
+    # rollback même sur les codes 5 et 6, où la version doit être conservée.
+    bash "$SMOKE_TEST_SCRIPT" --env-file "$CONFIG_FILE" || SMOKE_RC=$?
     case "$SMOKE_RC" in
         0)
             info "Recette du premier token réussie."

@@ -398,10 +398,10 @@ fetch_source() {
         origin=$(with_terminal as_root git -c safe.directory="$SRC_DIR" -C "$SRC_DIR" remote get-url origin 2>/dev/null || true)
         [ "$origin" = "$REPO" ] || die "$SRC_DIR contient un autre dépôt (origin : ${origin:-aucun})." \
             "Déplacez-le, ou choisissez un autre répertoire avec EVARUNTIME_SRC_DIR."
-        info "Checkout existant (exécution précédente interrompue) : mise à jour de $REF…"
+        info "Checkout existant (exécution précédente interrompue) : mise à jour de ${REF}…"
         with_terminal as_root git -c safe.directory="$SRC_DIR" -C "$SRC_DIR" pull --ff-only origin "$REF"
     else
-        info "Clonage de $REPO (réf. $REF) dans $SRC_DIR…"
+        info "Clonage de $REPO (réf. $REF) dans ${SRC_DIR}…"
         with_terminal as_root mkdir -p "$(dirname "$SRC_DIR")"
         with_terminal as_root git clone --depth 1 --branch "$REF" -- "$REPO" "$SRC_DIR"
     fi
