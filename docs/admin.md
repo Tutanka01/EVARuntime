@@ -79,7 +79,7 @@ vers `evaruntime`.
 | Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
-| Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user` | [§2](#2-gestion-des-utilisateurs) |
+| Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user`, `merge-smoke-users` | [§2](#2-gestion-des-utilisateurs) |
 | | `eva create-key`, `list-keys`, `revoke-key` | [§3](#3-gestion-des-clés-api) |
 | | `eva usage-report`, `purge-usage` | [§5](#5-rapports-dusage) |
 | Maintenance | `eva update`, `eva uninstall`, `eva smoke` | lancent `update.sh`, `uninstall.sh`, `smoke_test.sh` ; `--help` affiche l'aide du script |
@@ -321,6 +321,26 @@ Réponse de l'API :
 > Si une demande d'effacement impose de retirer aussi les lignes d'usage, la
 > purge par rétention (`purge-usage`, section 5) est l'outil approprié — elle
 > opère par ancienneté, pas par utilisateur.
+
+### Regrouper les comptes des anciennes recettes
+
+Les recettes de premier token (`smoke_test.sh`, lancé à chaque mise à jour, et
+`bootstrap-apply`) créaient un compte jetable puis l'anonymisaient, donc
+laissaient un `anonymized-user:<id>` par exécution. Elles réutilisent désormais
+le compte technique `evaruntime-smoke`. Pour résorber les anciens comptes :
+
+```bash
+eva merge-smoke-users        # affiche la liste, puis demande confirmation
+```
+
+L'usage et les clés révoquées de ces comptes sont rattachés à `evaruntime-smoke`,
+puis leurs lignes `users` sont supprimées : les totaux ne changent pas. C'est la
+seule exception à la conservation de la ligne, et elle est **irréversible** :
+sauvegardez la base avant.
+
+Leur nom étant effacé, ces comptes sont reconnus à leur profil : anonymisés moins
+de 30 minutes après leur création, avec une clé au plus. Un vrai compte anonymisé
+aussi vite apparaîtrait dans la liste : relisez-la avant de confirmer.
 
 ---
 

@@ -1236,7 +1236,7 @@ def trapping_smoke(tmp_path: Path, *, stubborn: bool = False) -> Path:
             "    trap - EXIT INT TERM\n"
             '    kill "$sleeper" 2>/dev/null\n'
             "    sleep 1\n"
-            '    echo "Identité éphémère nettoyée"\n'
+            '    echo "Clé éphémère révoquée"\n'
             f'    : > "{tmp_path / "cleaned"}"\n'
             '    exit "$rc"\n'
             "}\n"
@@ -1278,8 +1278,8 @@ def test_interrupted_smoke_waits_for_its_cleanup(tmp_path):
 
     assert (tmp_path / "cleaned").is_file()
     assert time.monotonic() - started >= 1.0                       # le piège a eu sa seconde
-    assert "nettoie son identité éphémère" in notes[0]
-    assert any("Identité éphémère nettoyée" in note for note in notes)
+    assert "révoque sa clé éphémère" in notes[0]
+    assert any("Clé éphémère révoquée" in note for note in notes)
     assert not any("arrêtée de force" in note for note in notes)
 
 
@@ -1288,7 +1288,7 @@ def test_smoke_timeout_terminates_then_lets_the_trap_finish(tmp_path):
     result = qs.run_smoke_test(script, tmp_path / "env", "m1", timeout=0.5)
     assert (tmp_path / "cleaned").is_file()
     assert result.returncode == 124 and not result.ok
-    assert "Identité éphémère nettoyée" in result.output and "<recette interrompue après" in result.output
+    assert "Clé éphémère révoquée" in result.output and "<recette interrompue après" in result.output
     assert "arrêtée de force" not in result.output
 
 
