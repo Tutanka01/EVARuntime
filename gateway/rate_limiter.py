@@ -52,9 +52,19 @@ class SlidingWindowRateLimiter:
             window.append(now)
             return True
 
+    def current_count(self, user_id: int) -> int:
+        """Requêtes admises dans les 60 dernières secondes, sans en enregistrer une."""
+        window_start = time.monotonic() - 60.0
+        return sum(1 for t in self._windows.get(user_id, ()) if t >= window_start)
+
 
 # Instance unique pour toute l'application
 _limiter = SlidingWindowRateLimiter()
+
+
+def current_rpm(user_id: int) -> int:
+    """Débit instantané vu par le limiteur (console d'administration)."""
+    return _limiter.current_count(user_id)
 
 
 # ── Suivi des tokens en vol (quota mensuel strict) ───────────────────────────

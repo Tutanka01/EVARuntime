@@ -38,6 +38,7 @@ import type {
   UserPeriodMetric,
   UserRecord,
   UserUpdatePayload,
+  UserUsage,
 } from "../types/api";
 
 const TOKEN_STORAGE_KEY = "eva_admin_token";
@@ -453,6 +454,16 @@ export const api = {
     if (params.limit) qs.set("limit", String(params.limit));
     const query = qs.toString();
     return request<UsageEntry[]>(`/admin/usage${query ? `?${query}` : ""}`);
+  },
+
+  getUserUsage: (username: string, params: { from_date?: string; to_date?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.from_date) qs.set("from_date", params.from_date);
+    if (params.to_date) qs.set("to_date", params.to_date);
+    const query = qs.toString();
+    return request<UserUsage>(
+      `/admin/users/${encodeURIComponent(username)}/usage${query ? `?${query}` : ""}`
+    );
   },
 
   getUsageDaily: (params: { username?: string; from_date?: string; to_date?: string }) => {

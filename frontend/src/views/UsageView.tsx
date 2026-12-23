@@ -1,13 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import {
-  Chart,
-  BarController,
-  BarElement,
-  CategoryScale,
-  LinearScale,
-  Tooltip,
-  Legend,
-} from "chart.js";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Download, Filter, RotateCcw } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
@@ -19,37 +10,15 @@ import {
   formatPct,
 } from "../lib/format";
 import { dailySeries, totalsByModel } from "../lib/usageDaily";
+import { formatDay, isValidDay, userHref, utcToday, type Period } from "../lib/userUsage";
 import type { UsageDailyEntry, UsageEntry, UsageSummaryEntry } from "../types/api";
+import { ActivityChart } from "../components/ActivityChart";
 import { Badge } from "../components/Badge";
 import { Button } from "../components/Button";
 import { Field, Input } from "../components/Field";
 import { ProgressBar } from "../components/ProgressBar";
+import { RankedBars } from "../components/RankedBars";
 import { SegmentedControl } from "../components/SegmentedControl";
-
-Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
-
-// Paires validées (luminance, daltonisme, contraste) contre la surface de chaque
-// thème : le ton le plus marqué porte la génération, le plus discret le prompt.
-const CHART_COLORS = {
-  light: { surface: "#ffffff", prompt: "#818cf8", completion: "#4338ca", danger: "#dc2626" },
-  dark: { surface: "#111113", prompt: "#4f46e5", completion: "#818cf8", danger: "#ef4444" },
-} as const;
-
-// Au-delà, les modèles les moins consommateurs sont regroupés en « Autres ».
-const MODEL_ROWS = 6;
-
-const DAY_FMT = new Intl.DateTimeFormat("fr-FR", {
-  weekday: "short",
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "UTC",
-});
-
-function formatDay(day: string): string {
-  const parsed = new Date(`${day}T00:00:00Z`);
-  return Number.isNaN(parsed.getTime()) ? day : DAY_FMT.format(parsed);
-}
 
 function shareOf(part: number, whole: number): number {
   return whole > 0 ? (part / whole) * 100 : 0;
@@ -183,9 +152,6 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
     [daily, applied.fromDate, applied.toDate]
   );
   const models = useMemo(() => totalsByModel(daily), [daily]);
-  const modelTokens = useMemo(() => models.reduce((a, m) => a + m.tokens, 0), [models]);
-  const topModels = models.slice(0, MODEL_ROWS);
-  const otherModels = models.slice(MODEL_ROWS);
   const errors = useMemo(() => daily.reduce((a, r) => a + r.error_count, 0), [daily]);
   const dailyRequests = useMemo(() => daily.reduce((a, r) => a + r.request_count, 0), [daily]);
   const activeDays = series.filter((d) => d.requests > 0).length;
@@ -200,128 +166,22 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
     [daily]
   );
 
-  const chartCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const chartRef = useRef<Chart | null>(null);
-  const seriesKey = useMemo(() => JSON.stringify(series), [series]);
-
-  useEffect(() => {
-    const canvas = chartCanvasRef.current;
-    chartRef.current?.destroy();
-    chartRef.current = null;
-    if (!canvas || series.length === 0) return;
-
-    const c = CHART_COLORS[theme];
-    const gridColor = theme === "dark" ? "rgba(255, 255, 255, 0.06)" : "rgba(9, 9, 11, 0.06)";
-    const textColor = "#71717a";
-    const tokens = chartMode === "tokens";
-    // Segment du bas carré, segment du haut arrondi et décollé de 2 px (couleur de surface).
-    const base = { borderWidth: 0, maxBarThickness: 24, stack: "s" };
-    const top = {
-      maxBarThickness: 24,
-      stack: "s",
-      borderRadius: { topLeft: 3, topRight: 3 },
-      borderSkipped: false as const,
-      borderWidth: { top: 0, left: 0, right: 0, bottom: 2 },
-      borderColor: c.surface,
-    };
-
-    chartRef.current = new Chart(canvas, {
-      type: "bar",
-      data: {
-        labels: series.map((d) => `${d.day.slice(8)}/${d.day.slice(5, 7)}`),
-        datasets: tokens
-          ? [
-              { ...base, label: "Prompt", data: series.map((d) => d.prompt), backgroundColor: c.prompt, hoverBackgroundColor: c.prompt },
-              { ...top, label: "Completion", data: series.map((d) => d.completion), backgroundColor: c.completion, hoverBackgroundColor: c.completion },
-            ]
-          : [
-              { ...base, label: "Réussies", data: series.map((d) => d.requests - d.errors), backgroundColor: c.completion, hoverBackgroundColor: c.completion },
-              { ...top, label: "Erreurs", data: series.map((d) => d.errors), backgroundColor: c.danger, hoverBackgroundColor: c.danger },
-            ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: { mode: "index", intersect: false },
-        plugins: {
-          legend: {
-            position: "top",
-            align: "end",
-            labels: {
-              color: textColor,
-              boxWidth: 8,
-              boxHeight: 8,
-              usePointStyle: true,
-              pointStyle: "circle",
-              padding: 14,
-              font: { size: 11, weight: 500 },
-            },
-          },
-          tooltip: {
-            backgroundColor: "#18181b",
-            borderColor: theme === "dark" ? "rgba(255, 255, 255, 0.14)" : "rgba(9, 9, 11, 0.2)",
-            borderWidth: 1,
-            padding: 10,
-            cornerRadius: 6,
-            titleColor: "#f4f4f5",
-            bodyColor: "#d4d4d8",
-            footerColor: "#a1a1aa",
-            titleFont: { family: "ui-monospace, monospace", size: 11, weight: 600 },
-            bodyFont: { family: "ui-monospace, monospace", size: 11 },
-            footerFont: { family: "ui-monospace, monospace", size: 11, weight: 400 },
-            boxPadding: 4,
-            callbacks: {
-              title: (items) => {
-                const d = series[items[0]?.dataIndex ?? -1];
-                return d ? formatDay(d.day) : "";
-              },
-              label: (item) => ` ${item.dataset.label} : ${formatExactInt(Number(item.raw))}`,
-              footer: (items) => {
-                const d = series[items[0]?.dataIndex ?? -1];
-                if (!d) return "";
-                return tokens
-                  ? `${formatExactInt(d.prompt + d.completion)} tokens · ${formatExactInt(d.requests)} req.`
-                  : `${formatExactInt(d.requests)} requêtes`;
-              },
-            },
-          },
-        },
-        scales: {
-          x: {
-            stacked: true,
-            border: { display: false },
-            grid: { display: false },
-            ticks: {
-              color: textColor,
-              font: { family: "ui-monospace, monospace", size: 10 },
-              maxRotation: 0,
-              autoSkipPadding: 14,
-            },
-          },
-          y: {
-            stacked: true,
-            beginAtZero: true,
-            border: { display: false },
-            grid: { color: gridColor },
-            ticks: {
-              color: textColor,
-              font: { family: "ui-monospace, monospace", size: 10 },
-              precision: 0,
-              maxTicksLimit: 5,
-              callback: (v) => formatCompactNumber(Number(v)),
-            },
-          },
-        },
-      },
-    });
-
-    return () => {
-      chartRef.current?.destroy();
-      chartRef.current = null;
-    };
-    // Clé de contenu : un rafraîchissement aux mêmes données ne rejoue pas l'animation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seriesKey, chartMode, theme]);
+  const points = useMemo(
+    () =>
+      series.map((d) => ({
+        ...d,
+        key: d.day,
+        label: `${d.day.slice(8)}/${d.day.slice(5, 7)}`,
+        title: formatDay(d.day),
+        from: d.day,
+        to: d.day,
+      })),
+    [series]
+  );
+  // Un clic sur un utilisateur ouvre ses statistiques sur la période filtrée.
+  const linkPeriod: Period = isValidDay(applied.fromDate)
+    ? { from: applied.fromDate, to: isValidDay(applied.toDate) ? applied.toDate : utcToday() }
+    : { preset: "all" };
 
   function handleExportCsv() {
     const stamp = new Date().toISOString().slice(0, 10);
@@ -558,11 +418,11 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
                   {loading ? "Chargement…" : "Aucune requête sur cette période."}
                 </div>
               ) : (
-                <canvas
-                  ref={chartCanvasRef}
-                  className="absolute inset-0"
-                  role="img"
-                  aria-label={
+                <ActivityChart
+                  points={points}
+                  mode={chartMode}
+                  theme={theme}
+                  ariaLabel={
                     chartMode === "tokens"
                       ? "Tokens prompt et completion par jour ; détail dans l'onglet Par jour × modèle."
                       : "Requêtes réussies et en erreur par jour ; détail dans l'onglet Par jour × modèle."
@@ -584,56 +444,7 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
                 {loading ? "Chargement…" : "Aucun modèle sollicité."}
               </div>
             ) : (
-              <div className="space-y-3">
-                {[
-                  ...topModels,
-                  ...(otherModels.length > 0
-                    ? [
-                        {
-                          model: `Autres (${otherModels.length})`,
-                          requests: otherModels.reduce((a, m) => a + m.requests, 0),
-                          errors: otherModels.reduce((a, m) => a + m.errors, 0),
-                          tokens: otherModels.reduce((a, m) => a + m.tokens, 0),
-                        },
-                      ]
-                    : []),
-                ].map((m, i) => {
-                  const pct = shareOf(m.tokens, modelTokens);
-                  const isOther = i >= MODEL_ROWS;
-                  return (
-                    <div key={m.model} className="space-y-1">
-                      <div className="flex items-baseline justify-between gap-3 text-xs">
-                        <span
-                          className={`font-mono truncate ${
-                            isOther ? "text-[var(--text-muted)]" : "font-medium text-[var(--text-primary)]"
-                          }`}
-                          title={m.model}
-                        >
-                          {m.model}
-                        </span>
-                        <span className="font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
-                          {formatCompactNumber(m.tokens)}{" "}
-                          <span className="text-[var(--text-muted)]">({pct.toFixed(1)}%)</span>
-                        </span>
-                      </div>
-                      <ProgressBar
-                        value={pct}
-                        variant={isOther ? "muted" : "accent"}
-                        size="xs"
-                        label={`${m.model} : ${pct.toFixed(1)}% des tokens`}
-                      />
-                      <div className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
-                        {formatExactInt(m.requests)} req.
-                        {m.errors > 0 && (
-                          <span className="text-[var(--signal-warn-text)]">
-                            {" "}· {formatExactInt(m.errors)} err.
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <RankedBars items={models.map((m) => ({ id: m.model, label: m.model, ...m }))} />
             )}
           </div>
         </section>
@@ -698,7 +509,13 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
                       className="hover:bg-[var(--bg-subtle)] transition-colors"
                     >
                       <td className="px-4 py-2.5 font-mono font-medium text-[var(--text-primary)]">
-                        {s.username}
+                        <a
+                          href={userHref(s.username, linkPeriod)}
+                          title={`Voir les statistiques de ${s.username}`}
+                          className="underline-offset-2 hover:underline"
+                        >
+                          {s.username}
+                        </a>
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-primary)]">
                         {formatExactInt(s.request_count)}
@@ -824,7 +641,13 @@ export function UsageView({ theme, refreshTick, onNotify }: UsageViewProps) {
                         {formatDateTime(r.timestamp)}
                       </td>
                       <td className="px-4 py-2 font-mono font-medium text-[var(--text-primary)]">
-                        {r.username}
+                        <a
+                          href={userHref(r.username, linkPeriod)}
+                          title={`Voir les statistiques de ${r.username}`}
+                          className="underline-offset-2 hover:underline"
+                        >
+                          {r.username}
+                        </a>
                       </td>
                       <td className="px-4 py-2 font-mono text-[var(--text-secondary)]">
                         {r.model}

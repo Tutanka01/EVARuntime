@@ -167,6 +167,101 @@ class UsageDailyEntry(BaseModel):
     error_count: int
 
 
+class UsageCounters(BaseModel):
+    request_count: int
+    error_count: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+
+class UserUsageTotals(UsageCounters):
+    active_days: int
+    first_request: Optional[str]
+    last_request: Optional[str]
+    tokens_per_second: Optional[float]
+    cache_hit_ratio: Optional[float]
+
+
+class UserUsagePrevious(UsageCounters):
+    from_time: str
+    to_time: str
+
+
+class UserUsagePercentiles(BaseModel):
+    p50: Optional[int]
+    p95: Optional[int]
+    p99: Optional[int]
+
+
+class UserUsageRate(BaseModel):
+    """Débit, au sens du limiteur : requêtes sur 60 secondes glissantes."""
+    rpm_limit: int
+    current_rpm: int
+    peak_rpm: int
+    peak_rpm_at: Optional[str]
+
+
+class UserUsageQuota(BaseModel):
+    """Quota de tokens sur 30 jours glissants, indépendant de la période demandée."""
+    monthly_token_limit: int
+    used_30d: int
+    used_7d: int
+    in_flight_tokens: int
+
+
+class UserUsagePoint(UsageCounters):
+    bucket: str
+    peak_rpm: int
+
+
+class UserUsageModel(UsageCounters):
+    model: str
+    avg_duration_ms: Optional[float]
+    tokens_per_second: Optional[float]
+    last_request: Optional[str]
+
+
+class UserUsageKey(UsageCounters):
+    # NULL pour les lignes d'usage écrites sans clé.
+    key_prefix: Optional[str]
+    name: Optional[str]
+    is_active: Optional[bool]
+    expires_at: Optional[str]
+    last_request: Optional[str]
+
+
+class UserUsageStatus(BaseModel):
+    status_code: Optional[int]
+    request_count: int
+    last_request: Optional[str]
+
+
+class UserUsageHeatCell(BaseModel):
+    weekday: int = Field(..., description="0 = lundi … 6 = dimanche (UTC)")
+    hour: int
+    request_count: int
+    total_tokens: int
+
+
+class UserUsageResponse(BaseModel):
+    """Statistiques d'un utilisateur : `GET /admin/users/{username}/usage`."""
+    from_date: Optional[str]
+    to_date: str
+    bucket: Literal["hour", "day"]
+    totals: UserUsageTotals
+    previous: Optional[UserUsagePrevious]
+    duration_ms: UserUsagePercentiles
+    ttft_ms: UserUsagePercentiles
+    rate: UserUsageRate
+    quota: UserUsageQuota
+    series: list[UserUsagePoint]
+    by_model: list[UserUsageModel]
+    by_key: list[UserUsageKey]
+    status_codes: list[UserUsageStatus]
+    heatmap: list[UserUsageHeatCell]
+
+
 # ── Registre des modèles ──────────────────────────────────────────────────────
 
 class LlamaParamsSchema(BaseModel):

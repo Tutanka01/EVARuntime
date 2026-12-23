@@ -74,6 +74,13 @@
   --series-7: #6a4ce2;
   --series-8: #ec4647;
   --series-track: #ececef;
+
+  /* Intensité séquentielle (une teinte, contraste croissant avec la valeur). */
+  --heat-1: #a0aefb;
+  --heat-2: #7c86f7;
+  --heat-3: #5f5fee;
+  --heat-4: #4338ca;
+  --heat-5: #312e81;
 }
 
 html.dark {
@@ -138,6 +145,12 @@ html.dark {
   --series-7: #9887ef;
   --series-8: #eb6263;
   --series-track: #222226;
+
+  --heat-1: #3f3a9e;
+  --heat-2: #4f46e5;
+  --heat-3: #7076f5;
+  --heat-4: #98a3fb;
+  --heat-5: #c7d2fe;
 }
 
 @layer base {
