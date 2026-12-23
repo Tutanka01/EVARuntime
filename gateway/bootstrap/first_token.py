@@ -24,7 +24,7 @@ Séquence appliquée, dans l'ordre littéral de §10
 -------------------------------------------------
 1. liveness (`GET /health` sur le chemin **public**) ;
 2. readiness structurelle (`GET /ready` sur le plan de **contrôle**) ;
-3. création d'un utilisateur et d'une clé éphémères ;
+3. compte technique permanent (créé au besoin) et clé éphémère ;
 4. chargement explicite du modèle ;
 5. `POST /v1/chat/completions` avec `stream: true` ;
 6. temps jusqu'aux en-têtes ;
@@ -32,13 +32,13 @@ Séquence appliquée, dans l'ordre littéral de §10
 8. attente de `[DONE]` ;
 9. contrôle de l'enveloppe, du modèle et de l'usage ;
 10. contrôle de l'écriture du log d'usage ;
-11. révocation de la clé et **anonymisation** de l'utilisateur ;
+11. révocation de la clé ;
 12. rapport sans clé ni contenu sensible.
 
 Ce que ce module n'est pas
 --------------------------
-Il n'ouvre aucune socket lui-même : le client HTTP, l'horloge, le sommeil et le
-tirage d'identité sont **injectés**. Il n'importe que la bibliothèque standard,
+Il n'ouvre aucune socket lui-même : le client HTTP, l'horloge et le sommeil sont
+**injectés**. Il n'importe que la bibliothèque standard,
 `bootstrap.schema` et `bootstrap.execution` — ni `config`, ni `readiness`, ni
 `model_registry`. C'est ce qui le rend exécutable hors d'un hôte gateway et
 testable sans lancer un serveur.
@@ -51,14 +51,16 @@ vocabulaire est verrouillé côté tests, qui eux importent `readiness` et
 comparent les constantes : un renommage de niveau casse la suite au lieu de
 rendre ce module silencieusement aveugle.
 
-Sur l'anonymisation (DEC-001)
------------------------------
-`DELETE /admin/users/{username}` n'efface pas la ligne : il **anonymise**, coupe
-le compte et révoque les clés, en conservant l'historique d'usage sous
-pseudonyme. La recette en tient compte — elle attend `200` avec
-`status ∈ {anonymized, already_anonymized}`, jamais un `204` destructeur — et
-elle nettoie **même quand la recette échoue en cours de route**. Une identité de
-smoke test résiduelle est une porte d'entrée, pas un détail cosmétique.
+Sur le compte technique
+-----------------------
+`DELETE /admin/users/{username}` n'efface pas la ligne : il **anonymise**
+(DEC-001). Un compte jetable par recette laissait donc un `anonymized-user:<id>`
+de plus à chaque exécution. La recette réutilise le compte `evaruntime-smoke`,
+partagé avec `deploy/smoke_test.sh`, et ne crée que des **clés** éphémères : elles
+sont révoquées **même quand la recette échoue en cours de route**, et expirent
+d'elles-mêmes après 24 h. Une clé résiduelle est une porte d'entrée, pas un
+détail cosmétique. Le compte étant partagé, le contrôle du log d'usage ne retient
+que les entrées postérieures à un repère pris avant la génération.
 
 Sur les secrets
 ---------------
@@ -92,9 +94,9 @@ troisième endroit où lire une preuve, donc un endroit de plus où être indulg
 from __future__ import annotations
 
 import json
-import secrets as _secrets
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Protocol
 
 from . import execution as ex
@@ -191,14 +193,20 @@ REDACTED = "<expurgé>"
 
 # ── Réglages ──────────────────────────────────────────────────────────────────
 
-# Préfixe de l'identité éphémère. Le nom est TOUJOURS généré : la recette
-# n'accepte pas de nom fourni par l'opérateur, ce qui garantit qu'aucun nom
-# d'utilisateur réel ne peut atterrir dans un rapport ni dans un journal.
-IDENTITY_PREFIX = "smoke-test"
+# Compte technique, même nom que `deploy/smoke_test.sh` et
+# `database.SMOKE_USERNAME`. Le nom est FIXE : la recette n'accepte pas de nom
+# fourni par l'opérateur, ce qui garantit qu'aucun nom d'utilisateur réel ne peut
+# atterrir dans un rapport ni dans un journal.
+IDENTITY_USERNAME = "evaruntime-smoke"
 
-IDENTITY_NOTES = (
-    "Identité éphémère de recette du premier token (AUT-009), anonymisée en fin d'exécution."
-)
+IDENTITY_NOTES = "Compte technique des recettes EVARuntime, réutilisé à chaque exécution."
+
+# Limites explicites : les défauts de l'opérateur (quota mensuel notamment)
+# finiraient par bloquer un compte réutilisé à chaque recette.
+IDENTITY_LIMITS = {"rpm_limit": 60, "monthly_token_limit": 0}
+
+# Filet de sécurité si la révocation n'a pas pu avoir lieu (SIGKILL, coupure).
+KEY_LIFETIME = timedelta(hours=24)
 
 
 class FirstTokenError(ex.ExecutionError):
@@ -338,10 +346,6 @@ AsyncSleep = Callable[[float], Awaitable[None]]
 
 async def _no_sleep(_seconds: float) -> None:
     """Sommeil par défaut : aucun. L'appelant réel injecte `asyncio.sleep`."""
-
-
-def _default_identity_suffix() -> str:
-    return _secrets.token_hex(4)
 
 
 # ── Analyse du flux SSE ───────────────────────────────────────────────────────
@@ -755,10 +759,10 @@ class _RecipeState:
     """Accumulateur interne de la recette. Ne sort jamais du module tel quel."""
     stages: list[RecipeStage] = field(default_factory=list)
     model: str = ""
-    username: str = ""
     key_prefix: str = ""
     identity_created: bool = False
     identity_cleaned: bool = False
+    usage_last_id: int = 0
     usage_entries: int = 0
     levels: dict[str, bool] = field(default_factory=lambda: {
         "liveness": False, "structural": False, "serving": False,
@@ -776,22 +780,21 @@ async def run_first_token_recipe(
     admin_secret: str,
     context: ex.ExecutionContext,
     sleep: AsyncSleep = _no_sleep,
-    identity_suffix: Callable[[], str] = _default_identity_suffix,
 ) -> RecipeReport:
     """
     Exécute la séquence de §10 et rend son journal. Ne lève pas sur un échec métier.
 
-    Le nettoyage de l'identité éphémère est dans un `finally` : il a lieu que la
-    recette réussisse, échoue à mi-parcours, ou lève. Une identité de smoke test
-    qui survit à un échec est une porte d'entrée résiduelle.
+    La révocation de la clé éphémère est dans un `finally` : elle a lieu que la
+    recette réussisse, échoue à mi-parcours, ou lève. Une clé de smoke test qui
+    survit à un échec est une porte d'entrée résiduelle.
     """
     if context.dry_run:
         return _dry_run_report(settings, context)
 
     if not isinstance(admin_secret, str) or not admin_secret:
         raise FirstTokenError(
-            "un ADMIN_SECRET non vide est requis : la recette crée et retire une "
-            "identité éphémère, elle ne peut pas s'en passer"
+            "un ADMIN_SECRET non vide est requis : la recette crée et révoque une "
+            "clé éphémère, elle ne peut pas s'en passer"
         )
 
     state = _RecipeState()
@@ -799,7 +802,7 @@ async def run_first_token_recipe(
     try:
         reason = await _run_stages(
             settings=settings, client=client, admin_secret=admin_secret,
-            context=context, sleep=sleep, identity_suffix=identity_suffix, state=state,
+            context=context, sleep=sleep, state=state,
         )
     finally:
         await _cleanup_identity(
@@ -808,7 +811,7 @@ async def run_first_token_recipe(
         )
 
     if reason == REASON_OK and not state.identity_cleaned:
-        # Le service SERT, mais une identité résiduelle reste une porte ouverte :
+        # Le service SERT, mais une clé résiduelle reste une porte ouverte :
         # la recette n'est pas réussie tant qu'elle n'a pas refermé derrière elle.
         reason = "identity_residual"
 
@@ -885,7 +888,7 @@ def _dry_run_report(settings: FirstTokenSettings, context: ex.ExecutionContext) 
         ("model_load", f"POST {settings.admin_url}/admin/models/<modèle>/load"),
         ("generation", f"POST {settings.base_url}{GENERATION_PATH} (stream: true)"),
         ("usage_log", f"GET {settings.admin_url}/admin/usage"),
-        ("identity_cleanup", f"DELETE {settings.admin_url}/admin/keys/<préfixe> puis /admin/users/<éphémère>"),
+        ("identity_cleanup", f"DELETE {settings.admin_url}/admin/keys/<préfixe>"),
     )
     stages = tuple(
         RecipeStage(
@@ -938,7 +941,6 @@ async def _run_stages(
     admin_secret: str,
     context: ex.ExecutionContext,
     sleep: AsyncSleep,
-    identity_suffix: Callable[[], str],
     state: _RecipeState,
 ) -> str:
     """Points 1 à 10 de la séquence. Rend la cause, `ok` si tout a traversé."""
@@ -997,26 +999,33 @@ async def _run_stages(
         state.model = choisi
     state.add("model_resolution", STAGE_PASS, "model_resolved", f"Modèle exercé : {state.model}.")
 
-    # 3. Identité éphémère. Le nom est TOUJOURS généré : aucun nom fourni par un
-    # opérateur ne peut atterrir dans ce rapport.
-    state.username = f"{IDENTITY_PREFIX}-{identity_suffix()}"
-    cree = await _call(
+    # 3. Compte technique permanent, puis clé éphémère.
+    compte = await _call(
         client, "POST", f"{settings.admin_url}/admin/users",
-        json={"username": state.username, "notes": IDENTITY_NOTES},
+        json={"username": IDENTITY_USERNAME, "notes": IDENTITY_NOTES, **IDENTITY_LIMITS},
         headers=entetes, timeout=settings.admin_timeout_s,
     )
-    # Armé même sur un statut inattendu : un timeout réseau qui aurait quand
-    # même créé la ligne doit être nettoyé. Le nettoyage tolère un 404.
-    state.identity_created = True
-    if cree.status != 201:
+    if compte.status == 409:
+        # Déjà créé par une recette précédente : remis en état, car une
+        # désactivation ou un quota posés depuis la console feraient passer une
+        # installation saine pour défaillante.
+        compte = await _call(
+            client, "PATCH", f"{settings.admin_url}/admin/users/{IDENTITY_USERNAME}",
+            json={"is_active": True, **IDENTITY_LIMITS},
+            headers=entetes, timeout=settings.admin_timeout_s,
+        )
+    if compte.status not in (200, 201):
         state.add("identity", STAGE_FAIL, REASON_IDENTITY_CREATE,
-                  f"POST /admin/users a répondu {cree.status} : identité de recette impossible.")
+                  f"Compte technique {IDENTITY_USERNAME} indisponible (HTTP {compte.status}).")
         return REASON_IDENTITY_CREATE
 
+    expiration = datetime.fromisoformat(context.now().replace("Z", "+00:00")) + KEY_LIFETIME
     clef = await _call(
-        client, "POST", f"{settings.admin_url}/admin/users/{state.username}/keys",
-        json={"name": "first-token-recipe"}, headers=entetes, timeout=settings.admin_timeout_s,
+        client, "POST", f"{settings.admin_url}/admin/users/{IDENTITY_USERNAME}/keys",
+        json={"name": "first-token-recipe", "expires_at": expiration.isoformat()},
+        headers=entetes, timeout=settings.admin_timeout_s,
     )
+    state.identity_created = clef.status == 201
     corps_clef = clef.body if isinstance(clef.body, dict) else {}
     api_key = corps_clef.get("api_key")
     state.key_prefix = str(corps_clef.get("key_prefix") or "")
@@ -1025,7 +1034,7 @@ async def _run_stages(
                   f"POST /admin/users/{{u}}/keys a répondu {clef.status} : aucune clé exploitable.")
         return REASON_IDENTITY_KEY
     state.add("identity", STAGE_PASS, "identity_ok",
-              "Identité éphémère créée (la clé n'est ni journalisée ni rapportée).")
+              "Clé éphémère créée (ni journalisée ni rapportée).")
 
     # 4. Chargement explicite du modèle, borné par le timeout dérivé du registre.
     charge = await _call(
@@ -1041,6 +1050,16 @@ async def _run_stages(
                   f"POST /admin/models/{state.model}/load a répondu {charge.status}.{detail}")
         return REASON_MODEL_LOAD
     state.add("model_load", STAGE_PASS, "model_loaded", "Modèle chargé et annoncé prêt.")
+
+    # Repère du log d'usage AVANT la génération : le compte est réutilisé, une
+    # entrée d'une recette précédente ne doit pas valider celle-ci.
+    repere = await _call(client, "GET", _usage_url(settings),
+                         headers=entetes, timeout=settings.admin_timeout_s)
+    if repere.status != 200 or not isinstance(repere.body, list):
+        state.add("usage_log", STAGE_FAIL, REASON_NO_USAGE_LOG,
+                  f"Log d'usage illisible avant la génération (HTTP {repere.status}).")
+        return REASON_NO_USAGE_LOG
+    state.usage_last_id = max((_entry_id(entree) for entree in repere.body), default=0)
 
     # 5 à 9. Génération streamée sur le chemin public.
     cause = await _generate(settings=settings, client=client, api_key=api_key,
@@ -1174,12 +1193,11 @@ async def _await_usage_log(
     limite = context.monotonic() + settings.usage_timeout_s
     while True:
         reponse = await _call(
-            client, "GET",
-            f"{settings.admin_url}/admin/usage?username={state.username}&limit=10",
+            client, "GET", _usage_url(settings),
             headers=entetes, timeout=settings.admin_timeout_s,
         )
         if reponse.status == 200:
-            state.usage_entries = _count_usage(reponse.body, state.model)
+            state.usage_entries = _count_usage(reponse.body, state.model, state.usage_last_id)
             if state.usage_entries > 0:
                 state.add("usage_log", STAGE_PASS, "usage_logged",
                           f"{state.usage_entries} entrée(s) de log d'usage imputée(s) à {state.model}.")
@@ -1194,8 +1212,19 @@ async def _await_usage_log(
     return REASON_NO_USAGE_LOG
 
 
-def _count_usage(document: Any, model: str) -> int:
-    """Entrées du log d'usage imputées au modèle exercé, avec des tokens."""
+def _usage_url(settings: FirstTokenSettings) -> str:
+    return f"{settings.admin_url}/admin/usage?username={IDENTITY_USERNAME}&limit=10"
+
+
+def _entry_id(entree: Any) -> int:
+    try:
+        return int(entree.get("id") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _count_usage(document: Any, model: str, after_id: int) -> int:
+    """Entrées postérieures à `after_id` imputées au modèle exercé, avec des tokens."""
     if not isinstance(document, list):
         return 0
     total = 0
@@ -1203,6 +1232,8 @@ def _count_usage(document: Any, model: str) -> int:
         if not isinstance(entree, dict):
             continue
         if model and str(entree.get("model") or "") != model:
+            continue
+        if _entry_id(entree) <= after_id:
             continue
         try:
             if int(entree.get("total_tokens") or 0) <= 0:
@@ -1222,44 +1253,29 @@ async def _cleanup_identity(
     state: _RecipeState,
 ) -> None:
     """
-    Point 11 : révoquer la clé, puis **anonymiser** l'utilisateur (DEC-001).
+    Point 11 : révoquer la clé éphémère. Le compte technique, lui, est conservé.
 
-    Deux tolérances délibérées, et deux seulement : un `404` sur la révocation
-    (clé déjà retirée) et un `200 already_anonymized` sur l'utilisateur. Tout
-    autre statut laisse `identity_cleaned` à faux, et la recette le dit — un
-    opérateur doit pouvoir retirer l'identité à la main.
+    Une seule tolérance : un `404`, la clé étant alors déjà retirée. Tout autre
+    statut laisse `identity_cleaned` à faux, et la recette le dit — un opérateur
+    doit pouvoir révoquer la clé à la main.
     """
-    if not state.identity_created:
+    if not state.key_prefix:
         state.identity_cleaned = True
         return
 
-    entetes = _admin_headers(admin_secret)
-    clef_ok = True
-    if state.key_prefix:
-        revoquee = await _call(
-            client, "DELETE", f"{settings.admin_url}/admin/keys/{state.key_prefix}",
-            headers=entetes, timeout=settings.admin_timeout_s,
-        )
-        clef_ok = revoquee.status in (200, 404)
-
-    retire = await _call(
-        client, "DELETE", f"{settings.admin_url}/admin/users/{state.username}",
-        headers=entetes, timeout=settings.admin_timeout_s,
+    revoquee = await _call(
+        client, "DELETE", f"{settings.admin_url}/admin/keys/{state.key_prefix}",
+        headers=_admin_headers(admin_secret), timeout=settings.admin_timeout_s,
     )
-    corps = retire.body if isinstance(retire.body, dict) else {}
-    # DEC-001 : la route ANONYMISE et répond 200. Un 204 « supprimé » signalerait
-    # que le contrat a changé sous nos pieds, et n'est donc PAS accepté.
-    utilisateur_ok = retire.status == 200 and corps.get("status") in ("anonymized", "already_anonymized")
-
-    state.identity_cleaned = bool(clef_ok and utilisateur_ok)
+    state.identity_cleaned = revoquee.status in (200, 404)
     if state.identity_cleaned:
         state.add("identity_cleanup", STAGE_PASS, "identity_cleaned",
-                  "Clé révoquée et utilisateur éphémère anonymisé (DEC-001).")
+                  f"Clé éphémère révoquée (compte technique {IDENTITY_USERNAME} conservé).")
     else:
         state.add("identity_cleanup", STAGE_FAIL, "identity_residual",
-                  f"Identité éphémère NON retirée (clé : {'ok' if clef_ok else 'échec'}, "
-                  f"utilisateur : {retire.status}). Retirez-la à la main : "
-                  f"DELETE {settings.admin_url}/admin/users/{state.username}")
+                  f"Clé éphémère NON révoquée (HTTP {revoquee.status}). Révoquez-la à la main : "
+                  f"evaruntime list-keys {IDENTITY_USERNAME}, puis evaruntime revoke-key PRÉFIXE "
+                  "(elle expire sinon sous 24 h).")
     context.journaliser(f"recette du premier token — nettoyage : {state.identity_cleaned}")
 
 
@@ -1271,13 +1287,12 @@ def make_smoke_test_executor(
     client: HttpClient,
     admin_secret: str,
     sleep: AsyncSleep = _no_sleep,
-    identity_suffix: Callable[[], str] = _default_identity_suffix,
 ) -> ex.StepExecutor:
     """
     Fabrique l'exécuteur de `schema.ACTION_SMOKE_TEST`.
 
     Le contrat fixe la signature `(step, context)` : tout le reste — transport,
-    secret d'administration, sommeil, tirage d'identité — est capturé ici. C'est
+    secret d'administration, sommeil — est capturé ici. C'est
     ce qui permet aux tests de n'ouvrir aucune socket et de n'attendre aucune
     seconde réelle.
     """
@@ -1285,7 +1300,7 @@ def make_smoke_test_executor(
     async def executer(step: schema.PlanStep, context: ex.ExecutionContext) -> ex.StepResult:
         rapport = await run_first_token_recipe(
             settings=settings, client=client, admin_secret=admin_secret,
-            context=context, sleep=sleep, identity_suffix=identity_suffix,
+            context=context, sleep=sleep,
         )
         if context.dry_run:
             return ex.StepResult.for_step(
@@ -1327,7 +1342,6 @@ def register_executors(
     client: HttpClient,
     admin_secret: str,
     sleep: AsyncSleep = _no_sleep,
-    identity_suffix: Callable[[], str] = _default_identity_suffix,
 ) -> None:
     """
     Branche l'exécuteur de `ACTION_SMOKE_TEST` dans un registre.
@@ -1340,7 +1354,7 @@ def register_executors(
         schema.ACTION_SMOKE_TEST,
         make_smoke_test_executor(
             settings=settings, client=client, admin_secret=admin_secret,
-            sleep=sleep, identity_suffix=identity_suffix,
+            sleep=sleep,
         ),
     )
 

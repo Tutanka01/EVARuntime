@@ -61,6 +61,7 @@ from model_manager import (
     ModelManager,
     ModelReservedError,
 )
+from rate_limiter import QuotaLease, acquire_quota_lease
 from request_context import REQUEST_ID_HEADER, current_or_new_request_id
 from server_manager import ServerManager
 from telemetry import TTFT_SECONDS
@@ -326,11 +327,18 @@ class _StreamGuard:
         self._released = False
         self._timer: asyncio.TimerHandle | None = None
         self.opened: _OpenedStream | None = None
+        self._quota_lease: QuotaLease | None = None
         manager.pin()
 
-    def arm(self, opened: _OpenedStream) -> None:
+    def arm(
+        self,
+        opened: _OpenedStream,
+        *,
+        quota_lease: QuotaLease | None = None,
+    ) -> None:
         """Pré-flight réussi : le générateur a `_STREAM_GUARD_SECONDS` pour démarrer."""
         self.opened = opened
+        self._quota_lease = quota_lease
         self._timer = asyncio.get_running_loop().call_later(
             _STREAM_GUARD_SECONDS, self._close_unclaimed
         )
@@ -340,6 +348,7 @@ class _StreamGuard:
         if self._released:
             return
         self._released = True
+        self._quota_lease = None
         if self._timer is not None:
             self._timer.cancel()
         self._manager.unpin()
@@ -359,6 +368,9 @@ class _StreamGuard:
         if self.opened is not None:
             orphan, self.opened = self.opened, None
             fire_and_forget(_discard_opened(orphan), name="discard_stream")
+        if self._quota_lease is not None:
+            lease, self._quota_lease = self._quota_lease, None
+            lease.release()
         self.release()
 
 
@@ -391,6 +403,17 @@ def _request_shape(timings: object) -> dict[str, int | None]:
     }
 
 
+async def _log_usage_with_lease(
+    lease: QuotaLease,
+    **kwargs,
+) -> None:
+    """Écrit la ligne d'usage puis libère la réservation en vol sans fenêtre vide."""
+    try:
+        await db.log_usage(**kwargs)
+    finally:
+        lease.release()
+
+
 def _schedule_usage_log(
     *,
     user: dict,
@@ -401,30 +424,34 @@ def _schedule_usage_log(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     shape: dict[str, int | None] | None = None,
+    quota_lease: QuotaLease | None = None,
+    task_name: str = "log_usage_stream",
 ) -> asyncio.Task:
     """
-    Planifie la ligne d'usage terminale d'une requête streaming, en
-    fire-and-forget. Appelée exactement UNE fois par requête : soit en
-    pré-flight (échec avant tout octet envoyé), soit dans le finally du
-    générateur — y compris sur déconnexion client (GeneratorExit), sinon la
-    ligne était perdue : rien après le finally d'un générateur fermé ne
-    s'exécute jamais. Sert aussi à l'échec du rechargement d'une nouvelle
-    tentative, streaming ou non.
+    Planifie la ligne d'usage terminale d'une requête, en fire-and-forget.
 
-    Retourne la tâche pour que l'appelant puisse l'attendre sous annulation
-    (voir le finally de _stream_proxy).
+    Quand `quota_lease` est fourni, ajuste immédiatement la réservation au
+    total effectif (libérant l'excédent réservé) puis ne relâche le bail
+    qu'après `db.log_usage` (qui a déjà incrémenté le cache quota mémoire),
+    évitant toute fenêtre de sous-comptage entre deux requêtes.
     """
-    return fire_and_forget(db.log_usage(
+    prompt_n = int(prompt_tokens or 0)
+    completion_n = int(completion_tokens or 0)
+    kwargs = dict(
         user_id=user["user_id"],
         key_id=user["key_id"],
         model=model_id,
-        prompt_tokens=int(prompt_tokens or 0),
-        completion_tokens=int(completion_tokens or 0),
+        prompt_tokens=prompt_n,
+        completion_tokens=completion_n,
         duration_ms=int((time.monotonic() - start_time) * 1000),
         status_code=status_code,
         request_id=request_id,
         **(shape or {}),
-    ), name="log_usage_stream")
+    )
+    if quota_lease is not None:
+        quota_lease.set_tokens(prompt_n + completion_n)
+        return fire_and_forget(_log_usage_with_lease(quota_lease, **kwargs), name=task_name)
+    return fire_and_forget(db.log_usage(**kwargs), name=task_name)
 
 
 # Champs qui bornent une génération. Les trois formes coexistent dans
@@ -435,6 +462,147 @@ def _schedule_usage_log(
 _GENERATION_BOUND_FIELDS = ("max_tokens", "max_completion_tokens", "n_predict")
 # Routes qui génèrent des tokens : embeddings et (dé)tokenisation n'en font pas.
 _GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions", "/completion"})
+# Routes qui consomment le quota mensuel de tokens (génération + embeddings).
+_QUOTA_CONSUMING_ROUTES = _GENERATION_ROUTES | frozenset({"/v1/embeddings"})
+# Estimation forfaitaire d'une image multimodale (éviter de compter la chaîne base64).
+_IMAGE_ESTIMATED_TOKENS = 256
+
+
+def _is_int_list(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) > 0
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in value)
+    )
+
+
+def _estimate_prompt_tokens(body: dict, path: str) -> int:
+    """
+    Estime le nombre de tokens d'entrée avant chargement du modèle.
+
+    Ne lève jamais sur un corps mal formé : laisse llama-server renvoyer son
+    400 habituel. Pour un prompt déjà pré-tokenisé (`list[int]`), retourne le
+    compte exact.
+
+    # shortcut: heuristique 4 car./token sans tokenizer local, affiner via
+    # /tokenize si précision exacte exigée sur les prompts.
+    """
+    chars = 0
+    exact_tokens = 0
+
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        chars += len(text)
+                    elif part.get("type") in ("image_url", "input_image", "image"):
+                        exact_tokens += _IMAGE_ESTIMATED_TOKENS
+            tool_calls = msg.get("tool_calls")
+            if tool_calls:
+                try:
+                    chars += len(json.dumps(tool_calls, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    pass
+
+    tools = body.get("tools")
+    if tools:
+        try:
+            chars += len(json.dumps(tools, ensure_ascii=False))
+        except (TypeError, ValueError):
+            pass
+
+    for field in ("prompt", "input"):
+        raw = body.get(field)
+        if isinstance(raw, str):
+            chars += len(raw)
+        elif _is_int_list(raw):
+            exact_tokens += len(raw)
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str):
+                    chars += len(item)
+                elif _is_int_list(item):
+                    exact_tokens += len(item)
+
+    return exact_tokens + ((chars + 3) // 4)
+
+
+def _requested_output_bound(body: dict) -> int | None:
+    """Plus grande borne de sortie explicite du corps, ou None si non bornée."""
+    bounds = [
+        body[field]
+        for field in _GENERATION_BOUND_FIELDS
+        if isinstance(body.get(field), int) and not isinstance(body.get(field), bool)
+    ]
+    return max(bounds) if bounds else None
+
+
+def _cap_body_to_budget(body: dict, path: str, output_budget: int) -> dict:
+    """
+    Plafonne les bornes de génération au budget restant de l'utilisateur pour
+    que llama-server s'arrête proprement au bon token (streaming et non-streaming).
+    """
+    if path not in _GENERATION_ROUTES:
+        return body
+    updated = dict(body)
+    for field in _GENERATION_BOUND_FIELDS:
+        val = updated.get(field)
+        if isinstance(val, int) and not isinstance(val, bool) and val > output_budget:
+            updated[field] = output_budget
+    if updated.get("max_tokens") is None and updated.get("n_predict") is None:
+        requested = updated.get("max_completion_tokens")
+        updated["max_tokens"] = (
+            output_budget if requested is None else min(requested, output_budget)
+        )
+    return updated
+
+
+def _count_stream_chunk_tokens(chunk: dict) -> int:
+    """
+    Compte les tokens générés portés par un chunk SSE (0 pour rôle, finish ou usage).
+
+    # shortcut: 1 chunk SSE non vide = 1 token en streaming, compter via
+    # tokenizer si un backend regroupe plusieurs tokens par chunk.
+    """
+    choices = chunk.get("choices")
+    if isinstance(choices, list):
+        tokens = 0
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                has_text = bool(delta.get("content")) or bool(
+                    delta.get("reasoning_content")
+                )
+                if not has_text:
+                    tool_calls = delta.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        has_text = any(
+                            isinstance(tc, dict)
+                            and isinstance(tc.get("function"), dict)
+                            and (
+                                bool(tc["function"].get("name"))
+                                or bool(tc["function"].get("arguments"))
+                            )
+                            for tc in tool_calls
+                        )
+                if has_text:
+                    tokens += 1
+            elif choice.get("text"):
+                tokens += 1
+        return tokens
+    return 1 if chunk.get("content") else 0
 
 
 def _validate_generation_bounds(body: dict) -> JSONResponse | None:
@@ -637,6 +805,7 @@ def _stream_preflight_failure(
     user: dict,
     request_id: str,
     start_time: float,
+    quota_lease: QuotaLease | None = None,
 ) -> JSONResponse:
     """
     Réponse d'un pré-flight de stream en échec, sans nouvelle tentative, et sa
@@ -667,6 +836,7 @@ def _stream_preflight_failure(
         request_id=request_id,
         status_code=response.status_code,
         start_time=start_time,
+        quota_lease=quota_lease,
     )
     return response
 
@@ -738,15 +908,8 @@ async def proxy_request(
         if refusal is not None:
             return refusal
 
-    # ── Charger le modèle ─────────────────────────────────────────────────────
-    model_events.set_load_source("v1")
-    loaded = await _load_model(model_manager, model_id)
-    if isinstance(loaded, Response):
-        return loaded
-    manager = loaded
-
     if allow_streaming:
-        is_streaming = body.get("stream", False)
+        is_streaming = bool(body.get("stream", False))
     else:
         # Route non streamante : `stream` n'active pas le chemin SSE et ne part
         # pas vers le backend, qui répondrait une erreur ou un corps inattendu.
@@ -757,167 +920,229 @@ async def proxy_request(
             if key not in ("stream", "stream_options")
         }
 
-    # Identifiant posé par le middleware HTTP (OPS-004) : c'est celui que le
-    # client a reçu dans `X-Request-Id` et celui que le journal d'accès a
-    # écrit. Le tirer à nouveau ici donnerait trois identifiants différents
-    # pour une seule requête. Le repli couvre les appels directs en test.
-    request_id = current_or_new_request_id()
-    start_time = time.monotonic()
-
-    if is_streaming:
-        # Pré-flight : la connexion upstream est ouverte ICI, avant de renvoyer
-        # la StreamingResponse. Un 4xx/5xx du backend (ou une erreur de
-        # transport) est donc converti en vraie réponse HTTP AVANT le premier
-        # octet SSE, au lieu d'être relayé comme un flux 200 contenant un JSON
-        # d'erreur brut. Le générateur ne fait plus que relayer les chunks.
-        # Chaque tentative pose son propre pin de garde (`_StreamGuard`).
-        body_with_usage = {**body, "stream_options": {"include_usage": True}}
-        retry_allowed = _retry_before_first_byte_enabled()
-
-        while True:
-            guard = _StreamGuard(manager)
-            try:
-                opened = await _open_upstream_stream(
-                    manager, path, body_with_usage, request_id
-                )
-            except BaseException as exc:
-                # Échec ou annulation (client parti, arrêt) : aucun timer
-                # n'est armé, le pin de garde est rendu ici, une fois.
-                guard.release()
-                if not isinstance(exc, Exception):
-                    raise
-                await _report_if_unreachable(manager, exc)
-                if not (retry_allowed and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS)):
-                    return _stream_preflight_failure(
-                        exc, manager, user, request_id, request_start_time
-                    )
-                failure = exc
-            else:
-                break
-            # Aucun octet n'est parti : unique nouvelle tentative sur le
-            # placement que retient le gestionnaire après le signalement.
-            retry_allowed = False
-            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
-            if isinstance(loaded, Response):
-                # Issue finale de la requête : sa ligne d'usage, une seule.
-                _schedule_usage_log(
-                    user=user,
-                    model_id=manager.model.id,
-                    request_id=request_id,
-                    status_code=loaded.status_code,
-                    start_time=request_start_time,
-                )
-                return loaded
-            manager = loaded
-
-        upstream_status = opened.response.status_code
-        if upstream_status >= 400:
-            # Statut d'erreur reçu avant tout octet SSE : on lit le corps pour
-            # décider du relais, on referme le contexte (finally), puis on
-            # répond avec une vraie erreur HTTP (mêmes sémantiques que
-            # _non_stream_proxy).
-            raw_body: bytes | None
-            try:
-                raw_body = await opened.response.aread()
-            except httpx.RequestError as exc:
-                # Reset en pleine lecture du corps d'erreur : pas de relais
-                # possible, on retombe sur l'enveloppe 502 générique.
-                log.error(
-                    "Lecture du corps d'erreur de llama-server '%s' interrompue : %s",
-                    manager.model.id, exc,
-                )
-                raw_body = None
-            finally:
-                # Sur TOUS les chemins de cette branche : contexte rendu au
-                # pool et pin de garde relâché — jamais de fuite, même si la
-                # lecture du corps a échoué.
-                await _discard_opened(opened)
-                guard.release()
-            try:
-                data = json.loads(raw_body) if raw_body is not None else None
-            except ValueError:
-                data = None
-            log.warning(
-                "Stream refusé par llama-server '%s' (HTTP %d)",
-                manager.model.id, upstream_status,
-            )
-            if isinstance(data, dict):
-                # Cohérence avec _non_stream_proxy : l'ID public remplace
-                # l'identifiant interne du backend, sans l'ajouter si absent.
-                if "model" in data:
-                    data["model"] = manager.model.id
-                _schedule_usage_log(
-                    user=user,
-                    model_id=manager.model.id,
-                    request_id=request_id,
-                    status_code=upstream_status,
-                    start_time=request_start_time,
-                )
-                return JSONResponse(content=data, status_code=upstream_status)
-            log.error(
-                "Réponse non-JSON de llama-server '%s' (HTTP %d) sur un stream",
-                manager.model.id, upstream_status,
-            )
-            _schedule_usage_log(
-                user=user,
-                model_id=manager.model.id,
-                request_id=request_id,
-                status_code=502,
-                start_time=request_start_time,
-            )
-            return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
-
-        # Aucun await d'ici au return : le timer ne court qu'à partir du
-        # moment où seul le démarrage du générateur reste attendu.
-        guard.arm(opened)
-        return StreamingResponse(
-            _stream_proxy(
-                user=user,
-                request_id=request_id,
-                start_time=start_time,
-                manager=manager,
-                opened=opened,
-                on_start=guard.release,
-                telemetry_start_time=request_start_time,
-            ),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+    # ── Quota mensuel strict (avant chargement du modèle) ─────────────────────
+    # Réserve les tokens en vol et plafonne `max_tokens`/`n_predict` au budget
+    # restant avant toute opération VRAM.
+    quota_lease: QuotaLease | None = None
+    monthly_limit = int(user.get("monthly_token_limit") or 0)
+    if monthly_limit > 0 and path in _QUOTA_CONSUMING_ROUTES:
+        is_gen = path in _GENERATION_ROUTES
+        prompt_est = _estimate_prompt_tokens(body, path)
+        registry = getattr(model_manager, "registry", None)
+        model_cfg = registry.get(model_id) if registry is not None else None
+        ctx_fallback = getattr(model_cfg, "ctx_size", None)
+        quota_lease, output_budget, used_snapshot = await acquire_quota_lease(
+            user_id=user["user_id"],
+            monthly_limit=monthly_limit,
+            prompt_estimate=prompt_est,
+            is_streaming=is_streaming,
+            requested_output=_requested_output_bound(body) if is_gen else None,
+            max_output_fallback=ctx_fallback if is_gen else None,
+            require_output_room=is_gen,
         )
-    else:
-        retry_allowed = _retry_before_first_byte_enabled()
-        while True:
-            manager.pin()
-            try:
-                return await _non_stream_proxy(
-                    path, body, user, request_id, start_time, manager,
-                    request=request, raise_unreachable=retry_allowed,
+        if quota_lease is None:
+            return _openai_error(
+                429,
+                f"Quota mensuel de tokens atteint ou insuffisant pour cette requête "
+                f"({used_snapshot:,}/{monthly_limit:,} sur 30 jours glissants).",
+                "rate_limit_error",
+                headers={"Retry-After": "86400"},
+            )
+        if is_gen:
+            body = _cap_body_to_budget(body, path, output_budget)
+
+    lease_handed_off = False
+    try:
+        # ── Charger le modèle ─────────────────────────────────────────────────
+        model_events.set_load_source("v1")
+        loaded = await _load_model(model_manager, model_id)
+        if isinstance(loaded, Response):
+            return loaded
+        manager = loaded
+
+        # Identifiant posé par le middleware HTTP (OPS-004) : c'est celui que le
+        # client a reçu dans `X-Request-Id` et celui que le journal d'accès a
+        # écrit. Le tirer à nouveau ici donnerait trois identifiants différents
+        # pour une seule requête. Le repli couvre les appels directs en test.
+        request_id = current_or_new_request_id()
+        start_time = time.monotonic()
+
+        if is_streaming:
+            # Pré-flight : la connexion upstream est ouverte ICI, avant de renvoyer
+            # la StreamingResponse. Un 4xx/5xx du backend (ou une erreur de
+            # transport) est donc converti en vraie réponse HTTP AVANT le premier
+            # octet SSE, au lieu d'être relayé comme un flux 200 contenant un JSON
+            # d'erreur brut. Le générateur ne fait plus que relayer les chunks.
+            # Chaque tentative pose son propre pin de garde (`_StreamGuard`).
+            body_with_usage = {**body, "stream_options": {"include_usage": True}}
+            retry_allowed = _retry_before_first_byte_enabled()
+
+            while True:
+                guard = _StreamGuard(manager)
+                try:
+                    opened = await _open_upstream_stream(
+                        manager, path, body_with_usage, request_id
+                    )
+                except BaseException as exc:
+                    # Échec ou annulation (client parti, arrêt) : aucun timer
+                    # n'est armé, le pin de garde est rendu ici, une fois.
+                    guard.release()
+                    if not isinstance(exc, Exception):
+                        raise
+                    await _report_if_unreachable(manager, exc)
+                    if not (retry_allowed and isinstance(exc, _BACKEND_UNREACHABLE_ERRORS)):
+                        lease_handed_off = True
+                        return _stream_preflight_failure(
+                            exc,
+                            manager,
+                            user,
+                            request_id,
+                            request_start_time,
+                            quota_lease=quota_lease,
+                        )
+                    failure = exc
+                else:
+                    break
+                # Aucun octet n'est parti : unique nouvelle tentative sur le
+                # placement que retient le gestionnaire après le signalement.
+                retry_allowed = False
+                loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+                if isinstance(loaded, Response):
+                    # Issue finale de la requête : sa ligne d'usage, une seule.
+                    lease_handed_off = True
+                    _schedule_usage_log(
+                        user=user,
+                        model_id=manager.model.id,
+                        request_id=request_id,
+                        status_code=loaded.status_code,
+                        start_time=request_start_time,
+                        quota_lease=quota_lease,
+                    )
+                    return loaded
+                manager = loaded
+
+            upstream_status = opened.response.status_code
+            if upstream_status >= 400:
+                # Statut d'erreur reçu avant tout octet SSE : on lit le corps pour
+                # décider du relais, on referme le contexte (finally), puis on
+                # répond avec une vraie erreur HTTP (mêmes sémantiques que
+                # _non_stream_proxy).
+                raw_body: bytes | None
+                try:
+                    raw_body = await opened.response.aread()
+                except httpx.RequestError as exc:
+                    # Reset en pleine lecture du corps d'erreur : pas de relais
+                    # possible, on retombe sur l'enveloppe 502 générique.
+                    log.error(
+                        "Lecture du corps d'erreur de llama-server '%s' interrompue : %s",
+                        manager.model.id, exc,
+                    )
+                    raw_body = None
+                finally:
+                    # Sur TOUS les chemins de cette branche : contexte rendu au
+                    # pool et pin de garde relâché — jamais de fuite, même si la
+                    # lecture du corps a échoué.
+                    await _discard_opened(opened)
+                    guard.release()
+                try:
+                    data = json.loads(raw_body) if raw_body is not None else None
+                except ValueError:
+                    data = None
+                log.warning(
+                    "Stream refusé par llama-server '%s' (HTTP %d)",
+                    manager.model.id, upstream_status,
                 )
-            except _BACKEND_UNREACHABLE_ERRORS as exc:
-                # Relevée seulement si `raise_unreachable` : déjà signalée,
-                # et aucune réponse client n'existe encore.
-                failure = exc
-            finally:
-                manager.unpin()
-            # Pin de cette tentative relâché : le placement fautif reste
-            # évinçable pendant le rechargement.
-            retry_allowed = False
-            loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
-            if isinstance(loaded, Response):
-                # Issue finale de la requête : sa ligne d'usage, une seule,
-                # comme pour un échec de transport sans nouvelle tentative.
+                if isinstance(data, dict):
+                    # Cohérence avec _non_stream_proxy : l'ID public remplace
+                    # l'identifiant interne du backend, sans l'ajouter si absent.
+                    if "model" in data:
+                        data["model"] = manager.model.id
+                    lease_handed_off = True
+                    _schedule_usage_log(
+                        user=user,
+                        model_id=manager.model.id,
+                        request_id=request_id,
+                        status_code=upstream_status,
+                        start_time=request_start_time,
+                        quota_lease=quota_lease,
+                    )
+                    return JSONResponse(content=data, status_code=upstream_status)
+                log.error(
+                    "Réponse non-JSON de llama-server '%s' (HTTP %d) sur un stream",
+                    manager.model.id, upstream_status,
+                )
+                lease_handed_off = True
                 _schedule_usage_log(
                     user=user,
                     model_id=manager.model.id,
                     request_id=request_id,
-                    status_code=loaded.status_code,
-                    start_time=start_time,
+                    status_code=502,
+                    start_time=request_start_time,
+                    quota_lease=quota_lease,
                 )
-                return loaded
-            manager = loaded
+                return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
+
+            # Aucun await d'ici au return : le timer ne court qu'à partir du
+            # moment où seul le démarrage du générateur reste attendu.
+            guard.arm(opened, quota_lease=quota_lease)
+            lease_handed_off = True
+            return StreamingResponse(
+                _stream_proxy(
+                    user=user,
+                    request_id=request_id,
+                    start_time=start_time,
+                    manager=manager,
+                    opened=opened,
+                    on_start=guard.release,
+                    telemetry_start_time=request_start_time,
+                    quota_lease=quota_lease,
+                ),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        else:
+            retry_allowed = _retry_before_first_byte_enabled()
+            while True:
+                manager.pin()
+                try:
+                    response = await _non_stream_proxy(
+                        path, body, user, request_id, start_time, manager,
+                        request=request, raise_unreachable=retry_allowed,
+                        quota_lease=quota_lease,
+                    )
+                    lease_handed_off = True
+                    return response
+                except _BACKEND_UNREACHABLE_ERRORS as exc:
+                    # Relevée seulement si `raise_unreachable` : déjà signalée,
+                    # et aucune réponse client n'existe encore.
+                    failure = exc
+                finally:
+                    manager.unpin()
+                # Pin de cette tentative relâché : le placement fautif reste
+                # évinçable pendant le rechargement.
+                retry_allowed = False
+                loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
+                if isinstance(loaded, Response):
+                    # Issue finale de la requête : sa ligne d'usage, une seule,
+                    # comme pour un échec de transport sans nouvelle tentative.
+                    lease_handed_off = True
+                    _schedule_usage_log(
+                        user=user,
+                        model_id=manager.model.id,
+                        request_id=request_id,
+                        status_code=loaded.status_code,
+                        start_time=start_time,
+                        quota_lease=quota_lease,
+                    )
+                    return loaded
+                manager = loaded
+    finally:
+        if quota_lease is not None and not lease_handed_off:
+            quota_lease.release()
 
 
 # ── Proxy non-streaming ───────────────────────────────────────────────────────
@@ -979,6 +1204,7 @@ async def _non_stream_proxy(
     *,
     request: Request | None = None,
     raise_unreachable: bool = False,
+    quota_lease: QuotaLease | None = None,
 ) -> Response:
     """
     Relaie une requête non streamante.
@@ -1010,16 +1236,15 @@ async def _non_stream_proxy(
 
     def _log_failure(status_code: int) -> None:
         # Échec sans réponse exploitable : une ligne d'usage, zéro token.
-        fire_and_forget(db.log_usage(
-            user_id=user["user_id"],
-            key_id=user["key_id"],
-            model=manager.model.id,
-            prompt_tokens=0,
-            completion_tokens=0,
-            duration_ms=int((time.monotonic() - start_time) * 1000),
-            status_code=status_code,
+        _schedule_usage_log(
+            user=user,
+            model_id=manager.model.id,
             request_id=request_id,
-        ), name="log_usage")
+            status_code=status_code,
+            start_time=start_time,
+            quota_lease=quota_lease,
+            task_name="log_usage",
+        )
 
     try:
         if watcher is not None:
@@ -1064,7 +1289,6 @@ async def _non_stream_proxy(
             # laisse pas la génération tourner sans propriétaire.
             upstream.cancel()
 
-    duration_ms = int((time.monotonic() - start_time) * 1000)
     large = len(response.content) >= _COOPERATIVE_JSON_MIN_BYTES
     try:
         if large:
@@ -1107,17 +1331,18 @@ async def _non_stream_proxy(
             "completion_tokens": data.get("tokens_predicted", 0),
         }
 
-    fire_and_forget(db.log_usage(
-        user_id=user["user_id"],
-        key_id=user["key_id"],
-        model=manager.model.id,
+    _schedule_usage_log(
+        user=user,
+        model_id=manager.model.id,
+        request_id=request_id,
+        status_code=response.status_code,
+        start_time=start_time,
         prompt_tokens=int(usage.get("prompt_tokens") or 0),
         completion_tokens=int(usage.get("completion_tokens") or 0),
-        duration_ms=duration_ms,
-        status_code=response.status_code,
-        request_id=request_id,
-        **shape,
-    ), name="log_usage")
+        shape=shape,
+        quota_lease=quota_lease,
+        task_name="log_usage",
+    )
 
     if relay_raw:
         return Response(
@@ -1368,6 +1593,7 @@ async def _stream_proxy(
     *,
     on_start: Callable[[], None] | None = None,
     telemetry_start_time: float | None = None,
+    quota_lease: QuotaLease | None = None,
 ) -> AsyncGenerator[bytes, None]:
     """
     Générateur async qui pipe les chunks SSE de llama-server vers le client.
@@ -1398,6 +1624,8 @@ async def _stream_proxy(
         on_start()
     prompt_tokens = 0
     completion_tokens = 0
+    usage_reported = False
+    quota_exceeded = False
     status_code = 200
     terminal_logged = False
     ttft_recorded = False
@@ -1445,14 +1673,19 @@ async def _stream_proxy(
         (le mot dans le texte généré, un autre format) mène au décodage : le
         chemin lent reste le seul juge, jamais l'inverse.
         """
-        if not ttft_recorded or '"usage"' in line or '"timings"' in line:
+        if (
+            quota_lease is not None
+            or not ttft_recorded
+            or '"usage"' in line
+            or '"timings"' in line
+        ):
             return False
         if '"model"' not in line:
             return True
         return line.count('"model"') == 1 and public_model_field in line
 
     def _rewrite_line(line: str) -> str:
-        nonlocal prompt_tokens, completion_tokens, timings
+        nonlocal prompt_tokens, completion_tokens, timings, usage_reported, quota_exceeded
         if not line.startswith("data: ") or line == "data: [DONE]":
             return line
         if _relay_unparsed(line):
@@ -1463,13 +1696,29 @@ async def _stream_proxy(
             return line
         if not isinstance(chunk, dict):
             return line
+        if quota_lease is not None:
+            chunk_tokens = _count_stream_chunk_tokens(chunk)
+            if chunk_tokens > 0 and not quota_lease.consume_stream_tokens(chunk_tokens):
+                quota_exceeded = True
+                return ""
         rewritten = False
         if "model" in chunk and chunk["model"] != manager.model.id:
             chunk["model"] = manager.model.id
             rewritten = True
-        if usage := chunk.get("usage"):
-            prompt_tokens = usage.get("prompt_tokens", 0)
-            completion_tokens = usage.get("completion_tokens", 0)
+        if isinstance(usage := chunk.get("usage"), dict):
+            p_tok = int(usage.get("prompt_tokens") or 0)
+            c_tok = int(usage.get("completion_tokens") or 0)
+            if p_tok > 0 or c_tok > 0:
+                prompt_tokens = p_tok
+                completion_tokens = c_tok
+                usage_reported = True
+        elif "tokens_evaluated" in chunk or "tokens_predicted" in chunk:
+            p_tok = int(chunk.get("tokens_evaluated") or 0)
+            c_tok = int(chunk.get("tokens_predicted") or 0)
+            if p_tok > 0 or c_tok > 0:
+                prompt_tokens = p_tok
+                completion_tokens = c_tok
+                usage_reported = True
         if chunk.get("timings") is not None:
             timings = chunk["timings"]
         _record_ttft(chunk)
@@ -1495,10 +1744,21 @@ async def _stream_proxy(
         response = opened.response
         async for line in response.aiter_lines():
             if line:
-                event_lines.append(_rewrite_line(line))
+                rewritten = _rewrite_line(line)
+                if quota_exceeded:
+                    event_lines.clear()
+                    break
+                event_lines.append(rewritten)
             elif event_lines:
                 yield _frame()
-        if event_lines:
+        if quota_exceeded:
+            status_code = 429
+            yield _sse_error(
+                "Quota mensuel de tokens atteint.",
+                error_type="rate_limit_error",
+                code="429",
+            ).encode()
+        elif event_lines:
             # Dernier événement sans ligne vide finale : relayé tel quel.
             yield _frame()
 
@@ -1550,6 +1810,13 @@ async def _stream_proxy(
             manager.unpin()
             if not terminal_logged:
                 terminal_logged = True
+                if (
+                    quota_lease is not None
+                    and not usage_reported
+                    and (quota_exceeded or quota_lease.streamed_tokens > 0)
+                ):
+                    prompt_tokens = quota_lease.prompt_estimate
+                    completion_tokens = quota_lease.streamed_tokens
                 usage_task = _schedule_usage_log(
                     user=user,
                     model_id=manager.model.id,
@@ -1559,6 +1826,7 @@ async def _stream_proxy(
                     status_code=status_code,
                     start_time=start_time,
                     shape={**_request_shape(timings), "ttft_ms": ttft_ms},
+                    quota_lease=quota_lease,
                 )
                 # Sous annulation, la tâche fire-and-forget risque de ne jamais
                 # tourner (loop en cours d'arrêt, task group en teardown) : on
@@ -1677,12 +1945,15 @@ def _openai_error(
     )
 
 
-def _sse_error(message: str) -> str:
+def _sse_error(
+    message: str,
+    *,
+    error_type: str = "server_error",
+    code: str | None = None,
+) -> str:
     """Formate une erreur comme chunk SSE final."""
-    payload = json.dumps({
-        "error": {
-            "message": message,
-            "type": "server_error",
-        }
-    })
+    error: dict[str, str] = {"message": message, "type": error_type}
+    if code is not None:
+        error["code"] = code
+    payload = json.dumps({"error": error})
     return f"data: {payload}\n\ndata: [DONE]\n\n"

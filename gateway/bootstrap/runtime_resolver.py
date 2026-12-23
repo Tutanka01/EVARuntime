@@ -212,6 +212,7 @@ FORBIDDEN_SIBLING_IMPORTS: frozenset[str] = frozenset({
     f"{PACKAGE}.public_https",
     f"{PACKAGE}.quickstart",
     f"{PACKAGE}.runtime_installer",
+    f"{PACKAGE}.runtime_update",
     f"{PACKAGE}.runtime_variants",
 })
 

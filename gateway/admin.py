@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -24,6 +25,8 @@ import database as db
 import hub_pull
 import load_report
 import model_events
+import rate_limiter
+import user_usage
 from auth import require_admin
 from bootstrap import hub
 from bootstrap import quickstart as qs
@@ -64,6 +67,7 @@ from schemas import (
     UserCreate,
     UserResponse,
     UserUpdate,
+    UserUsageResponse,
 )
 from tuning import build_tuning_presets, detect_hardware_profile
 
@@ -1945,3 +1949,37 @@ async def get_usage_daily(
         from_date=from_date,
         to_date=to_date,
     )
+
+
+@router.get("/users/{username}/usage", response_model=UserUsageResponse)
+async def get_user_usage(
+    username: str,
+    from_date: Optional[date] = Query(None, description="Premier jour UTC (défaut : tout l'historique)"),
+    to_date: Optional[date] = Query(None, description="Dernier jour UTC inclus (défaut : aujourd'hui)"),
+    _: None = Depends(require_admin),
+) -> dict:
+    """
+    Statistiques complètes d'un utilisateur sur une période : totaux et période
+    précédente, latence, débit, quota, courbe, modèles, clés, statuts HTTP et
+    répartition par jour de semaine et heure.
+    """
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(status_code=422, detail="from_date doit précéder to_date.")
+    user = await db.get_user_by_username(username)
+    if not user:
+        raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
+
+    stats = await user_usage.get_user_usage(
+        user["id"], from_date, to_date, retention_days=settings.usage_retention_days
+    )
+    stats["rate"] = {
+        "rpm_limit": user["rpm_limit"],
+        "current_rpm": rate_limiter.current_rpm(user["id"]),
+        "peak_rpm": stats.pop("peak_rpm"),
+        "peak_rpm_at": stats.pop("peak_rpm_at"),
+    }
+    stats["quota"] |= {
+        "monthly_token_limit": user["monthly_token_limit"],
+        "in_flight_tokens": rate_limiter.in_flight_tokens(user["id"]),
+    }
+    return stats

@@ -9,7 +9,8 @@
 # Installé sous /opt/llm-gateway/deploy/ (c'est cette copie qu'exécute
 # `evaruntime uninstall`) ; exécutable aussi depuis le checkout.
 #
-# Retire : le service llm-gateway et le timer de sauvegarde (unités systemd),
+# Retire : le service llm-gateway, le timer de sauvegarde et l'unité
+# evaruntime-runtime-update (unités systemd),
 # le drop-in journald, /opt/llm-gateway (code, venvs), la commande `evaruntime`
 # et l'alias `eva` S'ILS SONT À NOUS, le vhost nginx S'IL EST À NOUS ET INTACT.
 #
@@ -110,7 +111,8 @@ NGINX_SITE="$ROOT/etc/nginx/sites-available/llm-gateway"
 NGINX_LINK="$ROOT/etc/nginx/sites-enabled/llm-gateway"
 NGINX_REFERENCE="$CONFIG_DIR/nginx-site.installed"
 SERVICE_USER="llmservice"
-UNITS=(llm-gateway.service llm-gateway-backup.timer llm-gateway-backup.service)
+UNITS=(llm-gateway.service llm-gateway-backup.timer llm-gateway-backup.service
+       evaruntime-runtime-update.path evaruntime-runtime-update.service)
 PROTECTED_PATHS=(/bin /boot /dev /etc /home /lib /lib64 /opt /proc /root /run /sbin /srv /sys /tmp /usr /usr/local /var /var/lib /var/log)
 
 # Checkout source : celui qu'a inscrit le shim, sinon celui d'où l'on s'exécute.
@@ -138,7 +140,7 @@ cd /
 echo ""
 echo "EVARuntime — désinstallation"
 echo "  Retiré :"
-echo "    - service llm-gateway et timer de sauvegarde ($SYSTEMD_DIR)"
+echo "    - service llm-gateway, timer de sauvegarde et unité evaruntime-runtime-update ($SYSTEMD_DIR)"
 echo "    - rotation journald : $JOURNALD_DROPIN"
 echo "    - code et environnements Python : $INSTALL_DIR"
 echo "    - commande $BIN_DIR/$DEPLOY_CLI_NAME et alias $DEPLOY_CLI_ALIAS (s'ils sont à EVARuntime)"
@@ -189,7 +191,7 @@ for unit in "${UNITS[@]}"; do
     systemctl reset-failed "$unit" 2>/dev/null || true
 done
 if [[ "$removed_units" == true ]]; then
-    info "Service llm-gateway et timer de sauvegarde arrêtés et retirés."
+    info "Service llm-gateway, timer de sauvegarde et unité evaruntime-runtime-update arrêtés et retirés."
 else
     info "Aucune unité EVARuntime installée."
 fi

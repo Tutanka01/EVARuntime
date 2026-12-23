@@ -21,6 +21,7 @@ import { Badge, TechTag } from "../components/Badge";
 import { Button } from "../components/Button";
 import { Modal } from "../components/Modal";
 import { ProgressBar } from "../components/ProgressBar";
+import { RuntimeCard } from "../components/RuntimeCard";
 
 interface SystemViewProps {
   status: GatewayStatus | null;
@@ -300,6 +301,8 @@ export function SystemView({
 
   return (
     <div className="space-y-5">
+      <RuntimeCard onNotify={onNotify} refreshTick={refreshTick} />
+
       {/* Top 2-column grid: Hardware & Operations */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Hardware & llama.cpp runtime */}

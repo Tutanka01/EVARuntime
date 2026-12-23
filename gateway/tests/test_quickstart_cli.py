@@ -123,7 +123,7 @@ def wired(monkeypatch, tmp_path):
         release = root / "releases" / pin.release_name
         return qs.RuntimeOutcome(release, f"version: 1.1.1-dev (build {rp.RELEASE_BUILD})", True, True)
     monkeypatch.setattr(qs, "install_prebuilt", install)
-    monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b: False)
+    monkeypatch.setattr(qs, "publish_runtime_env", lambda _e, _b, *, min_build=None: False)
 
     def persist(env_file, proxy):
         state.persisted.append((env_file, str(proxy)))
@@ -176,7 +176,7 @@ def test_register_places_commands_in_their_panels():
     assert groups == {"runtime": "Installation", "models": "Modèles"}
     runtime = {c.name for c in qc.runtime_app.registered_commands}
     models = {c.name for c in qc.models_app.registered_commands}
-    assert runtime == {"install", "build"} and models == {"list", "pull"}
+    assert runtime == {"install", "build", "update", "rollback"} and models == {"list", "pull"}
 
 
 # ── setup : parcours complet ──────────────────────────────────────────────────
@@ -553,13 +553,13 @@ def _runtime_root(tmp_path: Path) -> Path:
 def test_setup_keeps_a_verified_local_build_when_the_prebuilt_is_refused(wired, tmp_path):
     """COR-034 : après `runtime build`, setup va jusqu'au premier token sans retélécharger."""
     wired.host = LINUX_OLD_DRIVER
-    place_release(_runtime_root(tmp_path), "b13079-cuda-local", _script(GOOD_VERSION))
+    place_release(_runtime_root(tmp_path), "b13468-cuda-local", _script(GOOD_VERSION))
 
     result = run("setup", "--yes", "--user", "alice")
 
     assert result.exit_code == 0, result.output
     assert wired.pins == []
-    assert "✓ Runtime llama.cpp" in result.output and "b13079-cuda-local déjà en place" in result.output
+    assert "✓ Runtime llama.cpp" in result.output and "b13468-cuda-local déjà en place" in result.output
     assert "CUDA0" in result.output and "✓ Premier utilisateur" in result.output
     # Contrôle positif : `runtime install` reste explicite et resélectionne, donc refuse.
     explicit = run("runtime", "install")
@@ -567,14 +567,14 @@ def test_setup_keeps_a_verified_local_build_when_the_prebuilt_is_refused(wired, 
 
 
 def test_setup_reselects_when_current_fails_verification(wired, tmp_path):
-    place_release(_runtime_root(tmp_path), "b13079-metal-local", _script(GOOD_VERSION, NO_DEVICE))
+    place_release(_runtime_root(tmp_path), "b13468-metal-local", _script(GOOD_VERSION, NO_DEVICE))
     result = run("setup", "--yes", "--user", "alice")
     assert result.exit_code == 0, result.output
     assert wired.pins == [rp.BACKEND_METAL] and "déjà en place" not in result.output
 
 
 def test_setup_with_explicit_backend_ignores_current(wired, tmp_path):
-    place_release(_runtime_root(tmp_path), "b13079-metal-local", _script(GOOD_VERSION))
+    place_release(_runtime_root(tmp_path), "b13468-metal-local", _script(GOOD_VERSION))
     result = run("setup", "--yes", "--user", "alice", "--backend", "metal")
     assert result.exit_code == 0, result.output
     assert wired.pins == [rp.BACKEND_METAL]
@@ -610,7 +610,7 @@ def test_setup_asks_before_building_then_goes_to_the_first_token(buildable, monk
     assert result.exit_code == 0, result.output
     question, _, rest = result.output.partition("Compiler llama.cpp")
     assert "pilote NVIDIA 550" in question, "la raison précède la question"
-    assert "✓ Compilation llama.cpp" in rest and "b13079-cuda-local compilé" in rest
+    assert "✓ Compilation llama.cpp" in rest and "b13468-cuda-local compilé" in rest
     assert buildable.builds == [(qs.BUILD_CUDA, ("-DCMAKE_CUDA_COMPILER=/opt/nvcc",))]
     assert buildable.pins == [] and "✗" not in result.output
     assert "restart" in buildable.events and buildable.downloads == [entry.id]
@@ -685,7 +685,7 @@ def test_download_progress_never_goes_backwards_and_relabels_when_complete(monke
     measures = iter([100, 400, 150, 1000, 0])
     monkeypatch.setattr(qc, "Progress", FakeProgress)
     monkeypatch.setattr(qc, "_PROGRESS_INTERVAL_S", 0.001)
-    with qc._download_progress("b13079-cpu", 1000, lambda: next(measures, 0), then="extraction…"):
+    with qc._download_progress("b13468-cpu", 1000, lambda: next(measures, 0), then="extraction…"):
         assert enough.wait(5), "la barre doit annoncer l'extraction une fois tout reçu"
 
     completed = [u["completed"] for u in updates if "completed" in u]

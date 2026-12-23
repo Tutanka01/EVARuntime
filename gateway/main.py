@@ -36,6 +36,7 @@ from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
 import perf_api
+import runtime_api
 from perf_scheduler import scheduler as autotune_scheduler
 from model_manager import model_manager
 from model_registry import IntegrityError
@@ -460,6 +461,7 @@ app.include_router(advisor_router)
 app.include_router(events_api.router)
 app.include_router(perf_api.router)
 app.include_router(config_cards_api.router)
+app.include_router(runtime_api.router)
 app.include_router(metrics_router)
 
 
@@ -478,8 +480,8 @@ _USER_PATH_PREFIX = "/admin/users/"
 # jamais personnels. Tout le reste est rédigé (SEC-010). La liste est une
 # autorisation explicite, pas une interdiction : un paramètre ajouté demain est
 # rédigé par défaut, et c'est le bon sens de la faute. `GET /admin/usage`
-# accepte `username`, employé par `deploy/smoke_test.sh` — le nom y est éphémère
-# et généré, mais un opérateur qui interroge la route avec un vrai nom écrirait
+# accepte `username`, employé par `deploy/smoke_test.sh` — le nom y est celui
+# d'un compte technique, mais un opérateur qui interroge la route avec un vrai nom écrirait
 # ce nom au journal, ce que SEC-008 interdit.
 _LOGGABLE_QUERY_PARAMS = frozenset({
     "from_date", "to_date", "limit", "force", "period",

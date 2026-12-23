@@ -141,7 +141,6 @@ class FirstTokenWiring:
     client: Any
     admin_secret: str
     sleep: first_token_mod.AsyncSleep = first_token_mod._no_sleep
-    identity_suffix: Callable[[], str] = first_token_mod._default_identity_suffix
 
 
 @dataclass(frozen=True)
@@ -467,7 +466,6 @@ def _targeted_smoke_test_executor(wiring: FirstTokenWiring) -> execution.StepExe
             client=wiring.client,
             admin_secret=wiring.admin_secret,
             sleep=wiring.sleep,
-            identity_suffix=wiring.identity_suffix,
         )
         return await inner(step, context)
 
