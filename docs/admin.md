@@ -76,7 +76,7 @@ vers `evaruntime`.
 | | `eva runtime rollback` | revient à la release `previous` après vérification de `LLAMA_SERVER_MIN_BUILD` et des flags de tous les modèles enregistrés, puis redémarre et vérifie `/health` |
 | Modèles | `eva models list` | catalogue approuvé et modèles installés hors catalogue : taille, estimation mémoire, licence, adéquation à l'hôte, état |
 | | `eva models pull ID [--yes] [--vision\|--no-vision]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; projecteur vision (mmproj) du dépôt proposé, installé d'office sans terminal |
-| Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
+| Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` ; `stop` et `restart` laissent jusqu'à 5 min aux réponses en cours |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
 | Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user`, `merge-smoke-users` | [§2](#2-gestion-des-utilisateurs) |
@@ -1497,7 +1497,7 @@ Réglages associés (`gateway/.env`) :
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `ADMIN_UNLOAD_DRAIN_TIMEOUT_SECONDS` | `5` | Attente max des requêtes actives sur une opération admin. `0` = refus immédiat si occupé. |
-| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25` | Attente max au SIGTERM. Le shutdown, lui, **force** après ce délai (la VRAM et les ports doivent être libérés avant que systemd ne tue le processus). |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25` | Attente max à l'arrêt, après les 300 s laissées aux requêtes par uvicorn. Le shutdown, lui, **force** après ce délai (la VRAM et les ports doivent être libérés avant que systemd ne tue le processus). |
 | `SHUTDOWN_DRAIN_POLL_SECONDS` | `0.2` | Granularité de poll des deux drains. |
 
 ### Décharger tous les modèles
@@ -1881,6 +1881,8 @@ suppression partielle. Voir
 ### Redémarrer le service
 
 ```bash
+# Les réponses en cours ont jusqu'à 5 min pour se terminer ; les nouvelles
+# requêtes sont refusées d'ici là (docs/deployment.md §11).
 # En local : arrêt propre et déchargement des modèles.
 # En cluster : arrêt de l'orchestrateur, modèles distants conservés chauds.
 sudo systemctl restart llm-gateway

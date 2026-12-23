@@ -468,9 +468,9 @@ eva uninstall --purge    # supprime aussi l'état d'EVARuntime, après une secon
   `git pull --ff-only` (sauf checkout figé sur un tag), `doctor`, redémarrage,
   `/ready`, recette du premier token, et retour automatique à la version
   précédente en cas d'échec ([§11](#11-mise-à-jour)).
-- **macOS** : `eva update` redéploie le checkout tel qu'il est — **pas de
-  `git pull`, pas de retour arrière automatique**. Mettez d'abord le checkout à
-  jour : `git -C "$HOME/Library/Application Support/evaruntime/src" pull --ff-only`.
+- **macOS** : `eva update` lance `gateway/deploy-macos/update.sh` : `git pull
+  --ff-only` (sauf `--no-pull` ou checkout figé), redémarrage, `/ready`, recette
+  du premier token, et retour automatique à la version précédente en cas d'échec.
 - `eva uninstall` retire le service (et, sous Linux, les unités
   `evaruntime-runtime-update.path` et `evaruntime-runtime-update.service`), le
   code installé et la commande `evaruntime`. `--purge` supprime en plus l'état
@@ -723,16 +723,21 @@ registre vide, `TOTAL_VRAM_GB` dérivé du plafond « wired » de Metal
 ##### update.sh — Mise à jour
 
 ```bash
-eva update [--nginx]          # équivaut à : bash <checkout>/gateway/deploy-macos/update.sh [--nginx]
+eva update [--nginx] [--no-pull]   # équivaut à : bash <checkout>/gateway/deploy-macos/update.sh …
 ```
 
-Le script redéploie le checkout **tel qu'il est** : il ne fait pas de
-`git pull` (lancez `git -C <checkout> pull --ff-only` avant) et ne revient pas
-en arrière automatiquement. Il sauvegarde le venv et la configuration dans
+Le script exécute `git pull --ff-only` (sauf `--no-pull` ou checkout figé sur un
+tag), sauvegarde le code, le venv, le plist et la configuration dans
 `~/Library/Application Support/evaruntime/backup/` (trois dernières
-sauvegardes), synchronise le code, rafraîchit la commande `evaruntime`,
-redémarre le service, attend `/ready` puis lance la recette du premier token ;
-un échec de la recette est signalé, la version reste déployée.
+sauvegardes), synchronise le code, redémarre le service en laissant finir les
+[réponses en cours](#réponses-en-cours-pendant-un-arrêt), attend `/ready` puis
+lance la recette du premier token. Un échec restaure la version précédente. La
+commande `evaruntime` n'est rafraîchie qu'une fois la version validée.
+
+Le plist installé est complété s'il lui manque les réglages d'arrêt propre
+(`--timeout-graceful-shutdown`, `ExitTimeOut`) ; un port, un hôte ou des valeurs
+que vous avez choisis sont conservés. Cette première mise à jour s'arrête encore
+avec l'ancien plist : launchd coupe les réponses qui dépassent 20 s.
 
 La mise à jour préserve :
 - `~/.config/evaruntime/env` (hors clés de mode explicitement demandées)
@@ -1262,7 +1267,7 @@ ajoutée à un script sans être documentée ici fait échouer la CI.
 | Commande | Exigée par | Paquet Debian/Ubuntu |
 |---|---|---|
 | `awk` | `install.sh`, `update.sh` | `mawk` ou `gawk` (présent) |
-| `chmod`, `chown`, `cp`, `id`, `mkdir`, `mktemp`, `mv` | `install.sh`, `update.sh` | `coreutils` (présent) |
+| `chmod`, `chown`, `cp`, `id`, `mkdir`, `mktemp`, `mv`, `timeout` | `install.sh`, `update.sh` | `coreutils` (présent) |
 | `find` | `install.sh`, `update.sh` | `findutils` (présent) |
 | `python3` | tous | `python3` (≥ 3.11) |
 | `systemctl` | tous | `systemd` (présent) |
@@ -2559,7 +2564,9 @@ Ce que fait le script :
    déjà synchronisé — le service tourne encore l'ancienne version, donc un hôte
    inapte est détecté sans aucune coupure
 8. Choisit l'unité systemd GPU (`local`) ou sans GPU (`cluster`)
-9. Redémarre le service et exige la readiness `/ready`, pas seulement `/health`
+9. Redémarre le service en laissant finir les réponses en cours
+   ([détail](#réponses-en-cours-pendant-un-arrêt)) et exige la readiness
+   `/ready`, pas seulement `/health`
 10. Exige la **recette du premier token** : une génération réelle de bout en bout
     (voir ci-dessous). C'est le gate qui distingue « le service répond » de
     « le service **sert** »
@@ -2581,6 +2588,42 @@ Ce que fait le script :
 > nécessaires au mode explicitement confirmé. Il peut copier l'ancien registre
 > `/etc/llm-gateway/models.yaml` vers `/var/lib/llm-gateway/models.yaml` pour
 > corriger les permissions d'écriture atomique; l'original reste en place.
+
+#### Réponses en cours pendant un arrêt
+
+Vaut pour toute opération qui arrête la gateway : `evaruntime update`,
+`runtime update`, `restart`, `stop`, ou `systemctl stop`.
+
+1. La gateway ferme son port et laisse **au plus 300 s** aux requêtes en cours
+   (`--timeout-graceful-shutdown`). Les modèles restent chargés pendant ce temps.
+2. Passé ce délai, les requêtes restantes sont annulées.
+3. Les modèles sont déchargés et les lignes d'usage écrites.
+
+Sans requête en cours, l'arrêt prend quelques secondes.
+
+> **Les nouvelles requêtes sont refusées pendant toute l'attente** (502 derrière
+> nginx) : une seule réponse longue peut prolonger l'indisponibilité jusqu'à
+> 5 minutes. Préférez une heure creuse, et listez vos modèles principaux dans
+> `PRELOAD_MODELS` pour qu'ils soient rechargés dès le redémarrage.
+
+| | Linux (local) | Linux (cluster) | macOS |
+|---|---|---|---|
+| Temps laissé aux requêtes | 300 s | 300 s | 300 s |
+| Plafond avant arrêt forcé | `TimeoutStopSec=480s` | `TimeoutStopSec=360s` | `ExitTimeOut` 480 s |
+
+L'unité locale porte `KillMode=mixed` : avec le défaut de systemd, SIGTERM
+atteindrait aussi les `llama-server` et couperait chaque stream immédiatement. Ne
+le retirez pas dans un drop-in.
+
+- **Changer le délai (Linux)** : `sudo systemctl edit llm-gateway`, en reprenant
+  `ExecStart` avec une autre valeur (précédé d'un `ExecStart=` vide) et un
+  `TimeoutStopSec` supérieur d'au moins 155 s. Le drop-in survit aux mises à jour.
+- **Ne pas attendre (Linux)** : `sudo systemctl kill -s SIGKILL llm-gateway`
+  pendant l'arrêt ; les réponses en cours sont perdues.
+- Un arrêt de la machine attend lui aussi ces réponses.
+- Un **rollback** ne laisse que 60 s à la version rejetée avant de la tuer.
+- Les node-agents ont leur propre attente, `--drain-timeout`
+  ([ordre de mise à jour](#mise-à-jour-orchestrateur-et-agents)).
 
 #### Rétention des venvs de release
 
@@ -3016,7 +3059,9 @@ bouton équivalent de la console via `evaruntime-runtime-update.service`) :
    **tous** les modèles enregistrés dans `models.yaml`.
 5. Bascule `current` en conservant `previous`, met à jour `LLAMA_SERVER_BIN` et
    conserve `max(LLAMA_SERVER_MIN_BUILD, RELEASE_BUILD)` dans
-   `/etc/llm-gateway/env`, redémarre la gateway et attend `/health`.
+   `/etc/llm-gateway/env`, redémarre la gateway (les
+   [réponses en cours](#réponses-en-cours-pendant-un-arrêt) se terminent
+   d'abord) et attend `/health`.
 6. En cas d'échec du redémarrage ou de `/health`, rétablit automatiquement
    `current`, `previous` et l'env, puis redémarre l'ancienne release.
 7. Purge ensuite les anciennes releases officielles inutilisées.
@@ -4466,7 +4511,7 @@ pas, le journal l'indique). État : `GET /admin/autotune/schedule`.
 
 | Variable | Défaut | Rôle |
 |----------|--------|------|
-| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25.0` | Attente max des requêtes actives (modèles pinnés) au SIGTERM avant déchargement forcé (`0` = pas d'attente). |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25.0` | Dernière attente des modèles encore pinnés avant déchargement forcé (`0` = pas d'attente), **après** les 300 s laissées aux requêtes par uvicorn ([détail](#réponses-en-cours-pendant-un-arrêt)). |
 | `SHUTDOWN_DRAIN_POLL_SECONDS` | `0.2` | Intervalle de poll pendant le drain. |
 | `SHUTDOWN_BACKGROUND_FLUSH_SECONDS` | `5.0` | Deadline (s) du flush des usages fire-and-forget au SIGTERM, après le déchargement des modèles et avant la fermeture du client HTTP (`0` = pas d'attente). |
 | `VRAM_RECONCILE_INTERVAL_SECONDS` | `60.0` | Intervalle entre deux sondes `nvidia-smi` de réconciliation VRAM (`0` = désactivé : l'admission ne s'appuie alors que sur le budget configuré). |

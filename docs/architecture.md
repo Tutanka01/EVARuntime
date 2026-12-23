@@ -2091,14 +2091,23 @@ sans impacter le chemin chaud. Tous sont **non fatals** et inertes en test
 
 ### Drain borné au SIGTERM
 
-`shutdown()` appelle `_drain_pinned(timeout)` avant de décharger les modèles :
+Deux attentes se suivent. **uvicorn d'abord** : il ferme le port et attend la fin
+des requêtes en cours, au plus `--timeout-graceful-shutdown` (300 s dans les
+unités livrées), puis les annule. Le lifespan ne s'arrête qu'ensuite : sans cette
+option, l'attente serait illimitée et le gestionnaire de service tuerait le
+processus avant tout déchargement. `KillMode=mixed` réserve SIGTERM à uvicorn ;
+les `llama-server`, dans le même cgroup, restent vivants tant que des requêtes
+les utilisent. `TimeoutStopSec` (`ExitTimeOut` sous launchd) couvre la somme des
+étapes ; `tests/test_deploy_graceful_stop.py` vérifie cette cohérence.
+
+**L'application ensuite**, en filet de sécurité : `shutdown()` appelle `_drain_pinned(timeout)` avant de décharger les modèles :
 il attend (borné) que les modèles **pinnés** (requêtes actives, y compris
 streams) libèrent leurs requêtes, par polling court. Si rien n'est pinné, retour
 immédiat. Au-delà du délai, déchargement forcé avec un warning.
 
 | Variable | Défaut | Rôle |
 |----------|--------|------|
-| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25.0` | Attente max des requêtes actives avant déchargement forcé (`0` = pas d'attente) |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25.0` | Attente max, après celle d'uvicorn, des modèles encore pinnés avant déchargement forcé (`0` = pas d'attente) |
 | `SHUTDOWN_DRAIN_POLL_SECONDS` | `0.2` | Intervalle de poll pendant le drain |
 | `SHUTDOWN_BACKGROUND_FLUSH_SECONDS` | `5.0` | Deadline du flush des usages fire-and-forget au SIGTERM (`0` = pas d'attente) |
 

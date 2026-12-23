@@ -22,6 +22,7 @@ ExecStart=/opt/llm-gateway/venv/bin/uvicorn \
     --loop uvloop \
     --log-level info \
     --timeout-keep-alive 75 \
+    --timeout-graceful-shutdown 300 \
     --access-log \
     --no-use-colors
 
@@ -68,7 +69,10 @@ StartLimitBurst=3
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=llm-gateway
-TimeoutStopSec=30s
+# Couvre --timeout-graceful-shutdown (300 s pour finir les requêtes relayées)
+# puis l'arrêt applicatif. Aucun llama-server dans ce cgroup : les modèles
+# restent chargés sur les nœuds, KillMode n'a pas à changer.
+TimeoutStopSec=360s
 
 [Install]
 WantedBy=multi-user.target

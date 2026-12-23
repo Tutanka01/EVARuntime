@@ -176,6 +176,15 @@ exit 0
 
 FAKE_SLEEP = "#!/usr/bin/env bash\nexit 0\n"
 
+# `timeout` (coreutils) n'existe pas sur macOS. FAKE_STOP_HANGS=1 : l'arrêt
+# dépasse le délai (124), comme une version rejetée qui ne répond plus.
+FAKE_TIMEOUT = """#!/usr/bin/env bash
+echo "timeout $*" >> "$SYSTEMCTL_LOG"
+shift
+[[ "${FAKE_STOP_HANGS:-0}" != "1" ]] || exit 124
+exec "$@"
+"""
+
 FAKE_CURL = """#!/usr/bin/env bash
 [[ "${FAKE_READY:-0}" == "1" ]] || exit 7
 exit 0
@@ -191,6 +200,7 @@ def shell_env(tmp_path: Path) -> dict[str, str]:
         ("systemctl", FAKE_SYSTEMCTL),
         ("sleep", FAKE_SLEEP),
         ("curl", FAKE_CURL),
+        ("timeout", FAKE_TIMEOUT),
     ):
         path = fake_bin / name
         path.write_text(content, encoding="utf-8")
@@ -214,11 +224,14 @@ def _run_shell(body: str, env: dict[str, str], tmp_path: Path) -> subprocess.Com
         warn()    { echo "[WARN]  $*"; }
         error()   { echo "[ERROR] $*" >&2; exit 1; }
         section() { echo "> $*"; }
+        ROLLBACK_STOP_TIMEOUT_S=60
         """
     )
     functions = "\n".join(
         _extract_function(UPDATE_SH, name)
-        for name in ("systemctl_start", "systemctl_restart", "service_down")
+        for name in (
+            "systemctl_start", "systemctl_restart", "systemctl_stop_rejected", "service_down",
+        )
     )
     script = tmp_path / "harness.sh"
     script.write_text(preamble + functions + "\n" + textwrap.dedent(body), encoding="utf-8")
@@ -341,3 +354,32 @@ def test_mode_rollback_reports_an_outage_when_the_service_refuses_to_start(
     assert "stub:set_env CLUSTER_MODE=local" in result.stdout, (
         "le mode précédent doit être restauré AVANT que l'échec soit signalé"
     )
+
+
+@pytest.mark.parametrize("effective_mode", ["local", "cluster"])
+def test_rollback_does_not_wait_minutes_for_a_hung_version(
+    shell_env, tmp_path: Path, effective_mode: str
+) -> None:
+    """L'arrêt propre dure jusqu'à TimeoutStopSec ; une version rejetée est tuée avant."""
+    shell_env["FAKE_READY"] = "1"
+    shell_env["FAKE_STOP_HANGS"] = "1"
+    shell_env["HARNESS_EFFECTIVE_MODE"] = effective_mode
+    _run_rollback(shell_env, tmp_path)
+
+    calls = Path(shell_env["SYSTEMCTL_LOG"]).read_text(encoding="utf-8").splitlines()
+    assert [c for c in calls if "daemon-reload" not in c] == [
+        "timeout 60 systemctl stop llm-gateway",
+        "kill -s SIGKILL llm-gateway",
+        "stop llm-gateway",
+        "reset-failed llm-gateway",
+        "start llm-gateway",
+    ]
+
+
+def test_rollback_does_not_kill_a_version_that_stops_in_time(shell_env, tmp_path: Path) -> None:
+    """Contrôle positif : arrêt dans les temps, aucun SIGKILL."""
+    shell_env["FAKE_READY"] = "1"
+    _run_rollback(shell_env, tmp_path)
+    calls = Path(shell_env["SYSTEMCTL_LOG"]).read_text(encoding="utf-8").splitlines()
+    assert "stop llm-gateway" in calls
+    assert not any(call.startswith("kill") for call in calls)

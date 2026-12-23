@@ -34,6 +34,8 @@ source "$SCRIPT_DIR/deploy-macos/env-template-lib.sh"
 # shellcheck source=code-layout-lib.sh
 source "$SCRIPT_DIR/deploy-macos/code-layout-lib.sh"
 # Source unique Linux/macOS (deploy/) : génération du shim `evaruntime`.
+# shellcheck source=launchd-lib.sh
+source "$SCRIPT_DIR/deploy-macos/launchd-lib.sh"
 # shellcheck source=../deploy/cli-shim-lib.sh
 source "$SCRIPT_DIR/deploy/cli-shim-lib.sh"
 
@@ -317,7 +319,7 @@ print('DB initialisée.')
 # Homebrew, inscriptible sans sudo. Pas d'escalade dans le shim sur macOS :
 # seules les actions launchd passent par sudo, à l'intérieur de la commande.
 
-info "Installation de la commande evaruntime dans $BIN_DIR…"
+info "Installation de la commande evaruntime dans ${BIN_DIR}…"
 deploy_install_cli_shim "$BIN_DIR" "$INSTALL_DIR" "$CONFIG_FILE" "$SRC_DIR" macos-launchd "" || \
     error "Commande evaruntime non installée dans $BIN_DIR (voir ci-dessus)."
 CLI="evaruntime"
@@ -347,10 +349,9 @@ sudo chmod 644 "$PLIST_PATH"
 # Décharger d'abord si le service existe déjà dans le domaine system (réinstallation)
 if launchctl print system/com.evaruntime.gateway &>/dev/null || \
         sudo launchctl list com.evaruntime.gateway &>/dev/null; then
-    info "Déchargement de l'instance launchd existante…"
-    sudo launchctl bootout system/com.evaruntime.gateway 2>/dev/null || \
-        sudo launchctl unload "$PLIST_PATH" 2>/dev/null || true
-    sleep 1
+    info "Déchargement de l'instance launchd existante (les réponses en cours se terminent d'abord)…"
+    deploy_launchd_stop system/com.evaruntime.gateway "$PLIST_PATH" || \
+        warn "L'instance existante n'est pas arrêtée : le chargement peut échouer."
 fi
 
 # Charger le service dans launchd (nécessite sudo pour LaunchDaemons)

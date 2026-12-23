@@ -168,11 +168,52 @@ def test_launchd_start_kickstarts_a_loaded_service(macos):
     assert macos.calls[-1] == ["sudo", "launchctl", "kickstart", "system/com.evaruntime.gateway"]
 
 
-def test_launchd_restart_and_stop(macos):
+def test_launchd_restart_kills_and_waits(macos):
     ops.service_restart()
     assert macos.calls[-1] == ["sudo", "launchctl", "kickstart", "-k", "system/com.evaruntime.gateway"]
+
+
+def _bootout_then(macos, monkeypatch, *, still_loaded: int, code: int = 0) -> list[str]:
+    """Après `bootout`, `print` voit encore le job `still_loaded` fois."""
+    naps: list[str] = []
+    monkeypatch.setattr(ops.time, "sleep", lambda _s: naps.append("sleep"))
+    remaining = {"n": None}
+
+    def run(argv, **kwargs):
+        macos.calls.append(list(argv))
+        if "bootout" in argv:
+            remaining["n"] = still_loaded
+            return subprocess.CompletedProcess(argv, code, stdout="", stderr="")
+        if remaining["n"] is None:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        remaining["n"] -= 1
+        return subprocess.CompletedProcess(argv, 0 if remaining["n"] >= 0 else 113, stdout="", stderr="")
+
+    monkeypatch.setattr(ops.subprocess, "run", run)
+    return naps
+
+
+@pytest.mark.parametrize("code", [0, 36])
+def test_launchd_stop_waits_for_the_job_to_disappear(macos, monkeypatch, code):
+    """`bootout` rend la main avant la fin : un `start` immédiat échouerait (code 5)."""
+    naps = _bootout_then(macos, monkeypatch, still_loaded=3, code=code)
     ops.service_stop()
-    assert macos.calls[-1] == ["sudo", "launchctl", "bootout", "system/com.evaruntime.gateway"]
+    assert ["sudo", "launchctl", "bootout", "system/com.evaruntime.gateway"] in macos.calls
+    assert macos.calls[-1] == list(_PRINT)
+    assert len(naps) == 3
+
+
+def test_launchd_stop_reports_a_refused_bootout(macos, monkeypatch):
+    _bootout_then(macos, monkeypatch, still_loaded=0, code=1)
+    with pytest.raises(ops.OpsError, match="code 1"):
+        ops.service_stop()
+
+
+def test_launchd_stop_gives_up_after_its_bound(macos, monkeypatch):
+    _bootout_then(macos, monkeypatch, still_loaded=10**6)
+    monkeypatch.setattr(ops, "LAUNCHD_STOP_WAIT_S", 0.0)
+    with pytest.raises(ops.OpsError, match="toujours en cours d'arrêt"):
+        ops.service_stop()
 
 
 def test_launchd_stop_of_an_unloaded_service_is_a_no_op(macos):
