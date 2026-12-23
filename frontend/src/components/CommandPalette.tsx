@@ -12,7 +12,9 @@ import {
   Sun,
   Users,
 } from "lucide-react";
-import type { GatewayStatus } from "../types/api";
+import { api } from "../lib/api";
+import { userHref } from "../lib/userUsage";
+import type { GatewayStatus, UserRecord } from "../types/api";
 import type { RouteId } from "./Layout";
 import { ModelStateBadge } from "./Badge";
 import { formatGb } from "../lib/format";
@@ -20,7 +22,7 @@ import { useEscapeLayer } from "./Modal";
 
 interface CommandItem {
   id: string;
-  group: "Navigation" | "Modèles" | "Actions";
+  group: "Navigation" | "Modèles" | "Utilisateurs" | "Actions";
   label: string;
   hint?: string;
   badge?: string;
@@ -53,7 +55,17 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const [users, setUsers] = useState<UserRecord[]>([]);
   useEscapeLayer(open, onClose);
+
+  // Relus à chaque ouverture ; sans réponse, la palette garde les autres entrées.
+  useEffect(() => {
+    if (!open) return;
+    api
+      .listUsers()
+      .then((list) => setUsers(list.filter((u) => !u.anonymized_at)))
+      .catch(() => {});
+  }, [open]);
 
   const items = useMemo<CommandItem[]>(() => {
     const nav: CommandItem[] = [
@@ -112,6 +124,17 @@ export function CommandPalette({
       },
     }));
 
+    const userItems: CommandItem[] = users.map((u) => ({
+      id: `user-${u.id}`,
+      group: "Utilisateurs",
+      label: u.username,
+      hint: `Statistiques de consommation${u.email ? ` — ${u.email}` : ""}`,
+      icon: Users,
+      onSelect: () => {
+        window.location.hash = userHref(u.username);
+      },
+    }));
+
     const actions: CommandItem[] = [
       {
         id: "act-refresh",
@@ -138,8 +161,8 @@ export function CommandPalette({
       },
     ];
 
-    return [...nav, ...actions, ...modelItems];
-  }, [status, theme, onNavigate, onRefresh, onToggleTheme, onLock]);
+    return [...nav, ...actions, ...modelItems, ...userItems];
+  }, [status, users, theme, onNavigate, onRefresh, onToggleTheme, onLock]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -212,7 +235,7 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Aller à une vue, un modèle ou une action…"
+            placeholder="Aller à une vue, un modèle, un utilisateur ou une action…"
             className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
           />
           <kbd className="eva-kbd">Esc</kbd>
@@ -248,7 +271,7 @@ export function CommandPalette({
                     <div className="min-w-0">
                       <div
                         className={`text-xs font-medium truncate ${
-                          item.group === "Modèles" ? "font-mono" : ""
+                          item.group === "Modèles" || item.group === "Utilisateurs" ? "font-mono" : ""
                         } text-[var(--text-primary)]`}
                       >
                         {item.label}

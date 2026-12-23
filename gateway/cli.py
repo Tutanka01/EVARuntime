@@ -67,7 +67,7 @@ _PANEL_ORDER = (PANEL_INSTALL, PANEL_MODELS, PANEL_SERVICE, PANEL_USERS, PANEL_M
 # sauvegarde pré-migration créés par root deviendraient illisibles pour lui.
 DB_COMMANDS = frozenset({
     "add-user", "list-users", "disable-user", "enable-user", "anonymize-user",
-    "create-key", "list-keys", "revoke-key", "usage-report", "purge-usage",
+    "merge-smoke-users", "create-key", "list-keys", "revoke-key", "usage-report", "purge-usage",
 })
 
 # Commandes qui ne lisent pas la configuration du service : elles tournent même
@@ -463,6 +463,55 @@ def anonymize_user(
         console.print(f"  Clés révoquées  : {result['keys_revoked']} / {result['keys_total']}")
         console.print("  Effacé          : username, email, notes, nom des clés")
         console.print("  Conservé        : id, created_at, journal usage_log")
+
+    _run(_do())
+
+
+@app.command("merge-smoke-users", rich_help_panel=PANEL_USERS)
+def merge_smoke_users(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirmer sans demander"),
+):
+    """
+    Regroupe les comptes anonymisés laissés par les anciennes recettes — IRRÉVERSIBLE.
+
+    Chaque mise à jour créait un compte de test puis l'anonymisait. Leur usage est
+    rattaché au compte technique evaruntime-smoke et leurs lignes sont supprimées ;
+    les totaux ne changent pas. Leur nom étant effacé, ils sont reconnus à leur
+    durée de vie (moins de 30 minutes) et à leur clé unique : relisez la liste.
+    """
+    async def _do():
+        db = await _ensure_db()
+        residue = await db.list_smoke_residue()
+        if not residue:
+            console.print("Aucun compte de recette à regrouper.")
+            return
+
+        table = Table(title="Comptes de recette présumés", header_style="bold cyan")
+        for column in ("Compte", "Créé le", "Anonymisé le", "Requêtes", "Tokens"):
+            table.add_column(column)
+        for u in residue:
+            table.add_row(
+                u["username"], u["created_at"], u["anonymized_at"],
+                str(u["request_count"]), str(u["total_tokens"]),
+            )
+        console.print(table)
+
+        if not yes:
+            console.print(
+                "[yellow]Opération irréversible :[/yellow] sauvegardez la base avant. Un vrai "
+                "compte anonymisé moins de 30 minutes après sa création figurerait aussi ici."
+            )
+            if not typer.confirm(
+                f"Regrouper ces {len(residue)} compte(s) sous '{db.SMOKE_USERNAME}' ?", default=False
+            ):
+                console.print("Annulé.")
+                return
+
+        merged = await db.merge_smoke_residue([u["id"] for u in residue])
+        console.print(
+            f"[green]{merged} compte(s) regroupé(s)[/green] sous '{db.SMOKE_USERNAME}' ; "
+            "historique d'usage conservé."
+        )
 
     _run(_do())
 

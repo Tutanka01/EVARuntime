@@ -182,11 +182,11 @@ class FakeGateway:
         self.key_status = 201
         self.key_body: dict = {"api_key": EPHEMERAL_KEY, "key_prefix": "llmgw-A1b2C3d4"}
         self.load_status = 200
-        self.usage_pages: list[list] = [[{"model": "tiny", "total_tokens": 14}]]
+        self.usage_before: list = []
+        self.usage_pages: list[list] = [[{"id": 1, "model": "tiny", "total_tokens": 14}]]
         self.usage_status = 200
         self.delete_key_status = 200
-        self.delete_user_status = 200
-        self.delete_user_body: dict = {"status": "anonymized"}
+        self.patch_user_status = 200
         self.stream_status = 200
         self.stream_lines = list(SERVED_LINES)
         self.stream_kwargs: dict = {}
@@ -214,14 +214,16 @@ class FakeGateway:
         if chemin.endswith("/load") and method == "POST":
             return ft.HttpResponse(status=self.load_status, body={"status": "loaded"})
         if chemin.startswith("/admin/usage"):
+            if ("POST", "/v1/chat/completions") not in self.calls:
+                return ft.HttpResponse(status=self.usage_status, body=self.usage_before)
             page = self.usage_pages.pop(0) if len(self.usage_pages) > 1 else (
                 self.usage_pages[0] if self.usage_pages else []
             )
             return ft.HttpResponse(status=self.usage_status, body=page)
         if chemin.startswith("/admin/keys/") and method == "DELETE":
             return ft.HttpResponse(status=self.delete_key_status, body={"message": "révoquée"})
-        if chemin.startswith("/admin/users/") and method == "DELETE":
-            return ft.HttpResponse(status=self.delete_user_status, body=dict(self.delete_user_body))
+        if chemin == "/admin/users/evaruntime-smoke" and method == "PATCH":
+            return ft.HttpResponse(status=self.patch_user_status, body={"is_active": True})
         return ft.HttpResponse(status=404, body={"detail": "route factice inconnue"})
 
     # ── chemin public ────────────────────────────────────────────────────────
@@ -256,7 +258,6 @@ def run_recipe(gateway: FakeGateway, settings: ft.FirstTokenSettings, clock: Fak
     return asyncio.run(ft.run_first_token_recipe(
         settings=settings, client=gateway, admin_secret=admin_secret,
         context=make_context(clock, mode=mode), sleep=make_sleep(clock),
-        identity_suffix=lambda: "deadbeef",
     ))
 
 
@@ -463,16 +464,53 @@ def test_la_generation_presente_la_cle_ephemere_et_pas_l_admin_secret():
     assert entetes_health[0] == {}
 
 
-def test_le_nom_ephemere_est_toujours_genere():
+def test_le_compte_technique_est_fixe_et_la_cle_expire():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
     run_recipe(passerelle, make_settings(), horloge)
-    cree = [
-        b for (m, c), b in zip(passerelle.calls, passerelle.bodies_seen)
-        if c == "/admin/users" and m == "POST"
-    ]
-    assert cree[0]["username"] == f"{ft.IDENTITY_PREFIX}-deadbeef"
+    corps = dict(zip(passerelle.calls, passerelle.bodies_seen))
+    cree = corps[("POST", "/admin/users")]
+    assert cree["username"] == "evaruntime-smoke"
+    assert cree["monthly_token_limit"] == 0
     assert not hasattr(ft.FirstTokenSettings, "username")
+    clef = corps[("POST", "/admin/users/evaruntime-smoke/keys")]
+    assert clef["expires_at"] == "2026-08-02T12:00:00+00:00"      # fake_now + 24 h
+
+
+def test_un_compte_technique_existant_est_reutilise_et_remis_en_etat():
+    horloge = FakeClock()
+    passerelle = FakeGateway(horloge)
+    passerelle.user_status = 409
+    rapport = run_recipe(passerelle, make_settings(), horloge)
+    assert rapport.served is True
+    corps = dict(zip(passerelle.calls, passerelle.bodies_seen))
+    assert corps[("PATCH", "/admin/users/evaruntime-smoke")] == {
+        "is_active": True, "rpm_limit": 60, "monthly_token_limit": 0,
+    }
+
+
+def test_une_entree_d_usage_d_une_recette_precedente_ne_prouve_rien():
+    horloge = FakeClock()
+    passerelle = FakeGateway(horloge)
+    ancienne = {"id": 7, "model": "tiny", "total_tokens": 14}
+    passerelle.usage_before = [ancienne]
+    passerelle.usage_pages = [[ancienne]]
+    assert run_recipe(passerelle, make_settings(), horloge).reason == ft.REASON_NO_USAGE_LOG
+
+    # Contrôle positif : une entrée postérieure au repère suffit.
+    passerelle = FakeGateway(horloge)
+    passerelle.usage_before = [ancienne]
+    passerelle.usage_pages = [[{**ancienne, "id": 8}, ancienne]]
+    rapport = run_recipe(passerelle, make_settings(), horloge)
+    assert rapport.served is True and rapport.usage_entries == 1
+
+
+def test_un_log_d_usage_illisible_avant_generation_arrete_la_recette():
+    horloge = FakeClock()
+    passerelle = FakeGateway(horloge)
+    passerelle.usage_status = 500
+    assert run_recipe(passerelle, make_settings(), horloge).reason == ft.REASON_NO_USAGE_LOG
+    assert ("POST", "/v1/chat/completions") not in passerelle.calls
 
 
 def test_liveness_en_echec_arrete_avant_toute_identite():
@@ -574,7 +612,7 @@ def test_log_d_usage_absent_est_un_echec_de_facturation():
 def test_log_d_usage_ecrit_en_differe_est_attendu_sans_dormir_reellement():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.usage_pages = [[], [], [{"model": "tiny", "total_tokens": 14}]]
+    passerelle.usage_pages = [[], [], [{"id": 1, "model": "tiny", "total_tokens": 14}]]
     rapport = run_recipe(passerelle, make_settings(), horloge)
     assert rapport.reason == ft.REASON_OK
     assert rapport.usage_entries == 1
@@ -583,7 +621,7 @@ def test_log_d_usage_ecrit_en_differe_est_attendu_sans_dormir_reellement():
 def test_une_entree_d_usage_d_un_autre_modele_ne_compte_pas():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.usage_pages = [[{"model": "gros", "total_tokens": 14}]]
+    passerelle.usage_pages = [[{"id": 1, "model": "gros", "total_tokens": 14}]]
     assert run_recipe(passerelle, make_settings(), horloge).reason == ft.REASON_NO_USAGE_LOG
 
 
@@ -620,7 +658,7 @@ def test_le_verdict_derive_refuse_une_generation_non_facturee():
 def test_une_entree_d_usage_a_zero_token_ne_compte_pas():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.usage_pages = [[{"model": "tiny", "total_tokens": 0}]]
+    passerelle.usage_pages = [[{"id": 1, "model": "tiny", "total_tokens": 0}]]
     assert run_recipe(passerelle, make_settings(), horloge).reason == ft.REASON_NO_USAGE_LOG
 
 
@@ -645,19 +683,19 @@ def test_seuil_ttft_depasse_est_bloquant_si_demande():
     assert rapport.served is False
 
 
-# ── Identité éphémère : DEC-001 et nettoyage inconditionnel ──────────────────
+# ── Clé éphémère : révocation inconditionnelle, compte conservé ──────────────
 
 
-def test_l_identite_est_nettoyee_meme_quand_la_recette_echoue():
+def test_la_cle_est_revoquee_meme_quand_la_recette_echoue():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.load_status = 500          # échec APRÈS création de l'identité
+    passerelle.load_status = 500          # échec APRÈS création de la clé
     rapport = run_recipe(passerelle, make_settings(), horloge)
     assert rapport.reason == ft.REASON_MODEL_LOAD
     assert rapport.identity_created is True
     assert rapport.identity_cleaned is True
-    assert ("DELETE", "/admin/users/smoke-test-deadbeef") in passerelle.calls
-    assert ("DELETE", "/admin/keys/llmgw-A1b2C3d4") in passerelle.calls
+    # Le compte n'est jamais anonymisé : il en resterait une ligne par recette.
+    assert [c for m, c in passerelle.calls if m == "DELETE"] == ["/admin/keys/llmgw-A1b2C3d4"]
 
 
 def test_le_nettoyage_tolere_une_cle_deja_revoquee():
@@ -667,34 +705,10 @@ def test_le_nettoyage_tolere_une_cle_deja_revoquee():
     assert run_recipe(passerelle, make_settings(), horloge).identity_cleaned is True
 
 
-def test_already_anonymized_est_accepte():
-    horloge = FakeClock()
-    passerelle = FakeGateway(horloge)
-    passerelle.delete_user_body = {"status": "already_anonymized"}
-    assert run_recipe(passerelle, make_settings(), horloge).identity_cleaned is True
-
-
-def test_un_204_destructeur_est_refuse_dec_001():
-    """
-    DEC-001 : la route ANONYMISE et répond 200 avec un statut explicite.
-
-    Un 204 « supprimé » signalerait que le contrat a changé sous nos pieds. La
-    recette ne l'accepte pas — l'historique d'usage doit rester consultable
-    sous pseudonyme pour que la facturation et l'audit restent cohérents.
-    """
-    horloge = FakeClock()
-    passerelle = FakeGateway(horloge)
-    passerelle.delete_user_status = 204
-    passerelle.delete_user_body = {}
-    rapport = run_recipe(passerelle, make_settings(), horloge)
-    assert rapport.identity_cleaned is False
-    assert rapport.reason == "identity_residual"
-
-
 def test_identite_residuelle_invalide_la_recette_meme_si_le_service_sert():
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.delete_user_status = 500
+    passerelle.delete_key_status = 500
     rapport = run_recipe(passerelle, make_settings(), horloge)
     assert rapport.stream is not None and rapport.stream.served is True
     assert rapport.served is False
@@ -702,14 +716,16 @@ def test_identite_residuelle_invalide_la_recette_meme_si_le_service_sert():
     assert any("à la main" in s.message for s in rapport.stages)
 
 
-def test_creation_d_identite_en_echec_declenche_quand_meme_le_nettoyage():
-    """Un timeout réseau peut avoir créé la ligne malgré un statut inattendu."""
+@pytest.mark.parametrize("creation, remise_en_etat", [(500, 200), (409, 500)])
+def test_compte_technique_indisponible_arrete_avant_toute_cle(creation, remise_en_etat):
     horloge = FakeClock()
     passerelle = FakeGateway(horloge)
-    passerelle.user_status = 500
+    passerelle.user_status = creation
+    passerelle.patch_user_status = remise_en_etat
     rapport = run_recipe(passerelle, make_settings(), horloge)
     assert rapport.reason == ft.REASON_IDENTITY_CREATE
-    assert ("DELETE", "/admin/users/smoke-test-deadbeef") in passerelle.calls
+    assert rapport.identity_created is False
+    assert not any(c.endswith("/keys") for _, c in passerelle.calls)
 
 
 def test_cle_inexploitable_arrete_la_recette():
@@ -1009,7 +1025,7 @@ def test_execution_du_plan_avec_les_deux_executeurs():
     registre = ex.ExecutorRegistry()
     ft.register_executors(registre, settings=make_settings(model_id="tiny"),
                           client=passerelle, admin_secret=ADMIN_SECRET,
-                          sleep=make_sleep(horloge), identity_suffix=lambda: "deadbeef")
+                          sleep=make_sleep(horloge))
     passerelle.ready_body = {
         "status": "ready", "level": "serving",
         "levels": {"liveness": True, "structural": True, "serving": True},
@@ -1050,7 +1066,7 @@ def test_une_recette_en_echec_donne_un_rapport_d_execution_en_echec():
     registre = ex.ExecutorRegistry()
     ft.register_executors(registre, settings=make_settings(model_id="tiny"),
                           client=passerelle, admin_secret=ADMIN_SECRET,
-                          sleep=make_sleep(horloge), identity_suffix=lambda: "deadbeef")
+                          sleep=make_sleep(horloge))
     charge = ex.load_plan_document(plan_document([schema.ACTION_SMOKE_TEST]))
     rapport = asyncio.run(ex.execute_plan(
         charge, registre, make_context(horloge, mode=ex.ExecutionMode.APPLY)

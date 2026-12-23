@@ -167,6 +167,101 @@ class UsageDailyEntry(BaseModel):
     error_count: int
 
 
+class UsageCounters(BaseModel):
+    request_count: int
+    error_count: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+
+class UserUsageTotals(UsageCounters):
+    active_days: int
+    first_request: Optional[str]
+    last_request: Optional[str]
+    tokens_per_second: Optional[float]
+    cache_hit_ratio: Optional[float]
+
+
+class UserUsagePrevious(UsageCounters):
+    from_time: str
+    to_time: str
+
+
+class UserUsagePercentiles(BaseModel):
+    p50: Optional[int]
+    p95: Optional[int]
+    p99: Optional[int]
+
+
+class UserUsageRate(BaseModel):
+    """Débit, au sens du limiteur : requêtes sur 60 secondes glissantes."""
+    rpm_limit: int
+    current_rpm: int
+    peak_rpm: int
+    peak_rpm_at: Optional[str]
+
+
+class UserUsageQuota(BaseModel):
+    """Quota de tokens sur 30 jours glissants, indépendant de la période demandée."""
+    monthly_token_limit: int
+    used_30d: int
+    used_7d: int
+    in_flight_tokens: int
+
+
+class UserUsagePoint(UsageCounters):
+    bucket: str
+    peak_rpm: int
+
+
+class UserUsageModel(UsageCounters):
+    model: str
+    avg_duration_ms: Optional[float]
+    tokens_per_second: Optional[float]
+    last_request: Optional[str]
+
+
+class UserUsageKey(UsageCounters):
+    # NULL pour les lignes d'usage écrites sans clé.
+    key_prefix: Optional[str]
+    name: Optional[str]
+    is_active: Optional[bool]
+    expires_at: Optional[str]
+    last_request: Optional[str]
+
+
+class UserUsageStatus(BaseModel):
+    status_code: Optional[int]
+    request_count: int
+    last_request: Optional[str]
+
+
+class UserUsageHeatCell(BaseModel):
+    weekday: int = Field(..., description="0 = lundi … 6 = dimanche (UTC)")
+    hour: int
+    request_count: int
+    total_tokens: int
+
+
+class UserUsageResponse(BaseModel):
+    """Statistiques d'un utilisateur : `GET /admin/users/{username}/usage`."""
+    from_date: Optional[str]
+    to_date: str
+    bucket: Literal["hour", "day"]
+    totals: UserUsageTotals
+    previous: Optional[UserUsagePrevious]
+    duration_ms: UserUsagePercentiles
+    ttft_ms: UserUsagePercentiles
+    rate: UserUsageRate
+    quota: UserUsageQuota
+    series: list[UserUsagePoint]
+    by_model: list[UserUsageModel]
+    by_key: list[UserUsageKey]
+    status_codes: list[UserUsageStatus]
+    heatmap: list[UserUsageHeatCell]
+
+
 # ── Registre des modèles ──────────────────────────────────────────────────────
 
 class LlamaParamsSchema(BaseModel):
@@ -964,6 +1059,59 @@ class SystemHardwareResponse(BaseModel):
     llama_build: Optional[int] = None
     llama_version_raw: Optional[str] = None
     vram_budget: VramBudgetResponse
+
+
+# ── Runtime llama.cpp (/admin/runtime*) ───────────────────────────────────────
+
+class RuntimeReleaseInfo(BaseModel):
+    """Une release sous `releases/` désignée par `current` ou `previous`."""
+    name: str = Field(..., description="Répertoire de la release, ex. b13468-cuda-13.5")
+    tag: str
+    build: int
+    backend: str
+    local: bool = Field(..., description="Compilée sur l'hôte (`runtime build`) plutôt que binaire officiel")
+
+
+class RuntimeJobStatus(BaseModel):
+    """Dernière opération demandée depuis la console, telle que publiée par l'unité root."""
+    action: Literal["update", "rollback"]
+    state: Literal["running", "succeeded", "failed"]
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    message: str = ""
+    steps: list[str] = Field(default_factory=list)
+
+
+class RuntimeStatusResponse(BaseModel):
+    current: Optional[RuntimeReleaseInfo] = None
+    previous: Optional[RuntimeReleaseInfo] = None
+    llama_build: Optional[int] = Field(None, description="Build annoncé par le binaire servi (--version)")
+    pinned_tag: str = Field(..., description="Release épinglée : socle de setup et plancher de sécurité")
+    console_updates: bool = Field(
+        ..., description="L'unité evaruntime-runtime-update est installée : la console peut déclencher",
+    )
+    pending: bool = Field(..., description="Une demande attend d'être prise en charge par l'unité")
+    job: Optional[RuntimeJobStatus] = None
+    command: str = Field(..., description="Commande équivalente sur l'hôte")
+
+
+class RuntimeLatestResponse(BaseModel):
+    tag: str
+    build: int
+    published_at: str
+    backends: list[str] = Field(..., description="Binaires publiés, « backend/architecture »")
+    newer: bool = Field(..., description="Plus récente que la release servie")
+
+
+class RuntimeActionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    action: Literal["update", "rollback"]
+
+
+class RuntimeActionResponse(BaseModel):
+    action: Literal["update", "rollback"]
+    requested_at: str
 
 
 # ── Hugging Face depuis la console (/admin/hub/*) ─────────────────────────────

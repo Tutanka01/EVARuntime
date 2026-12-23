@@ -158,6 +158,7 @@ eva models pull Qwen/Qwen3.5-0.8B   # same path for any public Hugging Face repo
 eva add-user <name>     # provision a user (then: eva create-key <name>)
 eva doctor              # full host, secrets, GPU, runtime, ports & TLS preflight
 eva update              # staged upgrade gated by readiness & first-token smoke test
+eva runtime update      # update llama.cpp to latest official release (--check to inspect; rollback to revert)
 eva uninstall           # cleanly remove the service (--purge removes config/data; never touches models)
 ```
 

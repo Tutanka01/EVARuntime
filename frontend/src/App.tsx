@@ -301,7 +301,7 @@ export function App() {
           />
         )}
         {route === "users" && (
-          <UsersView refreshTick={refreshTick} onNotify={notify} />
+          <UsersView theme={theme} refreshTick={refreshTick} onNotify={notify} />
         )}
         {route === "usage" && (
           <UsageView theme={theme} refreshTick={refreshTick} onNotify={notify} />

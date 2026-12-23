@@ -5118,6 +5118,256 @@
         "title": "ModelStatusResponse",
         "type": "object"
       },
+      "RuntimeActionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "RuntimeActionRequest",
+        "type": "object"
+      },
+      "RuntimeActionResponse": {
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "requested_at": {
+            "title": "Requested At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "requested_at"
+        ],
+        "title": "RuntimeActionResponse",
+        "type": "object"
+      },
+      "RuntimeJobStatus": {
+        "description": "Dernière opération demandée depuis la console, telle que publiée par l'unité root.",
+        "properties": {
+          "action": {
+            "enum": [
+              "update",
+              "rollback"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "succeeded",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "action",
+          "state"
+        ],
+        "title": "RuntimeJobStatus",
+        "type": "object"
+      },
+      "RuntimeLatestResponse": {
+        "properties": {
+          "backends": {
+            "description": "Binaires publiés, « backend/architecture »",
+            "items": {
+              "type": "string"
+            },
+            "title": "Backends",
+            "type": "array"
+          },
+          "build": {
+            "title": "Build",
+            "type": "integer"
+          },
+          "newer": {
+            "description": "Plus récente que la release servie",
+            "title": "Newer",
+            "type": "boolean"
+          },
+          "published_at": {
+            "title": "Published At",
+            "type": "string"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag",
+          "build",
+          "published_at",
+          "backends",
+          "newer"
+        ],
+        "title": "RuntimeLatestResponse",
+        "type": "object"
+      },
+      "RuntimeReleaseInfo": {
+        "description": "Une release sous `releases/` désignée par `current` ou `previous`.",
+        "properties": {
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "build": {
+            "title": "Build",
+            "type": "integer"
+          },
+          "local": {
+            "description": "Compilée sur l'hôte (`runtime build`) plutôt que binaire officiel",
+            "title": "Local",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Répertoire de la release, ex. b13468-cuda-13.5",
+            "title": "Name",
+            "type": "string"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "tag",
+          "build",
+          "backend",
+          "local"
+        ],
+        "title": "RuntimeReleaseInfo",
+        "type": "object"
+      },
+      "RuntimeStatusResponse": {
+        "properties": {
+          "command": {
+            "description": "Commande équivalente sur l'hôte",
+            "title": "Command",
+            "type": "string"
+          },
+          "console_updates": {
+            "description": "L'unité evaruntime-runtime-update est installée : la console peut déclencher",
+            "title": "Console Updates",
+            "type": "boolean"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeReleaseInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeJobStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llama_build": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Build annoncé par le binaire servi (--version)",
+            "title": "Llama Build"
+          },
+          "pending": {
+            "description": "Une demande attend d'être prise en charge par l'unité",
+            "title": "Pending",
+            "type": "boolean"
+          },
+          "pinned_tag": {
+            "description": "Release épinglée : socle de setup et plancher de sécurité",
+            "title": "Pinned Tag",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeReleaseInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "pinned_tag",
+          "console_updates",
+          "pending",
+          "command"
+        ],
+        "title": "RuntimeStatusResponse",
+        "type": "object"
+      },
       "SearchDimensionResponse": {
         "properties": {
           "key": {
@@ -5990,6 +6240,626 @@
           }
         },
         "title": "UserUpdate",
+        "type": "object"
+      },
+      "UserUsageHeatCell": {
+        "properties": {
+          "hour": {
+            "title": "Hour",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          },
+          "weekday": {
+            "description": "0 = lundi … 6 = dimanche (UTC)",
+            "title": "Weekday",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "weekday",
+          "hour",
+          "request_count",
+          "total_tokens"
+        ],
+        "title": "UserUsageHeatCell",
+        "type": "object"
+      },
+      "UserUsageKey": {
+        "properties": {
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "is_active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Active"
+          },
+          "key_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Prefix"
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Request"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request_count",
+          "error_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "key_prefix",
+          "name",
+          "is_active",
+          "expires_at",
+          "last_request"
+        ],
+        "title": "UserUsageKey",
+        "type": "object"
+      },
+      "UserUsageModel": {
+        "properties": {
+          "avg_duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avg Duration Ms"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Request"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Per Second"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request_count",
+          "error_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "model",
+          "avg_duration_ms",
+          "tokens_per_second",
+          "last_request"
+        ],
+        "title": "UserUsageModel",
+        "type": "object"
+      },
+      "UserUsagePercentiles": {
+        "properties": {
+          "p50": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          },
+          "p99": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P99"
+          }
+        },
+        "required": [
+          "p50",
+          "p95",
+          "p99"
+        ],
+        "title": "UserUsagePercentiles",
+        "type": "object"
+      },
+      "UserUsagePoint": {
+        "properties": {
+          "bucket": {
+            "title": "Bucket",
+            "type": "string"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "peak_rpm": {
+            "title": "Peak Rpm",
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request_count",
+          "error_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "bucket",
+          "peak_rpm"
+        ],
+        "title": "UserUsagePoint",
+        "type": "object"
+      },
+      "UserUsagePrevious": {
+        "properties": {
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "from_time": {
+            "title": "From Time",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "to_time": {
+            "title": "To Time",
+            "type": "string"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request_count",
+          "error_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "from_time",
+          "to_time"
+        ],
+        "title": "UserUsagePrevious",
+        "type": "object"
+      },
+      "UserUsageQuota": {
+        "description": "Quota de tokens sur 30 jours glissants, indépendant de la période demandée.",
+        "properties": {
+          "in_flight_tokens": {
+            "title": "In Flight Tokens",
+            "type": "integer"
+          },
+          "monthly_token_limit": {
+            "title": "Monthly Token Limit",
+            "type": "integer"
+          },
+          "used_30d": {
+            "title": "Used 30D",
+            "type": "integer"
+          },
+          "used_7d": {
+            "title": "Used 7D",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "monthly_token_limit",
+          "used_30d",
+          "used_7d",
+          "in_flight_tokens"
+        ],
+        "title": "UserUsageQuota",
+        "type": "object"
+      },
+      "UserUsageRate": {
+        "description": "Débit, au sens du limiteur : requêtes sur 60 secondes glissantes.",
+        "properties": {
+          "current_rpm": {
+            "title": "Current Rpm",
+            "type": "integer"
+          },
+          "peak_rpm": {
+            "title": "Peak Rpm",
+            "type": "integer"
+          },
+          "peak_rpm_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peak Rpm At"
+          },
+          "rpm_limit": {
+            "title": "Rpm Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rpm_limit",
+          "current_rpm",
+          "peak_rpm",
+          "peak_rpm_at"
+        ],
+        "title": "UserUsageRate",
+        "type": "object"
+      },
+      "UserUsageResponse": {
+        "description": "Statistiques d'un utilisateur : `GET /admin/users/{username}/usage`.",
+        "properties": {
+          "bucket": {
+            "enum": [
+              "hour",
+              "day"
+            ],
+            "title": "Bucket",
+            "type": "string"
+          },
+          "by_key": {
+            "items": {
+              "$ref": "#/components/schemas/UserUsageKey"
+            },
+            "title": "By Key",
+            "type": "array"
+          },
+          "by_model": {
+            "items": {
+              "$ref": "#/components/schemas/UserUsageModel"
+            },
+            "title": "By Model",
+            "type": "array"
+          },
+          "duration_ms": {
+            "$ref": "#/components/schemas/UserUsagePercentiles"
+          },
+          "from_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Date"
+          },
+          "heatmap": {
+            "items": {
+              "$ref": "#/components/schemas/UserUsageHeatCell"
+            },
+            "title": "Heatmap",
+            "type": "array"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserUsagePrevious"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "quota": {
+            "$ref": "#/components/schemas/UserUsageQuota"
+          },
+          "rate": {
+            "$ref": "#/components/schemas/UserUsageRate"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/UserUsagePoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "status_codes": {
+            "items": {
+              "$ref": "#/components/schemas/UserUsageStatus"
+            },
+            "title": "Status Codes",
+            "type": "array"
+          },
+          "to_date": {
+            "title": "To Date",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UserUsageTotals"
+          },
+          "ttft_ms": {
+            "$ref": "#/components/schemas/UserUsagePercentiles"
+          }
+        },
+        "required": [
+          "from_date",
+          "to_date",
+          "bucket",
+          "totals",
+          "previous",
+          "duration_ms",
+          "ttft_ms",
+          "rate",
+          "quota",
+          "series",
+          "by_model",
+          "by_key",
+          "status_codes",
+          "heatmap"
+        ],
+        "title": "UserUsageResponse",
+        "type": "object"
+      },
+      "UserUsageStatus": {
+        "properties": {
+          "last_request": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Request"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "status_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Code"
+          }
+        },
+        "required": [
+          "status_code",
+          "request_count",
+          "last_request"
+        ],
+        "title": "UserUsageStatus",
+        "type": "object"
+      },
+      "UserUsageTotals": {
+        "properties": {
+          "active_days": {
+            "title": "Active Days",
+            "type": "integer"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "first_request": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Request"
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Request"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Per Second"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request_count",
+          "error_count",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "active_days",
+          "first_request",
+          "last_request",
+          "tokens_per_second",
+          "cache_hit_ratio"
+        ],
+        "title": "UserUsageTotals",
         "type": "object"
       },
       "ValidationError": {
@@ -8353,6 +9223,107 @@
         ]
       }
     },
+    "/admin/runtime": {
+      "get": {
+        "description": "Release llama.cpp servie, précédente, et dernière opération lancée depuis la console.",
+        "operationId": "get_runtime_admin_runtime_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Runtime",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
+    "/admin/runtime/actions": {
+      "post": {
+        "description": "Demande une mise à jour (dernière release officielle) ou un retour à la\nrelease précédente. Exécutée par l'unité root, qui redémarre la gateway.",
+        "operationId": "post_runtime_action_admin_runtime_actions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Runtime Action",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
+    "/admin/runtime/latest": {
+      "get": {
+        "description": "Dernière release officielle de llama.cpp sur GitHub, comparée à celle servie.",
+        "operationId": "get_runtime_latest_admin_runtime_latest_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeLatestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Runtime Latest",
+        "tags": [
+          "runtime"
+        ]
+      }
+    },
     "/admin/status": {
       "get": {
         "description": "État complet de la gateway : budget VRAM + état de chaque modèle, et\ntransitions bootstrap-sync en cours (un `rolling_back` y explique un 409\nsur les mutations du registre).",
@@ -9049,6 +10020,92 @@
           }
         ],
         "summary": "Create Key",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/admin/users/{username}/usage": {
+      "get": {
+        "description": "Statistiques complètes d'un utilisateur sur une période : totaux et période\nprécédente, latence, débit, quota, courbe, modèles, clés, statuts HTTP et\nrépartition par jour de semaine et heure.",
+        "operationId": "get_user_usage_admin_users__username__usage_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "title": "Username",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Premier jour UTC (défaut : tout l'historique)",
+            "in": "query",
+            "name": "from_date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Premier jour UTC (défaut : tout l'historique)",
+              "title": "From Date"
+            }
+          },
+          {
+            "description": "Dernier jour UTC inclus (défaut : aujourd'hui)",
+            "in": "query",
+            "name": "to_date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Dernier jour UTC inclus (défaut : aujourd'hui)",
+              "title": "To Date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserUsageResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get User Usage",
         "tags": [
           "admin"
         ]

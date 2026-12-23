@@ -914,6 +914,29 @@ def hash_key(raw_key: str) -> str:
 ANONYMIZED_USERNAME_PREFIX = "anonymized-user:"
 
 
+# Compte technique permanent des recettes de premier token : même nom dans
+# `deploy/smoke_test.sh` et `bootstrap/first_token.py`.
+SMOKE_USERNAME = "evaruntime-smoke"
+
+# Les recettes utilisaient auparavant un compte jetable, anonymisé en fin
+# d'exécution. Son nom étant effacé, il ne se reconnaît plus qu'à sa durée de vie
+# et à sa clé unique.
+SMOKE_RESIDUE_MAX_LIFETIME_S = 1800
+
+_SMOKE_RESIDUE_SQL = f"""
+    SELECT u.id, u.username, u.created_at, u.anonymized_at,
+           (SELECT COUNT(*) FROM usage_log l WHERE l.user_id = u.id) AS request_count,
+           (SELECT COALESCE(SUM(l.total_tokens), 0) FROM usage_log l
+             WHERE l.user_id = u.id) AS total_tokens
+      FROM users u
+     WHERE u.anonymized_at IS NOT NULL
+       AND julianday(u.anonymized_at) - julianday(u.created_at)
+           < {SMOKE_RESIDUE_MAX_LIFETIME_S} / 86400.0
+       AND (SELECT COUNT(*) FROM api_keys k WHERE k.user_id = u.id) <= 1
+     ORDER BY u.id
+"""
+
+
 def is_anonymized(user: dict) -> bool:
     """True si la ligne utilisateur porte un horodatage d'anonymisation."""
     return bool(user.get("anonymized_at"))
@@ -1190,6 +1213,50 @@ async def anonymize_user(user_id: int) -> dict | None:
     }
 
 
+async def list_smoke_residue() -> list[dict]:
+    """Comptes anonymisés qui ont le profil d'une ancienne recette jetable."""
+    async with get_db() as db:
+        rows = await (await db.execute(_SMOKE_RESIDUE_SQL)).fetchall()
+        return [dict(r) for r in rows]
+
+
+async def merge_smoke_residue(user_ids: list[int]) -> int:
+    """
+    Rattache clés et usage des comptes `user_ids` à `SMOKE_USERNAME`, puis supprime
+    leurs lignes `users`. Retourne le nombre de comptes fusionnés.
+
+    Seule exception à DEC-001 (ligne conservée) : ces comptes n'ont jamais désigné
+    une personne. Aucune ligne `usage_log` n'est supprimée, les totaux globaux ne
+    changent pas. Le profil est revérifié dans la transaction : un `id` qui n'y
+    correspond pas est ignoré, même s'il est demandé.
+    """
+    requested = set(user_ids)
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        rows = await (await db.execute(_SMOKE_RESIDUE_SQL)).fetchall()
+        targets = [(row["id"],) for row in rows if row["id"] in requested]
+        if not targets:
+            await db.rollback()
+            return 0
+        await db.execute(
+            """
+            INSERT INTO users (username, rpm_limit, monthly_token_limit, notes)
+            VALUES (?, 60, 0, ?)
+            ON CONFLICT(username) DO NOTHING
+            """,
+            (SMOKE_USERNAME, "Compte technique des recettes EVARuntime, réutilisé à chaque exécution."),
+        )
+        smoke_id = (await (await db.execute(
+            "SELECT id FROM users WHERE username = ?", (SMOKE_USERNAME,)
+        )).fetchone())["id"]
+        moves = [(smoke_id, user_id) for (user_id,) in targets]
+        await db.executemany("UPDATE usage_log SET user_id = ? WHERE user_id = ?", moves)
+        await db.executemany("UPDATE api_keys SET user_id = ? WHERE user_id = ?", moves)
+        await db.executemany("DELETE FROM users WHERE id = ?", targets)
+        await db.commit()
+    return len(targets)
+
+
 async def touch_key_last_used(key_id: int) -> None:
     """
     Horodate la dernière utilisation d'une clé (connexion partagée, autocommit).
@@ -1267,6 +1334,23 @@ def _record_quota_usage(user_id: int, tokens: int) -> None:
     entry = _quota_totals.get(user_id)
     if entry is not None:
         entry[0] += tokens
+
+
+def quota_logged_counter(user_id: int) -> int:
+    """Compteur monotone des tokens écrits par ce processus pour `user_id`."""
+    return _quota_logged.get(user_id, 0)
+
+
+def quota_used_live(user_id: int, base_used: int, base_logged: int) -> int:
+    """
+    Total de quota courant sans I/O : cache mémoire si présent, sinon le
+    relevé de départ augmenté des écritures survenues depuis.
+    """
+    entry = _quota_totals.get(user_id)
+    if entry is not None:
+        return entry[0]
+    delta = _quota_logged.get(user_id, 0) - base_logged
+    return base_used + max(0, delta)
 
 
 async def tokens_used_for_quota(user_id: int) -> int:

@@ -93,7 +93,7 @@ Variables d'environnement : `EVARUNTIME_REF` (comme `--ref`),
 4. **`evaruntime setup`.** Les questions d'abord (modèle, licence, premier
    utilisateur), puis tout le reste sans intervention, une ligne ✓ ou ✗ par
    étape :
-   - **runtime `llama.cpp` épinglé `b13079`** : binaire officiel du projet
+   - **runtime `llama.cpp` épinglé `b13468`** : binaire officiel du projet
      llama.cpp, taille et SHA-256 vérifiés avant extraction. Le choix est
      automatique : CUDA 13.5 si le pilote est ≥ 580 et chaque GPU de compute
      capability ≥ 7.5, sinon CUDA 12.8 si le pilote est ≥ 570 (x86_64
@@ -380,7 +380,7 @@ compiler le même tag sur l'hôte. Il vérifie d'abord la chaîne de compilation
 la commande d'installation ; rien n'est compilé sans un `y` — ou `--yes`. Un
 `--backend` explicite n'est jamais remplacé par une compilation, et sans
 terminal ni `--yes` rien n'est demandé : `setup` s'arrête alors à l'étape
-« Runtime llama.cpp b13079 », comme lorsqu'un binaire installé ne voit pas le
+« Runtime llama.cpp b13468 », comme lorsqu'un binaire installé ne voit pas le
 GPU à `llama-server --list-devices` (bibliothèques CUDA, pilote). Après une mise
 à jour du pilote ou de l'OS, relancez `eva setup`. La compilation se lance aussi
 à la main ; `setup` garde ensuite le runtime compilé tant qu'il passe les mêmes
@@ -388,7 +388,7 @@ vérifications (version, GPU visible) et poursuit avec le modèle et le premier
 utilisateur.
 
 ```bash
-eva runtime build             # compile llama.cpp b13079 (CUDA, Metal ou CPU) ; liste ce qui manque
+eva runtime build             # compile llama.cpp b13468 (CUDA, Metal ou CPU) ; liste ce qui manque
 eva setup                     # runtime compilé conservé, puis modèle, premier token, utilisateur
 ```
 
@@ -446,6 +446,7 @@ elle s'exécute sans question.
 | `eva doctor` | diagnostic de l'hôte et de la configuration |
 | `eva smoke` | recette du premier token de bout en bout |
 | `eva update` | mise à jour depuis le checkout |
+| `eva runtime update [--check]`, `eva runtime rollback` | met à jour `llama.cpp` vers la dernière release officielle (ou revient à `previous`) ; sous Linux, aussi déclenchable depuis la console |
 | `eva uninstall` | désinstallation |
 | `eva version` | versions de la gateway, du checkout et de `llama-server` |
 
@@ -470,11 +471,12 @@ eva uninstall --purge    # supprime aussi l'état d'EVARuntime, après une secon
 - **macOS** : `eva update` redéploie le checkout tel qu'il est — **pas de
   `git pull`, pas de retour arrière automatique**. Mettez d'abord le checkout à
   jour : `git -C "$HOME/Library/Application Support/evaruntime/src" pull --ff-only`.
-- `eva uninstall` retire le service, le code installé et la commande
-  `evaruntime`. `--purge` supprime en plus l'état propre à EVARuntime :
-  configuration et secrets, données (base, registre, sauvegardes), journaux et,
-  sous Linux, le compte `llmservice`. Les chemins sont lus dans l'installation
-  réelle.
+- `eva uninstall` retire le service (et, sous Linux, les unités
+  `evaruntime-runtime-update.path` et `evaruntime-runtime-update.service`), le
+  code installé et la commande `evaruntime`. `--purge` supprime en plus l'état
+  propre à EVARuntime : configuration et secrets, données (base, registre,
+  sauvegardes, canal `runtime-update`), journaux et, sous Linux, le compte
+  `llmservice`. Les chemins sont lus dans l'installation réelle.
 - Même avec `--purge`, le répertoire des modèles, le runtime llama.cpp et le
   checkout source ne sont **jamais** supprimés : le script affiche leurs chemins
   et la commande pour les retirer à la main.
@@ -531,7 +533,11 @@ EVARuntime peut être déployé sur Mac avec puce Apple Silicon (M2/M3/M4). L'in
 - **llama.cpp** : rien à préparer. `evaruntime setup` (ou
   `evaruntime runtime install`) pose le binaire Metal officiel épinglé sous
   `~/Library/Application Support/evaruntime/llama.cpp/current/llama-server` et y
-  pointe `LLAMA_SERVER_BIN`. Pour employer votre propre build (Homebrew ou
+  pointe `LLAMA_SERVER_BIN`. Les mises à jour et retours arrière passent par
+  la CLI uniquement (`evaruntime runtime update [--check]` et
+  `evaruntime runtime rollback`, qui redémarrent le LaunchDaemon) : il n'y a
+  pas d'unité de mise à jour console sous macOS, et la console affiche la
+  commande CLI équivalente. Pour employer votre propre build (Homebrew ou
   compilation), voir le [guide de compilation macOS](build-llama-cpp-macos.md).
 
 #### Architecture macOS vs Linux
@@ -1005,7 +1011,7 @@ une valeur propre à un autre GPU.
 `install.sh` installe la gateway, mais ne télécharge ni ne compile
 `llama-server`. Si vous n'avez pas besoin de votre propre build, sautez cette
 étape : après l'étape 4, `sudo evaruntime runtime install` pose le binaire
-officiel épinglé (`b13079`, SHA-256 vérifié). Sinon, ne passez pas à l’étape
+officiel épinglé (`b13468`, SHA-256 vérifié). Sinon, ne passez pas à l’étape
 suivante tant que le dernier `test` ci-dessous ne réussit pas.
 
 ```bash
@@ -1137,8 +1143,8 @@ le premier token SSE. Ajoutez TLS/nginx uniquement après ce succès local.
 
 #### Première requête authentifiée
 
-`smoke_test.sh` a prouvé un premier token avec une **identité éphémère**,
-créée puis retirée par la recette. Pour un usage réel, créez un utilisateur et
+`smoke_test.sh` a prouvé un premier token avec une **clé éphémère**, créée puis
+révoquée par la recette. Pour un usage réel, créez un utilisateur et
 une clé API **pérennes**, puis adressez la première requête *authentifiée* sur
 le chemin local direct `http://127.0.0.1:8000`.
 
@@ -1383,7 +1389,7 @@ automatisé et copiable se trouve en [§4](#parcours-production-complet--mode-lo
 ## 2. Installation de llama.cpp
 
 Sur une installation posée par `install.sh`, le chemin court est
-`sudo evaruntime runtime install` : binaire officiel épinglé (`b13079`), taille
+`sudo evaruntime runtime install` : binaire officiel épinglé (`b13468`), taille
 et SHA-256 vérifiés, publié sous `/opt/llama.cpp/releases/` derrière le lien
 `current`. Quand ce binaire ne peut pas tourner (pilote, glibc, architecture),
 `sudo evaruntime runtime build` compile le même tag sur l'hôte et le publie au
@@ -2286,8 +2292,8 @@ public, lancer la recette du premier token :
 sudo evaruntime smoke --base-url https://gateway.example.com
 ```
 
-Elle crée une identité éphémère, charge le modèle, génère, vérifie le log
-d'usage puis retire l'identité. Détails, options et exit codes :
+Elle crée une clé éphémère, charge le modèle, génère, vérifie le log d'usage
+puis révoque la clé. Détails, options et exit codes :
 [Recette du premier token](#recette-du-premier-token-smoke_testsh).
 
 ### Vérifier le service et le registre des modèles (CLI)
@@ -2304,7 +2310,7 @@ Service
   URL             : http://127.0.0.1:8000
   /health         : OK
   /ready          : prête
-  Runtime         : /opt/llama.cpp/releases/b13079-cuda-13.5
+  Runtime         : /opt/llama.cpp/releases/b13468-cuda-13.5
 
 Configuration VRAM
   Total GPU       : 48.0 GB
@@ -2563,6 +2569,12 @@ Ce que fait le script :
 13. **Purge les venvs de release excédentaires** une fois la version validée, en
     conservant l'actif et le précédent (voir ci-dessous)
 14. Rafraîchit la commande `evaruntime` et son alias `eva`
+15. En mode **local**, après `doctor` et la bascule du venv, installe et active
+    `evaruntime-runtime-update.path` + `evaruntime-runtime-update.service` (en
+    respectant le choix opérateur si le `.path` est désactivé ou masqué : voir
+    [§15](#unité-evaruntime-runtime-update-séparation-de-privilèges-et-récupération)).
+    En mode **cluster**, ces unités ne sont pas activées (et sont désactivées
+    et arrêtées lors d'une migration `local` → `cluster`).
 
 > **Conservation :** les secrets, `nodes.yaml`, le contenu du registre, la DB et
 > les GGUF ne sont jamais remplacés. Le script ne modifie dans `env` que les clés
@@ -2637,7 +2649,8 @@ Séquence exécutée :
 
 1. liveness `GET /health` sur le chemin public ;
 2. readiness structurelle `GET /ready` sur le plan de contrôle ;
-3. création d'un **utilisateur et d'une clé éphémères** ;
+3. compte technique permanent `evaruntime-smoke` (créé à la première
+   exécution, réutilisé ensuite) et création d'une **clé éphémère** ;
 4. chargement **explicite** du modèle (`POST /admin/models/{id}/load`), sauf
    s'il est déjà chargé — dans ce cas la recette ne le **décharge** jamais en
    fin de parcours (sujet #28) ;
@@ -2648,8 +2661,9 @@ Séquence exécutée :
 8. attente de `[DONE]` ;
 9. contrôle de l'enveloppe (`chat.completion.chunk`), du modèle annoncé et de
    l'`usage` ;
-10. vérification de l'écriture du log d'usage (`GET /admin/usage`) ;
-11. révocation de la clé et **anonymisation** de l'utilisateur éphémère ;
+10. vérification de l'écriture du log d'usage (`GET /admin/usage`) : seule une
+    entrée postérieure à un repère pris avant la génération compte ;
+11. révocation de la clé éphémère (le compte technique est conservé) ;
 12. déchargement du modèle si (et seulement si) la recette l'a chargé
     elle-même ;
 13. rapport, sans aucune clé ni contenu généré.
@@ -2737,7 +2751,7 @@ et la comptabilisation.
 | 2 | Erreur d'usage (option inconnue, dépendance manquante, configuration inexploitable) | **Rollback** |
 | 3 | Préflight : liveness ou readiness structurelle en échec | **Rollback** |
 | 4 | TTFT au-dessus du seuil **avec** `--fail-on-ttft` | **Rollback** (demandé explicitement) |
-| 5 | Identité éphémère non créée, ou non nettoyée | Version **conservée**, `update.sh` sort en erreur |
+| 5 | Compte technique ou clé éphémère non créés, ou clé non révoquée | Version **conservée**, `update.sh` sort en erreur |
 | 6 | Modèle chargé par la recette mais **non déchargé** (échec de `unload`) | Version **conservée**, `update.sh` sort en erreur |
 
 ##### Ce que chaque URL de base couvre — et ne couvre pas
@@ -2764,9 +2778,12 @@ et la comptabilisation.
   transitent par des fichiers de configuration `curl` en mode 600, dans un
   répertoire temporaire 700. Ils n'apparaissent ni dans `ps`, ni dans
   `/proc/*/cmdline`, ni dans le rapport.
-- L'identité éphémère est nettoyée par un `trap` sur `EXIT`/`INT`/`TERM`/`HUP` :
-  échec, erreur ou `Ctrl-C`, elle est toujours révoquée puis anonymisée. Le
-  nettoyage est idempotent (un 404 est toléré).
+- La clé éphémère est révoquée par un `trap` sur `EXIT`/`INT`/`TERM`/`HUP` :
+  échec, erreur ou `Ctrl-C`. Le nettoyage est idempotent (un 404 est toléré), et
+  la clé expire de toute façon après 24 h si le `trap` n'a pas pu s'exécuter.
+- Le compte `evaruntime-smoke` est réservé aux recettes et n'a aucune clé active
+  entre deux exécutions. Chaque recette le réactive et remet ses limites
+  (60 req/min, sans quota mensuel) : ne l'utilisez pas pour un usage réel.
 - Le rapport ne contient ni clé, ni préfixe de clé, ni contenu généré :
   seulement des compteurs et des durées.
 
@@ -2968,13 +2985,53 @@ chacune rend la base illisible par l'ancienne version.
 
 ### Mettre à jour llama.cpp
 
-Runtime posé par `evaruntime setup` : son build est épinglé par la version
-d'EVARuntime, et `evaruntime update` ne le change pas. Après une mise à jour qui
-apporte un nouvel épinglage (`sudo evaruntime version` affiche le build en
-service), `sudo evaruntime runtime install` pose le nouveau binaire (ou
-`sudo evaruntime runtime build` le compile), bascule `current` et redémarre le
-service ; l'ancienne release reste sous `/opt/llama.cpp/releases/`. Prouvez
-ensuite le premier token : `sudo evaruntime smoke`.
+Trois chemins coexistent selon que vous suivez la dernière release officielle,
+le tag épinglé par EVARuntime, ou votre propre compilation :
+
+```bash
+# 1. Suivre la dernière release officielle ggml-org/llama.cpp (bNNNNN)
+sudo evaruntime runtime update --check   # compare sans rien modifier
+sudo evaruntime runtime update           # télécharge, vérifie, bascule et redémarre
+sudo evaruntime runtime rollback         # revient à la release previous
+
+# 2. Rester sur le build épinglé par la version d'EVARuntime
+sudo evaruntime runtime install          # binaire officiel épinglé
+sudo evaruntime runtime build            # compilation locale du tag épinglé
+```
+
+Ce que fait `sudo evaruntime runtime update` (et, sous Linux en mode local, le
+bouton équivalent de la console via `evaruntime-runtime-update.service`) :
+
+1. Prend le verrou partagé `.update.lock` (`flock`) sous le répertoire du
+   runtime : une seule mise à jour ou un seul retour arrière (CLI ou console)
+   tourne à la fois.
+2. Interroge l'API GitHub anonyme (sans jeton) de `ggml-org/llama.cpp` et
+   retient la dernière release `bNNNNN` au moins égale à `LLAMA_SERVER_MIN_BUILD`
+   et au build épinglé.
+3. Télécharge l'archive correspondant au backend actif, vérifie sa taille et
+   son SHA-256 à partir du champ `digest` publié par GitHub, puis l'extrait
+   **côte à côte** sous `/opt/llama.cpp/releases/`.
+4. Sonde le nouveau binaire avant toute bascule : `--version`,
+   `--list-devices` (hors CPU) et `--help` comparé aux commandes générées pour
+   **tous** les modèles enregistrés dans `models.yaml`.
+5. Bascule `current` en conservant `previous`, met à jour `LLAMA_SERVER_BIN` et
+   conserve `max(LLAMA_SERVER_MIN_BUILD, RELEASE_BUILD)` dans
+   `/etc/llm-gateway/env`, redémarre la gateway et attend `/health`.
+6. En cas d'échec du redémarrage ou de `/health`, rétablit automatiquement
+   `current`, `previous` et l'env, puis redémarre l'ancienne release.
+7. Purge ensuite les anciennes releases officielles inutilisées.
+
+`sudo evaruntime runtime rollback` applique les mêmes contrôles sur `previous`
+(`LLAMA_SERVER_MIN_BUILD` et flags de tous les modèles enregistrés), bascule,
+redémarre et vérifie `/health`. Sous Linux, `install.sh` et `update.sh`
+installent les unités `evaruntime-runtime-update.{path,service}` en mode local
+(détails de durcissement et récupération :
+[§15](#unité-evaruntime-runtime-update-séparation-de-privilèges-et-récupération)).
+Sous macOS, seules les commandes CLI existent (pas d'unité de mise à jour
+console). Prouvez ensuite le premier token : `sudo evaruntime smoke`.
+
+> Note : `evaruntime update` met à jour la gateway, pas le runtime
+> `llama.cpp`. `sudo evaruntime version` affiche le build en service.
 
 Build manuel :
 
@@ -3918,6 +3975,64 @@ systemctl restart llm-gateway
 
 Puis reporter l'exception dans `gateway/deploy/llm-gateway.service`, dans le
 tableau ci-dessus et dans `test_deploy_syscall_filter.py`.
+
+### Unité `evaruntime-runtime-update` (séparation de privilèges et récupération)
+
+En mode local sous Linux, la gateway (`llmservice`, `ProtectSystem=strict`) ne
+peut pas modifier `/opt/llama.cpp` ni `/etc/llm-gateway/env`. Les actions
+lancées depuis la console passent donc par deux unités installées par
+`install.sh` (après le lanceur `evaruntime`) et `update.sh` (après `doctor` et
+la bascule du venv) :
+
+- `evaruntime-runtime-update.path` surveille
+  `<dirname(DB_PATH)>/runtime-update/request.json` (par défaut
+  `/var/lib/llm-gateway/runtime-update/request.json`).
+- `evaruntime-runtime-update.service` (`Type=oneshot`, exécuté en `root`) lance
+  `evaruntime runtime update --from-console <canal>`, publie son avancement dans
+  `status.json` et redémarre `llm-gateway`.
+
+**Permissions du canal et désactivation :**
+
+| État de `evaruntime-runtime-update.path` | Propriétaire / mode du canal | Effet dans la console |
+|---|---|---|
+| Activé et démarré | `0750 llmservice:llmservice` | `console_updates: true` — boutons *Mettre à jour* / *Revenir à la précédente* actifs |
+| Désactivé ou masqué (choix opérateur) | `0750 root:llmservice` | `console_updates: false` — historique `status.json` toujours lisible, commande CLI affichée |
+
+En mode **cluster**, les deux unités ne sont pas activées (et sont désactivées
+et arrêtées lors d'une migration `local` → `cluster`).
+
+**Profil de durcissement de `evaruntime-runtime-update.service` :**
+
+- **Directives actives** : `NoNewPrivileges=true`, `PrivateTmp=true`,
+  `ProtectHome=true`, `ProtectKernelTunables=true`,
+  `ProtectKernelModules=true`, `ProtectControlGroups=true`,
+  `ProtectClock=true`, `ProtectHostname=true`, `RestrictRealtime=true`,
+  `RestrictSUIDSGID=true`, `RestrictNamespaces=true`, `LockPersonality=true`,
+  `TimeoutStartSec=45min`, `SyslogIdentifier=evaruntime-runtime-update`.
+- **Directives volontairement omises** : `PrivateDevices=true` (sonde GPU
+  `--list-devices` avant bascule) et `ProtectSystem=strict` (écriture requise
+  dans `/opt/llama.cpp`, `/etc/llm-gateway/env` et le répertoire du canal).
+- **Point d'attention `ProtectHome=true`** : si `models.yaml`, les répertoires
+  de modèles ou la configuration résident sous `/home` ou `/root`, la
+  vérification des flags ou le chargement de configuration échoue dans l'unité
+  (placer ces chemins hors de `/home`/`/root` ou utiliser la CLI).
+
+**Journaux, récupération et désinstallation :**
+
+```bash
+# Journaux de la dernière opération console
+sudo journalctl -u evaruntime-runtime-update -n 200
+
+# Débloquer une demande obsolète restée en attente (ex. unité interrompue)
+sudo rm -f /var/lib/llm-gateway/runtime-update/request.json
+sudo systemctl start evaruntime-runtime-update.path
+```
+
+Si une exécution est tuée brutalement alors que `status.json` vaut `running`,
+le verrou et la récupération d'état obsolète libèrent automatiquement le canal
+après 50 minutes (`TimeoutStartSec=45min` + marge). `uninstall.sh` arrête,
+désactive et supprime les deux unités ; `--purge` supprime aussi le répertoire
+`runtime-update` avec `$DATA_DIR`.
 
 ### 15.1 Couple `models.yaml` × limites mémoire systemd
 

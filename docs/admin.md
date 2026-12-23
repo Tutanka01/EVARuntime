@@ -72,12 +72,14 @@ vers `evaruntime`.
 | Installation | `eva setup [--yes] [--model ID] [--user NOM] [--backend B] [--skip-smoke]` | runtime épinglé (compilation locale proposée si le binaire officiel ne tourne pas sur l'hôte ; `--yes` vaut accord), modèle vérifié et prouvé, premier utilisateur et sa clé ; relançable sans risque. Dans un terminal, affiche le catalogue avant de demander le modèle. `ID` : identifiant du catalogue ou dépôt Hugging Face `org/nom[:quantisation]` |
 | | `eva runtime install [--backend B]` | pose le `llama-server` officiel épinglé (taille et SHA-256 vérifiés) ; ne bascule `current` que si la version répond et, hors CPU, si `--list-devices` voit le GPU ; redémarre le service si le runtime a changé |
 | | `eva runtime build` | compile ce même tag sur l'hôte (CUDA, Metal ou CPU), avec les mêmes vérifications ; liste les prérequis manquants. `eva setup` conserve ensuite ce runtime |
+| | `eva runtime update [--check]` | suit la dernière release officielle `ggml-org/llama.cpp` `bNNNNN` (≥ `LLAMA_SERVER_MIN_BUILD` et ≥ build épinglé) : `--check` compare sans rien changer ; sinon SHA-256 vérifié, installation côte à côte, contrôle `--version`/`--list-devices`/`--help` sur tous les modèles enregistrés, bascule `current` (garde `previous`), redémarrage, `/health` et retour automatique en cas d'échec |
+| | `eva runtime rollback` | revient à la release `previous` après vérification de `LLAMA_SERVER_MIN_BUILD` et des flags de tous les modèles enregistrés, puis redémarre et vérifie `/health` |
 | Modèles | `eva models list` | catalogue approuvé et modèles installés hors catalogue : taille, estimation mémoire, licence, adéquation à l'hôte, état |
 | | `eva models pull ID [--yes] [--vision\|--no-vision]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; projecteur vision (mmproj) du dépôt proposé, installé d'office sans terminal |
 | Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
-| Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user` | [§2](#2-gestion-des-utilisateurs) |
+| Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user`, `merge-smoke-users` | [§2](#2-gestion-des-utilisateurs) |
 | | `eva create-key`, `list-keys`, `revoke-key` | [§3](#3-gestion-des-clés-api) |
 | | `eva usage-report`, `purge-usage` | [§5](#5-rapports-dusage) |
 | Maintenance | `eva update`, `eva uninstall`, `eva smoke` | lancent `update.sh`, `uninstall.sh`, `smoke_test.sh` ; `--help` affiche l'aide du script |
@@ -149,7 +151,7 @@ curl -s -X POST "$GW/admin/users" \
 | Paramètre | Défaut | Description |
 |-----------|--------|-------------|
 | `rpm_limit` | 20 | Requêtes par minute maximum |
-| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué sur une fenêtre glissante de 30 jours : tout dépassement retourne 429 jusqu'à ce que la consommation repasse sous la limite |
+| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429) |
 | `email` | — | Email institutionnel (optionnel) |
 | `notes` | — | Notes libres pour l'admin |
 
@@ -320,6 +322,26 @@ Réponse de l'API :
 > purge par rétention (`purge-usage`, section 5) est l'outil approprié — elle
 > opère par ancienneté, pas par utilisateur.
 
+### Regrouper les comptes des anciennes recettes
+
+Les recettes de premier token (`smoke_test.sh`, lancé à chaque mise à jour, et
+`bootstrap-apply`) créaient un compte jetable puis l'anonymisaient, donc
+laissaient un `anonymized-user:<id>` par exécution. Elles réutilisent désormais
+le compte technique `evaruntime-smoke`. Pour résorber les anciens comptes :
+
+```bash
+eva merge-smoke-users        # affiche la liste, puis demande confirmation
+```
+
+L'usage et les clés révoquées de ces comptes sont rattachés à `evaruntime-smoke`,
+puis leurs lignes `users` sont supprimées : les totaux ne changent pas. C'est la
+seule exception à la conservation de la ligne, et elle est **irréversible** :
+sauvegardez la base avant.
+
+Leur nom étant effacé, ces comptes sont reconnus à leur profil : anonymisés moins
+de 30 minutes après leur création, avec une clé au plus. Un vrai compte anonymisé
+aussi vite apparaîtrait dans la liste : relisez-la avant de confirmer.
+
 ---
 
 ## 3. Gestion des clés API
@@ -430,7 +452,7 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
   - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
 - **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
 - **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
-- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
+- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), carte **Runtime llama.cpp** (mode local uniquement : release servie `current`, précédente `previous`, build annoncé, dernière release officielle via `GET /admin/runtime/latest`, suivi en direct des étapes et actions *Mettre à jour* / *Revenir à la précédente* si l'unité `evaruntime-runtime-update.path` est active — sinon la commande CLI équivalente est affichée), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
 
 La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
 
@@ -1247,6 +1269,43 @@ curl -s "$GW/admin/usage/daily?from_date=2025-03-01&to_date=2025-03-31" \
   -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
 ```
 
+### Statistiques d'un utilisateur
+
+Dans la console, un clic sur un utilisateur (vue *Utilisateurs & Clés*, tableaux
+de *Usage & Exports*, ou palette `⌘K`) ouvre sa page `#/users/<nom>` : quota et
+débit du moment, puis, pour la période choisie, tokens, requêtes, taux d'erreur,
+pic de débit, latence et vitesse, courbe, modèles, clés, codes HTTP, rythme
+hebdomadaire et journal. Un clic sur une barre ouvre la journée heure par heure.
+La période est portée par l'URL (`?p=7`, `?du=2025-03-01&au=2025-03-31`) : le lien
+se partage et le bouton Précédent du navigateur fonctionne. Chaque tableau
+s'exporte en CSV.
+
+Ces chiffres viennent d'une seule route, `GET /admin/users/{username}/usage` :
+
+```bash
+curl -s "$GW/admin/users/alice/usage?from_date=2025-03-01&to_date=2025-03-31" \
+  -H "Authorization: Bearer $ADMIN_SECRET" | python3 -m json.tool
+```
+
+`from_date` et `to_date` sont des jours UTC inclus, tous deux facultatifs (tout
+l'historique conservé, jusqu'à aujourd'hui). À savoir pour lire la réponse :
+
+| Champ | Définition |
+|-------|------------|
+| `series` | Une ligne par heure jusqu'à deux jours, par jour au-delà (`bucket`). Les tranches sans requête sont absentes |
+| `previous` | Mêmes compteurs sur la période précédente, **à durée écoulée égale** : la journée en cours est comparée à la veille à la même heure. `null` sans `from_date`, ou si `USAGE_RETENTION_DAYS` a pu purger une partie de cette période |
+| `error_count` | Statut HTTP renseigné et différent de 200, comme les autres rapports |
+| `duration_ms`, `ttft_ms` | Percentiles exacts (p50, p95, p99) des seules requêtes réussies. `ttft_ms` (premier token) n'existe qu'en streaming |
+| `tokens_per_second`, `cache_hit_ratio` | Calculés sur les seules requêtes où llama.cpp a rapporté la mesure, sinon `null` |
+| `rate.peak_rpm` | Plus grand nombre de requêtes arrivées sur 60 secondes glissantes, la fenêtre du limiteur, comparé à la limite **actuelle** |
+| `rate.current_rpm` | Fenêtre du limiteur à l'instant de l'appel (mémoire de la gateway, remise à zéro au redémarrage) |
+| `quota` | Toujours sur 30 jours glissants, quelle que soit la période. `in_flight_tokens` : réservations des requêtes en cours |
+| `heatmap` | `weekday` de 0 (lundi) à 6 (dimanche), `hour` en UTC |
+
+> Une requête refusée par la limite de débit, ou par un quota déjà épuisé à son
+> arrivée, reçoit un `429` **sans ligne dans `usage_log`** : ces refus ne figurent
+> dans aucun rapport d'usage. Un pic de débit égal à la limite en est l'indice.
+
 ### Exporter pour un tableur
 
 ```bash
@@ -1908,6 +1967,9 @@ curl -s "$GW/admin/models" \
 | Méthode | Route | Description |
 |---------|-------|-------------|
 | `GET` | `/admin/status` | Budget VRAM + état de tous les modèles |
+| `GET` | `/admin/runtime` | Mode local (`501` en cluster) : release servie (`current`), précédente (`previous`), build `--version`, tag épinglé, disponibilité console (`console_updates`), demande en attente et dernière opération (`job`) |
+| `GET` | `/admin/runtime/latest` | Mode local (`501` en cluster) : dernière release officielle `ggml-org/llama.cpp` sur GitHub (API anonyme sans jeton, cache 10 min) comparée à `current` |
+| `POST` | `/admin/runtime/actions` | Mode local (`501` en cluster) : corps `{"action": "update" \| "rollback"}` — dépose une demande pour l'unité root `evaruntime-runtime-update` (`202 Accepted`, `409 Conflict` si indisponible/occupé/précondition non remplie, `503 Service Unavailable` si le canal est inaccessible) |
 | `GET` | `/admin/cluster` | Cluster : état de chaque nœud (`draining`, `active_requests`, copies chargées) |
 | `POST` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : mettre un nœud en drain — idempotent, `404` si inconnu, `501` en local ([procédure](#cluster--nœuds-drain-et-maintenance)) |
 | `DELETE` | `/admin/cluster/nodes/{node_id}/drain` | Cluster : sortir un nœud du drain — idempotent |
@@ -1965,6 +2027,7 @@ curl -s "$GW/admin/status" \
 | `GET` | `/admin/usage` | `username`, `from_date`, `to_date`, `limit` |
 | `GET` | `/admin/usage/summary` | `from_date`, `to_date` |
 | `GET` | `/admin/usage/daily` | `username`, `from_date`, `to_date` |
+| `GET` | `/admin/users/{username}/usage` | `from_date`, `to_date` : statistiques complètes d'un utilisateur |
 
 ### Métriques dashboard
 

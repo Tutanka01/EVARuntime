@@ -16,20 +16,20 @@ import re
 from dataclasses import dataclass
 from typing import Sequence
 
-RELEASE_TAG = "b13079"
-RELEASE_BUILD = 13079
-RELEASE_COMMIT = "b8d5e8434b814a3c8b5618a180cae522a4507488"
-RELEASE_PUBLISHED_AT = "2026-12-08T20:01:13Z"
+RELEASE_TAG = "b13468"
+RELEASE_BUILD = 13468
+RELEASE_COMMIT = "87a9305f08205364d0b1c3fcee77ef72f6477501"
+RELEASE_PUBLISHED_AT = "2026-12-18T22:00:33Z"
 RELEASE_REPOSITORY = "https://github.com/ggml-org/llama.cpp"
 RELEASE_DOWNLOAD_URL = f"{RELEASE_REPOSITORY}/releases/download/{RELEASE_TAG}/"
 
 EVIDENCE = (
-    "Tailles et SHA-256 relevés le 2026-12-08 sur l'API GitHub "
-    "(GET /repos/ggml-org/llama.cpp/releases/tags/b13079, assets[].size et assets[].digest). "
+    "Tailles et SHA-256 relevés le 2026-12-18 sur l'API GitHub "
+    "(GET /repos/ggml-org/llama.cpp/releases/tags/b13468, assets[].size et assets[].digest). "
     "Chaque archive porte une attestation de provenance de build GitHub (in-toto), "
     "vérifiable par GET /repos/ggml-org/llama.cpp/attestations/sha256:<digest>. "
     "Glibc de build, architectures CUDA et contenu des archives lus dans "
-    ".github/workflows/release.yml au tag b13079 (CUDA : conteneurs nvidia/cuda "
+    ".github/workflows/release.yml au tag b13468 (CUDA : conteneurs nvidia/cuda "
     "<12.8.2|13.5.0>-devel-ubuntu24.04 ; CPU/Vulkan x64 : ubuntu-22.04 ; arm64 : ubuntu-24.04-arm)."
 )
 
@@ -65,15 +65,33 @@ BUILD_HINT = "compilez localement : evaruntime runtime build"
 
 
 @dataclass(frozen=True)
+class Release:
+    """Une release officielle de llama.cpp : tag `bNNNNN`, build, commit."""
+    tag: str
+    build: int
+    commit: str     # SHA-1 complet ; "" = inconnu (release locale d'un tag non épinglé)
+
+    @property
+    def download_url(self) -> str:
+        return f"{RELEASE_REPOSITORY}/releases/download/{self.tag}/"
+
+
+# La release épinglée : socle de `setup` et de `runtime install`, plancher de
+# sécurité (LLAMA_SERVER_MIN_BUILD). `runtime update` peut installer plus récent.
+PINNED = Release(RELEASE_TAG, RELEASE_BUILD, RELEASE_COMMIT)
+
+
+@dataclass(frozen=True)
 class Asset:
     """Une archive de la release, avec ce que GitHub en publie."""
     name: str
     size: int
     sha256: str
+    tag: str = RELEASE_TAG
 
     @property
     def url(self) -> str:
-        return RELEASE_DOWNLOAD_URL + self.name
+        return f"{RELEASE_REPOSITORY}/releases/download/{self.tag}/{self.name}"
 
 
 @dataclass(frozen=True)
@@ -92,10 +110,11 @@ class RuntimePin:
     build_glibc: tuple[int, int] | None = None
     min_driver: int | None = None
     min_compute: tuple[int, int] | None = None
+    release: Release = PINNED
 
     @property
     def release_name(self) -> str:
-        return f"{RELEASE_TAG}-{self.backend}"
+        return f"{self.release.tag}-{self.backend}"
 
     @property
     def download_bytes(self) -> int:
@@ -110,67 +129,69 @@ PINS: tuple[RuntimePin, ...] = (
     RuntimePin(
         BACKEND_CUDA_13, SYSTEM_LINUX, ARCH_X64,
         (
-            _asset("llama-b13079-bin-ubuntu-cuda-13.5-x64.tar.gz", 234223338,
-                   "0898d2428ad615be9fe89d296f71fa39526b3390da16fce2f800284fee877cb7"),
-            _asset("cudart-llama-b13079-bin-ubuntu-cuda-13.5-x64.tar.gz", 444078911,
-                   "b45d594118f618c8572efbaff7b0bb562d4e4697e9c913ac1526ffe5e4b0e5de"),
+            _asset("llama-b13468-bin-ubuntu-cuda-13.5-x64.tar.gz", 230959194,
+                   "0e17530c2630c3b6987c52d2d99312d7263c51aa3bf22b517bc421c2dfbc636c"),
+            _asset("cudart-llama-b13468-bin-ubuntu-cuda-13.5-x64.tar.gz", 444078928,
+                   "f5e6222a01d7bc09458ec5ed7fdbe03cd2ef0a11637f7fd6f5150bccd699c9a2"),
         ),
         build_glibc=GLIBC_NOBLE, min_driver=CUDA_13_MIN_DRIVER, min_compute=CUDA_13_MIN_COMPUTE,
     ),
     RuntimePin(
         BACKEND_CUDA_12, SYSTEM_LINUX, ARCH_X64,
         (
-            _asset("llama-b13079-bin-ubuntu-cuda-12.8-x64.tar.gz", 230504640,
-                   "be6030b53fc99df685c7f75b43f350f01f8f5160d8055a1fc4ac255789318d2f"),
-            _asset("cudart-llama-b13079-bin-ubuntu-cuda-12.8-x64.tar.gz", 594373580,
-                   "e20f7552f705318a19eaf35dc6abf679e0b07154da349f2e49e1e3f91e56a4cf"),
+            _asset("llama-b13468-bin-ubuntu-cuda-12.8-x64.tar.gz", 246080950,
+                   "c09ce103b527ce6692c755b1bb18e17556d17de6c0bed94c7421fb743fff3c4d"),
+            _asset("cudart-llama-b13468-bin-ubuntu-cuda-12.8-x64.tar.gz", 594379594,
+                   "a948f26ea9c8696c548778de76bd15af3680e74b0de7e2a71484aa1fe0c70531"),
         ),
         build_glibc=GLIBC_NOBLE, min_driver=CUDA_12_MIN_DRIVER, min_compute=CUDA_12_MIN_COMPUTE,
     ),
     RuntimePin(
         BACKEND_CUDA_13, SYSTEM_LINUX, ARCH_ARM64,
         (
-            _asset("llama-b13079-bin-ubuntu-cuda-13.5-arm64.tar.gz", 229176630,
-                   "00263e20de002acb95dd33f8a700a36b147aed9200ba3b5a3370678b64b9abd3"),
-            _asset("cudart-llama-b13079-bin-ubuntu-cuda-13.5-arm64.tar.gz", 559873913,
-                   "5e533d5754b1c541344346cf678d22558628c21e3c0053bbf69c5409eb69be5c"),
+            _asset("llama-b13468-bin-ubuntu-cuda-13.5-arm64.tar.gz", 226132232,
+                   "594c76e7a27a1ecc2ae0188086788b5ab9733927af990970921f233391fa7c38"),
+            _asset("cudart-llama-b13468-bin-ubuntu-cuda-13.5-arm64.tar.gz", 559873913,
+                   "9c0324c57b6699d2df2bfddf92dc959c21ad97b1b2c2b6a95ce8d89942dfd011"),
         ),
         build_glibc=GLIBC_NOBLE, min_driver=CUDA_13_MIN_DRIVER, min_compute=CUDA_13_MIN_COMPUTE,
     ),
     RuntimePin(
         BACKEND_CPU, SYSTEM_LINUX, ARCH_X64,
-        (_asset("llama-b13079-bin-ubuntu-x64.tar.gz", 23832126,
-                "742e40c34b43a76844d6062d3f044111f8027737ebf14bd45c52da02382e0e26"),),
+        (_asset("llama-b13468-bin-ubuntu-x64.tar.gz", 24768758,
+                "2f6ea9c46364f656f37def5a3ca20ff08b6cc9bda67b5551cdf0d6ac48f4a126"),),
         build_glibc=GLIBC_JAMMY,
     ),
     RuntimePin(
         BACKEND_CPU, SYSTEM_LINUX, ARCH_ARM64,
-        (_asset("llama-b13079-bin-ubuntu-arm64.tar.gz", 19371165,
-                "14df1b884ff2925faad60ba9b37c0e7274477d96c71f7be4e2bd72eaa7dc0673"),),
+        (_asset("llama-b13468-bin-ubuntu-arm64.tar.gz", 20162293,
+                "5c621ff49278ff72c5f925353b0055b0c29e8c1248bbd18d9eea1b0fb1936eb7"),),
         build_glibc=GLIBC_NOBLE,
     ),
     RuntimePin(
         BACKEND_VULKAN, SYSTEM_LINUX, ARCH_X64,
-        (_asset("llama-b13079-bin-ubuntu-vulkan-x64.tar.gz", 36644903,
-                "b97df4310af3ac6fb989489d88c072f4ee009d357a428fa732648c05ffecd566"),),
+        (_asset("llama-b13468-bin-ubuntu-vulkan-x64.tar.gz", 29338912,
+                "a8fc6238ae7864d6b7ad700f2da635add4c841b894db6b954c8ef7cc860344c9"),),
         build_glibc=GLIBC_JAMMY,
     ),
     RuntimePin(
         BACKEND_VULKAN, SYSTEM_LINUX, ARCH_ARM64,
-        (_asset("llama-b13079-bin-ubuntu-vulkan-arm64.tar.gz", 29397849,
-                "851c19db40a50baec50e1a18e76e908d8a40e9b2419e2d72376aab80d985514f"),),
+        (_asset("llama-b13468-bin-ubuntu-vulkan-arm64.tar.gz", 24712519,
+                "e2ebbf2b99a0e6a04efeb03f8d82c5fb15e13cfd9dfda6ec9da57c9a5308d084"),),
         build_glibc=GLIBC_NOBLE,
     ),
     RuntimePin(
         BACKEND_METAL, SYSTEM_DARWIN, ARCH_ARM64,
-        (_asset("llama-b13079-bin-macos-arm64.tar.gz", 17200260,
-                "975aea204077af1bd300d0503ead15d325821fec82cdf58eca79b91d871a421b"),),
+        (_asset("llama-b13468-bin-macos-arm64.tar.gz", 17826253,
+                "933d0ac3a2725b55c5a672f616f2169a35ef071d559323f1de818e7eaeb99b3e"),),
     ),
 )
 
 
-def find_pin(system: str, arch: str, backend: str) -> RuntimePin | None:
-    for pin in PINS:
+def find_pin(
+    system: str, arch: str, backend: str, pins: Sequence[RuntimePin] = PINS,
+) -> RuntimePin | None:
+    for pin in pins:
         if (pin.system, pin.arch, pin.backend) == (system, arch, backend):
             return pin
     return None
@@ -240,11 +261,14 @@ def select_runtime(
     allow_no_gpu: bool = False,
     gpu_probe_failed: bool = False,
     requested: str = BACKEND_AUTO,
+    pins: Sequence[RuntimePin] = PINS,
 ) -> Selection:
     """
     Choisit le binaire épinglé pour cet hôte, ou refuse en disant quoi faire.
 
     `driver_major` vaut None quand aucun GPU NVIDIA n'est visible.
+    `pins` : la table épinglée par défaut, ou celle d'une release plus récente
+    dérivée par `runtime_update` (mêmes contraintes de build, autres archives).
     `compute_capabilities` ne liste que les GPU visibles ; vide = inconnu.
     Règle `auto` (Linux NVIDIA) : pilote ≥ 580 et toutes les compute capabilities
     connues ≥ 7.5 → CUDA 13.5 ; sinon pilote ≥ 570 → CUDA 12.8 ; sinon refus.
@@ -266,7 +290,9 @@ def select_runtime(
                 f"Mac {machine or '?'} : llama.cpp ne publie de binaire macOS que pour "
                 f"Apple Silicon — {BUILD_HINT}"
             )
-        pin = find_pin(SYSTEM_DARWIN, ARCH_ARM64, BACKEND_METAL)
+        pin = find_pin(SYSTEM_DARWIN, ARCH_ARM64, BACKEND_METAL, pins)
+        if pin is None:
+            return _refuse(f"aucun binaire metal publié pour macOS arm64 — {BUILD_HINT}")
         return Selection(pin, "Apple Silicon → Metal")
 
     if system != SYSTEM_LINUX:
@@ -307,7 +333,7 @@ def select_runtime(
     else:
         backend, why = requested, f"--backend {requested}"
 
-    pin = find_pin(SYSTEM_LINUX, arch, backend)
+    pin = find_pin(SYSTEM_LINUX, arch, backend, pins)
     if pin is None:
         return _refuse(f"aucun binaire {backend} publié pour Linux {arch} — {BUILD_HINT}")
 
@@ -347,10 +373,12 @@ __all__ = [
     "BACKENDS",
     "BACKEND_CHOICES",
     "EVIDENCE",
+    "PINNED",
     "PINS",
     "RELEASE_BUILD",
     "RELEASE_COMMIT",
     "RELEASE_TAG",
+    "Release",
     "RuntimePin",
     "Selection",
     "find_pin",

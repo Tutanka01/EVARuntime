@@ -22,6 +22,7 @@ Règles d'interaction
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import threading
@@ -41,7 +42,7 @@ from rich.table import Table
 from bootstrap import catalog as catalog_mod
 from bootstrap import hub
 from bootstrap import quickstart as qs
-from bootstrap import runtime_pins
+from bootstrap import runtime_channel, runtime_pins, runtime_update
 
 # Mêmes libellés que les panneaux de `cli.py`.
 PANEL_INSTALL = "Installation"
@@ -67,7 +68,21 @@ def _ops():
     return ops
 
 
+# Lignes d'étape recopiées dans `status.json` quand la console a demandé
+# l'opération (`runtime update --from-console`) ; None sinon.
+_JOURNAL: list[str] | None = None
+_JOURNAL_CALLBACK: Callable[[], None] | None = None
+
+
+def _journal(line: str) -> None:
+    if _JOURNAL is not None:
+        _JOURNAL.append(line)
+        if _JOURNAL_CALLBACK is not None:
+            _JOURNAL_CALLBACK()
+
+
 def _fail(message: str, code: int = 2) -> NoReturn:
+    _journal(f"Erreur : {message}")
     err_console.print(f"[red]Erreur :[/red] {escape(message)}", soft_wrap=True)
     raise typer.Exit(code)
 
@@ -234,12 +249,14 @@ def _validate_backend(backend: str) -> str:
 # ── Étapes ────────────────────────────────────────────────────────────────────
 
 def _notice(message: str) -> None:
+    _journal(message)
     console.print(f"[yellow]{escape(message)}[/yellow]", soft_wrap=True)
 
 
 def _report(ok: bool, label: str, detail: str, started: float) -> None:
     mark = "[green]✓[/green]" if ok else "[red]✗[/red]"
     elapsed = time.monotonic() - started
+    _journal(f"{'✓' if ok else '✗'} {label} — {detail}")
     console.print(f"{mark} {escape(label)} — {escape(detail)} [dim]({elapsed:.1f} s)[/dim]", soft_wrap=True)
 
 
@@ -248,7 +265,7 @@ def _step(label: str, action: Callable[[], tuple[str, T]]) -> T:
     started = time.monotonic()
     try:
         detail, value = action()
-    except (qs.QuickstartError, _ops().OpsError, OSError) as exc:
+    except (qs.QuickstartError, runtime_update.UpdateError, _ops().OpsError, OSError) as exc:
         # OSError : droits ou disque (« sudo » oublié, volume plein) — un ✗ lisible, pas une trace.
         _report(False, label, str(exc), started)
         if isinstance(exc, qs.SmokeFailed):
@@ -1056,6 +1073,362 @@ def runtime_build() -> None:
     env = _load_env()
     host = _host_step(env)
     _service_step(env, _build_step(env, *_build_requirements(host, retry="evaruntime runtime build")))
+
+
+@runtime_app.command("update")
+def runtime_update_cmd(
+    check: bool = typer.Option(
+        False, "--check", help="Montre la dernière release et la release installée, sans rien changer.",
+    ),
+    from_console: Optional[Path] = typer.Option(
+        None, "--from-console", hidden=True,
+        help="Répertoire du canal de la console (unité evaruntime-runtime-update).",
+    ),
+) -> None:
+    """Passe à la dernière release officielle de llama.cpp : vérifiée, flags contrôlés, retour si /health échoue."""
+    if from_console is not None:
+        _console_request(from_console)
+        return
+    env = _load_env(downloads=True)
+    with _update_lock(env.layout.runtime_root):
+        _update(env, check=check)
+
+
+@runtime_app.command("rollback")
+def runtime_rollback_cmd() -> None:
+    """Revient à la release précédente (lien `previous`), vérifiée et redémarrée comme une mise à jour."""
+    env = _load_env()
+    with _update_lock(env.layout.runtime_root):
+        _rollback(env)
+
+
+@contextmanager
+def _update_lock(root: Path) -> Iterator[None]:
+    """Une seule mise à jour ou un seul retour arrière à la fois, CLI et console confondues."""
+    import fcntl
+
+    if not root.is_dir():
+        _fail(f"{root} absent : aucun runtime installé — lancez d'abord « evaruntime setup »", 1)
+    try:
+        fd = os.open(root / ".update.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        _fail(f"verrou de mise à jour impossible sous {root} ({exc.strerror or exc}) : sudo oublié ?", 1)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _fail("une mise à jour du runtime est déjà en cours", 1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _github_transport(env: _Env) -> Any:
+    from bootstrap import downloader
+
+    return qs.model_transport(env.proxy, timeout=60.0) or downloader.UrllibTransport(timeout=60.0)
+
+
+def _registered_models(env: _Env) -> list[Any]:
+    from model_registry import ModelRegistry
+
+    allowed = getattr(env.settings, "allowed_model_dirs", None) or None
+    try:
+        registry = ModelRegistry(Path(env.settings.models_config_path), allowed_model_dirs=allowed)
+    except Exception as exc:  # noqa: BLE001 — même règle que doctor
+        raise qs.QuickstartError(
+            f"registre des modèles illisible ({type(exc).__name__}) : « evaruntime doctor » en donne le détail"
+        ) from exc
+    return registry.list_all()
+
+
+def _flags_step(env: _Env, release: Path, probe: qs.Probe) -> None:
+    """Chaque modèle enregistré doit démarrer avec ce binaire : sinon, pas de bascule."""
+    def action() -> tuple[str, None]:
+        models = _registered_models(env)
+        _code, output = probe(release / qs.BINARY_NAME, "--help")
+        problems = runtime_update.flag_problems(output, models)
+        if problems:
+            shown = " ; ".join(problems[:8]) + (f" ; … (+{len(problems) - 8})" if len(problems) > 8 else "")
+            raise qs.QuickstartError(
+                f"bascule refusée, {release.name} rejetterait des commandes de la gateway : {shown}"
+            )
+        return f"{len(models)} modèle(s) : commandes acceptées par {release.name}", None
+    _step("Flags llama-server", action)
+
+
+def _switch_step(env: _Env, target: Path) -> None:
+    """
+    Bascule `current`, redémarre, attend /health ; si la gateway ne répond pas
+    (ou si la publication d'environnement / le redémarrage échoue), revient à
+    l'ancienne release, à l'ancien `previous` et à l'environnement initial.
+    """
+    ops = _ops()
+    root = env.layout.runtime_root
+    env_file = env.layout.env_file
+    floor = max(int(env.settings.llama_server_min_build), runtime_pins.RELEASE_BUILD)
+
+    def healthy() -> bool:
+        return ops.wait_healthy(port=_gateway_port(env), host=_gateway_host(env))
+
+    def action() -> tuple[str, None]:
+        before = qs.release_link(root)
+        before_previous = qs.release_link(root, qs.PREVIOUS_LINK)
+        before_env: bytes | None = None
+        if env_file.is_file():
+            try:
+                before_env, _ = qs.service_env._read_regular(env_file)
+            except qs.service_env.ServiceEnvError:
+                before_env = None
+        env_changed = False
+
+        def restore_links() -> None:
+            if before is not None:
+                qs.switch_current(root, before[0])
+            if before_previous is not None:
+                qs.set_link(root, qs.PREVIOUS_LINK, before_previous[0])
+            elif (root / qs.PREVIOUS_LINK).is_symlink():
+                (root / qs.PREVIOUS_LINK).unlink()
+
+        def restore_env() -> str:
+            if not env_changed or before_env is None:
+                return ""
+            try:
+                cur_bytes, cur_info = qs.service_env._read_regular(env_file)
+                qs.service_env._replace_if_changed(
+                    env_file, cur_bytes, cur_info, qs.service_env._decode(before_env),
+                )
+            except (qs.service_env.ServiceEnvError, OSError) as exc:
+                return f" ({env_file.name} non restauré : {exc})"
+            return ""
+
+        def rollback_message(reason: str, *, restart_failed: str = "", back: bool | None = None) -> str:
+            env_note = restore_env()
+            if before is None:
+                return (
+                    f"{reason} avec {target.name}{env_note}"
+                    " — consultez « evaruntime logs -n 100 »"
+                )
+            if restart_failed:
+                return (
+                    f"{reason} avec {target.name} : retour à {before[0].name}, "
+                    f"mais {restart_failed}{env_note} — consultez « evaruntime logs -n 100 »"
+                )
+            suffix = "" if back else ", qui ne répond pas non plus"
+            return (
+                f"{reason} avec {target.name} : retour à {before[0].name}{suffix}{env_note}"
+                " — consultez « evaruntime logs -n 100 »"
+            )
+
+        qs.switch_keeping_previous(root, target)
+        try:
+            env_changed = qs.publish_runtime_env(env_file, env.layout.binary, min_build=floor)
+        except (qs.QuickstartError, OSError) as exc:
+            restore_links()
+            raise qs.QuickstartError(f"{exc} (liens restaurés)") from exc
+
+        try:
+            ops.service_restart()
+        except ops.OpsError as exc:
+            restore_links()
+            restart_failed = ""
+            if before is not None:
+                try:
+                    ops.service_restart()
+                except ops.OpsError as back_exc:
+                    restart_failed = f"redémarrage après retour arrière impossible ({back_exc})"
+            raise qs.QuickstartError(
+                rollback_message(f"redémarrage impossible ({exc})", restart_failed=restart_failed, back=True)
+            ) from exc
+
+        if healthy():
+            return f"current → {target.name}, service redémarré, /health OK", None
+        if before is None:
+            raise qs.QuickstartError(rollback_message("la gateway ne répond pas sur /health"))
+        restore_links()
+        env_note = restore_env()
+        try:
+            ops.service_restart()
+        except ops.OpsError as back_exc:
+            raise qs.QuickstartError(
+                f"la gateway ne répond pas sur /health avec {target.name} : retour à {before[0].name}, "
+                f"mais redémarrage impossible ({back_exc}){env_note} — consultez « evaruntime logs -n 100 »"
+            ) from back_exc
+        back = healthy()
+        raise qs.QuickstartError(
+            f"la gateway ne répond pas sur /health avec {target.name} : retour à {before[0].name}"
+            + ("" if back else ", qui ne répond pas non plus")
+            + env_note
+            + " — consultez « evaruntime logs -n 100 »"
+        )
+    _step("Bascule", action)
+
+
+def _prune_step(env: _Env) -> None:
+    """Ménage des anciennes releases officielles ; un échec n'annule pas la mise à jour."""
+    try:
+        removed = qs.prune_releases(env.layout.runtime_root)
+    except OSError as exc:
+        _notice(f"Anciennes releases non supprimées ({exc}) : à faire à la main sous {env.layout.runtime_root}")
+        return
+    if removed:
+        console.print(f"Anciennes releases supprimées : {', '.join(removed)}", soft_wrap=True)
+        _journal(f"Anciennes releases supprimées : {', '.join(removed)}")
+
+
+def _update(env: _Env, *, check: bool) -> str:
+    """`runtime update` ; rend la phrase de conclusion (aussi publiée à la console)."""
+    root = env.layout.runtime_root
+    host = _host_step(env)
+    current = qs.release_link(root)
+    # Garder le backend en place (un cuda-12.8 choisi exprès le reste) ; une
+    # compilation locale repasse par la règle automatique.
+    requested = current[1].backend if current is not None and not current[1].local else runtime_pins.BACKEND_AUTO
+    if requested not in runtime_pins.BACKEND_CHOICES:
+        requested = runtime_pins.BACKEND_AUTO
+
+    def resolve() -> tuple[str, runtime_pins.RuntimePin]:
+        transport = _github_transport(env)
+        candidates = asyncio.run(runtime_update.latest_releases(transport))
+        skipped: list[str] = []
+        for candidate in candidates:
+            selection = qs.select_for_host(host, requested, allow_no_gpu=env.allow_no_gpu, pins=candidate.pins)
+            if selection.pin is None:
+                skipped.append(candidate.release.tag)
+                continue
+            chosen = asyncio.run(runtime_update.with_commit(candidate, transport))
+            pin = qs.select_for_host(host, requested, allow_no_gpu=env.allow_no_gpu, pins=chosen.pins).pin
+            if pin is None:
+                raise qs.QuickstartError(f"sélection incohérente pour {chosen.release.tag}")
+            note = f" · {', '.join(skipped)} sans binaire pour cet hôte, ignorée(s)" if skipped else ""
+            return f"{chosen.release.tag} du {chosen.published_at[:10]} · {selection.reason}{note}", pin
+        raise qs.QuickstartError(
+            f"aucune des {len(candidates)} dernières releases ne publie de binaire pour cet hôte "
+            f"({requested}) : {selection.reason}"
+        )
+    pin = _step("Dernière release llama.cpp", resolve)
+
+    installed = current[0].name if current is not None else "aucune"
+    if (
+        current is not None and not current[1].local
+        and current[1].backend == pin.backend and current[1].release.build >= pin.release.build
+    ):
+        message = f"Déjà à jour : {installed}"
+        console.print(message)
+        return message
+    if check:
+        message = (
+            f"Disponible : {pin.release_name} (installée : {installed}) — "
+            "« evaruntime runtime update » pour basculer"
+        )
+        console.print(message, soft_wrap=True)
+        return message
+    floor = int(env.settings.llama_server_min_build)
+    if floor > pin.release.build:
+        _fail(f"LLAMA_SERVER_MIN_BUILD={floor} dépasse {pin.release.tag} : la gateway refuserait de démarrer", 1)
+
+    probe = partial(qs.run_probe, user=env.layout.service_user)
+
+    def install() -> tuple[str, qs.RuntimeOutcome]:
+        measure = partial(qs.staged_bytes, root, qs.staging_names(root))
+        with _download_progress(
+            pin.release_name, pin.download_bytes, measure,
+            then=f"{pin.release_name} : extraction et vérification…",
+        ):
+            outcome = qs.install_prebuilt(
+                pin, root, probe=probe, transport=qs.runtime_transport(env.proxy), switch=False,
+            )
+        state = "installée" if outcome.installed else "déjà présente"
+        return f"{pin.release_name} {state} à côté de {installed} · {outcome.version}", outcome
+    outcome = _step(f"Runtime llama.cpp {pin.release.tag}", install)
+    _flags_step(env, outcome.release, probe)
+    _switch_step(env, outcome.release)
+    _prune_step(env)
+    message = (
+        f"llama.cpp {pin.release_name} actif (précédente : {installed}, "
+        "« evaruntime runtime rollback » pour y revenir)"
+    )
+    console.print(message, soft_wrap=True)
+    return message
+
+
+def _rollback(env: _Env) -> str:
+    root = env.layout.runtime_root
+    probe = partial(qs.run_probe, user=env.layout.service_user)
+
+    def find() -> tuple[str, Path]:
+        found = qs.release_link(root, qs.PREVIOUS_LINK)
+        if found is None:
+            raise qs.QuickstartError("aucune release précédente (lien previous absent) : rien à restaurer")
+        target, name = found
+        if not target.is_dir():
+            raise qs.QuickstartError(f"{target.name} a été supprimée : rien à restaurer")
+        floor = int(env.settings.llama_server_min_build)
+        if floor > name.release.build:
+            raise qs.QuickstartError(
+                f"LLAMA_SERVER_MIN_BUILD={floor} dépasse {name.release.tag} : la gateway refuserait de démarrer"
+            )
+        return f"{target.name} · {qs.verify_release(target, probe, name.backend, name.release)}", target
+    target = _step("Release précédente", find)
+    _flags_step(env, target, probe)
+    _switch_step(env, target)
+    message = f"llama.cpp {target.name} de nouveau actif"
+    console.print(message)
+    return message
+
+
+def _console_request(directory: Path) -> None:
+    """
+    Exécute la demande déposée par la console (unité root `evaruntime-runtime-update`).
+
+    La demande est consommée AVANT tout le reste : un échec, même au chargement
+    de la configuration, ne fait pas relancer l'unité en boucle. L'avancement
+    et la conclusion sont publiés dans `status.json`.
+    """
+    global _JOURNAL, _JOURNAL_CALLBACK
+    try:
+        action, started = runtime_channel.take_request_and_start(directory)
+    except runtime_channel.ChannelError as exc:
+        _fail(str(exc), 1)
+    _JOURNAL = []
+
+    def publish(state: str, message: str = "", finished: str | None = None) -> None:
+        try:
+            runtime_channel.publish_status(
+                directory, action=action, state=state, started_at=started,
+                steps=list(_JOURNAL or []), message=message, finished_at=finished,
+            )
+        except (runtime_channel.ChannelError, OSError) as exc:
+            err_console.print(f"status.json non publié : {escape(str(exc))}", soft_wrap=True)
+
+    def publish_running() -> None:
+        publish(runtime_channel.STATE_RUNNING)
+
+    _JOURNAL_CALLBACK = publish_running
+    code, message = 0, ""
+    try:
+        try:
+            env = _load_env(downloads=action == runtime_channel.ACTION_UPDATE)
+            with _update_lock(env.layout.runtime_root):
+                message = _update(env, check=False) if action == runtime_channel.ACTION_UPDATE else _rollback(env)
+        except typer.Exit as exc:
+            code = int(exc.exit_code or 0)
+        except Exception as exc:  # noqa: BLE001 — l'unité doit publier un statut final quoi qu'il arrive
+            code = 1
+            _JOURNAL_CALLBACK = None
+            _journal(f"Erreur inattendue : {type(exc).__name__} — journalctl -u evaruntime-runtime-update")
+            err_console.print_exception()
+        if code != 0 and not message:
+            message = next((line for line in reversed(_JOURNAL) if line.startswith(("✗", "Erreur"))), "échec")
+        publish(
+            runtime_channel.STATE_SUCCEEDED if code == 0 else runtime_channel.STATE_FAILED,
+            message, runtime_channel.now_iso(),
+        )
+    finally:
+        _JOURNAL_CALLBACK = None
+        _JOURNAL = None
+    if code:
+        raise typer.Exit(code)
 
 
 # ── models ────────────────────────────────────────────────────────────────────

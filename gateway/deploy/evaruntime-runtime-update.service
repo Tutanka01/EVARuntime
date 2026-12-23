@@ -1,0 +1,33 @@
+[Unit]
+Description=Mise à jour du runtime llama.cpp demandée depuis la console EVARuntime
+Documentation=https://github.com/Tutanka01/EVARuntime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root : pose la release sous /opt/llama.cpp, publie LLAMA_SERVER_BIN dans
+# /etc/llm-gateway/env et redémarre llm-gateway. La demande ne porte qu'une
+# action (update | rollback) : ni version, ni URL, ni chemin ne viennent de la
+# gateway. Les sondes du binaire tournent sous l'identité du service.
+# install.sh / update.sh remplacent /usr/local/bin par BIN_DIR et
+# /var/lib/llm-gateway/runtime-update par RUNTIME_UPDATE_DIR.
+ExecStart="/usr/local/bin/evaruntime" runtime update --from-console "/var/lib/llm-gateway/runtime-update"
+
+# Téléchargement (~1 Gio en CUDA), vérification, redémarrage et /health.
+TimeoutStartSec=45min
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+SyslogIdentifier=evaruntime-runtime-update

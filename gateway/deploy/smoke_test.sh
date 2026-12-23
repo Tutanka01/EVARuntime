@@ -36,7 +36,7 @@
 #               token vert en direct peut donc rester invisible côté client
 #               derrière un nginx mal configuré.
 #
-# --admin-url : plan de CONTRÔLE (création/retrait de l'identité éphémère,
+# --admin-url : plan de CONTRÔLE (création/révocation de la clé éphémère,
 #               chargement du modèle, lecture du log d'usage, `/ready`).
 #               Il vise la gateway EN DIRECT par défaut, volontairement :
 #                 * le secret admin n'a aucune raison de traverser la façade ;
@@ -52,10 +52,13 @@
 #     `node_agent/deploy/install-agent.sh`).
 #   * `printf` est le builtin bash : la ligne écrite dans le fichier de
 #     configuration curl n'atteint jamais la table des processus.
-#   * L'identité éphémère est nettoyée par un `trap` sur EXIT/INT/TERM/HUP. Une
-#     identité de smoke test qui survit à un échec est une porte d'entrée
-#     résiduelle : le nettoyage est idempotent et s'exécute même en cas
-#     d'interruption.
+#   * Le compte technique `evaruntime-smoke` est PERMANENT et réutilisé : un
+#     compte jetable par exécution laissait à chaque mise à jour une ligne
+#     `anonymized-user:<id>` de plus (l'anonymisation conserve la ligne).
+#     Seule la clé est éphémère : révoquée par un `trap` sur EXIT/INT/TERM/HUP,
+#     de façon idempotente. Une clé qui survit est une porte d'entrée
+#     résiduelle : elle expire donc d'elle-même après 24 h, même si le trap
+#     n'a pas pu s'exécuter (SIGKILL, coupure).
 #   * Le rapport ne contient ni clé, ni préfixe de clé, ni contenu généré :
 #     seulement des compteurs et des durées.
 #
@@ -72,8 +75,9 @@
 #      même pas été tentée.
 #   4  TTFT au-dessus du seuil AVEC --fail-on-ttft, alors que la génération est
 #      fonctionnelle. Séparé de 1 à dessein (§11 du plan de consolidation).
-#   5  Identité éphémère non créée, ou non nettoyée. Un 5 après un succès
-#      fonctionnel signale une identité résiduelle à retirer À LA MAIN.
+#   5  Compte technique ou clé éphémère non créés, ou clé non révoquée. Un 5
+#      après un succès fonctionnel signale une clé résiduelle à révoquer À LA
+#      MAIN.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -173,7 +177,7 @@ Options :
   -h, --help               Cette aide
 
 Exit codes : 0 succès, 1 échec fonctionnel, 2 erreur d'usage, 3 préflight,
-4 seuil TTFT dépassé (avec --fail-on-ttft), 5 identité éphémère résiduelle,
+4 seuil TTFT dépassé (avec --fail-on-ttft), 5 clé éphémère résiduelle,
 6 modèle de recette non déchargé.
 EOF
 }
@@ -294,8 +298,8 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evaruntime-smoke.XXXXXX")"
 chmod 700 "$TMP_DIR"
 : > "$TMP_DIR/curl.err"
 
-SMOKE_USER="evaruntime-smoke-$(date +%Y%m%d-%H%M%S)-$$"
-IDENTITY_ARMED=false
+# Même nom que `bootstrap/first_token.py` et `database.SMOKE_USERNAME`.
+SMOKE_USER="evaruntime-smoke"
 IDENTITY_CLEANED=false
 CLEANUP_FAILED=false
 UNLOAD_FAILED=false
@@ -333,7 +337,7 @@ unload_model() {
 }
 
 cleanup_identity() {
-    [[ "$IDENTITY_ARMED" == true ]] || return 0
+    [[ -n "$KEY_PREFIX" ]] || return 0
     [[ "$IDENTITY_CLEANED" != true ]] || return 0
     IDENTITY_CLEANED=true
 
@@ -341,30 +345,18 @@ cleanup_identity() {
     if [[ -o errexit ]]; then restore_errexit=true; fi
     set +e
 
-    # DELETE /admin/keys/{prefix} répond 404 si la clé est déjà révoquée ;
-    # DELETE /admin/users/{u} répond 200 (already_anonymized) si l'utilisateur
-    # l'est déjà, et 404 s'il n'a jamais existé. Les deux sont donc rejouables.
-    if [[ -n "$KEY_PREFIX" ]]; then
-        code="$(admin_call DELETE "/admin/keys/$KEY_PREFIX" "$TMP_DIR/cleanup-key.json" "$ADMIN_TIMEOUT")"
-        case "$code" in
-            200|404) ;;
-            *) CLEANUP_FAILED=true; fail "Révocation de la clé éphémère : HTTP ${code:-<aucune réponse>}" ;;
-        esac
-    fi
-    # L'anonymisation révoque de toute façon TOUTES les clés du compte : c'est le
-    # filet de sécurité si le préfixe n'a pas pu être relevé.
-    code="$(admin_call DELETE "/admin/users/$SMOKE_USER" "$TMP_DIR/cleanup-user.json" "$ADMIN_TIMEOUT")"
+    # DELETE /admin/keys/{prefix} répond 404 si la clé est déjà révoquée : l'appel
+    # est rejouable. Le compte technique, sans clé active, reste en place.
+    code="$(admin_call DELETE "/admin/keys/$KEY_PREFIX" "$TMP_DIR/cleanup-key.json" "$ADMIN_TIMEOUT")"
     case "$code" in
-        200|404) ;;
-        *) CLEANUP_FAILED=true; fail "Anonymisation de l'utilisateur éphémère : HTTP ${code:-<aucune réponse>}" ;;
+        200|404) info "Clé éphémère révoquée (compte technique $SMOKE_USER conservé)." ;;
+        *)
+            CLEANUP_FAILED=true
+            fail "Révocation de la clé éphémère : HTTP ${code:-<aucune réponse>}"
+            fail "CLÉ RÉSIDUELLE — révoquez-la à la main (elle expire sinon sous 24 h) :"
+            fail "  evaruntime list-keys $SMOKE_USER, puis evaruntime revoke-key PRÉFIXE"
+            ;;
     esac
-
-    if [[ "$CLEANUP_FAILED" == true ]]; then
-        fail "IDENTITÉ RÉSIDUELLE — retirez-la à la main :"
-        fail "  curl -X DELETE -H 'Authorization: Bearer <ADMIN_SECRET>' $ADMIN_URL/admin/users/$SMOKE_USER"
-    else
-        info "Identité éphémère nettoyée (clé révoquée, utilisateur anonymisé)."
-    fi
 
     if [[ "$restore_errexit" == true ]]; then set -e; fi
     return 0
@@ -376,7 +368,7 @@ on_exit() {
     set +e
     cleanup_identity
     unload_model
-    # Une identité résiduelle ne doit jamais passer pour un succès.
+    # Une clé résiduelle ne doit jamais passer pour un succès.
     if [[ "$CLEANUP_FAILED" == true && $rc -eq 0 ]]; then
         rc=$EXIT_IDENTITY
     fi
@@ -421,13 +413,18 @@ Commandes, toutes sans etat et sans reseau :
   get FILE KEY         extrait un champ scalaire d'une reponse JSON ;
   pick-model FILE      choisit le plus petit modele active du registre ;
   is-loaded FILE ID    indique si le modèle spécifié est chargé ; renvoie "true" ou "false".
-  usage-count FILE M   compte les entrees du log d'usage pour le modele M ;
+  usage-last-id FILE   plus grand id du log d'usage (0 s'il est vide) ;
+  usage-count FILE M I compte les entrees d'id > I imputees au modele M ;
+  user-body NAME       corps de creation du compte technique ;
+  user-restore-body    corps de remise en etat du compte technique ;
+  key-body             corps de creation de la cle, expiration a 24 h ;
   request-body M P N   construit le corps JSON de la requete de generation ;
   report-json          convertit des lignes cle=valeur (stdin) en document JSON.
 
 Aucun contenu genere et aucune cle n'est jamais imprime : seuls des
 identifiants, des compteurs et des durees le sont.
 """
+import datetime
 import json
 import sys
 import time
@@ -667,9 +664,34 @@ def cmd_is_loaded():
     return 0
 
 
+def _entry_id(entry):
+    try:
+        return int(entry.get("id") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def cmd_usage_last_id():
+    """Repere pris AVANT la generation ; echoue si la reponse est illisible."""
+    try:
+        data = _load(sys.argv[2])
+    except (OSError, ValueError):
+        return 1
+    if not isinstance(data, list):
+        return 1
+    sys.stdout.write("%d\n" % max([_entry_id(entry) for entry in data] + [0]))
+    return 0
+
+
 def cmd_usage_count():
-    """Entrees du log d'usage imputees au modele exerce, avec des tokens."""
+    """
+    Entrees du log d'usage imputees au modele exerce, avec des tokens.
+
+    Le compte technique est partage entre les executions : seules les entrees
+    posterieures au repere prouvent que CETTE generation a ete comptabilisee.
+    """
     count = 0
+    after_id = int(sys.argv[4])
     try:
         data = _load(sys.argv[2])
     except (OSError, ValueError):
@@ -680,6 +702,8 @@ def cmd_usage_count():
             if not isinstance(entry, dict):
                 continue
             if model and str(entry.get("model") or "") != model:
+                continue
+            if _entry_id(entry) <= after_id:
                 continue
             try:
                 if int(entry.get("total_tokens") or 0) <= 0:
@@ -704,12 +728,31 @@ def cmd_request_body():
     return 0
 
 
+# Limites explicites : les defauts de l'operateur (quota mensuel notamment)
+# finiraient par bloquer un compte reutilise a chaque mise a jour.
+_SMOKE_LIMITS = {"rpm_limit": 60, "monthly_token_limit": 0}
+
+
 def cmd_user_body():
     body = {
         "username": sys.argv[2],
-        "notes": "Identite ephemere de smoke test (COR-006), anonymisee en fin d'execution.",
+        "notes": "Compte technique des recettes EVARuntime, reutilise a chaque execution.",
     }
+    body.update(_SMOKE_LIMITS)
     sys.stdout.write(json.dumps(body, ensure_ascii=True))
+    return 0
+
+
+def cmd_user_restore_body():
+    body = {"is_active": True}
+    body.update(_SMOKE_LIMITS)
+    sys.stdout.write(json.dumps(body, ensure_ascii=True))
+    return 0
+
+
+def cmd_key_body():
+    expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)
+    sys.stdout.write(json.dumps({"name": "smoke-test", "expires_at": expires.isoformat()}))
     return 0
 
 
@@ -753,7 +796,7 @@ _VERDICTS = {
     "2": "ERREUR D'USAGE",
     "3": "ÉCHEC DE PRÉFLIGHT",
     "4": "SEUIL TTFT DÉPASSÉ",
-    "5": "IDENTITÉ ÉPHÉMÈRE RÉSIDUELLE",
+    "5": "CLÉ ÉPHÉMÈRE RÉSIDUELLE",
 }
 
 # (clé, libellé, suffixe, valeur par défaut)
@@ -762,7 +805,7 @@ _REPORT_ROWS = (
     ("base_url", "URL publique", "", ""),
     ("admin_url", "URL de contrôle", "", ""),
     ("model", "Modèle exercé", "", "<non résolu>"),
-    ("identity", "Identité éphémère", "", "<non créée>"),
+    ("identity", "Compte technique", "", "<non créée>"),
     ("http_code", "Statut HTTP génération", "", "-"),
     ("headers_ms", "Temps jusqu'aux en-têtes", " ms", "-"),
     ("ttft_ms", "TTFT (1er delta utile)", " ms", "-"),
@@ -808,9 +851,12 @@ _COMMANDS = {
     "get": cmd_get,
     "pick-model": cmd_pick_model,
     "is-loaded": cmd_is_loaded,
+    "usage-last-id": cmd_usage_last_id,
     "usage-count": cmd_usage_count,
     "request-body": cmd_request_body,
     "user-body": cmd_user_body,
+    "user-restore-body": cmd_user_restore_body,
+    "key-body": cmd_key_body,
     "report-json": cmd_report_json,
     "report-human": cmd_report_human,
 }
@@ -887,7 +933,7 @@ emit_report() {
 }
 
 # Nettoie AVANT d'imprimer, pour que le rapport reflète l'état réel de
-# l'identité éphémère et que l'exit code annoncé soit celui rendu au shell.
+# la clé éphémère et que l'exit code annoncé soit celui rendu au shell.
 finish() {
     local code="$1"
     cleanup_identity
@@ -972,23 +1018,27 @@ fi
 put model "$MODEL_ID"
 info "Modèle exercé : $MODEL_ID"
 
-# ── 4. Identité éphémère ──────────────────────────────────────────────────────
+# ── 4. Compte technique et clé éphémère ───────────────────────────────────────
 
-section "4/8  Création de l'identité éphémère"
+section "4/8  Compte technique et clé éphémère"
 helper user-body "$SMOKE_USER" > "$TMP_DIR/user-create.json"
-
-# Armé AVANT l'appel : un timeout réseau qui aurait quand même créé la ligne
-# doit être nettoyé. Le nettoyage tolère un 404.
-IDENTITY_ARMED=true
 put identity "$SMOKE_USER"
 CODE="$(admin_call POST /admin/users "$TMP_DIR/user.json" "$ADMIN_TIMEOUT" "$TMP_DIR/user-create.json")"
+if [[ "$CODE" == "409" ]]; then
+    # Cas courant dès la deuxième exécution. Le compte est remis en état : une
+    # désactivation ou un quota posés depuis la console feraient passer une
+    # version saine pour une régression, donc un rollback.
+    helper user-restore-body > "$TMP_DIR/user-restore.json"
+    CODE="$(admin_call PATCH "/admin/users/$SMOKE_USER" "$TMP_DIR/user.json" "$ADMIN_TIMEOUT" "$TMP_DIR/user-restore.json")"
+    [[ "$CODE" != "200" ]] || CODE=201
+fi
 if [[ "$CODE" != "201" ]]; then
     put reason "identity_create_failed"
-    fail "POST /admin/users a répondu ${CODE:-<aucune réponse>} : identité de smoke test impossible."
+    fail "Compte technique $SMOKE_USER indisponible : HTTP ${CODE:-<aucune réponse>}."
     finish "$EXIT_IDENTITY"
 fi
 
-printf '{"name":"smoke-test"}\n' > "$TMP_DIR/key-create.json"
+helper key-body > "$TMP_DIR/key-create.json"
 CODE="$(admin_call POST "/admin/users/$SMOKE_USER/keys" "$TMP_DIR/key.json" "$ADMIN_TIMEOUT" "$TMP_DIR/key-create.json")"
 if [[ "$CODE" != "201" ]]; then
     put reason "identity_key_failed"
@@ -1016,7 +1066,7 @@ printf 'noproxy = "*"\nheader = "Authorization: Bearer %s"\n' "$SMOKE_KEY" > "$U
 chmod 600 "$USER_CONF"
 SMOKE_KEY=""
 unset SMOKE_KEY
-info "Identité éphémère créée (clé jamais imprimée ni passée en argument)."
+info "Clé éphémère créée (jamais imprimée ni passée en argument)."
 
 # ── 5. Chargement explicite du modèle ─────────────────────────────────────────
 # Chargement EXPLICITE, à ne pas confondre avec le pré-chauffage automatique du
@@ -1053,6 +1103,17 @@ fi
 
 section "6/8  Génération streamée (POST /v1/chat/completions, stream: true)"
 helper request-body "$MODEL_ID" "$PROMPT" "$MAX_TOKENS" > "$TMP_DIR/chat.json"
+
+# Repère du log d'usage AVANT la génération : le compte est réutilisé, une entrée
+# d'une exécution précédente ne doit pas valider celle-ci.
+USAGE_LAST_ID=""
+CODE="$(admin_call GET "/admin/usage?username=$SMOKE_USER&limit=10" "$TMP_DIR/usage.json" "$ADMIN_TIMEOUT")"
+[[ "$CODE" != "200" ]] || USAGE_LAST_ID="$(helper usage-last-id "$TMP_DIR/usage.json" 2>/dev/null || true)"
+if [[ ! "$USAGE_LAST_ID" =~ ^[0-9]+$ ]]; then
+    put reason "usage_log_missing"
+    fail "Log d'usage illisible avant la génération : HTTP ${CODE:-<aucune réponse>}."
+    finish "$EXIT_GENERATION"
+fi
 
 set +e
 curl --config "$USER_CONF" \
@@ -1124,7 +1185,7 @@ USAGE_DEADLINE=$(( $(date +%s) + USAGE_TIMEOUT ))
 while :; do
     CODE="$(admin_call GET "/admin/usage?username=$SMOKE_USER&limit=10" "$TMP_DIR/usage.json" "$ADMIN_TIMEOUT")"
     if [[ "$CODE" == "200" ]]; then
-        USAGE_ENTRIES="$(helper usage-count "$TMP_DIR/usage.json" "$MODEL_ID" 2>/dev/null || true)"
+        USAGE_ENTRIES="$(helper usage-count "$TMP_DIR/usage.json" "$MODEL_ID" "$USAGE_LAST_ID" 2>/dev/null || true)"
         [[ "$USAGE_ENTRIES" =~ ^[0-9]+$ ]] || USAGE_ENTRIES=0
         if [[ "$USAGE_ENTRIES" -gt 0 ]]; then
             break

@@ -69,7 +69,7 @@ def test_build_number_matches_the_tag():
 def test_apple_silicon_gets_metal():
     choice = select(system="Darwin", machine="arm64", glibc=None)
     assert choice.ok and choice.pin.backend == rp.BACKEND_METAL
-    assert choice.pin.assets[0].name == "llama-b13079-bin-macos-arm64.tar.gz"
+    assert choice.pin.assets[0].name == "llama-b13468-bin-macos-arm64.tar.gz"
 
 
 def test_intel_mac_is_refused_with_build_hint():

@@ -24,6 +24,9 @@ import type {
   ModelInspectResponse,
   ModelStatus,
   ReadinessResponse,
+  RuntimeActionResponse,
+  RuntimeLatest,
+  RuntimeStatus,
   StatusCodeStat,
   SystemHardwareResponse,
   TimeseriesBucket,
@@ -35,6 +38,7 @@ import type {
   UserPeriodMetric,
   UserRecord,
   UserUpdatePayload,
+  UserUsage,
 } from "../types/api";
 
 const TOKEN_STORAGE_KEY = "eva_admin_token";
@@ -209,6 +213,16 @@ export const api = {
     request<SystemHardwareResponse>("/admin/system/hardware"),
 
   getCluster: () => request<ClusterResponse>("/admin/cluster"),
+
+  getRuntime: () => request<RuntimeStatus>("/admin/runtime"),
+
+  getRuntimeLatest: () => request<RuntimeLatest>("/admin/runtime/latest"),
+
+  requestRuntimeAction: (action: "update" | "rollback") =>
+    request<RuntimeActionResponse>("/admin/runtime/actions", {
+      method: "POST",
+      body: { action },
+    }),
 
   /** Met un nœud en drain (true) ou l'en sort (false). Idempotent ; renvoie l'entrée du nœud. */
   setNodeDraining: (nodeId: string, draining: boolean) =>
@@ -440,6 +454,16 @@ export const api = {
     if (params.limit) qs.set("limit", String(params.limit));
     const query = qs.toString();
     return request<UsageEntry[]>(`/admin/usage${query ? `?${query}` : ""}`);
+  },
+
+  getUserUsage: (username: string, params: { from_date?: string; to_date?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.from_date) qs.set("from_date", params.from_date);
+    if (params.to_date) qs.set("to_date", params.to_date);
+    const query = qs.toString();
+    return request<UserUsage>(
+      `/admin/users/${encodeURIComponent(username)}/usage${query ? `?${query}` : ""}`
+    );
   },
 
   getUsageDaily: (params: { username?: string; from_date?: string; to_date?: string }) => {

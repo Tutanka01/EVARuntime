@@ -22,6 +22,7 @@ import socket
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -58,16 +59,18 @@ class Scenario:
         self.ready_status = 200
         self.chat = "ok"
         self.usage_entries = 1
+        self.previous_usage_entries = 0
         self.content_delay_s = 0.0
         self.hang_s = 0.0
         self.delete_key_status = 200
-        self.delete_user_status = 200
+        self.patch_user_status = 200
         self.load_status = 200
         self.unload_status = 200
         self.create_user_status = 201
         self.model_state = "unloaded"
         self.calls: list[tuple[str, str]] = []
         self.auth: dict[str, str] = {}
+        self.bodies: list[tuple[str, str, dict]] = []
         self.lock = threading.Lock()
 
     def record(self, method: str, path: str, auth: str) -> None:
@@ -172,7 +175,9 @@ def _make_handler(scenario: Scenario):
                      "username": (query.get("username") or [""])[0],
                      "prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13,
                      "duration_ms": 120, "status_code": 200, "request_id": "r"}
-                    for i in range(scenario.usage_entries)
+                    for i in range(1, 1 + scenario.previous_usage_entries + (
+                        scenario.usage_entries if scenario.seen("POST", "/v1/chat/completions") else 0
+                    ))
                 ]
                 self._json(200, entries)
             else:
@@ -182,6 +187,7 @@ def _make_handler(scenario: Scenario):
             parsed = urlparse(self.path)
             scenario.record("POST", self.path, self._auth())
             body = self._read_body()
+            scenario.bodies.append(("POST", parsed.path, body))
             if parsed.path == "/admin/users":
                 if scenario.create_user_status != 201:
                     self._json(scenario.create_user_status, {"detail": "refusé"})
@@ -203,13 +209,17 @@ def _make_handler(scenario: Scenario):
             else:
                 self._json(404, {"detail": "not found"})
 
+        def do_PATCH(self):
+            parsed = urlparse(self.path)
+            scenario.record("PATCH", self.path, self._auth())
+            scenario.bodies.append(("PATCH", parsed.path, self._read_body()))
+            self._json(scenario.patch_user_status, {"username": "evaruntime-smoke"})
+
         def do_DELETE(self):
             parsed = urlparse(self.path)
             scenario.record("DELETE", self.path, self._auth())
             if parsed.path.startswith("/admin/keys/"):
                 self._json(scenario.delete_key_status, {"message": "révoquée"})
-            elif parsed.path.startswith("/admin/users/"):
-                self._json(scenario.delete_user_status, {"status": "anonymized"})
             else:
                 self._json(404, {"detail": "not found"})
 
@@ -345,10 +355,12 @@ def combined(proc) -> str:
 
 
 def assert_identity_cleaned(gateway) -> None:
-    """L'utilisateur éphémère DOIT être anonymisé, quoi qu'il arrive."""
-    assert gateway.seen("DELETE", "/admin/users/evaruntime-smoke-"), (
-        "l'identité éphémère n'a pas été anonymisée : "
-        f"appels observés = {gateway.calls}"
+    """La clé éphémère DOIT être révoquée, et le compte technique conservé."""
+    assert gateway.seen("DELETE", f"/admin/keys/{KEY_PREFIX}"), (
+        f"la clé éphémère n'a pas été révoquée : appels observés = {gateway.calls}"
+    )
+    assert not gateway.seen("DELETE", "/admin/users/"), (
+        "anonymiser le compte de recette laisserait un anonymized-user de plus par exécution"
     )
 
 
@@ -525,6 +537,22 @@ def test_log_usage_absent_est_un_echec(gateway, env_file):
     assert_identity_cleaned(gateway)
 
 
+def test_l_usage_d_une_execution_precedente_ne_prouve_rien(gateway, env_file):
+    """Le compte est réutilisé : seule une entrée NOUVELLE prouve la comptabilisation."""
+    gateway.previous_usage_entries = 3
+    gateway.usage_entries = 0
+    proc = run_smoke(gateway, env_file)
+    assert proc.returncode == EXIT_GENERATION, combined(proc)
+    assert "usage_log_missing" in combined(proc)
+
+    # Contrôle positif : la même base, avec une entrée de plus.
+    gateway.calls.clear()
+    gateway.usage_entries = 1
+    proc = run_smoke(gateway, env_file, "--json")
+    assert proc.returncode == EXIT_OK, combined(proc)
+    assert json.loads(proc.stdout)["usage_entries"] == 1
+
+
 def test_chargement_de_modele_impossible_est_un_echec(gateway, env_file):
     gateway.load_status = 503
     proc = run_smoke(gateway, env_file)
@@ -650,20 +678,49 @@ def test_ttft_sous_le_seuil_ne_declenche_rien(gateway, env_file):
     assert proc.returncode == EXIT_OK, combined(proc)
 
 
-# ── Nettoyage de l'identité éphémère ──────────────────────────────────────────
+# ── Révocation de la clé éphémère ─────────────────────────────────────────────
 
-def test_cleanup_revoque_la_cle_et_anonymise_l_utilisateur(gateway, env_file):
+def test_cleanup_revoque_la_cle_et_conserve_le_compte_technique(gateway, env_file):
     proc = run_smoke(gateway, env_file)
     assert proc.returncode == EXIT_OK, combined(proc)
-    assert gateway.seen("DELETE", f"/admin/keys/{KEY_PREFIX}")
     assert_identity_cleaned(gateway)
+
+
+def test_le_compte_technique_est_reutilise_et_remis_en_etat(gateway, env_file):
+    """Dès la deuxième exécution, la création répond 409 : ce n'est pas un échec."""
+    gateway.create_user_status = 409
+    proc = run_smoke(gateway, env_file)
+    assert proc.returncode == EXIT_OK, combined(proc)
+    limites = {"rpm_limit": 60, "monthly_token_limit": 0}
+    corps = {(m, c): b for m, c, b in gateway.bodies}
+    creation = corps[("POST", "/admin/users")]
+    assert creation["username"] == "evaruntime-smoke"
+    assert limites.items() <= creation.items()
+    assert corps[("PATCH", "/admin/users/evaruntime-smoke")] == {"is_active": True, **limites}
+    assert_identity_cleaned(gateway)
+
+
+def test_la_cle_ephemere_expire_d_elle_meme(gateway, env_file):
+    """Filet si le piège n'a pas pu révoquer (SIGKILL, coupure)."""
+    assert run_smoke(gateway, env_file).returncode == EXIT_OK
+    corps = {c: b for m, c, b in gateway.bodies if m == "POST"}
+    expire = datetime.fromisoformat(corps["/admin/users/evaruntime-smoke/keys"]["expires_at"])
+    reste = expire - datetime.now(timezone.utc)
+    assert timedelta(hours=23) < reste <= timedelta(hours=24)
+
+
+def test_le_nom_du_compte_technique_est_le_meme_partout():
+    import database  # noqa: PLC0415
+    from bootstrap import first_token  # noqa: PLC0415
+
+    assert f'SMOKE_USER="{database.SMOKE_USERNAME}"\n' in SMOKE_SCRIPT.read_text(encoding="utf-8")
+    assert first_token.IDENTITY_USERNAME == database.SMOKE_USERNAME
 
 
 def test_cleanup_survit_a_un_echec_de_generation(gateway, env_file):
     gateway.chat = "no_content"
     proc = run_smoke(gateway, env_file)
     assert proc.returncode == EXIT_GENERATION
-    assert gateway.seen("DELETE", f"/admin/keys/{KEY_PREFIX}")
     assert_identity_cleaned(gateway)
 
 
@@ -705,15 +762,14 @@ def test_cleanup_survit_a_une_interruption(gateway, env_file):
 
 def test_cleanup_est_idempotent_meme_si_la_cle_est_deja_revoquee(gateway, env_file):
     gateway.delete_key_status = 404
-    gateway.delete_user_status = 404
     proc = run_smoke(gateway, env_file)
     # 404 = déjà nettoyé : toléré, le succès fonctionnel est préservé.
     assert proc.returncode == EXIT_OK, combined(proc)
 
 
 def test_echec_de_nettoyage_est_signale_par_un_exit_code_dedie(gateway, env_file):
-    """Une identité résiduelle ne doit jamais passer pour un succès."""
-    gateway.delete_user_status = 500
+    """Une clé résiduelle ne doit jamais passer pour un succès."""
+    gateway.delete_key_status = 500
     proc = run_smoke(gateway, env_file)
     assert proc.returncode == EXIT_IDENTITY, combined(proc)
     assert "RÉSIDUELLE" in combined(proc)
@@ -722,11 +778,11 @@ def test_echec_de_nettoyage_est_signale_par_un_exit_code_dedie(gateway, env_file
 
 def test_identite_non_creable_ne_tente_pas_de_generer(gateway, env_file):
     gateway.create_user_status = 409
+    gateway.patch_user_status = 500
     proc = run_smoke(gateway, env_file)
     assert proc.returncode == EXIT_IDENTITY, combined(proc)
+    assert not gateway.seen("POST", "/admin/users/evaruntime-smoke/keys")
     assert not gateway.seen("POST", "/v1/chat/completions")
-    # Armé avant l'appel : le nettoyage est tenté même si la création a échoué.
-    assert_identity_cleaned(gateway)
 
 
 # ── Absence de secret ─────────────────────────────────────────────────────────
@@ -817,7 +873,7 @@ def test_aide_sort_en_zero():
     assert proc.returncode == EXIT_OK
     assert "--no-unload" in proc.stdout
     for code in ("0 succès", "1 échec fonctionnel", "2 erreur d'usage",
-                 "3 préflight", "4 seuil TTFT", "5 identité", "6 modèle de recette"):
+                 "3 préflight", "4 seuil TTFT", "5 clé éphémère", "6 modèle de recette"):
         assert code in proc.stdout
 
 
@@ -1205,7 +1261,7 @@ def test_les_routes_exercees_existent_reellement():
         ("POST", "/admin/models/{model_id}/unload"),
         ("GET", "/admin/usage"),
         ("DELETE", "/admin/keys/{key_prefix}"),
-        ("DELETE", "/admin/users/{username}"),
+        ("PATCH", "/admin/users/{username}"),
         ("POST", "/v1/chat/completions"),
     }
     available = set(_iter_app_routes(main.app))
@@ -1235,8 +1291,11 @@ def test_les_champs_consommes_par_la_recette_existent():
 
     assert {"api_key", "key_prefix"} <= set(schemas.KeyCreateResponse.model_fields)
     assert {"id", "enabled", "vram_gb"} <= set(schemas.ModelStatusResponse.model_fields)
-    assert {"model", "total_tokens"} <= set(schemas.UsageEntry.model_fields)
-    assert {"username", "notes"} <= set(schemas.UserCreate.model_fields)
+    assert {"id", "model", "total_tokens"} <= set(schemas.UsageEntry.model_fields)
+    limites = {"rpm_limit", "monthly_token_limit"}
+    assert {"username", "notes"} | limites <= set(schemas.UserCreate.model_fields)
+    assert {"is_active"} | limites <= set(schemas.UserUpdate.model_fields)
+    assert {"name", "expires_at"} <= set(schemas.KeyCreate.model_fields)
 
     # `/ready` doit continuer d'exposer `level` et, en échec, `reason`.
     failing = readiness.ReadinessReport(
