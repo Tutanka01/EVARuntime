@@ -151,7 +151,7 @@ curl -s -X POST "$GW/admin/users" \
 | Paramètre | Défaut | Description |
 |-----------|--------|-------------|
 | `rpm_limit` | 20 | Requêtes par minute maximum |
-| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué sur une fenêtre glissante de 30 jours : tout dépassement retourne 429 jusqu'à ce que la consommation repasse sous la limite |
+| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429) |
 | `email` | — | Email institutionnel (optionnel) |
 | `notes` | — | Notes libres pour l'admin |
 

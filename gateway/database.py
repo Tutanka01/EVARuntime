@@ -1269,6 +1269,23 @@ def _record_quota_usage(user_id: int, tokens: int) -> None:
         entry[0] += tokens
 
 
+def quota_logged_counter(user_id: int) -> int:
+    """Compteur monotone des tokens écrits par ce processus pour `user_id`."""
+    return _quota_logged.get(user_id, 0)
+
+
+def quota_used_live(user_id: int, base_used: int, base_logged: int) -> int:
+    """
+    Total de quota courant sans I/O : cache mémoire si présent, sinon le
+    relevé de départ augmenté des écritures survenues depuis.
+    """
+    entry = _quota_totals.get(user_id)
+    if entry is not None:
+        return entry[0]
+    delta = _quota_logged.get(user_id, 0) - base_logged
+    return base_used + max(0, delta)
+
+
 async def tokens_used_for_quota(user_id: int) -> int:
     """
     `tokens_used_last_30_days` pour le contrôle de quota, servi depuis la
