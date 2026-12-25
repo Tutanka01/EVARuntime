@@ -1095,6 +1095,8 @@ export interface DraftCandidate {
   family: string | null;
   /** Hugging Face : table revue, dépôt saisi, ou recherche par éditeur et famille. */
   provenance: "curated" | "operator" | "discovered" | null;
+  /** Type de speculative decoding attendu par ce fichier. */
+  spec_type?: "draft" | "mtp" | "eagle3" | "dflash" | "dflash2";
 }
 
 export interface AdvancedDraftOption {

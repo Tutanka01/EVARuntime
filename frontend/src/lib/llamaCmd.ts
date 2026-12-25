@@ -183,6 +183,11 @@ export function isDraftFileType(t: SpeculativeType | "disabled"): boolean {
   return t === "draft" || t === "eagle3" || t === "dflash" || t === "dflash2";
 }
 
+/** Types qui acceptent un fichier draft GGUF (DRAFT_CAPABLE_SPEC_TYPES côté gateway). */
+export function isDraftCapableType(t: SpeculativeType | "disabled"): boolean {
+  return isDraftFileType(t) || t === "mtp";
+}
+
 /** Valeurs par défaut des réglages draft (SPEC_FIELD_DEFAULTS côté gateway). */
 export const SPEC_DRAFT_DEFAULTS = { draft_max: 16, draft_min: 0, draft_p_min: 0 } as const;
 

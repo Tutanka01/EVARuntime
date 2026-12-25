@@ -1689,6 +1689,19 @@
             "title": "Size Ratio",
             "type": "number"
           },
+          "spec_type": {
+            "default": "draft",
+            "description": "Type de speculative decoding attendu par ce fichier (draft, mtp compagnon, eagle3, dflash, dflash2).",
+            "enum": [
+              "draft",
+              "mtp",
+              "eagle3",
+              "dflash",
+              "dflash2"
+            ],
+            "title": "Spec Type",
+            "type": "string"
+          },
           "useful": {
             "title": "Useful",
             "type": "boolean"
