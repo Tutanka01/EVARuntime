@@ -575,8 +575,11 @@ tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à parti
 token 5. Le conseiller applique cette règle sur les en-têtes GGUF : les fichiers
 de `ALLOWED_MODEL_DIRS` (sans les projecteurs ni les shards suivants), et, pour
 Hugging Face, l'en-tête lu à distance par plages, avant tout téléchargement. Un
-draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Les
-dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
+draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Chaque
+candidat local porte aussi son `spec_type` (`draft`, `mtp` compagnon, `eagle3`,
+`dflash` ou `dflash2`) déduit de l'en-tête et du nom de fichier, pour que
+l'application et la console sélectionnent le bon `--spec-type` côté llama-server.
+Les dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
 aucune conversion de tiers n'est retenue d'office.
 
 **Au-delà des familles connues.** La recherche sur Hugging Face part de trois

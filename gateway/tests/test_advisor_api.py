@@ -81,6 +81,7 @@ def test_rapport_complet(setup) -> None:
     assert body["usage"]["significant"] is True
     assert body["config"]["per_request_ctx"] == 8192
     assert [d["label"] for d in body["drafts"]["local"]] == ["qwen3-0.6b.gguf"]
+    assert body["drafts"]["local"][0]["spec_type"] == "draft"
     assert body["memory"]["fits"] is True
     # Le plafond du cache de prompt (défaut de llama-server) traverse le schéma
     # de réponse : la console l'affiche hors empreinte.

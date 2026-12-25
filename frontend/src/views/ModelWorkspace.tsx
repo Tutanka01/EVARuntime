@@ -17,7 +17,7 @@ import {
   formatParamValue,
 } from "../lib/advice";
 import { formatDateTime, formatExactInt, formatGb, formatMs, formatPct } from "../lib/format";
-import { buildLlamaCommandPreview, isDraftFileType } from "../lib/llamaCmd";
+import { buildLlamaCommandPreview } from "../lib/llamaCmd";
 import type {
   AdviceFinding,
   AdvicePatch,
@@ -582,10 +582,13 @@ export function ModelWorkspace({
               <Card
                 title="Accélération — speculative decoding"
                 aside={
-                  live?.speculative_acceptance_ratio != null ? (
-                    <Badge tone="ok">acceptation {formatPct(live.speculative_acceptance_ratio)}</Badge>
-                  ) : advice.config.speculative ? (
-                    <Badge tone="accent">{advice.config.speculative.type}</Badge>
+                  advice.config.speculative ? (
+                    <div className="flex items-center gap-1.5">
+                      <SpeculativeBadge speculative={advice.config.speculative} />
+                      {live?.speculative_acceptance_ratio != null && (
+                        <Badge tone="ok">acceptation {formatPct(live.speculative_acceptance_ratio)}</Badge>
+                      )}
+                    </div>
                   ) : (
                     <Badge tone="neutral">inactif</Badge>
                   )
@@ -596,16 +599,17 @@ export function ModelWorkspace({
                   advice={advice}
                   busy={locked}
                   searchRequest={hubSearch}
-                  onUseDraft={(patch, label) =>
-                    setApplyTarget(
-                      synthesizedFinding(
-                        patch,
-                        isDraftFileType(patch.speculative?.type ?? "disabled")
-                          ? `Utiliser ${label} comme draft`
-                          : `Activer le speculative decoding ${label}`
-                      )
-                    )
-                  }
+                  onUseDraft={(patch, label) => {
+                    const nextSpec = patch.speculative;
+                    const title = !nextSpec
+                      ? "Désactiver le speculative decoding"
+                      : nextSpec.draft_path
+                        ? nextSpec.type === "mtp"
+                          ? `Utiliser ${label} comme tête MTP`
+                          : `Utiliser ${label} comme draft`
+                        : `Activer le speculative decoding ${label}`;
+                    setApplyTarget(synthesizedFinding(patch, title));
+                  }}
                   onDownloaded={reload}
                   onNotify={onNotify}
                 />
@@ -787,6 +791,12 @@ export function ModelWorkspace({
                       : "désactivé"
                   }
                 />
+                {advice.config.speculative?.draft_path && (
+                  <Row
+                    label="draft"
+                    value={formatParamValue(advice.config.speculative.draft_path)}
+                  />
+                )}
                 {showCmd && (
                   <pre className="mt-2.5 px-2.5 py-2 rounded-md bg-[var(--bg-terminal)] text-[10.5px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-all">
                     {command}

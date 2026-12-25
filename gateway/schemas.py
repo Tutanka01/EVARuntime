@@ -1385,6 +1385,13 @@ class DraftCandidateResponse(BaseModel):
         description="Candidat Hugging Face : table revue (curated), dépôt saisi (operator) "
                     "ou recherche par éditeur et famille (discovered). Null sur disque.",
     )
+    spec_type: Literal["draft", "mtp", "eagle3", "dflash", "dflash2"] = Field(
+        "draft",
+        description=(
+            "Type de speculative decoding attendu par ce fichier "
+            "(draft, mtp compagnon, eagle3, dflash, dflash2)."
+        ),
+    )
 
 
 class AdvancedDraftOptionResponse(BaseModel):
