@@ -258,14 +258,26 @@ def test_speculative_cross_field_rejection():
     with pytest.raises(ValueError):
         SpeculativeParams(type="draft")  # draft_path manquant
     with pytest.raises(ValueError):
-        SpeculativeParams(type="mtp", draft_path=Path("/models/d.gguf"))
+        SpeculativeParams(type="dflash2")  # draft_path manquant
+    with pytest.raises(ValueError):
+        SpeculativeParams(type="mtp", draft_gpu_layers=10)  # draft_path manquant
+    with pytest.raises(ValueError):
+        SpeculativeParams(type="mtp", draft_sha256="a" * 64)  # draft_path manquant
+    with pytest.raises(ValueError):
+        SpeculativeParams(type="mtp", draft_cache_type_k="q8_0")  # draft_path manquant
+    with pytest.raises(ValueError):
+        SpeculativeParams(type="ngram-mod", draft_path=Path("/models/d.gguf"))
     with pytest.raises(ValueError):
         SpeculativeParams(type="mtp", ngram_n=8)
 
 
-# ── Têtes EAGLE-3 et DFlash (docs/speculative.md du tag épinglé) ──────────────
+# ── Têtes EAGLE-3, DFlash et DFlash 2 ────────────────────────────────────────
 
-_HEAD_TYPES = {"eagle3": "draft-eagle3", "dflash": "draft-dflash"}
+_HEAD_TYPES = {
+    "eagle3": "draft-eagle3",
+    "dflash": "draft-dflash",
+    "dflash2": "draft-dflash2",
+}
 
 
 @pytest.mark.parametrize(("spec_type", "flag"), sorted(_HEAD_TYPES.items()))
@@ -481,8 +493,11 @@ def test_unified_memory_vram_budget_dgx_spark(tmp_path: Path):
         {"type": "draft", "draft_path": "/models/d.gguf", "draft_gpu_layers": 20},
         {"type": "eagle3", "draft_path": "/models/h.gguf", "draft_max": 8, "draft_gpu_layers": 20},
         {"type": "dflash", "draft_path": "/models/h.gguf", "draft_max": 15},
+        {"type": "dflash2", "draft_path": "/models/h.gguf", "draft_max": 7},
         {"type": "eagle3"},
+        {"type": "dflash2"},
         {"type": "dflash", "draft_path": "/models/h.gguf", "draft_min": 2},
+        {"type": "dflash2", "draft_path": "/models/h.gguf", "draft_min": 2},
         {"type": "eagle3", "draft_path": "/models/h.gguf", "draft_p_min": 0.5},
         {"type": "ngram-simple", "ngram_n": 12, "ngram_m": 48},
         {"type": "ngram-mod", "draft_max": 64, "draft_min": 48, "ngram_n": 24},
@@ -494,7 +509,10 @@ def test_unified_memory_vram_budget_dgx_spark(tmp_path: Path):
         {"type": "ngram-mod", "draft_max": 2048},
         {"type": "ngram-simple", "ngram_n": 4096},
         {"type": "mtp", "ngram_n": 8},
-        {"type": "mtp", "draft_path": "/models/d.gguf"},
+        {"type": "mtp", "draft_path": "/models/mtp.gguf", "draft_max": 3, "draft_p_min": 0.5},
+        {"type": "mtp", "draft_gpu_layers": 20},
+        {"type": "mtp", "draft_cache_type_k": "q8_0"},
+        {"type": "ngram-mod", "draft_path": "/models/d.gguf"},
     ],
 )
 def test_admin_schema_and_registry_agree_on_speculative(payload):

@@ -127,21 +127,29 @@ CACHE_RAM_MIB_MAX = 1024 * 1024
 #   - mtp          : Multi-Token Prediction (tête intégrée au GGUF, 0 VRAM en plus)
 #   - draft        : modèle draft séparé (--spec-type draft-simple --spec-draft-model)
 #   - eagle3       : tête EAGLE-3 convertie (--spec-type draft-eagle3 --spec-draft-model)
-#   - dflash       : tête DFlash convertie (--spec-type draft-dflash --spec-draft-model)
+#   - dflash / dflash2 : tête DFlash / DFlash 2 convertie (--spec-type draft-dflash[2] --spec-draft-model)
 #   - ngram-simple / ngram-cache / ngram-mod : prédiction par n-grammes (0 VRAM)
-# eagle3 et dflash suivent docs/speculative.md du tag épinglé (b13079) ; aucune
-# tête convertie n'a été lancée avec cette gateway (cf. OPS-029 pour MTP).
-_SPEC_TYPES = {"mtp", "draft", "eagle3", "dflash", "ngram-simple", "ngram-cache", "ngram-mod"}
+# eagle3, dflash et dflash2 suivent le tag épinglé ; mtp accepte aussi un fichier
+# compagnon optionnel (ex. NemoChonk : --spec-type draft-mtp --spec-draft-model).
+_SPEC_TYPES = {
+    "mtp", "draft", "eagle3", "dflash", "dflash2",
+    "ngram-simple", "ngram-cache", "ngram-mod",
+}
 _NGRAM_SPEC_TYPES = {"ngram-simple", "ngram-cache", "ngram-mod"}
-# Types qui chargent un fichier GGUF à part (--spec-draft-model) : chemin obligatoire,
+# Types qui exigent un fichier GGUF à part (--spec-draft-model) : chemin obligatoire,
 # confiné à ALLOWED_MODEL_DIRS, empreinte SHA-256 attestée.
-DRAFT_MODEL_SPEC_TYPES = frozenset({"draft", "eagle3", "dflash"})
-_DRAFT_TYPES_TEXT = ", ".join(repr(t) for t in sorted(DRAFT_MODEL_SPEC_TYPES))
-# Valeur de --spec-type de chaque type à fichier draft.
+DRAFT_MODEL_SPEC_TYPES = frozenset({"draft", "eagle3", "dflash", "dflash2"})
+# Types dont le fichier draft GGUF est optionnel (MTP embarqué dans le GGUF cible
+# ou livré en fichier compagnon comme sur NemoChonk).
+OPTIONAL_DRAFT_SPEC_TYPES = frozenset({"mtp"})
+DRAFT_CAPABLE_SPEC_TYPES = DRAFT_MODEL_SPEC_TYPES | OPTIONAL_DRAFT_SPEC_TYPES
+_DRAFT_TYPES_TEXT = ", ".join(repr(t) for t in sorted(DRAFT_CAPABLE_SPEC_TYPES))
+# Valeur de --spec-type de chaque type à fichier draft obligatoire.
 _DRAFT_SPEC_TYPE_FLAGS: Mapping[str, str] = MappingProxyType({
     "draft": "draft-simple",
     "eagle3": "draft-eagle3",
     "dflash": "draft-dflash",
+    "dflash2": "draft-dflash2",
 })
 
 # Réglages qui ont un effet réel sur llama-server, par type (llama.cpp épinglé,
@@ -158,13 +166,17 @@ _DRAFT_SPEC_TYPE_FLAGS: Mapping[str, str] = MappingProxyType({
 #   ngram-mod     --spec-ngram-mod-n-max --spec-ngram-mod-n-min --spec-ngram-mod-n-match -
 #   ngram-cache   -                    -                    -                          -
 SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
-    "mtp": frozenset({"draft_max", "draft_min", "draft_p_min"}),
+    "mtp": frozenset({
+        "draft_max", "draft_min", "draft_p_min",
+        "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
     "draft": frozenset({
         "draft_max", "draft_min", "draft_p_min",
         "draft_path", "draft_sha256", "draft_gpu_layers",
         "draft_cache_type_k", "draft_cache_type_v",
     }),
-    # docs/speculative.md (b13079) ne documente pour EAGLE-3 / DFlash que le
+    # docs/speculative.md ne documente pour EAGLE-3 / DFlash / DFlash 2 que le
     # modèle (-md), n-max (borné à la taille de bloc pour DFlash) et les flags
     # généraux du draft ; n-min et p-min n'y sont pas associés : refusés.
     "eagle3": frozenset({
@@ -172,6 +184,10 @@ SPEC_TUNABLE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType({
         "draft_cache_type_k", "draft_cache_type_v",
     }),
     "dflash": frozenset({
+        "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
+        "draft_cache_type_k", "draft_cache_type_v",
+    }),
+    "dflash2": frozenset({
         "draft_max", "draft_path", "draft_sha256", "draft_gpu_layers",
         "draft_cache_type_k", "draft_cache_type_v",
     }),
@@ -611,6 +627,24 @@ class SpeculativeParams:
                 raise ValueError(
                     f"draft_path est obligatoire quand speculative.type={self.type!r}"
                 )
+        elif self.type not in OPTIONAL_DRAFT_SPEC_TYPES:
+            if self.draft_path is not None:
+                raise ValueError(
+                    f"draft_path n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+            if self.draft_sha256 is not None:
+                raise ValueError(
+                    f"draft_sha256 n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+            if self.draft_gpu_layers is not None:
+                raise ValueError(
+                    f"draft_gpu_layers n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
+                    f"(reçu type={self.type!r})"
+                )
+
+        if self.draft_path is not None:
             if isinstance(self.draft_path, str):
                 self.draft_path = Path(self.draft_path)
             elif not isinstance(self.draft_path, Path):
@@ -628,21 +662,20 @@ class SpeculativeParams:
                     raise ValueError(
                         f"draft_gpu_layers doit être ≥ 0, reçu : {self.draft_gpu_layers}"
                     )
-        else:
-            if self.draft_path is not None:
-                raise ValueError(
-                    f"draft_path n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
-                    f"(reçu type={self.type!r})"
+        elif self.type in OPTIONAL_DRAFT_SPEC_TYPES:
+            # MTP intégré (sans fichier compagnon) : les réglages du fichier
+            # draft n'ont aucun effet sur llama-server et sont refusés.
+            orphans = [
+                name for name in (
+                    "draft_sha256", "draft_gpu_layers",
+                    "draft_cache_type_k", "draft_cache_type_v",
                 )
-            if self.draft_sha256 is not None:
+                if getattr(self, name) is not None
+            ]
+            if orphans:
                 raise ValueError(
-                    f"draft_sha256 n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
-                    f"(reçu type={self.type!r})"
-                )
-            if self.draft_gpu_layers is not None:
-                raise ValueError(
-                    f"draft_gpu_layers n'est admis que pour speculative.type in {_DRAFT_TYPES_TEXT} "
-                    f"(reçu type={self.type!r})"
+                    f"speculative.type={self.type!r} sans draft_path : "
+                    f"{', '.join(orphans)} requièrent draft_path."
                 )
         for name in ("draft_cache_type_k", "draft_cache_type_v"):
             value = getattr(self, name)
@@ -682,12 +715,21 @@ def _speculative_args(s: SpeculativeParams) -> list[str]:
     sortie ``--help`` du binaire épinglé.
     """
     if s.type == "mtp":
-        # --spec-type draft-mtp active la tête MTP intégrée au GGUF.
+        # --spec-type draft-mtp active la tête MTP, intégrée au GGUF ou livrée
+        # en fichier compagnon (--spec-draft-model, ex. NemoChonk).
         args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(s.draft_max)]
+        if s.draft_path is not None:
+            ngl = 999 if s.draft_gpu_layers is None else s.draft_gpu_layers
+            args += ["--spec-draft-model", str(s.draft_path), "--spec-draft-ngl", str(ngl)]
         if s.draft_min:
             args += ["--spec-draft-n-min", str(s.draft_min)]
         if s.draft_p_min:
             args += ["--spec-draft-p-min", str(s.draft_p_min)]
+        if s.draft_path is not None:
+            if s.draft_cache_type_k is not None:
+                args += ["--spec-draft-type-k", s.draft_cache_type_k]
+            if s.draft_cache_type_v is not None:
+                args += ["--spec-draft-type-v", s.draft_cache_type_v]
         return args
     if s.type in DRAFT_MODEL_SPEC_TYPES:
         # --spec-type est indispensable : sans lui, llama-server charge le
@@ -837,7 +879,7 @@ class ModelDefinition:
             )
         if (
             self.speculative is not None
-            and self.speculative.type in DRAFT_MODEL_SPEC_TYPES
+            and self.speculative.type in DRAFT_CAPABLE_SPEC_TYPES
             and self.speculative.draft_path is not None
             and self.speculative.draft_sha256 is not None
         ):
@@ -889,6 +931,11 @@ class ModelDefinition:
             "--cont-batching",
             "--cache-prompt",
             "--metrics",
+            # Niveau 4 (trace/info llama) : depuis llama.cpp b13468+, le défaut
+            # (3) masque `load_tensors:`, `llama_kv_cache:`, `sched_reserve:` et
+            # prive `LoadReportParser` des mesures mémoire réelles ; le niveau 4
+            # les rétablit sans jamais journaliser les prompts.
+            "-lv", "4",
             "--log-file", str(log_path),
         ]
         if p.flash_attn:

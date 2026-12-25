@@ -134,8 +134,9 @@ function cleanSpeculative(
       ? Math.min(1, Math.max(0, Number(raw.draft_p_min) || 0))
       : SPEC_DRAFT_DEFAULTS.draft_p_min,
   };
-  if (isDraftFileType(mode)) {
-    base.draft_path = raw.draft_path.trim() || null;
+  const trimmedDraftPath = raw.draft_path.trim();
+  if (isDraftFileType(mode) || (mode === "mtp" && trimmedDraftPath)) {
+    base.draft_path = trimmedDraftPath || null;
     base.draft_sha256 = raw.draft_sha256.trim() || null;
     base.draft_gpu_layers = toIntOrNull(raw.draft_gpu_layers);
     // Vide : défaut llama.cpp (f16), quel que soit le cache de la cible.
@@ -1388,10 +1389,11 @@ export function ModelTuningDrawer({
                     {(
                       [
                         { id: "disabled", label: "Désactivé", hint: "Décodage standard" },
-                        { id: "mtp", label: "MTP (intégré)", hint: "0 VRAM en plus, tête GGUF" },
+                        { id: "mtp", label: "MTP", hint: "Intégré au GGUF ou fichier compagnon" },
                         { id: "draft", label: "Modèle Draft", hint: "Petit GGUF de la même famille" },
                         { id: "eagle3", label: "EAGLE-3", hint: "Tête convertie, GGUF séparé" },
                         { id: "dflash", label: "DFlash", hint: "Tête convertie, GGUF séparé" },
+                        { id: "dflash2", label: "DFlash 2", hint: "Tête DFlash 2, GGUF séparé" },
                         { id: "ngram-mod", label: "N-gram Mod", hint: "Code & agents (réf. llama.cpp)" },
                         { id: "ngram-simple", label: "N-gram Simple", hint: "Prédiction contexte" },
                         { id: "ngram-cache", label: "N-gram Cache", hint: "Sans réglage, 8 tokens" },
@@ -1469,9 +1471,13 @@ export function ModelTuningDrawer({
                       </div>
                     )}
 
-                    {isDraftFileType(specMode) && (
+                    {(isDraftFileType(specMode) || specMode === "mtp") && (
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
-                        <Field label="draft_path" required className="md:col-span-2">
+                        <Field
+                          label={specMode === "mtp" ? "draft_path (optionnel — MTP compagnon)" : "draft_path"}
+                          required={isDraftFileType(specMode)}
+                          className="md:col-span-2"
+                        >
                           {modelFiles.length > 0 && (
                             <Select
                               aria-label="Choisir un fichier draft GGUF"

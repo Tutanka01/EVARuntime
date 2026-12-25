@@ -210,6 +210,24 @@ def test_speculative_a_draft_sans_chemin_ni_empreinte(env) -> None:
     assert card.config.speculative.draft_max == 8
 
 
+def test_mtp_externe_marque_requires_draft_et_ne_fuit_pas_son_chemin(env) -> None:
+    mtp = Spec(name="MTP Head", size_label="3.5B", tokens=vocab(300)).write(env["dir"], "mtp.gguf")
+    spec = {
+        "type": "mtp", "draft_max": 2, "draft_min": 0, "draft_p_min": 0.4,
+        "draft_path": str(mtp), "draft_sha256": "c" * 64, "draft_gpu_layers": 999,
+    }
+    model = {**env["model"].to_dict(), "speculative": spec}
+    card = config_cards.build(
+        model=model, header=drafts.cached_header(env["model"].path),
+        draft_header=drafts.cached_header(mtp), hardware=_HARDWARE, runtime_release=None,
+        benchmarks=[_benchmark(model["llama_params"], spec)], experiments=[],
+    )
+    assert card.config.requires_draft is True
+    assert card.config.draft is not None and card.config.draft.general_name == "MTP Head"
+    text = card.model_dump_json()
+    assert str(mtp) not in text and "c" * 64 not in text and "mtp.gguf" not in text
+
+
 def test_409_sans_mesure_de_la_configuration_courante(env) -> None:
     resp = env["client"].get(_url(), headers=_HEADERS)
     assert resp.status_code == 409 and "mesure" in resp.json()["detail"]

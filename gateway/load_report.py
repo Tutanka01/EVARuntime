@@ -42,7 +42,7 @@ _MODEL_BUF_RE = re.compile(r"load_tensors:\s+(\S+) model buffer size =\s+([\d.]+
 _KV_BUF_RE = re.compile(r"llama_kv_cache\w*:\s+(\S+) KV buffer size =\s+([\d.]+) MiB")
 _KV_SUMMARY_RE = re.compile(
     r"llama_kv_cache\w*: size =\s+([\d.]+) MiB \(\s*(\d+) cells,\s+(\d+) layers,\s+(\d+)/(\d+) seqs\), "
-    r"K \((\w+)\):\s+([\d.]+) MiB, V \((\w+)\):\s+([\d.]+) MiB"
+    r"K \((\w+)\):\s+([\d.]+) MiB(?:, V \((\w+)\):\s+([\d.]+) MiB)?"
 )
 _RS_BUF_RE = re.compile(r"llama_memory_recurrent\w*:\s+(\S+) RS buffer size =\s+([\d.]+) MiB")
 _COMPUTE_BUF_RE = re.compile(r"\w+:\s+(\S+) compute buffer size =\s+([\d.]+) MiB")
@@ -216,7 +216,7 @@ class LoadReportParser:
                 seqs=int(m.group(4)),
                 streams=int(m.group(5)),
                 type_k=m.group(6)[:16],
-                type_v=m.group(8)[:16],
+                type_v=(m.group(8) or "none")[:16],
             ))
         elif m := _KV_BUF_RE.search(line):
             _add(cur.kv_mib, m.group(1), m.group(2))

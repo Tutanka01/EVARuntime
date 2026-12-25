@@ -89,6 +89,26 @@ def test_mtp_emits_optional_flags_when_set():
     cmd = _cmd(_model(speculative={"draft_max": 10, "draft_min": 2, "draft_p_min": 0.75}))
     assert cmd[cmd.index("--spec-draft-n-min") + 1] == "2"
     assert cmd[cmd.index("--spec-draft-p-min") + 1] == "0.75"
+    assert "--spec-draft-model" not in cmd
+
+
+def test_mtp_external_draft_emits_draft_model_and_ngl():
+    cmd = _cmd(_model(speculative={
+        "type": "mtp",
+        "draft_path": "/models/mtp-nemochonk.gguf",
+        "draft_max": 3,
+        "draft_p_min": 0.5,
+        "draft_cache_type_k": "f16",
+        "draft_cache_type_v": "f16",
+    }))
+    assert cmd[cmd.index("--spec-type") + 1] == "draft-mtp"
+    assert cmd[cmd.index("--spec-draft-model") + 1] == "/models/mtp-nemochonk.gguf"
+    assert cmd[cmd.index("--spec-draft-ngl") + 1] == "999"
+    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "3"
+    assert cmd[cmd.index("--spec-draft-p-min") + 1] == "0.5"
+    assert cmd[cmd.index("--spec-draft-type-k") + 1] == "f16"
+    assert cmd[cmd.index("--spec-draft-type-v") + 1] == "f16"
+    assert cmd[cmd.index("-lv") + 1] == "4"
 
 
 # ── Round-trip to_dict() → _parse_entry() ───────────────────────────────────

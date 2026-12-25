@@ -731,9 +731,10 @@ dépendent se taisent.
   estimation : le gain d'un draft séparé déjà en service, calculé d'après son
   taux d'acceptation observé et le rapport des tailles de fichier (deux proxys),
   pour décider d'un avertissement, jamais pour promettre une accélération.
-- Les types `eagle3` et `dflash` du registre se lancent d'après
+- Les types `eagle3`, `dflash` et `dflash2` du registre se lancent d'après
   `docs/speculative.md` du tag épinglé (`--spec-type draft-eagle3` /
-  `draft-dflash`, tête passée par `--spec-draft-model`). Les flags sont vérifiés
+  `draft-dflash` / `draft-dflash2`, tête passée par `--spec-draft-model`), et
+  `mtp` accepte un fichier compagnon optionnel (`draft_path`, ex. NemoChonk). Les flags sont vérifiés
   contre le `--help` épinglé, mais aucune tête convertie n'a été chargée avec la
   gateway : même réserve que MTP (OPS-029). Le conseiller n'applique pas à ces
   types la règle de vocabulaire des drafts séparés (la conversion `--target-model-dir`
@@ -836,7 +837,7 @@ requête type (objectif `latency`, même calcul que le score ; toujours pour
 `prefill`), et `plan` suit l'ordre réellement exploré. Dans la dimension
 speculative : options du conseiller, puis longueur de draft par montée
 (`draft_step` : doublement ou division par deux, entre 2 et 16, types `draft`,
-`mtp`, `eagle3`, `dflash`) depuis la meilleure configuration du moment, y
+`mtp`, `eagle3`, `dflash`, `dflash2`) depuis la meilleure configuration du moment, y
 compris celle qu'une option du conseiller vient de faire adopter : on monte
 tant que le pas gagne, on descend si le premier pas vers le haut perd, on
 s'arrête au premier pas qui ne gagne pas (chaque pas tenté s'ajoute au `plan`).

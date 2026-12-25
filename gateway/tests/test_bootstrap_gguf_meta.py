@@ -637,3 +637,178 @@ def test_inventaire_experts_et_couches_kv(tmp_path: Path) -> None:
     assert inv.kv_layer_count == 2
     # Q8_0 : 34 octets par bloc de 32 éléments.
     assert inv.expert_bytes == 2 * (64 * 32 * 4 // 32) * 34
+
+
+# ── Hybrides (head_count_kv tableau, indexeur, MXFP4, GGUF découpés) ────────
+
+
+def _kv_int_array(key: str, elem_type: int, fmt: str, values: list[int]) -> bytes:
+    body = b"".join(struct.pack(fmt, v) for v in values)
+    return _gstr(key) + _u32(gguf_meta._T_ARRAY) + _u32(elem_type) + _u64(len(values)) + body
+
+
+def test_hybride_nemochonk_tableau_head_count_kv_indexeur_et_estimation(tmp_path: Path) -> None:
+    """
+    NemoChonk (40 couches = 32 SSM + 8 MQA, indexeur K=128) avec `attn_k.weight`
+    présent sur les couches SSM : la table de métadonnées doit primer et donner
+    exactement 1280 Mio en f16 et 680 Mio en q8_0 sur 131 072 tokens.
+    """
+    # Place le tableau AVANT general.architecture pour prouver l'indépendance à l'ordre.
+    head_kv_per_layer = [0, 0, 0, 0, 1] * 8  # 40 couches, 8 couches KV à 1 tête
+    kvs = [
+        _kv_u32_array("nemochonk.attention.head_count_kv", head_kv_per_layer),
+        _kv_u32_array("autre.attention.head_count_kv", [99, 99]),  # autre archi : ignorée
+        _kv_str("general.architecture", "nemochonk"),
+        _kv_str("general.name", "NemoChonk-Nano-95B-A7B"),
+        _kv_u32("nemochonk.block_count", 40),
+        _kv_u32("nemochonk.embedding_length", 4096),
+        _kv_u32("nemochonk.context_length", 131072),
+        _kv_u32("nemochonk.attention.head_count", 16),
+        _kv_u32("nemochonk.attention.key_length", 256),
+        _kv_u32("nemochonk.attention.value_length", 256),
+        _kv_u32("nemochonk.attention.indexer.key_length", 128),
+    ]
+    # 38 couches SSM/attention portent un tenseur `attn_k.weight` (faux positif tenseurs).
+    tensors = [_tensor(f"blk.{i}.attn_k.weight", [256, 256], 12) for i in range(38)]
+    path = _write(tmp_path, _build_gguf(kv_blobs=kvs, tensor_blobs=tensors), "nemochonk.gguf")
+
+    header = gguf_meta.inspect_gguf(path)
+    assert header.kv_layer_count_meta == 8
+    assert header.kv_heads_total == 8
+    assert header.head_count_kv == 1
+    assert header.kv_head_count == 1
+    assert header.indexer_key_length == 128
+    assert header.tensors is not None
+    assert header.tensors.kv_layer_count == 38  # contrôle positif : les tenseurs surestimaient
+    exported = header.to_dict()
+    assert exported["kv_layer_count_meta"] == 8
+    assert exported["kv_heads_total"] == 8
+    assert exported["indexer_key_length"] == 128
+
+    f16 = gguf_meta.estimate_footprint(
+        header, gguf_meta.EstimationInputs(ctx_size=131072, parallel=1, cache_type_k="f16", cache_type_v="f16")
+    )
+    q8 = gguf_meta.estimate_footprint(
+        header, gguf_meta.EstimationInputs(ctx_size=131072, parallel=1, cache_type_k="q8_0", cache_type_v="q8_0")
+    )
+    # 8 × 1 × (256×2 + 256×2) + 8 × 128 × 2 = 10 240 o/tok × 131 072 = 1280 Mio exact.
+    assert f16.kv_cache_bytes == 1280 * 1024 * 1024
+    # 8 × 1 × (256 + 256) × 34/32 + 8 × 128 × 34/32 = 5 440 o/tok × 131 072 = 680 Mio exact.
+    assert q8.kv_cache_bytes == 680 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    ("elem_type", "fmt"),
+    [
+        (gguf_meta._T_UINT8, "<B"),
+        (gguf_meta._T_INT16, "<h"),
+        (gguf_meta._T_UINT32, "<I"),
+        (gguf_meta._T_INT64, "<q"),
+    ],
+)
+def test_gqa_variable_par_couche_somme_exacte_des_tetes(
+    tmp_path: Path, elem_type: int, fmt: str
+) -> None:
+    kvs = [
+        _kv_str("general.architecture", "gqa_var"),
+        _kv_u32("gqa_var.block_count", 4),
+        _kv_u32("gqa_var.embedding_length", 4096),
+        _kv_u32("gqa_var.attention.head_count", 32),
+        _kv_u32("gqa_var.attention.key_length", 128),
+        _kv_u32("gqa_var.attention.value_length", 128),
+        _kv_int_array("gqa_var.attention.head_count_kv", elem_type, fmt, [8, 8, 4, 4]),
+    ]
+    header = gguf_meta.inspect_gguf(_write(tmp_path, _build_gguf(kv_blobs=kvs)))
+    assert header.kv_layer_count_meta == 4
+    assert header.kv_heads_total == 24
+    assert header.head_count_kv == 8
+
+    est = gguf_meta.estimate_footprint(
+        header, gguf_meta.EstimationInputs(ctx_size=1024, parallel=1, cache_type_k="f16", cache_type_v="f16")
+    )
+    # 24 têtes au total (et non 4 × 8 = 32) × 128 × (2 + 2) × 1024.
+    assert est.kv_cache_bytes == 1024 * 24 * 128 * 4
+
+
+def test_mxfp4_et_nvfp4_reconnus_dans_inventaire_des_tenseurs(tmp_path: Path) -> None:
+    tensors = [
+        _tensor("blk.0.ffn_up_exps.weight", [1024, 32, 8], 39),     # MXFP4 : 32 elems -> 17 o
+        _tensor("blk.0.ffn_down_exps.weight", [1024, 64, 4], 40),   # NVFP4 : 64 elems -> 36 o
+    ]
+    header = gguf_meta.inspect_gguf(
+        _write(tmp_path, _build_gguf(kv_blobs=_healthy_kvs(), tensor_blobs=tensors))
+    )
+    inv = header.tensors
+    assert inv is not None
+    assert inv.complete is True
+    assert inv.unknown_type_count == 0
+    mxfp4_bytes = (1024 * 32 * 8 // 32) * 17
+    nvfp4_bytes = (1024 * 64 * 4 // 64) * 36
+    assert inv.bytes_by_type == {"MXFP4": mxfp4_bytes, "NVFP4": nvfp4_bytes}
+    assert inv.expert_bytes == mxfp4_bytes + nvfp4_bytes
+
+
+def test_split_gguf_somme_la_taille_des_shards_freres(tmp_path: Path) -> None:
+    kvs = _healthy_kvs() + [
+        _kv_u32("split.no", 0),
+        _kv_u32("split.count", 2),
+    ]
+    payload = _build_gguf(kv_blobs=kvs, tensor_blobs=_healthy_tensors())
+    shard1 = tmp_path / "NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf"
+    shard2 = tmp_path / "NemoChonk-UD-Q4_K_XL-00002-of-00002.gguf"
+    shard1.write_bytes(payload + b"\x00" * 1024)
+    shard2.write_bytes(b"\x00" * 2048)
+
+    header = gguf_meta.inspect_gguf(shard1)
+    assert header.split_count == 2
+    assert header.split_no == 0
+    assert header.file_size == shard1.stat().st_size + 2048
+
+    # Sans le shard 2 sur disque : repli gracieux sur la taille du fichier présent.
+    shard2.unlink()
+    single = gguf_meta.inspect_gguf(shard1)
+    assert single.file_size == shard1.stat().st_size
+
+    # Nom non conforme au motif multi-shards : pas de somme.
+    plain = _write(tmp_path, payload, name="plain.gguf")
+    assert gguf_meta.inspect_gguf(plain).file_size == len(payload)
+
+    # `parse_header_prefix` conserve la taille fournie par le Hub sans toucher au disque.
+    shard2.write_bytes(b"\x00" * 2048)
+    remote = gguf_meta.parse_header_prefix(payload, 99_999, str(shard1))
+    assert remote.file_size == 99_999
+
+
+def test_tableau_head_count_kv_hostile_refuse_proprement(tmp_path: Path) -> None:
+    # 1. Longueur au-delà de MAX_ARRAY_LEN : refus immédiat sans allocation.
+    oversized = (
+        _gstr("nemochonk.attention.head_count_kv")
+        + _u32(gguf_meta._T_ARRAY)
+        + _u32(gguf_meta._T_UINT32)
+        + _u64(2**50)
+    )
+    payload_over = _build_gguf(kv_blobs=[oversized], kv_count_override=1)
+    with pytest.raises(gguf_meta.GgufError, match="au-delà du plafond"):
+        gguf_meta.inspect_gguf(_write(tmp_path, payload_over, "over.gguf"))
+
+    # 2. Longueur sous MAX_ARRAY_LEN mais mensongère par rapport à la fenêtre.
+    lying = (
+        _gstr("nemochonk.attention.head_count_kv")
+        + _u32(gguf_meta._T_ARRAY)
+        + _u32(gguf_meta._T_UINT32)
+        + _u64(1_000_000)
+    )
+    payload_lying = _build_gguf(kv_blobs=[lying], kv_count_override=1)
+    with pytest.raises(gguf_meta.GgufError, match="au-delà de la fenêtre"):
+        gguf_meta.inspect_gguf(_write(tmp_path, payload_lying, "lying.gguf"))
+
+    # 3. Tableau imbriqué non franchissable.
+    nested = (
+        _gstr("nemochonk.attention.head_count_kv")
+        + _u32(gguf_meta._T_ARRAY)
+        + _u32(gguf_meta._T_ARRAY)
+        + _u64(4)
+    )
+    payload_nested = _build_gguf(kv_blobs=[nested], kv_count_override=1)
+    with pytest.raises(gguf_meta.GgufError, match="non franchissable"):
+        gguf_meta.inspect_gguf(_write(tmp_path, payload_nested, "nested.gguf"))
