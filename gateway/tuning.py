@@ -23,10 +23,12 @@ import platform
 from dataclasses import dataclass
 from typing import Any
 
+from advisor.memory import estimate_kv
 from advisor.rules import MTP_DRAFT_MAX
 from bootstrap.gguf_meta import GgufHeader
 
 _GIB = 1024 ** 3
+_FALLBACK_KV_BYTES_PER_TOKEN = 131_072.0
 
 # Familles connues pour émettre des balises <think>…</think> ou un format de
 # raisonnement structuré compatible avec --reasoning-format.
@@ -108,21 +110,11 @@ def detect_hardware_profile(
 
 def _kv_bytes_per_token(header: GgufHeader, cache_type_k: str, cache_type_v: str) -> float:
     """Estime les octets de KV cache par token (modèle unifié total ctx_size)."""
-    if not (header.block_count and header.kv_head_count and header.head_dim):
+    kv = estimate_kv(header, cache_type_k=cache_type_k, cache_type_v=cache_type_v)
+    if kv is None:
         # Fallback prudent type 8B GQA
-        return 131_072.0
-    bpp = {"f16": 2.0, "bf16": 2.0, "q8_0": 1.0, "q5_0": 0.625, "q4_0": 0.5}
-    bk = bpp.get(cache_type_k, 1.0)
-    bv = bpp.get(cache_type_v, 1.0)
-    v_dim = header.value_length or header.head_dim
-    # Architectures hybrides (ex. qwen35 / DeltaNet) : ~1/4 des couches portent du KV
-    arch = (header.architecture or "").lower()
-    kv_layers = (
-        max(1, header.block_count // 4)
-        if arch in ("qwen35", "qwen35moe", "qwen3next")
-        else header.block_count
-    )
-    return float(kv_layers * header.kv_head_count * (header.head_dim * bk + v_dim * bv))
+        return _FALLBACK_KV_BYTES_PER_TOKEN
+    return float(kv.per_token_bytes)
 
 
 def _estimate_vram_gb(
@@ -143,7 +135,18 @@ def _estimate_vram_gb(
         offload_ratio = min(1.0, n_cpu_moe / header.block_count)
         weights_gb = weights_gb * (1.0 - 0.72 * offload_ratio)
 
-    kv_gb = (ctx_size * _kv_bytes_per_token(header, cache_type_k, cache_type_v)) / _GIB
+    kv = estimate_kv(
+        header,
+        cache_type_k=cache_type_k,
+        cache_type_v=cache_type_v,
+        ctx_size=ctx_size,
+    )
+    kv_bytes = (
+        kv.total_bytes(ctx_size)
+        if kv is not None
+        else ctx_size * _FALLBACK_KV_BYTES_PER_TOKEN
+    )
+    kv_gb = kv_bytes / _GIB
     # Overhead runtime + logits + scratch buffers
     runtime_gb = 1.0 if weights_gb >= 2.0 else 0.5
     raw_gb = (weights_gb + kv_gb + runtime_gb) * 1.15

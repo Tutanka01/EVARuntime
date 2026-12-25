@@ -198,8 +198,9 @@ def test_snapshot_sees_both_accepted_and_removed_flags(table: FlagTable):
     assert table.choices("-fa") == (frozenset({"on", "off", "auto"}), False)
     spec_types, multi = table.choices("--spec-type")
     assert multi and {"draft-mtp", "draft-simple", "ngram-mod", "ngram-cache"} <= spec_types
-    # Les types eagle3 / dflash du registre se lancent avec ces valeurs.
-    assert {"draft-eagle3", "draft-dflash"} <= spec_types
+    # Les types eagle3 / dflash / dflash2 du registre se lancent avec ces valeurs.
+    assert {"draft-eagle3", "draft-dflash", "draft-dflash2"} <= spec_types
+    assert "-lv" in table.flags
 
 
 def test_check_argv_reports_every_kind_of_problem(table: FlagTable):
@@ -293,7 +294,8 @@ def test_cache_ram_is_emitted_only_when_configured():
 
 
 @pytest.mark.parametrize(
-    ("spec_type", "flag"), [("eagle3", "draft-eagle3"), ("dflash", "draft-dflash")],
+    ("spec_type", "flag"),
+    [("eagle3", "draft-eagle3"), ("dflash", "draft-dflash"), ("dflash2", "draft-dflash2")],
 )
 def test_head_types_launch_their_native_spec_type(table: FlagTable, spec_type: str, flag: str):
     argv = _argv(_model(speculative={
@@ -303,4 +305,13 @@ def test_head_types_launch_their_native_spec_type(table: FlagTable, spec_type: s
     assert argv[argv.index("--spec-draft-model") + 1] == "/models/head.gguf"
     assert argv[argv.index("--spec-draft-n-max") + 1] == "15"
     assert "draft-simple" not in argv
+    assert check_argv(argv, table) == []
+
+
+def test_mtp_with_external_draft_emits_only_pinned_flags(table: FlagTable):
+    argv = _argv(_model(speculative={
+        "type": "mtp", "draft_path": "/models/mtp.gguf", "draft_max": 3, "draft_p_min": 0.5,
+    }))
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-model") + 1] == "/models/mtp.gguf"
     assert check_argv(argv, table) == []

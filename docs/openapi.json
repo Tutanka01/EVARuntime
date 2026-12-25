@@ -5420,7 +5420,7 @@
       },
       "SpeculativeParamsSchema": {
         "additionalProperties": false,
-        "description": "Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash, ou n-gram).",
+        "description": "Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash/DFlash 2, ou n-gram).",
         "properties": {
           "draft_cache_type_k": {
             "anyOf": [
@@ -5542,6 +5542,7 @@
               "draft",
               "eagle3",
               "dflash",
+              "dflash2",
               "ngram-simple",
               "ngram-cache",
               "ngram-mod"

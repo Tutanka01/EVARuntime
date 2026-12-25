@@ -130,6 +130,12 @@ export function SpeculativeBadge({
       ? "MTP"
       : speculative.type === "draft"
         ? "Draft"
-        : "N-gram";
+        : speculative.type === "eagle3"
+          ? "EAGLE-3"
+          : speculative.type === "dflash"
+            ? "DFlash"
+            : speculative.type === "dflash2"
+              ? "DFlash 2"
+              : "N-gram";
   return <TechTag highlight>{label}</TechTag>;
 }

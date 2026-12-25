@@ -56,6 +56,7 @@ export type SpeculativeType =
   | "draft"
   | "eagle3"
   | "dflash"
+  | "dflash2"
   | "ngram-simple"
   | "ngram-cache"
   | "ngram-mod";

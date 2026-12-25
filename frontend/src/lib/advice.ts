@@ -116,7 +116,13 @@ export interface DiffRow {
 
 function speculativeSummary(s: Partial<SpeculativeParams> | null | undefined): string {
   if (!s || !s.type) return "désactivé";
-  if (s.type === "draft" || s.type === "eagle3" || s.type === "dflash") {
+  if (
+    s.type === "draft" ||
+    s.type === "eagle3" ||
+    s.type === "dflash" ||
+    s.type === "dflash2" ||
+    (s.type === "mtp" && s.draft_path)
+  ) {
     return `${s.type} (${formatParamValue(s.draft_path ?? "?")})`;
   }
   return s.type;

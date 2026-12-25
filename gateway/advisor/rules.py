@@ -63,7 +63,7 @@ _MIN_DRAFTS = 50
 _GAIN_BREAK_EVEN = 1.0
 _GAIN_CLEAR = 1.05
 # Types dont draft_max règle le nombre de tokens proposés par passe.
-_DRAFTING_TYPES = ("draft", "mtp", "eagle3", "dflash")
+_DRAFTING_TYPES = ("draft", "mtp", "eagle3", "dflash", "dflash2")
 
 # Point de départ pour un draft séparé : assez pour profiter d'une bonne
 # acceptation, borné pour ne pas gaspiller la cible quand elle chute.

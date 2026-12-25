@@ -447,7 +447,7 @@ et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 - **Models & Tuning Studio** :
   - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation des slots (`busy_slots_per_decode` / `parallel`) et requêtes en attente, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
   - **Diagnostic par modèle** (bouton *Diagnostic*, ou `#/models/<id>`, [détails](#diagnostic-et-conseils-par-modèle)) : ce qui bloque, ce qui est à corriger et ce qui peut être gagné, chaque conseil avec son diff de configuration, son effet mémoire et un bouton *Appliquer* ; empreinte mémoire poste par poste contre le budget ; recherche de drafts compatibles sur disque et sur Hugging Face, vérifiés avant tout téléchargement.
-  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`. Le réglage `cache_ram_mib` et les types `eagle3`/`dflash` se déclarent dans `models.yaml` ou par l'API ; la console ne les propose pas encore.
+  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, `cache_ram_mib`, défauts de sampling) et du **Speculative Decoding** (`mtp` intégré ou avec `draft_path` compagnon, `draft`, `eagle3`, `dflash`, `dflash2`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
   - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
   - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
 - **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
@@ -1644,10 +1644,11 @@ l'API admin (champ `speculative` de `POST /admin/models` et `PATCH /admin/models
 
 | `type` | Principe | VRAM en plus |
 |--------|----------|--------------|
-| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM…) | aucune |
+| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM, Qwen…) **ou** fichier compagnon optionnel (`draft_path`, ex. NemoChonk) | aucune (intégrée) ou celle du compagnon |
 | `draft` | Petit modèle GGUF séparé de la même famille (`draft_path`) | celle du draft |
 | `eagle3` | Tête EAGLE-3 convertie contre la cible (`draft_path`) ; `--spec-type draft-eagle3` | celle de la tête |
 | `dflash` | Tête DFlash convertie contre la cible (`draft_path`) ; `--spec-type draft-dflash` | celle de la tête |
+| `dflash2` | Tête DFlash 2 convertie contre la cible (`draft_path`) ; `--spec-type draft-dflash2` | celle de la tête |
 | `ngram-mod` | N-grammes du contexte ; config de référence de llama.cpp, idéale code et agents | aucune |
 | `ngram-simple` | N-grammes du contexte, version simple | aucune |
 | `ngram-cache` | Cache de n-grammes, **aucun réglage** (8 tokens draftés par étape) | aucune |
@@ -1663,16 +1664,18 @@ en 422 au lieu d'être ignoré en silence :
 | `draft_p_min` | 0.0 | `--spec-draft-p-min` | — | — |
 | `ngram_n` | null | — | `--spec-ngram-mod-n-match` (≤ 1024) | `--spec-ngram-simple-size-n` (≤ 1024) |
 | `ngram_m` | null | — | — | `--spec-ngram-simple-size-m` (≤ 1024) |
-| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft` seulement) | — | — |
+| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft`, ou `mtp` avec `draft_path`) | — | — |
 
-Spécifiques à `draft`, `eagle3` et `dflash` : `draft_path` (obligatoire, dans
-`ALLOWED_MODEL_DIRS`), `draft_sha256` (attestation fail-closed, recommandée) et
-`draft_gpu_layers` (`--spec-draft-ngl`, défaut 999). La gateway émet
-`--spec-type draft-simple` pour `draft`, `draft-eagle3` pour `eagle3` et
-`draft-dflash` pour `dflash` : sans lui, llama-server charge le fichier **mais ne
+Spécifiques à `draft`, `eagle3`, `dflash` et `dflash2` (et optionnels sur `mtp`
+quand la tête est un fichier GGUF séparé) : `draft_path` (obligatoire hors `mtp`,
+dans `ALLOWED_MODEL_DIRS`), `draft_sha256` (attestation fail-closed, recommandée)
+et `draft_gpu_layers` (`--spec-draft-ngl`, défaut 999). La gateway émet
+`--spec-type draft-simple` pour `draft`, `draft-eagle3` pour `eagle3`,
+`draft-dflash` pour `dflash`, `draft-dflash2` pour `dflash2` et `draft-mtp` pour
+`mtp` : sans lui, llama-server charge le fichier **mais ne
 drafte jamais**.
 
-**Têtes EAGLE-3 et DFlash.** Elles se lancent comme dans
+**Têtes EAGLE-3, DFlash et DFlash 2.** Elles se lancent comme dans
 `docs/speculative.md` de llama.cpp au tag épinglé : le GGUF de la tête se passe par
 `--spec-draft-model` (`-md`), après conversion avec
 `convert_hf_to_gguf.py … --target-model-dir <cible HF>`, qui lui fait hériter du
@@ -1694,8 +1697,8 @@ propose pas avec un patch : il décrit la conversion, la déclaration reste manu
       draft_max: 64           # --spec-ngram-mod-n-max
 ```
 
-> **VRAM** : `mtp` et `ngram-*` n'ajoutent rien. Avec `draft`, `eagle3` ou
-> `dflash`, inclure l'empreinte du fichier chargé à part dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
+> **VRAM** : `mtp` intégré et `ngram-*` n'ajoutent rien. Avec `draft`, `eagle3`,
+> `dflash`, `dflash2` ou `mtp` avec `draft_path` externe, inclure l'empreinte du fichier chargé à part dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
 > contexte de la cible (`ctx_size`), en f16 sauf `draft_cache_type_k/v` (pour une
 > tête, ce KV est estimé d'après son propre en-tête, sans mesure). Le
 > [diagnostic](#diagnostic-et-conseils-par-modèle) chiffre les deux.
