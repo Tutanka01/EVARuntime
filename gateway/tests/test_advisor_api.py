@@ -65,7 +65,7 @@ def setup(tmp_path: Path, monkeypatch):
                  "prompt_tokens": 9000, "completion_tokens": 400, "status_code": 200}
                 for i in range(60)]
 
-    monkeypatch.setattr(advisor_api, "_collect_llama_metrics_local", no_live)
+    monkeypatch.setattr(advisor_api, "_collect_llama_metrics", no_live)
     monkeypatch.setattr(advisor_api.db, "get_model_traffic_samples", traffic)
     load_report.forget("qwen3-8b")
     return {"client": TestClient(main.app), "target": target, "draft": draft}
@@ -81,6 +81,7 @@ def test_rapport_complet(setup) -> None:
     assert body["usage"]["significant"] is True
     assert body["config"]["per_request_ctx"] == 8192
     assert [d["label"] for d in body["drafts"]["local"]] == ["qwen3-0.6b.gguf"]
+    assert body["drafts"]["local"][0]["spec_type"] == "draft"
     assert body["memory"]["fits"] is True
     # Le plafond du cache de prompt (défaut de llama-server) traverse le schéma
     # de réponse : la console l'affiche hors empreinte.

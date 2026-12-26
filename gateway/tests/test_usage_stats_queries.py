@@ -18,7 +18,8 @@ import pytest
 import database as db
 from config import settings
 
-# Requête d'origine (avant borne), conservée comme référence de résultat.
+# Requête non bornée, conservée comme référence de résultat. Erreurs : ni
+# réussite ni abandon (499) ; latence : requêtes réussies seulement.
 _UNBOUNDED_OVERVIEW_SQL = """
 SELECT
     COUNT(CASE WHEN date(timestamp) = date('now') THEN 1 END) AS requests_today,
@@ -30,9 +31,14 @@ SELECT
     COUNT(CASE WHEN timestamp >= datetime('now', '-24 hours') THEN 1 END) AS requests_24h,
     COALESCE(SUM(CASE WHEN timestamp >= datetime('now', '-24 hours') THEN total_tokens END), 0) AS tokens_24h,
     COUNT(CASE WHEN timestamp >= datetime('now', '-24 hours')
-        AND status_code IS NOT NULL AND status_code != 200 THEN 1 END) AS errors_24h,
+        AND status_code NOT IN (200, 499) THEN 1 END) AS errors_24h,
+    COUNT(CASE WHEN timestamp >= datetime('now', '-24 hours') AND status_code = 499 THEN 1 END) AS aborted_24h,
+    COALESCE(SUM(CASE WHEN timestamp >= datetime('now', '-24 hours') THEN prompt_tokens END), 0)
+        AS prompt_tokens_24h,
+    COALESCE(SUM(CASE WHEN timestamp >= datetime('now', '-24 hours') THEN completion_tokens END), 0)
+        AS completion_tokens_24h,
     AVG(CASE WHEN timestamp >= datetime('now', '-24 hours')
-        AND duration_ms IS NOT NULL THEN duration_ms END) AS avg_latency_24h_ms,
+        AND (status_code = 200 OR status_code IS NULL) THEN duration_ms END) AS avg_latency_24h_ms,
     COUNT(DISTINCT CASE WHEN timestamp >= datetime('now', '-7 days') THEN user_id END) AS active_users_7d
 FROM usage_log
 """
@@ -41,6 +47,8 @@ FROM usage_log
 _ROWS = [
     ("-5 minutes", 1, 10, 20, 200, 100),
     ("-2 hours", 2, 1, 2, 500, 300),
+    ("-3 hours", 2, 1, 0, 499, 5000),
+    ("-4 hours", 2, 2, 2, None, 300),
     ("-23 hours", 1, 3, 4, 200, None),
     ("-25 hours", 3, 5, 6, 429, 50),
     ("-36 hours", 2, 7, 8, 200, 70),
@@ -92,8 +100,11 @@ async def test_overview_stats_match_unbounded_query(populated_db) -> None:
     for key, value in reference.items():
         assert stats[key] == value, key
     # Contrôle positif : la fixture exerce bien chaque fenêtre.
-    assert stats["requests_24h"] == 3
-    assert stats["errors_24h"] == 1
+    assert stats["requests_24h"] == 5
+    assert (stats["errors_24h"], stats["aborted_24h"], stats["error_rate_24h"]) == (1, 1, 0.2)
+    assert (stats["prompt_tokens_24h"], stats["completion_tokens_24h"]) == (17, 28)
+    # 100 ms (200) et 300 ms (statut NULL ancien) : ni le 500, ni l'abandon de 5 s.
+    assert stats["avg_latency_24h_ms"] == 200
     assert stats["active_users_7d"] == 5
     assert stats["requests_today"] + stats["requests_yesterday"] >= 3
 
@@ -121,8 +132,30 @@ async def test_overview_stats_do_not_scan_the_whole_table(populated_db) -> None:
         plan = " ".join(row[-1] for row in conn.execute(f"EXPLAIN QUERY PLAN {overview_sql}"))
     finally:
         conn.close()
-    assert "SEARCH usage_log USING" in plan and "idx_usage_timestamp" in plan, plan
-    assert "SCAN usage_log" not in plan, plan
+    assert "SEARCH l USING" in plan and "idx_usage_timestamp" in plan, plan
+    assert "SCAN l" not in plan, plan
+
+
+@pytest.mark.anyio
+async def test_latency_samples_and_refusals_of_the_last_24_hours(populated_db) -> None:
+    await db.init_db()
+    _populate(populated_db)
+    conn = sqlite3.connect(populated_db)
+    try:
+        for offset, reason, count in (("-1 hours", "rate_limit", 4), ("-2 hours", "queue_full", 3),
+                                      ("-25 hours", "quota", 100)):
+            conn.execute(
+                "INSERT INTO refusals (minute, reason, status, count) "
+                "VALUES (strftime('%Y-%m-%d %H:%M', 'now', ?), ?, 429, ?)", (offset, reason, count),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert (await db.get_overview_stats())["refused_24h"] == 7
+    # La plus récente d'abord ; ni 500 (300 ms), ni 499 (5000 ms), ni durée inconnue.
+    assert await db.get_latency_samples(24) == [100, 300]
+    assert await db.get_latency_samples(24, limit=1) == [100]
 
 
 @pytest.mark.anyio
@@ -147,7 +180,7 @@ async def test_traffic_samples_carry_request_shape_and_no_identity(populated_db)
 
     rows = await db.get_model_traffic_samples("m", 168)
 
-    assert len(rows) == 7                                    # -169 h, -30 j, -400 j exclues ; autre modèle exclu
+    assert len(rows) == 9                                    # -169 h, -30 j, -400 j exclues ; autre modèle exclu
     timed = [r for r in rows if r["prompt_ms"] is not None]
     assert [(r["cached_tokens"], r["prompt_ms"], r["predicted_ms"], r["ttft_ms"]) for r in timed] == [
         (4, 30, 60, 45),
@@ -157,3 +190,22 @@ async def test_traffic_samples_carry_request_shape_and_no_identity(populated_db)
         "timestamp", "duration_ms", "prompt_tokens", "completion_tokens", "status_code",
         "cached_tokens", "prompt_ms", "predicted_ms", "ttft_ms",
     } for r in rows)
+
+
+@pytest.mark.anyio
+async def test_un_client_parti_n_est_une_erreur_dans_aucun_agregat(tmp_path, monkeypatch):
+    """499 = abandon : même définition que `/admin/insights/*`, sur toutes les vues."""
+    monkeypatch.setattr(settings, "db_path", tmp_path / "abandon.db")
+    await db.init_db()
+    user = await db.create_user(username="abandon")
+    for status in (200, 499, 500):
+        await db.log_usage(user["id"], None, "m", 10, 5, 100, status, f"r-{status}")
+
+    daily = await db.get_usage_daily()
+    periods = await db.get_user_period_stats(period_days=1)
+    series = await db.get_timeseries()
+
+    assert sum(row["error_count"] for row in daily) == 1
+    assert sum(row["error_count"] for row in periods) == 1
+    assert sum(row["error_count"] for row in series) == 1
+    await db.close_shared_db()

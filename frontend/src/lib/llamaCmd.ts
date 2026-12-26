@@ -99,6 +99,8 @@ export function buildLlamaCommandPreview(opts: {
     "--cont-batching",
     "--cache-prompt",
     "--metrics",
+    "-lv",
+    "4",
   ];
 
   if (p.flash_attn) args.push("-fa", "on");
@@ -155,6 +157,7 @@ export const SPEC_TUNABLES: Record<
   },
   eagle3: { draft_max: "--spec-draft-n-max" },
   dflash: { draft_max: "--spec-draft-n-max" },
+  dflash2: { draft_max: "--spec-draft-n-max" },
   "ngram-simple": {
     ngram_n: "--spec-ngram-simple-size-n",
     ngram_m: "--spec-ngram-simple-size-m",
@@ -172,11 +175,17 @@ const DRAFT_SPEC_TYPE_FLAGS = {
   draft: "draft-simple",
   eagle3: "draft-eagle3",
   dflash: "draft-dflash",
+  dflash2: "draft-dflash2",
 } as const;
 
-/** Types qui chargent un fichier draft à part (DRAFT_MODEL_SPEC_TYPES côté gateway). */
+/** Types qui exigent un fichier draft à part (DRAFT_MODEL_SPEC_TYPES côté gateway). */
 export function isDraftFileType(t: SpeculativeType | "disabled"): boolean {
-  return t === "draft" || t === "eagle3" || t === "dflash";
+  return t === "draft" || t === "eagle3" || t === "dflash" || t === "dflash2";
+}
+
+/** Types qui acceptent un fichier draft GGUF (DRAFT_CAPABLE_SPEC_TYPES côté gateway). */
+export function isDraftCapableType(t: SpeculativeType | "disabled"): boolean {
+  return isDraftFileType(t) || t === "mtp";
 }
 
 /** Valeurs par défaut des réglages draft (SPEC_FIELD_DEFAULTS côté gateway). */
@@ -192,13 +201,26 @@ function speculativeArgs(s: SpeculativeParams): string[] {
   switch (s.type) {
     case "mtp": {
       const args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", String(s.draft_max)];
+      if (s.draft_path) {
+        args.push(
+          "--spec-draft-model",
+          s.draft_path,
+          "--spec-draft-ngl",
+          String(s.draft_gpu_layers ?? 999),
+        );
+      }
       if (s.draft_min) args.push("--spec-draft-n-min", String(s.draft_min));
       if (s.draft_p_min) args.push("--spec-draft-p-min", String(s.draft_p_min));
+      if (s.draft_path) {
+        if (s.draft_cache_type_k) args.push("--spec-draft-type-k", s.draft_cache_type_k);
+        if (s.draft_cache_type_v) args.push("--spec-draft-type-v", s.draft_cache_type_v);
+      }
       return args;
     }
     case "draft":
     case "eagle3":
-    case "dflash": {
+    case "dflash":
+    case "dflash2": {
       // --spec-type est indispensable : sans lui, aucun draft.
       const args = [
         "--spec-type",

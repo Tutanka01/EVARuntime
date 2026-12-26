@@ -13,7 +13,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatDateTime, formatGb, formatMs, formatPct } from "../lib/format";
+import { formatDateTime, formatDecimal, formatGb, formatMs, formatPct } from "../lib/format";
 import { labRecommendationApplied } from "../lib/advice";
 import type {
   AdvicePatch,
@@ -115,7 +115,7 @@ function running(status: string | undefined): boolean {
 }
 
 function tps(value: number | null | undefined, digits = 1): string {
-  return value === null || value === undefined ? "—" : `${value.toFixed(digits)} t/s`;
+  return value === null || value === undefined ? "—" : `${formatDecimal(value, digits, digits)} tok/s`;
 }
 
 function Kpi({
@@ -156,7 +156,7 @@ function Delta({ value }: { value: number | null | undefined }) {
     >
       <Icon className="w-3 h-3" />
       {value > 0 ? "+" : ""}
-      {value.toFixed(1)}%
+      {formatDecimal(value, 1, 1)} %
     </span>
   );
 }
@@ -173,7 +173,7 @@ function BenchmarkSummary({ job }: { job: BenchmarkJob }) {
           value={tps(job.decode_tokens_per_second)}
           sub={
             job.decode_spread_pct != null
-              ? `écart ${job.decode_spread_pct.toFixed(1)} % sur ${w?.decode_tps?.n ?? "?"} passes`
+              ? `écart ${formatDecimal(job.decode_spread_pct, 1, 1)} % sur ${w?.decode_tps?.n ?? "?"} passes`
               : undefined
           }
           hint="Médiane de passes répétées d'un flux seul"
@@ -194,7 +194,7 @@ function BenchmarkSummary({ job }: { job: BenchmarkJob }) {
           value={tps(job.aggregate_tokens_per_second)}
           sub={
             w?.concurrency?.per_stream_tps
-              ? `${w.concurrency.per_stream_tps.median.toFixed(1)} t/s par flux`
+              ? `${formatDecimal(w.concurrency.per_stream_tps.median, 1, 1)} tok/s par flux`
               : "un seul slot"
           }
           hint="Tous les slots sollicités en même temps"
@@ -206,7 +206,7 @@ function BenchmarkSummary({ job }: { job: BenchmarkJob }) {
         />
         <Kpi
           label="Démarrage à froid"
-          value={job.cold_start_seconds != null ? `${job.cold_start_seconds.toFixed(1)} s` : "déjà chargé"}
+          value={job.cold_start_seconds != null ? `${formatDecimal(job.cold_start_seconds, 1, 1)} s` : "déjà chargé"}
           sub={job.memory?.device_total_mib != null ? `GPU ${formatGb(job.memory.device_total_mib / 1024)}` : undefined}
         />
       </div>
@@ -222,10 +222,10 @@ function BenchmarkSummary({ job }: { job: BenchmarkJob }) {
 function trialMetric(t: ExperimentTrial, key: "decode" | "prefill" | "aggregate"): string {
   const w = t.workload;
   if (!w) return "—";
-  if (key === "decode") return w.decode_tps ? w.decode_tps.median.toFixed(1) : "—";
-  if (key === "aggregate") return w.concurrency ? w.concurrency.aggregate_tps.toFixed(1) : "—";
+  if (key === "decode") return w.decode_tps ? formatDecimal(w.decode_tps.median, 1, 1) : "—";
+  if (key === "aggregate") return w.concurrency ? formatDecimal(w.concurrency.aggregate_tps, 1, 1) : "—";
   const last = w.prefill[w.prefill.length - 1];
-  return last?.tps ? last.tps.median.toFixed(0) : "—";
+  return last?.tps ? formatDecimal(last.tps.median, 0) : "—";
 }
 
 function ExperimentView({
@@ -266,7 +266,7 @@ function ExperimentView({
           · objectif : {exp.objective.description}
           {exp.objective.cache_ratio != null && (
             <span title="Part des tokens de prompt servie par le cache dans le trafic observé : seul le reste compte dans le temps de réponse">
-              {" "}· cache de prompt du trafic {(exp.objective.cache_ratio * 100).toFixed(0)} %
+              {" "}· cache de prompt du trafic {formatDecimal(exp.objective.cache_ratio * 100, 0)} %
             </span>
           )}
           {(showAggregate || exp.workload_spec.concurrency_source === "traffic") && (
@@ -277,12 +277,12 @@ function ExperimentView({
           )}
           {exp.drift_pct != null && (
             <span title="Écart entre la première mesure de la configuration actuelle et le contrôle final">
-              {" "}· dérive {exp.drift_pct.toFixed(1)} %
+              {" "}· dérive {formatDecimal(exp.drift_pct, 1, 1)} %
             </span>
           )}
           {exp.fidelity_floor_pct != null && (
             <span title="Accord de deux passes de fidélité de la configuration actuelle">
-              {" "}· plancher de fidélité {exp.fidelity_floor_pct.toFixed(1)} %
+              {" "}· plancher de fidélité {formatDecimal(exp.fidelity_floor_pct, 1, 1)} %
             </span>
           )}
         </div>
@@ -346,9 +346,9 @@ function ExperimentView({
                     Cache
                   </th>
                 )}
-                <th className="text-right font-medium px-2 py-1.5">Génér. t/s</th>
-                <th className="text-right font-medium px-2 py-1.5">Prompt t/s</th>
-                {showAggregate && <th className="text-right font-medium px-2 py-1.5">Débit t/s</th>}
+                <th className="text-right font-medium px-2 py-1.5">Génér. tok/s</th>
+                <th className="text-right font-medium px-2 py-1.5">Prompt tok/s</th>
+                {showAggregate && <th className="text-right font-medium px-2 py-1.5">Débit tok/s</th>}
                 <th className="text-right font-medium px-2.5 py-1.5">VRAM</th>
               </tr>
             </thead>
@@ -391,10 +391,10 @@ function ExperimentView({
                           <span className="text-[var(--text-faint)]">—</span>
                         ) : t.alters_output ? (
                           <span title="Réponses modifiées au-delà du plancher de fidélité">
-                            <Badge tone="warn">{t.fidelity_pct.toFixed(0)} % · réponses modifiées</Badge>
+                            <Badge tone="warn">{formatDecimal(t.fidelity_pct, 0)} % · réponses modifiées</Badge>
                           </span>
                         ) : (
-                          `${t.fidelity_pct.toFixed(0)} %`
+                          `${formatDecimal(t.fidelity_pct, 0)} %`
                         )}
                       </td>
                       {showCache && (
@@ -403,10 +403,10 @@ function ExperimentView({
                             <span className="text-[var(--text-faint)]">—</span>
                           ) : baseCache != null && t.warm_cached_share < baseCache - 0.1 ? (
                             <span title="Cache de prompt dégradé par rapport à la configuration actuelle">
-                              <Badge tone="warn">{(t.warm_cached_share * 100).toFixed(0)} % · cache dégradé</Badge>
+                              <Badge tone="warn">{formatDecimal(t.warm_cached_share * 100, 0)} % · cache dégradé</Badge>
                             </span>
                           ) : (
-                            `${(t.warm_cached_share * 100).toFixed(0)} %`
+                            `${formatDecimal(t.warm_cached_share * 100, 0)} %`
                           )}
                         </td>
                       )}
@@ -433,7 +433,7 @@ function ExperimentView({
           <div className="text-[11.5px] text-[var(--text-primary)] min-w-0">
             <span className="font-semibold">{exp.recommendation.label}</span>
             {exp.recommendation.gain_pct != null && (
-              <span className="text-[var(--signal-ok-text)]"> · +{exp.recommendation.gain_pct.toFixed(1)} % mesuré</span>
+              <span className="text-[var(--signal-ok-text)]"> · +{formatDecimal(exp.recommendation.gain_pct, 1, 1)} % mesuré</span>
             )}
             {exp.recommendation.note && (
               <div className="text-[10.5px] text-[var(--signal-warn-text)]">{exp.recommendation.note}</div>

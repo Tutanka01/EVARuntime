@@ -73,8 +73,9 @@ import math
 import mmap
 import os
 import re
+import stat
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -104,6 +105,7 @@ MAX_TENSOR_COUNT = 200_000
 MAX_STRING_BYTES = 64 * 1024
 MAX_ARRAY_LEN = 4_000_000
 MAX_TENSOR_DIMS = 8
+MAX_SPLIT_COUNT = 512
 
 # Types de valeur GGUF (gguf_metadata_value_type).
 _T_UINT8, _T_INT8 = 0, 1
@@ -115,6 +117,11 @@ _T_STRING = 8
 _T_ARRAY = 9
 _T_UINT64, _T_INT64 = 10, 11
 _T_FLOAT64 = 12
+
+_INT_TYPES: frozenset[int] = frozenset({
+    _T_UINT8, _T_INT8, _T_UINT16, _T_INT16,
+    _T_UINT32, _T_INT32, _T_UINT64, _T_INT64,
+})
 
 # Format struct et taille, pour les types scalaires de largeur fixe.
 _SCALAR_FORMATS: dict[int, tuple[str, int]] = {
@@ -166,6 +173,8 @@ _GGML_TYPES: dict[int, tuple[str, int, int]] = {
     30: ("BF16", 1, 2),
     34: ("TQ1_0", 256, 54),
     35: ("TQ2_0", 256, 66),
+    39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
 }
 
 # Octets par élément du cache KV, par type de cache llama-server. Valeurs
@@ -455,8 +464,15 @@ class GgufHeader:
     embedding_length: int | None = None
     head_count: int | None = None
     head_count_kv: int | None = None
+    # Quand `attention.head_count_kv` est un tableau par couche (hybrides SSM,
+    # GQA hétérogène) : nombre de couches avec > 0 têtes KV et somme totale des
+    # têtes KV sur ces couches ; `head_count_kv` conserve une valeur représentative.
+    kv_layer_count_meta: int | None = None
+    kv_heads_total: int | None = None
     key_length: int | None = None
     value_length: int | None = None
+    # Dimension K du cache d'indexeur sparse attention (ex. NemoChonk, DeepSeek DSA).
+    indexer_key_length: int | None = None
     context_length: int | None = None
     rope_freq_base: float | None = None
     expert_count: int | None = None
@@ -485,6 +501,9 @@ class GgufHeader:
     sampling: dict[str, Any] = field(default_factory=dict)
     # Projecteur multimodal : None pour un modèle de langage.
     projector: ProjectorFacts | None = None
+    # Métadonnées de découpage multi-shards (`split.count`, `split.no`).
+    split_count: int | None = None
+    split_no: int | None = None
 
     @property
     def is_moe(self) -> bool:
@@ -530,7 +549,10 @@ class GgufHeader:
             "embedding_length": self.embedding_length,
             "head_count": self.head_count,
             "head_count_kv": self.head_count_kv,
+            "kv_layer_count_meta": self.kv_layer_count_meta,
+            "kv_heads_total": self.kv_heads_total,
             "head_dim": self.head_dim,
+            "indexer_key_length": self.indexer_key_length,
             "context_length": self.context_length,
             "rope_freq_base": self.rope_freq_base,
             "expert_count": self.expert_count,
@@ -567,6 +589,7 @@ _ARCH_KEY_SUFFIXES: tuple[str, ...] = (
     "attention.head_count_kv",
     "attention.key_length",
     "attention.value_length",
+    "attention.indexer.key_length",
     "rope.freq_base",
     "expert_count",
     "expert_used_count",
@@ -584,6 +607,11 @@ _GENERAL_KEYS: frozenset[str] = frozenset({
     "general.base_model.0.repo_url",
     "general.file_type",
     "general.quantization_version",
+})
+
+_SPLIT_KEYS: frozenset[str] = frozenset({
+    "split.no",
+    "split.count",
 })
 
 _TOKENIZER_KEYS: frozenset[str] = frozenset({
@@ -629,6 +657,49 @@ _SHORT_TEXT_MAX = 64
 _EXPERT_TENSOR_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")
 # Couches qui portent un cache KV : projection K classique, ou compression MLA.
 _KV_TENSOR_RE = re.compile(r"^blk\.(\d+)\.(attn_k|attn_kv_a_mqa|attn_k_b)\.weight$")
+# Nom de shard produit par `llama-gguf-split` : `…-00001-of-00002.gguf`.
+_SHARD_RE = re.compile(
+    r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})(?P<ext>\.gguf)$",
+    re.IGNORECASE,
+)
+
+
+def _split_total_size(
+    file_path: Path,
+    first_size: int,
+    split_count: int | None,
+    split_no: int | None,
+) -> int:
+    """
+    Somme les tailles des shards frères quand le fichier est le premier d'un GGUF découpé.
+
+    Si des shards manquent sur disque, conserve la somme des shards présents sans
+    échouer. Borné par `MAX_SPLIT_COUNT` pour éviter toute boucle d'appels `stat`
+    sur un en-tête hostile.
+    """
+    if not split_count or split_count <= 1 or split_count > MAX_SPLIT_COUNT:
+        return first_size
+    if split_no is not None and split_no != 0:
+        return first_size
+    match = _SHARD_RE.match(file_path.name)
+    if match is None:
+        return first_size
+    index = int(match.group("index"))
+    total = int(match.group("total"))
+    if index != 1 or total != split_count:
+        return first_size
+    stem = match.group("stem")
+    ext = match.group("ext")
+    total_size = first_size
+    for shard_idx in range(2, split_count + 1):
+        sibling = file_path.parent / f"{stem}-{shard_idx:05d}-of-{total:05d}{ext}"
+        try:
+            st = sibling.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total_size += st.st_size
+    return total_size
 
 
 def inspect_gguf(path: str | os.PathLike[str]) -> GgufHeader:
@@ -655,11 +726,16 @@ def inspect_gguf(path: str | os.PathLike[str]) -> GgufHeader:
             # mmap en lecture seule : la fenêtre est bornée par le curseur, pas
             # par une copie en mémoire. Un GGUF de 30 Gio ne coûte donc rien ici.
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
-                return _parse_header(_Reader(view, window), str(file_path), size)
+                header = _parse_header(_Reader(view, window), str(file_path), size)
     except GgufError:
         raise
     except (OSError, ValueError) as exc:
         raise GgufError(f"GGUF illisible ({file_path}) : {exc}") from exc
+
+    total_size = _split_total_size(file_path, size, header.split_count, header.split_no)
+    if total_size != header.file_size:
+        header = replace(header, file_size=total_size)
+    return header
 
 
 def parse_header_prefix(data: bytes, file_size: int, label: str) -> GgufHeader:
@@ -718,6 +794,17 @@ def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bo
         return scalars.get(f"{architecture}.{name}") if architecture else None
 
     vocab = arrays.get("tokenizer.ggml.tokens")
+    kv_array = (
+        meta.head_count_kv_arrays.get(f"{architecture}.attention.head_count_kv")
+        if architecture
+        else None
+    )
+    scalar_head_count_kv = _as_int(arch_field("attention.head_count_kv"))
+    head_count_kv = (
+        scalar_head_count_kv
+        if scalar_head_count_kv is not None
+        else (kv_array[2] if kv_array is not None else None)
+    )
 
     return GgufHeader(
         path=path,
@@ -730,9 +817,12 @@ def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bo
         block_count=_as_int(arch_field("block_count")),
         embedding_length=_as_int(arch_field("embedding_length")),
         head_count=_as_int(arch_field("attention.head_count")),
-        head_count_kv=_as_int(arch_field("attention.head_count_kv")),
+        head_count_kv=head_count_kv,
+        kv_layer_count_meta=kv_array[0] if kv_array is not None else None,
+        kv_heads_total=kv_array[1] if kv_array is not None else None,
         key_length=_as_int(arch_field("attention.key_length")),
         value_length=_as_int(arch_field("attention.value_length")),
+        indexer_key_length=_as_int(arch_field("attention.indexer.key_length")),
         context_length=_as_int(arch_field("context_length")),
         rope_freq_base=_as_float(arch_field("rope.freq_base")),
         expert_count=_as_int(arch_field("expert_count")),
@@ -753,6 +843,8 @@ def _parse_header(reader: _Reader, path: str, size: int, *, tensors_optional: bo
         template=meta.template,
         sampling=_sampling_defaults(scalars),
         projector=_projector_facts(scalars) if architecture == _PROJECTOR_ARCHITECTURE else None,
+        split_count=_as_int(scalars.get("split.count")),
+        split_no=_as_int(scalars.get("split.no")),
     )
 
 
@@ -839,6 +931,9 @@ class _Metadata:
     architecture: str | None = None
     token_digests: dict[int, str] = field(default_factory=dict)
     swa_layer_count: int | None = None
+    # Résumé par clé `{arch}.attention.head_count_kv` (tableau par couche) :
+    # `(kv_layer_count, kv_heads_sum, representative_head_count)`.
+    head_count_kv_arrays: dict[str, tuple[int, int, int | None]] = field(default_factory=dict)
     template: TemplateFacts | None = None
 
 
@@ -847,9 +942,9 @@ def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
     Parcourt les paires clé/valeur. Ne retient que la whitelist et les longueurs.
 
     Les valeurs hors whitelist sont sautées sans être décodées : le coût mémoire
-    du parcours ne dépend donc pas du contenu du fichier. Deux exceptions,
-    réduites à des nombres : le vocabulaire (empreintes, cf. `TokenizerFacts`)
-    et le template de chat (booléens, cf. `TemplateFacts`).
+    du parcours ne dépend donc pas du contenu du fichier. Quelques tableaux
+    ciblés sont résumés en streaming O(1) : vocabulaire (empreintes), motif SWA,
+    `attention.head_count_kv` par couche et template de chat (booléens).
     """
     meta = _Metadata()
 
@@ -864,6 +959,10 @@ def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
                 meta.token_digests = digests
             elif key.endswith(".attention.sliding_window_pattern"):
                 meta.swa_layer_count = _read_flag_count(reader)
+            elif key.endswith(".attention.head_count_kv"):
+                kv_summary = _read_head_count_kv_array(reader)
+                if kv_summary is not None:
+                    meta.head_count_kv_arrays[key] = kv_summary
             else:
                 _read_array_summary(reader)
             continue
@@ -874,6 +973,7 @@ def _read_metadata(reader: _Reader, kv_count: int) -> _Metadata:
 
         keep = (
             key in _GENERAL_KEYS
+            or key in _SPLIT_KEYS
             or key in _TOKENIZER_KEYS
             or key in _SAMPLING_NUMERIC_KEYS
             or key == _SAMPLING_SEQUENCE_KEY
@@ -942,6 +1042,41 @@ def _read_flag_count(reader: _Reader) -> int | None:
         if struct.unpack(fmt, reader.take(width))[0]:
             count += 1
     return count
+
+
+def _read_head_count_kv_array(reader: _Reader) -> tuple[int, int, int | None] | None:
+    """
+    Parcourt un tableau `{arch}.attention.head_count_kv` en mémoire O(1).
+
+    Retourne `(kv_layer_count, kv_heads_sum, representative_head_count)` :
+    - `kv_layer_count` : couches avec > 0 têtes KV ;
+    - `kv_heads_sum` : somme des têtes KV sur ces couches ;
+    - `representative_head_count` : maximum des entrées > 0, ou None.
+    """
+    element_type, length = _array_header(reader)
+    if element_type not in _INT_TYPES:
+        _skip_array_body(reader, element_type, length)
+        return None
+    if length == 0:
+        return None
+    fmt, width = _SCALAR_FORMATS[element_type]
+    byte_size = length * width
+    if byte_size > reader.remaining:
+        raise GgufError(
+            f"lecture de {byte_size} octets à l'offset {reader.pos} au-delà de la fenêtre "
+            f"({reader._limit} octets) — fichier tronqué ou en-tête mensonger"
+        )
+    kv_layer_count = 0
+    kv_heads_sum = 0
+    representative: int | None = None
+    for _ in range(length):
+        value = struct.unpack(fmt, reader.take(width))[0]
+        if value > 0:
+            kv_layer_count += 1
+            kv_heads_sum += value
+            if representative is None or value > representative:
+                representative = value
+    return kv_layer_count, kv_heads_sum, representative
 
 
 _THINK_MARKERS = (b"<think>", b"enable_thinking", b"reasoning_content", b"thinking")
@@ -1175,18 +1310,38 @@ def estimate_footprint(
     notes: list[str] = []
 
     kv_bytes: int | None = None
-    heads = header.kv_head_count
-    head_dim = header.head_dim
-    layers = header.block_count
+    key_dim = header.head_dim
+    if header.kv_layer_count_meta is not None:
+        layers: int | None = header.kv_layer_count_meta
+    elif (
+        header.tensors
+        and header.tensors.kv_layer_count
+        and not (header.split_count and header.split_count > 1)
+    ):
+        layers = header.tensors.kv_layer_count
+    else:
+        layers = header.block_count
 
-    if heads and head_dim and layers:
-        per_element = (
-            _KV_BYTES_PER_ELEMENT[params.cache_type_k]
-            + _KV_BYTES_PER_ELEMENT[params.cache_type_v]
+    if header.kv_heads_total is not None and header.kv_layer_count_meta == layers:
+        total_kv_heads: int | None = header.kv_heads_total
+    elif layers and header.kv_head_count:
+        total_kv_heads = layers * header.kv_head_count
+    else:
+        total_kv_heads = None
+
+    if total_kv_heads and key_dim and layers:
+        value_dim = header.value_length or key_dim
+        bk = _KV_BYTES_PER_ELEMENT[params.cache_type_k]
+        bv = _KV_BYTES_PER_ELEMENT[params.cache_type_v]
+        indexer_bytes = (
+            layers * header.indexer_key_length * bk
+            if header.indexer_key_length and header.indexer_key_length > 0
+            else 0.0
         )
+        per_token = total_kv_heads * (key_dim * bk + value_dim * bv) + indexer_bytes
         slots = params.ctx_size * params.parallel
         # ceil : le cache est alloué en entier, on n'arrondit jamais vers le bas.
-        kv_bytes = math.ceil(slots * layers * heads * head_dim * per_element)
+        kv_bytes = math.ceil(slots * per_token)
     else:
         notes.append(
             "cache KV non estimable : le header ne déclare pas à la fois block_count, "

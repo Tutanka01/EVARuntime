@@ -11,10 +11,13 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from insights_schemas import UserInsights
 from model_registry import (
     CACHE_RAM_MIB_MAX,
+    DRAFT_CAPABLE_SPEC_TYPES,
     DRAFT_MODEL_SPEC_TYPES,
     MODEL_CAPABILITIES,
+    OPTIONAL_DRAFT_SPEC_TYPES,
     speculative_inert_fields_error,
     speculative_limits_error,
 )
@@ -260,6 +263,7 @@ class UserUsageResponse(BaseModel):
     by_key: list[UserUsageKey]
     status_codes: list[UserUsageStatus]
     heatmap: list[UserUsageHeatCell]
+    insights: UserInsights
 
 
 # ── Registre des modèles ──────────────────────────────────────────────────────
@@ -312,11 +316,12 @@ class LlamaParamsSchema(BaseModel):
 
 
 class SpeculativeParamsSchema(BaseModel):
-    """Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash, ou n-gram)."""
+    """Bloc speculative decoding optionnel (MTP, modèle draft, tête EAGLE-3/DFlash/DFlash 2, ou n-gram)."""
     model_config = ConfigDict(strict=True, extra="forbid")
 
     type: Literal[
-        "mtp", "draft", "eagle3", "dflash", "ngram-simple", "ngram-cache", "ngram-mod",
+        "mtp", "draft", "eagle3", "dflash", "dflash2",
+        "ngram-simple", "ngram-cache", "ngram-mod",
     ] = "mtp"
     draft_max: int = Field(16, ge=1)
     draft_min: int = Field(0, ge=0)
@@ -346,6 +351,20 @@ class SpeculativeParamsSchema(BaseModel):
                 raise ValueError(
                     f"draft_path est obligatoire quand speculative.type={self.type!r}"
                 )
+        elif self.type in OPTIONAL_DRAFT_SPEC_TYPES:
+            if not self.draft_path:
+                orphans = [
+                    name for name in (
+                        "draft_sha256", "draft_gpu_layers",
+                        "draft_cache_type_k", "draft_cache_type_v",
+                    )
+                    if getattr(self, name) is not None
+                ]
+                if orphans:
+                    raise ValueError(
+                        f"speculative.type={self.type!r} sans draft_path : "
+                        f"{', '.join(orphans)} requièrent draft_path."
+                    )
         else:
             if (
                 self.draft_path is not None
@@ -354,7 +373,7 @@ class SpeculativeParamsSchema(BaseModel):
             ):
                 raise ValueError(
                     "draft_path, draft_sha256 et draft_gpu_layers ne sont admis que "
-                    f"pour speculative.type in {sorted(DRAFT_MODEL_SPEC_TYPES)}"
+                    f"pour speculative.type in {sorted(DRAFT_CAPABLE_SPEC_TYPES)}"
                 )
         if not self.type.startswith("ngram-"):
             if self.ngram_n is not None or self.ngram_m is not None:
@@ -1367,6 +1386,13 @@ class DraftCandidateResponse(BaseModel):
         None,
         description="Candidat Hugging Face : table revue (curated), dépôt saisi (operator) "
                     "ou recherche par éditeur et famille (discovered). Null sur disque.",
+    )
+    spec_type: Literal["draft", "mtp", "eagle3", "dflash", "dflash2"] = Field(
+        "draft",
+        description=(
+            "Type de speculative decoding attendu par ce fichier "
+            "(draft, mtp compagnon, eagle3, dflash, dflash2)."
+        ),
     )
 
 

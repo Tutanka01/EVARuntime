@@ -126,7 +126,7 @@ export function ModelEventsCard({
                   className={`rounded-md border px-3 py-2 ${
                     event.acknowledged_at
                       ? "border-[var(--border-subtle)] opacity-70"
-                      : "border-[var(--border-default,var(--border-subtle))]"
+                      : "border-[var(--border-strong)]"
                   }`}
                 >
                   <div className="flex flex-wrap items-center gap-2 text-[11.5px]">

@@ -34,6 +34,8 @@ from .node_protocol import (
     UnloadResponse,
 )
 
+from telemetry_schemas import NodeTelemetryPayload
+
 log = logging.getLogger(__name__)
 
 
@@ -81,6 +83,7 @@ class NodeClient(Protocol):
     async def health(self) -> NodeHealth: ...
     async def status(self) -> NodeStatus: ...
     async def metrics(self) -> dict: ...
+    async def telemetry(self) -> NodeTelemetryPayload: ...
     async def start_load_model(
         self,
         model_dict: dict,
@@ -176,6 +179,14 @@ class RemoteNodeClient:
                 f"Nœud '{self.node_id}' : /agent/metrics n'a pas renvoyé un objet JSON."
             )
         return raw
+
+    async def telemetry(self) -> NodeTelemetryPayload:
+        """
+        Relevé GPU, hôte et modèles du nœud. Validé strictement : il est servi
+        tel quel à la console. Un agent antérieur répond 404 (`status_code`).
+        """
+        raw = await self._get("/agent/telemetry", timeout=self._health_timeout)
+        return self._parse(NodeTelemetryPayload, raw)
 
     # ── Mutations ─────────────────────────────────────────────────────────────
 
@@ -412,6 +423,15 @@ class LocalNodeAdapter:
         if backend_metrics is None:
             return {}
         return await backend_metrics()
+
+    async def telemetry(self) -> NodeTelemetryPayload:
+        backend_telemetry = getattr(self._backend, "telemetry", None)
+        if backend_telemetry is None:
+            # Même issue qu'un agent antérieur : repli sur metrics().
+            raise NodeProtocolError(
+                f"Nœud local '{self.node_id}' sans télémétrie", status_code=404
+            )
+        return RemoteNodeClient._parse(NodeTelemetryPayload, await backend_telemetry())
 
     async def start_load_model(
         self,

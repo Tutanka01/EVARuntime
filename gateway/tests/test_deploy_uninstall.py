@@ -323,7 +323,18 @@ def macos_host(tmp_path):
     # sudo factice : journalise puis exécute (launchctl est factice lui aussi,
     # et rm ne vise que le plist temporaire).
     fake_command(bin_dir, "sudo", f'echo "sudo $*" >> "{calls}"\nexec "$@"\n')
-    fake_command(bin_dir, "launchctl", f'echo "launchctl $*" >> "{calls}"\nexit 0\n')
+    # Le job disparaît au deuxième `print` qui suit bootout, comme un service qui
+    # finit ses réponses en cours.
+    state = tmp_path / "launchd-stopping"
+    fake_command(bin_dir, "launchctl", f"""echo "launchctl $*" >> "{calls}"
+case "$1" in
+    bootout) echo x > "{state}" ;;
+    print) [ -e "{state}" ] || exit 0
+        [ -s "{state}" ] || exit 113
+        : > "{state}" ;;
+esac
+exit 0
+""")
     env = _clean_environ()
     env.update(PATH=str(bin_dir), HOME=str(home), EVARUNE_PLIST_PATH=str(paths["plist"]))
     return paths, env, calls

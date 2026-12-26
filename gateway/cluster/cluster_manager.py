@@ -58,6 +58,7 @@ from capacity_errors import CapacityQueueFull, CapacityQueueTimeout
 from config import settings
 from model_registry import GATEWAY_ONLY_KEYS, ModelDefinition, ModelRegistry
 from server_manager import admin_load_error_message
+from telemetry_schemas import NodeTelemetryPayload
 from telemetry import CAPACITY_QUEUE_SECONDS, MODEL_LOAD_SECONDS
 
 from .node_client import NodeClient, NodeUnreachableError, NodeProtocolError
@@ -550,6 +551,9 @@ class ClusterManager:
         # placement, aucun réveil survenu entre-temps n'est donc perdu.
         self._capacity_event = asyncio.Event()
         self._capacity_waiters: list[object] = []
+
+        # node_id → version de l'agent qui a répondu 404 à /agent/telemetry.
+        self._agents_without_telemetry: dict[str, str | None] = {}
 
         # Sonde du plan de données (CLU-007) : client dédié, sans proxy
         # d'environnement (le data-plane est un LAN privé) ni keep-alive (une
@@ -3286,6 +3290,9 @@ class ClusterManager:
             # prochain heartbeat fera la convergence.
             if was_offline:
                 needs_status = True
+                # Un agent redémarré/mis à jour à version identique doit être
+                # ré-interrogé sur `/agent/telemetry`.
+                self._agents_without_telemetry.pop(state.node_id, None)
             elif not stale and not state.operation_lock.locked():
                 reported = set(health.loaded_model_ids)
                 for model_id in set(state.loaded) - reported:
@@ -3559,6 +3566,10 @@ class ClusterManager:
                 entry["node"] = node_id
                 collected.append((model_id, node_id, entry))
 
+        return self._merge_node_metrics(collected)
+
+    def _merge_node_metrics(self, collected: list[tuple[str, str, dict]]) -> dict:
+        """Fusionne des `(model_id, node_id, métriques)` en un dict par modèle."""
         # Clé = model_id (forme historique de l'API) ; un modèle présent sur
         # plusieurs nœuds (doublon) garde sa clé sur le nœud du placement, les
         # autres copies sont suffixées `model@node` et portent le `model` réel.
@@ -3574,6 +3585,72 @@ class ClusterManager:
             else:
                 result[f"{model_id}@{node_id}"] = entry
         return result
+
+    async def collect_telemetry(self) -> dict:
+        """
+        Relevé de télémétrie de chaque nœud ONLINE, pour le collecteur unique.
+
+        `{"nodes": [relevé…], "llama": {…}, "unavailable": {nœud: code}}` ; un
+        relevé a la forme de `NodeTelemetry.sample`, son `node` étant posé ici,
+        jamais repris de l'agent. Best-effort, comme `collect_llama_metrics` :
+        l'état d'un nœud reste l'affaire du seul heartbeat.
+        """
+        async with self._lock:
+            online = [
+                (state.node_id, state.client, state.agent_version)
+                for state in self._nodes.values()
+                if state.online
+            ]
+            offline = [s.node_id for s in self._nodes.values() if not s.online]
+        responses = await asyncio.gather(
+            *(self._node_telemetry(*target) for target in online),
+            return_exceptions=True,
+        )
+        nodes: list[dict] = []
+        unavailable = {node_id: "node_offline" for node_id in offline}
+        for (node_id, _client, _version), response in zip(online, responses, strict=True):
+            if isinstance(response, asyncio.CancelledError):
+                raise response
+            if isinstance(response, BaseException):
+                log.debug("Télémétrie nœud '%s' indisponible : %s", node_id, response)
+                unavailable[node_id] = (
+                    "node_unreachable" if isinstance(response, NodeUnreachableError)
+                    else "node_protocol_error"
+                )
+                continue
+            nodes.append(response)
+        return {
+            "nodes": nodes,
+            "llama": self._merge_node_metrics([
+                (model_id, node["node"], {**metrics, "node": node["node"]})
+                for node in nodes
+                for model_id, metrics in node["llama"].items()
+            ]),
+            "unavailable": unavailable,
+        }
+
+    async def _node_telemetry(
+        self, node_id: str, client: NodeClient, agent_version: str | None
+    ) -> dict:
+        """
+        Relevé d'un nœud. Un agent antérieur à `/agent/telemetry` répond 404 :
+        on se contente alors de ses `/agent/metrics`, sans reposer la question
+        avant qu'il change de version.
+        """
+        if (
+            node_id not in self._agents_without_telemetry
+            or self._agents_without_telemetry[node_id] != agent_version
+        ):
+            try:
+                payload = await client.telemetry()
+            except NodeProtocolError as exc:
+                if exc.status_code != 404:
+                    raise
+                self._agents_without_telemetry[node_id] = agent_version
+            else:
+                self._agents_without_telemetry.pop(node_id, None)
+                return payload.for_node(node_id)
+        return NodeTelemetryPayload.from_metrics(await client.metrics()).for_node(node_id)
 
     def status(self) -> dict:
         """

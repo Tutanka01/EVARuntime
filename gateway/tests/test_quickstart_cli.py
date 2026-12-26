@@ -98,6 +98,7 @@ def wired(monkeypatch, tmp_path):
 
     ops = SimpleNamespace(
         OpsError=OpsError,
+        STOP_NOTICE="arrêt en cours",
         install_context=lambda: events.append("install_context") or SimpleNamespace(
             home=home, env_file=tmp_path / "env", src=None, platform=qs.PLATFORM_MACOS, service_user="",
         ),

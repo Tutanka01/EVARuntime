@@ -204,3 +204,23 @@ async def test_route_auth_validation_and_live_limits(users, monkeypatch):
     assert "key_hash" not in body["by_key"][0]
     # Consulter les statistiques ne consomme pas le débit de l'utilisateur.
     assert limiter.current_count(users["alice"]) == 1
+
+
+@pytest.mark.anyio
+async def test_unbounded_fleet_reference_is_capped_to_recent_window(users):
+    """Sans `from_date`, la référence de flotte se limite aux 90 derniers jours."""
+    import insights_cache
+
+    insights_cache.reset()
+    a, b = users["alice"], users["bob"]
+    # Deux lignes anciennes chez bob (> 90 j avant NOW) et une ligne récente chez alice.
+    await _log(b, users["other"], "2025-10-01 08:00:00", ttft_ms=9999, duration=10_000)
+    await _log(b, users["other"], "2025-10-02 08:00:00", ttft_ms=9999, duration=10_000)
+    await _log(a, users["laptop"], "2026-03-10 08:00:00", ttft_ms=100, duration=500)
+
+    all_time = await user_usage.get_user_usage(a, now=NOW)
+    assert all_time["insights"]["fleet"]["ttft_p50"] == 100
+
+    # Contrôle positif : une borne `from_date` explicite couvre bien les anciennes lignes.
+    explicit = await user_usage.get_user_usage(a, date(2025, 9, 1), date(2026, 3, 11), now=NOW)
+    assert explicit["insights"]["fleet"]["ttft_p50"] == 9999

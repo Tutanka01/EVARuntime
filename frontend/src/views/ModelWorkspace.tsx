@@ -16,8 +16,8 @@ import {
   buildUpdatePayload,
   formatParamValue,
 } from "../lib/advice";
-import { formatDateTime, formatExactInt, formatGb, formatMs, formatPct } from "../lib/format";
-import { buildLlamaCommandPreview, isDraftFileType } from "../lib/llamaCmd";
+import { formatDateTime, formatDecimal, formatExactInt, formatGb, formatMs, formatPct, formatTps } from "../lib/format";
+import { buildLlamaCommandPreview } from "../lib/llamaCmd";
 import type {
   AdviceFinding,
   AdvicePatch,
@@ -35,6 +35,7 @@ import { MemoryBar } from "../components/MemoryBar";
 import { DraftFinder } from "../components/DraftFinder";
 import { PerformanceCard, type PerfRequest } from "../components/PerformanceCard";
 import { ModelEventsCard } from "../components/ModelEventsCard";
+import { MeasuredSummary } from "./models/MeasuredSummary";
 
 type Notify = (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 
@@ -544,6 +545,8 @@ export function ModelWorkspace({
         </div>
       )}
 
+      <MeasuredSummary modelId={model.id} refreshKey={nonce} />
+
       {/* Cluster seulement : rendu vide en mode local. */}
       <PlacementCard model={model} locked={locked} onSaved={onRefreshStatus} onNotify={onNotify} />
 
@@ -582,10 +585,13 @@ export function ModelWorkspace({
               <Card
                 title="Accélération — speculative decoding"
                 aside={
-                  live?.speculative_acceptance_ratio != null ? (
-                    <Badge tone="ok">acceptation {formatPct(live.speculative_acceptance_ratio)}</Badge>
-                  ) : advice.config.speculative ? (
-                    <Badge tone="accent">{advice.config.speculative.type}</Badge>
+                  advice.config.speculative ? (
+                    <div className="flex items-center gap-1.5">
+                      <SpeculativeBadge speculative={advice.config.speculative} />
+                      {live?.speculative_acceptance_ratio != null && (
+                        <Badge tone="ok">acceptation {formatPct(live.speculative_acceptance_ratio)}</Badge>
+                      )}
+                    </div>
                   ) : (
                     <Badge tone="neutral">inactif</Badge>
                   )
@@ -596,16 +602,17 @@ export function ModelWorkspace({
                   advice={advice}
                   busy={locked}
                   searchRequest={hubSearch}
-                  onUseDraft={(patch, label) =>
-                    setApplyTarget(
-                      synthesizedFinding(
-                        patch,
-                        isDraftFileType(patch.speculative?.type ?? "disabled")
-                          ? `Utiliser ${label} comme draft`
-                          : `Activer le speculative decoding ${label}`
-                      )
-                    )
-                  }
+                  onUseDraft={(patch, label) => {
+                    const nextSpec = patch.speculative;
+                    const title = !nextSpec
+                      ? "Désactiver le speculative decoding"
+                      : nextSpec.draft_path
+                        ? nextSpec.type === "mtp"
+                          ? `Utiliser ${label} comme tête MTP`
+                          : `Utiliser ${label} comme draft`
+                        : `Activer le speculative decoding ${label}`;
+                    setApplyTarget(synthesizedFinding(patch, title));
+                  }}
                   onDownloaded={reload}
                   onNotify={onNotify}
                 />
@@ -629,12 +636,12 @@ export function ModelWorkspace({
                 <div className="mt-3 pt-2.5 border-t border-[var(--border-subtle)]">
                   <Row
                     label="vram_gb déclaré / recommandé"
-                    value={`${advice.config.vram_gb} / ${memory.recommended_vram_gb} Go`}
+                    value={`${formatDecimal(advice.config.vram_gb)} / ${formatDecimal(memory.recommended_vram_gb)} Go`}
                   />
                   {memory.kv_bytes_per_token !== null && (
                     <Row
                       label={`Cache KV par token (${memory.kv_source === "measured" ? "mesuré" : "calculé"})`}
-                      value={`${(memory.kv_bytes_per_token / 1024).toFixed(1)} Kio`}
+                      value={`${formatDecimal(memory.kv_bytes_per_token / 1024, 1, 1)} Kio`}
                     />
                   )}
                   <Row
@@ -673,18 +680,19 @@ export function ModelWorkspace({
               {live ? (
                 <div className="grid grid-cols-3 gap-x-3 gap-y-3">
                   <Stat
-                    label="Génération"
-                    value={
-                      live.predicted_tokens_seconds != null
-                        ? `${live.predicted_tokens_seconds.toFixed(1)} t/s`
-                        : "—"
-                    }
+                    label="Débit total"
+                    value={formatTps(live.decode_tokens_per_second)}
+                    hint="Tokens générés par seconde, toutes requêtes confondues"
+                  />
+                  <Stat
+                    label="Par requête"
+                    value={formatTps(live.predicted_tokens_seconds)}
+                    hint="Vitesse perçue par une requête en cours de génération"
                   />
                   <Stat
                     label="Prompt"
-                    value={
-                      live.prompt_tokens_seconds != null ? `${live.prompt_tokens_seconds.toFixed(0)} t/s` : "—"
-                    }
+                    value={formatTps(live.prefill_tokens_per_second)}
+                    hint="Tokens de prompt lus par seconde, hors cache"
                   />
                   <Stat
                     label="En attente"
@@ -695,7 +703,7 @@ export function ModelWorkspace({
                     label="Slots / décodage"
                     value={
                       live.busy_slots_per_decode != null
-                        ? `${live.busy_slots_per_decode.toFixed(1)} / ${params?.parallel ?? "?"}`
+                        ? `${formatDecimal(live.busy_slots_per_decode, 1, 1)} / ${params?.parallel ?? "?"}`
                         : "—"
                     }
                     hint="Slots actifs en moyenne par passe de décodage"
@@ -728,7 +736,7 @@ export function ModelWorkspace({
                       value={String(usage.peak_concurrency)}
                       hint="Reconstruit depuis l'heure de fin et la durée de chaque requête"
                     />
-                    <Stat label="Simultanées (p95)" value={usage.p95_concurrency.toFixed(0)} />
+                    <Stat label="Simultanées (p95)" value={formatDecimal(usage.p95_concurrency, 0)} />
                     <Stat label="Prompt médian" value={formatExactInt(usage.p50_prompt_tokens)} />
                     <Stat label="Prompt p95" value={formatExactInt(usage.p95_prompt_tokens)} />
                     <Stat label="Plus longue" value={formatExactInt(usage.max_total_tokens)} />
@@ -787,6 +795,12 @@ export function ModelWorkspace({
                       : "désactivé"
                   }
                 />
+                {advice.config.speculative?.draft_path && (
+                  <Row
+                    label="draft"
+                    value={formatParamValue(advice.config.speculative.draft_path)}
+                  />
+                )}
                 {showCmd && (
                   <pre className="mt-2.5 px-2.5 py-2 rounded-md bg-[var(--bg-terminal)] text-[10.5px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-all">
                     {command}

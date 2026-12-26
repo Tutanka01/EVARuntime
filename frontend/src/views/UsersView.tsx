@@ -1,24 +1,19 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
-  BarChart3,
-  UserPlus,
-  KeyRound,
-  Pencil,
   ShieldAlert,
   Copy,
   Check,
   Trash2,
-  Search,
-  UserX,
   Plus,
   Loader2,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
 import {
-  formatCompactNumber,
   formatDateTime,
   formatShortDate,
+  toEpoch,
 } from "../lib/format";
+import { insights, useInsight } from "../lib/insights";
 import { parseUserHash, userHref } from "../lib/userUsage";
 import type {
   KeyCreateResponse,
@@ -30,27 +25,28 @@ import { Badge } from "../components/Badge";
 import { Button } from "../components/Button";
 import { Field, Input, Textarea } from "../components/Field";
 import { Modal } from "../components/Modal";
-import { ProgressBar } from "../components/ProgressBar";
 import { Switch } from "../components/Switch";
+import { UserList } from "./user/UserList";
 import { UserWorkspace } from "./UserWorkspace";
 
 interface UsersViewProps {
-  theme: "dark" | "light";
+  theme?: "dark" | "light";
   refreshTick: number;
   onNotify: (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 }
 
-export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
+export function UsersView({ refreshTick, onNotify }: UsersViewProps) {
   const [users, setUsers] = useState<UserRecord[]>([]);
-  const [metricsByUser, setMetricsByUser] = useState<Record<string, UserPeriodMetric>>({});
-  const [query, setQuery] = useState("");
-  // Comptes anonymisés (DEC-001) masqués par défaut : conservés en base, visibles à la demande.
-  const [showAnon, setShowAnon] = useState(false);
+  const [month, setMonth] = useState<UserPeriodMetric[]>([]);
+  const [week, setWeek] = useState<UserPeriodMetric[]>([]);
+  const [metricsFailed, setMetricsFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   // « #/users/<nom>?p=7 » : utilisateur et période ouverts, portés par l'URL.
   const [focus, setFocus] = useState(() => parseUserHash(window.location.hash));
   // Incrémenté après une modification du compte : ses statistiques sont relues.
   const [changes, setChanges] = useState(0);
+  // La fiche d'un compte lit ses propres clés et quotas.
+  const posture = useInsight((s) => insights.posture(s), [refreshTick, changes], { enabled: focus === null });
 
   useEffect(() => {
     const onHash = () => setFocus(parseUserHash(window.location.hash));
@@ -95,14 +91,16 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
         return null;
       }),
       api.getUserMetrics("30d").catch(() => null),
+      api.getUserMetrics("7d").catch(() => null),
     ])
-      .then(([uList, mList]) => {
+      .then(([uList, m30, m7]) => {
         if (uList) setUsers(uList);
-        if (mList) {
-          const map: Record<string, UserPeriodMetric> = {};
-          for (const m of mList) map[m.username] = m;
-          setMetricsByUser(map);
+        // Les deux fenêtres vont ensemble : la tendance compare l'une à l'autre.
+        if (m30 && m7) {
+          setMonth(m30);
+          setWeek(m7);
         }
+        setMetricsFailed(m30 === null || m7 === null);
       })
       .finally(() => setLoading(false));
   }
@@ -110,25 +108,6 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
   useEffect(() => {
     loadAll();
   }, [refreshTick]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const visible = showAnon ? users : users.filter((u) => !u.anonymized_at);
-    if (!q) return visible;
-    return visible.filter(
-      (u) =>
-        u.username.toLowerCase().includes(q) ||
-        (u.email ?? "").toLowerCase().includes(q) ||
-        (u.notes ?? "").toLowerCase().includes(q)
-    );
-  }, [users, query, showAnon]);
-
-  const anonCount = useMemo(() => users.filter((u) => u.anonymized_at).length, [users]);
-
-  const activeCount = useMemo(
-    () => users.filter((u) => u.is_active && !u.anonymized_at).length,
-    [users]
-  );
 
   function openCreate() {
     setEditingUser(null);
@@ -292,7 +271,7 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
       setAnonConfirm("");
       // L'ancien nom n'existe plus : la page suit le pseudonyme.
       if (focus?.username === anonUser.username) {
-        window.location.replace(userHref(res.anonymized_username, focus.period));
+        window.location.replace(userHref(res.anonymized_username, focus.period, focus.tab));
       }
       loadAll();
     } catch (err) {
@@ -335,7 +314,7 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
           key={focusUser.id}
           user={focusUser}
           period={focus.period}
-          theme={theme}
+          tab={focus.tab}
           refreshTick={refreshTick + changes}
           onOpenKeys={() => openKeys(focusUser)}
           onEdit={() => openEdit(focusUser)}
@@ -354,220 +333,21 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
           L&apos;utilisateur « {focus.username} » n&apos;existe pas ou a été anonymisé.
         </div>
       )}
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 flex-1 min-w-[240px]">
-          <div className="relative flex-1 max-w-xs">
-            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Rechercher un utilisateur, email, notes…"
-              className="w-full h-8 pl-8 pr-3 text-xs rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--border-focus)] focus:outline-none transition-colors"
-            />
-          </div>
-          <span className="hidden sm:inline font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {activeCount} actif(s) / {users.length - anonCount}
-          </span>
-          {anonCount > 0 && (
-            <Switch
-              size="sm"
-              checked={showAnon}
-              onChange={setShowAnon}
-              label={`Anonymisés (${anonCount})`}
-            />
-          )}
-        </div>
-
-        <Button variant="primary" size="sm" onClick={openCreate}>
-          <UserPlus className="w-3.5 h-3.5" />
-          <span>Nouvel utilisateur</span>
-        </Button>
-      </div>
-
-      {/* Users Table */}
-      <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
-                <th className="text-left px-4 py-2.5">Utilisateur</th>
-                <th className="text-left px-4 py-2.5">Statut</th>
-                <th className="text-right px-4 py-2.5">RPM max</th>
-                <th className="text-left px-4 py-2.5">Quota (30j)</th>
-                <th className="text-right px-4 py-2.5">Requêtes (30j)</th>
-                <th className="text-right px-4 py-2.5">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
-              {loading && users.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    Chargement des utilisateurs…
-                  </td>
-                </tr>
-              ) : filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--text-muted)]">
-                    Aucun utilisateur trouvé.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((u) => {
-                  const isAnon = Boolean(u.anonymized_at);
-                  const stats = metricsByUser[u.username];
-                  const quotaPct = stats?.quota_used_pct ?? null;
-                  const tokens30d = stats?.tokens_30d ?? 0;
-
-                  return (
-                    <tr
-                      key={u.id}
-                      // Confort souris ; au clavier, le nom est un vrai lien.
-                      onClick={(e) => {
-                        if ((e.target as HTMLElement).closest("a, button")) return;
-                        if (window.getSelection()?.toString()) return;
-                        window.location.hash = userHref(u.username);
-                      }}
-                      className={`group cursor-pointer hover:bg-[var(--bg-subtle)] transition-colors ${
-                        isAnon ? "opacity-60" : ""
-                      }`}
-                    >
-                      <td className="px-4 py-3">
-                        <a
-                          href={userHref(u.username)}
-                          title={`Voir les statistiques de ${u.username}`}
-                          className="font-mono font-semibold text-[var(--text-primary)] underline-offset-2 group-hover:underline"
-                        >
-                          {u.username}
-                        </a>
-                        <div className="text-[11px] text-[var(--text-muted)]">
-                          {u.email ? `${u.email} · ` : ""}
-                          créé le {formatShortDate(u.created_at)}
-                        </div>
-                        {u.notes && (
-                          <div className="text-[11px] text-[var(--text-faint)] truncate max-w-xs mt-0.5">
-                            {u.notes}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {isAnon ? (
-                          <Badge tone="neutral">Anonymisé RGPD</Badge>
-                        ) : u.is_active ? (
-                          <Badge tone="ok" dot>
-                            Actif
-                          </Badge>
-                        ) : (
-                          <Badge tone="warn" dot>
-                            Suspendu
-                          </Badge>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
-                        {u.rpm_limit}/min
-                      </td>
-
-                      <td className="px-4 py-3 min-w-[185px]">
-                        <div className="space-y-1.5 max-w-[205px]">
-                          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
-                            <span className="text-[var(--text-primary)]">
-                              {formatCompactNumber(tokens30d)}
-                            </span>
-                            <span className="text-[var(--text-muted)]">
-                              {u.monthly_token_limit > 0
-                                ? `/ ${formatCompactNumber(u.monthly_token_limit)}`
-                                : "∞ illimité"}
-                            </span>
-                          </div>
-                          {quotaPct !== null && (
-                            <ProgressBar
-                              value={quotaPct}
-                              variant={
-                                quotaPct >= 95
-                                  ? "danger"
-                                  : quotaPct >= 75
-                                    ? "warn"
-                                    : "accent"
-                              }
-                              size="xs"
-                              label={`Quota ${u.username}`}
-                            />
-                          )}
-                        </div>
-                      </td>
-
-                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-[var(--text-primary)]">
-                          {formatCompactNumber(stats?.request_count ?? 0)}
-                        </div>
-                        {stats?.last_request && (
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            {formatShortDate(stats.last_request)}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1">
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => {
-                              window.location.hash = userHref(u.username);
-                            }}
-                          >
-                            <BarChart3 className="w-3 h-3" />
-                            <span>Statistiques</span>
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => openKeys(u)}
-                          >
-                            <KeyRound className="w-3 h-3" />
-                            <span>Clés</span>
-                          </Button>
-
-                          {!isAnon && (
-                            <>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                onClick={() => openEdit(u)}
-                                title="Modifier l'utilisateur"
-                                aria-label={`Modifier ${u.username}`}
-                                className="px-1.5"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </Button>
-                              <Button
-                                variant="danger-ghost"
-                                size="xs"
-                                onClick={() => {
-                                  setAnonUser(u);
-                                  setAnonConfirm("");
-                                }}
-                                title="Anonymiser (RGPD)"
-                                aria-label={`Anonymiser ${u.username}`}
-                                className="px-1.5"
-                              >
-                                <UserX className="w-3.5 h-3.5" />
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <UserList
+        users={users}
+        month={month}
+        week={week}
+        posture={posture.data}
+        loading={loading}
+        error={metricsFailed || posture.error ? "Une partie des chiffres n'a pas pu être lue : consommation, quotas ou clés peuvent manquer." : null}
+        onCreate={openCreate}
+        onOpenKeys={openKeys}
+        onEdit={openEdit}
+        onAnonymize={(u) => {
+          setAnonUser(u);
+          setAnonConfirm("");
+        }}
+      />
       </>
       )}
 
@@ -782,7 +562,9 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
                     </td>
                   </tr>
                 ) : (
-                  keys.map((k) => (
+                  keys.map((k) => {
+                    const expiresAt = toEpoch(k.expires_at);
+                    return (
                     <tr key={k.id} className="hover:bg-[var(--bg-subtle)]">
                       <td className="px-3 py-2.5 font-mono font-medium text-[var(--text-primary)]">
                         {k.key_prefix}…
@@ -793,7 +575,7 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
                       <td className="px-3 py-2.5">
                         {!k.is_active ? (
                           <Badge tone="neutral">Révoquée</Badge>
-                        ) : k.expires_at && new Date(k.expires_at).getTime() < Date.now() ? (
+                        ) : expiresAt !== null && expiresAt < Date.now() ? (
                           <Badge tone="warn">Expirée</Badge>
                         ) : (
                           <Badge tone="ok" dot>
@@ -832,7 +614,8 @@ export function UsersView({ theme, refreshTick, onNotify }: UsersViewProps) {
                         )}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

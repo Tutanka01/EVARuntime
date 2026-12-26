@@ -16,7 +16,7 @@ from bootstrap.gguf_meta import GgufHeader, TensorInventory, inspect_gguf
 from config import settings
 from gpu_inventory import GpuVramMeasurement, GpuVramSample
 from model_registry import LlamaParams, ModelRegistry, SpeculativeParams
-from tuning import HardwareProfile, build_tuning_presets
+from tuning import HardwareProfile, _kv_bytes_per_token, build_tuning_presets
 from tests.fake_llama import FakeLlama, FakeServerMgr, Rates
 
 
@@ -166,6 +166,55 @@ def test_tuning_presets_suggest_partial_or_full_cpu_moe_when_oversized():
     # Sans MTP, max_speed propose la config de référence llama.cpp (--spec-default)
     spd = SpeculativeParams(**presets[1]["speculative"])
     assert (spd.type, spd.ngram_n, spd.draft_min, spd.draft_max) == ("ngram-mod", 24, 48, 64)
+
+
+def test_tuning_presets_nemochonk_hybrid_kv_not_overestimated():
+    """
+    NemoChonk (40 couches = 8 MQA + 32 SSM, indexeur K=128) : le coût KV par
+    token suit `kv_heads_total` + `indexer_key_length`, pas 40 × 16 têtes.
+    """
+    header = GgufHeader(
+        path="/models/NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf",
+        file_size=int(49.7 * 1024**3),
+        version=3,
+        tensor_count=500,
+        kv_count=40,
+        architecture="nemochonk",
+        model_name="NemoChonk-Nano-95B-A7B",
+        block_count=40,
+        embedding_length=4096,
+        head_count=16,
+        head_count_kv=1,
+        kv_layer_count_meta=8,
+        kv_heads_total=8,
+        key_length=256,
+        value_length=256,
+        indexer_key_length=128,
+        context_length=131072,
+        expert_count=128,
+        expert_used_count=8,
+        tensors=TensorInventory(count=500, total_elements=90_000_000_000, kv_layer_count=38),
+    )
+    assert _kv_bytes_per_token(header, "f16", "f16") == 10240.0
+    assert _kv_bytes_per_token(header, "q8_0", "q8_0") == 5440.0
+    assert _kv_bytes_per_token(header, "f16", "f16") * 131072 == 1280 * 1024**2
+    assert _kv_bytes_per_token(header, "q8_0", "q8_0") * 131072 == 680 * 1024**2
+
+    hw_spark = HardwareProfile(
+        budget_net_gb=110.0,
+        total_vram_gb=128.0,
+        unified_memory=True,
+        cpu_cores=20,
+        gpu_name="NVIDIA GB10",
+        platform_system="linux",
+    )
+    presets = {p["id"]: p for p in build_tuning_presets(header, hw_spark)}
+    qual = presets["max_quality"]
+    assert qual["llama_params"]["ctx_size"] == 131072
+    assert qual["llama_params"]["cpu_moe"] is False
+    assert qual["llama_params"]["n_cpu_moe"] is None
+    assert qual["fits_budget"] is True
+    assert qual["estimated_vram_gb"] < 65.0
 
 
 # ── 3. Endpoints /admin/models/inspect, /admin/models/files, /admin/system/hardware

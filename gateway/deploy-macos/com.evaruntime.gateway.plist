@@ -21,6 +21,8 @@
         <string>info</string>
         <string>--timeout-keep-alive</string>
         <string>75</string>
+        <string>--timeout-graceful-shutdown</string>
+        <string>300</string>
         <string>--access-log</string>
     </array>
 
@@ -38,6 +40,9 @@
 
     <key>RunAtLoad</key>
     <true/>
+
+    <key>ExitTimeOut</key>
+    <integer>480</integer>
 
     <key>UserName</key>
     <string>@USER_NAME@</string>

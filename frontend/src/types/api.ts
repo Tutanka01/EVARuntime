@@ -1,3 +1,5 @@
+import type { UserInsights } from "./insights";
+
 export type ModelCapability =
   | "text_generation"
   | "streaming"
@@ -56,6 +58,7 @@ export type SpeculativeType =
   | "draft"
   | "eagle3"
   | "dflash"
+  | "dflash2"
   | "ngram-simple"
   | "ngram-cache"
   | "ngram-mod";
@@ -537,7 +540,7 @@ export interface StatusCodeStat {
 }
 
 export interface LlamaModelMetrics {
-  /** Plus publié par llama-server b13079 : toujours null sur le runtime épinglé. */
+  /** Plus publié par llama-server : toujours null sur le runtime épinglé. */
   kv_cache_usage_ratio: number | null;
   kv_cache_tokens: number | null;
   requests_processing: number | null;
@@ -545,6 +548,11 @@ export interface LlamaModelMetrics {
   tokens_per_second: number | null;
   predicted_tokens_seconds: number | null;
   prompt_tokens_seconds: number | null;
+  /** Débit TOTAL du modèle entre deux relevés ; `predicted_tokens_seconds` est par requête. */
+  decode_tokens_per_second?: number | null;
+  prefill_tokens_per_second?: number | null;
+  slots_busy?: number | null;
+  slots_total?: number | null;
   prompt_tokens_total: number | null;
   prompt_tokens_cached_total?: number | null;
   prompt_cache_hit_ratio?: number | null;
@@ -758,6 +766,7 @@ export interface UserUsage {
   by_key: UserUsageKey[];
   status_codes: UserUsageStatus[];
   heatmap: UserUsageHeatCell[];
+  insights: UserInsights;
 }
 
 // ── Readiness & Cluster ──────────────────────────────────────────────────────
@@ -825,6 +834,31 @@ export interface ClusterResponse {
   cluster_mode: string;
   nodes: ClusterNodeStatus[];
   info?: string;
+}
+
+/** Auto-tune planifié (`GET /admin/autotune/schedule`), lecture seule. */
+export interface AutotuneSchedule {
+  enabled: boolean;
+  running: boolean;
+  /** Pourquoi l'ordonnanceur ne tourne pas. */
+  reason: string | null;
+  last_decision_at: string | null;
+  last_decision: string | null;
+  next_model: string | null;
+  /** Heures UTC calmes, déduites du trafic. */
+  quiet_hours_utc: number[] | null;
+  backoff_until: string | null;
+  current_experiment_id: string | null;
+  models: {
+    model_id: string;
+    last_autotune_at: string | null;
+    last_experiment_id: string | null;
+    last_origin: "manual" | "scheduled" | null;
+    config_changed: boolean | null;
+    due: boolean | null;
+    last_scheduled_status: string | null;
+    last_scheduled_experiment_id: string | null;
+  }[];
 }
 
 // ── Runtime llama.cpp (/admin/runtime*) ─────────────────────────────────────
@@ -1094,6 +1128,8 @@ export interface DraftCandidate {
   family: string | null;
   /** Hugging Face : table revue, dépôt saisi, ou recherche par éditeur et famille. */
   provenance: "curated" | "operator" | "discovered" | null;
+  /** Type de speculative decoding attendu par ce fichier. */
+  spec_type?: "draft" | "mtp" | "eagle3" | "dflash" | "dflash2";
 }
 
 export interface AdvancedDraftOption {

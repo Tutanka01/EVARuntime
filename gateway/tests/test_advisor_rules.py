@@ -499,6 +499,76 @@ def test_tete_eagle3_hors_regle_de_vocabulaire_et_ajustee_par_l_acceptation(tmp_
         _apply(rep, patch)
 
 
+def test_compagnon_mtp_local_propose_type_mtp_sans_doublon_integre(tmp_path: Path) -> None:
+    from tests.gguf_factory import tensor
+
+    companion = Spec(
+        arch="nemochonk", name="NemoChonk MTP", blocks=41, embd=3072,
+        tokens=vocab(400), tensors=[tensor("blk.40.attn_k.weight", [3072, 256])],
+        pad_to=4 * _MIB,
+    ).write(tmp_path / "models", "nemochonk-mtp-Q8_0.gguf")
+
+    # Cible déclarant nextn=1 sans tenseurs MTP embarqués : seul le compagnon est proposé.
+    target_no_embedded = Spec(
+        arch="nemochonk", blocks=40, embd=3072, nextn=1,
+        tokens=vocab(400), pad_to=64 * _MIB,
+    )
+    rep = report.build(_inputs(tmp_path / "comp", target_no_embedded, local_files=[companion]))
+    ids = _ids(rep)
+    assert "acceleration.mtp_available" not in ids
+    local_finding = ids["acceleration.local_draft"]
+    assert local_finding["patch"]["speculative"] == {
+        "type": "mtp",
+        "draft_path": str(companion),
+        "draft_max": rules.MTP_DRAFT_MAX,
+        "draft_cache_type_k": "q8_0",
+        "draft_cache_type_v": "q8_0",
+    }
+    _apply(rep, local_finding["patch"])
+
+    # Contrôle positif : si la cible embarque vraiment des tenseurs `.mtp.`, l'option intégrée reste proposée.
+    embedded_tensors = [
+        tensor("token_embd.weight", [3072, 400]),
+        tensor("blk.0.attn_k.weight", [3072, 256]),
+        tensor("blk.0.mtp.proj.weight", [3072, 3072]),
+    ]
+    target_embedded = Spec(
+        arch="nemochonk", blocks=40, embd=3072, nextn=1,
+        tokens=vocab(400), tensors=embedded_tensors, pad_to=64 * _MIB,
+    )
+    rep_emb = report.build(_inputs(tmp_path / "emb", target_embedded, local_files=[companion]))
+    assert "acceleration.mtp_available" in _ids(rep_emb)
+
+
+def test_compagnon_mtp_configure_signale_cache_kv_f16_et_fichier_illisible(tmp_path: Path) -> None:
+    companion = Spec(tokens=vocab(400), pad_to=4 * _MIB).write(tmp_path / "models", "mtp-Q4_K.gguf")
+    for cache_fields in ({}, {"draft_cache_type_k": "f16", "draft_cache_type_v": "f16"}):
+        spec = {"type": "mtp", "draft_path": str(companion), "draft_max": 3, **cache_fields}
+        rep = report.build(_inputs(tmp_path / "ok", speculative=spec))
+        finding = _ids(rep)["acceleration.draft_kv_f16"]
+        assert finding["patch"]["speculative"]["type"] == "mtp"
+        assert finding["patch"]["speculative"]["draft_cache_type_k"] == "q8_0"
+        assert finding["patch"]["speculative"]["draft_cache_type_v"] == "q8_0"
+        assert finding["memory_delta_gb"] < 0
+        _apply(rep, finding["patch"])
+
+    broken = tmp_path / "models" / "broken-mtp.gguf"
+    broken.write_bytes(b"not-a-gguf")
+    rep_broken = report.build(_inputs(
+        tmp_path / "broken",
+        speculative={"type": "mtp", "draft_path": str(broken), "draft_max": 3},
+    ))
+    assert "acceleration.draft_unreadable" in _ids(rep_broken)
+
+    # Contrôle positif : MTP intégré (sans draft_path) ne déclenche pas ces constats.
+    rep_integrated = report.build(_inputs(
+        tmp_path / "int", Spec(nextn=1, tokens=vocab(400), pad_to=64 * _MIB),
+        speculative={"type": "mtp", "draft_max": 3},
+    ))
+    assert "acceleration.draft_kv_f16" not in _ids(rep_integrated)
+    assert "acceleration.draft_unreadable" not in _ids(rep_integrated)
+
+
 # ── Forme des requêtes : attente, cache de prompt, vérification d'un changement ─
 
 def _timed_usage(**changes: Any) -> UsageProfile:

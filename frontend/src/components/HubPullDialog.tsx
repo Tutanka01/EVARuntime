@@ -10,7 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatGb } from "../lib/format";
+import { formatDecimal, formatGb } from "../lib/format";
 import type { HubProjector, HubPullJob, HubResolveResponse, HubVariant, HubVision } from "../types/api";
 import { Badge, TechTag } from "./Badge";
 import { Button } from "./Button";
@@ -65,8 +65,8 @@ function recommend(info: HubResolveResponse, ctx: number, extraBytes = 0): HubVa
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes)) return "—";
-  if (bytes >= GIB) return `${(bytes / GIB).toFixed(2)} Gio`;
-  return `${(bytes / 1024 ** 2).toFixed(1)} Mio`;
+  if (bytes >= GIB) return `${formatDecimal(bytes / GIB, 2, 2)} Gio`;
+  return `${formatDecimal(bytes / 1024 ** 2, 1, 1)} Mio`;
 }
 
 function formatTokens(value: number | null | undefined): string {
@@ -700,7 +700,7 @@ function JobView({ job, rate }: { job: HubPullJob; rate: number | null }) {
         />
         <div className="flex flex-wrap justify-between gap-2 font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
           <span>
-            {formatBytes(job.downloaded_bytes)} / {formatBytes(job.total_bytes)} ({pct.toFixed(0)} %)
+            {formatBytes(job.downloaded_bytes)} / {formatBytes(job.total_bytes)} ({formatDecimal(pct, 0)} %)
           </span>
           {active && job.phase === "downloading" && (
             <span>

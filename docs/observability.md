@@ -19,6 +19,7 @@ reste. Rien n'oblige à déployer une pile observabilité complète.
 4. [Métriques par nœud (mode cluster)](#4-métriques-par-nœud-mode-cluster)
 5. [Règles d'alerte pragmatiques](#5-règles-dalerte-pragmatiques)
 6. [Corréler une requête — `X-Request-Id`](#6-corréler-une-requête--x-request-id)
+7. [Télémétrie et analyses de la console](#7-télémétrie-et-analyses-de-la-console)
 
 ---
 
@@ -269,7 +270,11 @@ Métriques exposées (noms exacts) :
 |----------|------|--------|-------------|
 | `eva_requests_total` | counter | `model`, `status` | Requêtes par modèle et code HTTP (fenêtre 24h) |
 | `eva_tokens_total` | counter | `model`, `type` (`prompt`/`completion`) | Tokens par modèle et type (fenêtre 24h) |
-| `eva_request_latency_seconds` | gauge | `quantile` (0.5/0.95/0.99) | Percentiles de latence (fenêtre 7j) |
+| `eva_request_latency_seconds` | gauge | `quantile` (0.5/0.95/0.99) | Percentiles de latence des requêtes **réussies** (fenêtre 7j) |
+| `eva_refusals_total` | counter | `reason` | Requêtes refusées **avant** le modèle (clé, débit, quota, file pleine…), depuis le démarrage. Elles n'entrent pas dans `eva_requests_total` |
+| `eva_requests_in_flight`, `eva_requests_streaming` | gauge | — | Requêtes d'inférence et streams SSE en cours |
+| `eva_capacity_queue_waiters` | gauge | — | Requêtes en attente dans la file de capacité |
+| `eva_event_loop_lag_seconds` | gauge | — | Pire retard de la boucle asyncio depuis le relevé précédent |
 | `eva_vram_used_gb` | gauge | — | VRAM utilisée estimée (budget comptabilisé) |
 | `eva_vram_total_gb` | gauge | — | VRAM totale du budget |
 | `eva_vram_available_gb` | gauge | — | VRAM disponible estimée |
@@ -277,6 +282,8 @@ Métriques exposées (noms exacts) :
 | `eva_gpu_memory_total_bytes` | gauge | `node`, `gpu_uuid` | VRAM totale mesurée du GPU visible |
 | `eva_gpu_memory_used_bytes` | gauge | `node`, `gpu_uuid` | VRAM utilisée mesurée du GPU visible |
 | `eva_gpu_memory_available_bytes` | gauge | `node`, `gpu_uuid` | VRAM disponible mesurée du GPU visible |
+| `eva_gpu_utilization_ratio`, `eva_gpu_temperature_celsius`, `eva_gpu_power_watts` | gauge | `node`, `gpu_uuid` | Activité du GPU visible ; une grandeur que la carte ne publie pas est absente |
+| `eva_host_cpu_ratio`, `eva_host_load1`, `eva_host_memory_total_bytes`, `eva_host_memory_available_bytes` | gauge | `node` | Machine hôte |
 | `eva_models_loaded` | gauge | — | Nombre de modèles à l'état `ready` |
 | `eva_inference_ttft_seconds` | histogram | `model`, `node`, `outcome` | Temps entre la réception de la requête et le premier delta SSE significatif (`content`, `reasoning_content` ou `tool_calls`; queue et chargement inclus) |
 | `eva_model_load_seconds` | histogram | `model`, `node`, `outcome` | Durée d'un appel réel de chargement local ou distant |
@@ -284,18 +291,21 @@ Métriques exposées (noms exacts) :
 | `eva_model_crashes_total` | counter | `model` | Arrêts inattendus de llama-server en service (watchdog), depuis le démarrage |
 | `eva_model_evictions_total` | counter | `model` | Évictions LRU au profit d'un autre modèle, depuis le démarrage |
 | `eva_capacity_queue_wait_seconds` | histogram | `model`, `node`, `outcome` | Attente dans la queue de capacité VRAM/ports (`node="local"` en local, `node="cluster"` pour la queue globale de l'orchestrateur) |
-| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé (b13079), qui ne publie plus cette série |
-| `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération |
+| `eva_llama_kv_cache_usage_ratio` | gauge | `model` (+ `node` en cluster) | Occupation du KV cache (0–1) — **vide** avec le llama-server épinglé, qui ne publie plus cette série |
+| `eva_llama_decode_tokens_per_second` | gauge | `model` (+ `node`) | Débit de génération **total** du modèle, toutes requêtes confondues |
+| `eva_llama_prefill_tokens_per_second` | gauge | `model` (+ `node`) | Débit total d'évaluation des prompts, hors cache |
+| `eva_llama_tokens_per_second` | gauge | `model` (+ `node`) | Vitesse vue par **une** requête, pas le débit du modèle |
+| `eva_llama_slots_busy`, `eva_llama_slots_total` | gauge | `model` (+ `node`) | Slots occupés et slots du modèle, à l'instant du relevé |
 | `eva_llama_requests_processing` | gauge | `model` (+ `node`) | Requêtes en cours d'inférence |
 | `eva_llama_requests_deferred` | gauge | `model` (+ `node`) | Requêtes en attente de slot |
-| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage : concurrence réellement servie, à comparer à `parallel` |
+| `eva_llama_busy_slots_per_decode` | gauge | `model` (+ `node`) | Slots occupés en moyenne par passe de décodage **depuis le démarrage** du modèle ; pour l'instant présent, `eva_llama_slots_busy` |
 | `eva_llama_prompt_cache_hit_ratio` | gauge | `model` (+ `node`) | Part des tokens de prompt servis par le cache de prompt (0–1) |
 | `eva_llama_speculative_acceptance_ratio` | gauge | `model` (+ `node`) | Part des tokens draftés acceptés par la cible (0–1) ; absente sans speculative decoding |
 
 Une alerte ou un tableau de bord construit sur `eva_llama_kv_cache_usage_ratio`
 ne reçoit plus d'échantillon : basez la saturation sur
-`eva_llama_requests_deferred > 0` et `eva_llama_busy_slots_per_decode` proche de
-`parallel`. Les noms des séries lues dans llama-server sont centralisés dans
+`eva_llama_requests_deferred > 0` et `eva_llama_slots_busy` égal à
+`eva_llama_slots_total`. Les noms des séries lues dans llama-server sont centralisés dans
 `gateway/llama_metrics.py`.
 
 Propriétés importantes :
@@ -326,6 +336,11 @@ Propriétés importantes :
 > Les endpoints JSON existants (`/admin/metrics/overview`, `/admin/metrics/llama`,
 > etc.) restent inchangés et alimentent le dashboard. L'exposition Prometheus est
 > **additive**.
+
+Les séries `eva_llama_*`, `eva_gpu_*` (hors mémoire), `eva_host_*` et de trafic
+viennent du dernier relevé du collecteur (section 7), pas d'une sonde lancée par
+le scrape : lire `/metrics` de llama-server remet certaines de ses jauges à zéro,
+et deux lecteurs se les voleraient. Un relevé périmé n'est pas exposé.
 
 ---
 
@@ -386,6 +401,11 @@ online/offline.
 L'état des nœuds lui-même se consulte via `GET /admin/cluster` (VRAM par nœud,
 `online`, échecs consécutifs, modèles chargés).
 
+`GET /agent/telemetry` complète `/agent/metrics` : GPU, hôte et slots du nœud,
+des nombres et des codes seulement. L'ajout est compatible dans les deux sens :
+un agent antérieur répond `404`, et la gateway se contente alors de ses
+`/agent/metrics` jusqu'à ce qu'il change de version.
+
 ---
 
 ## 5. Règles d'alerte pragmatiques
@@ -408,11 +428,13 @@ VRAM est active (`VRAM_RECONCILE_INTERVAL_SECONDS > 0`).
 ### File d'admission pleine
 
 La saturation de la queue VRAM se traduit par des `503` avec `Retry-After` sur
-les requêtes d'inférence. À surveiller côté HTTP :
+les requêtes d'inférence. Ces requêtes n'atteignent jamais le modèle : elles
+n'ont pas de ligne dans `usage_log`, donc `eva_requests_total` ne les voit pas.
+Elles se surveillent par `eva_refusals_total` :
 
 ```promql
-# Part de requêtes 503 sur 24h
-sum(eva_requests_total{status="503"}) / sum(eva_requests_total) > 0.05
+# Des clients sont refoulés faute de capacité
+sum(increase(eva_refusals_total{reason=~"queue_full|queue_timeout|no_capacity|load_failed"}[10m])) > 0
 ```
 
 L'état exact de la queue (waiters/max) est aussi lisible via `/admin/status`
@@ -467,7 +489,7 @@ nœud injoignable apparaît directement `offline` et n'est pas compté dans
 ### Latence dégradée
 
 ```promql
-# P95 de latence > 30 s (fenêtre 7j)
+# P95 de latence des requêtes réussies > 30 s (fenêtre 7j)
 eva_request_latency_seconds{quantile="0.95"} > 30
 ```
 
@@ -523,3 +545,63 @@ génération. En non-streaming, le journal d'accès de la gateway affiche aussi
 
 Les métriques, elles, ne portent **jamais** l'identifiant de requête : ce
 serait un label à cardinalité non bornée, et Prometheus n'est pas un journal.
+
+---
+
+## 7. Télémétrie et analyses de la console
+
+### Ce qui est collecté
+
+Un collecteur unique — activé par défaut via `TELEMETRY_ENABLED=true` (`false`
+coupe toute collecte périodique : aucune sonde GPU, hôte ni `llama-server` n'est
+lancée) — lit tous les capteurs toutes les `TELEMETRY_INTERVAL_SECONDS` (défaut
+`5` s, bornes `2`–`60` s) : `nvidia-smi`, la machine (`/proc`, ou les outils
+système sous macOS), `/metrics` et `/slots` de chaque llama-server chargé, la
+file de capacité et les requêtes en vol. Chaque sonde a son délai et son code
+d'échec (`unavailable`) ; l'une ne bloque jamais les autres, ni l'inférence. Une
+grandeur illisible vaut `null`, jamais `0` : sur une DGX Spark, dont la mémoire
+est unifiée, `nvidia-smi` ne publie ni mémoire GPU ni limite de puissance.
+
+- **Mémoire** : une heure, au pas du relevé.
+- **SQLite** (`telemetry_samples`) : moyenne et maximum par minute, gardés
+  `TELEMETRY_RETENTION_DAYS` jours (défaut `30`, bornes `0`–`365`, `0` = pas de
+  purge), soit environ 5 lignes par minute sur une machine à un GPU et deux
+  modèles.
+
+De `/slots`, seuls des compteurs sortent (tokens, contexte, tâche en cours) : ni
+prompt, ni réponse, ni paramètre de requête.
+
+### Débit total et vitesse par requête
+
+`tokens_predicted_total` de llama-server n'avance qu'à la **fin** d'une requête.
+Le débit réel ajoute donc les tokens déjà générés dans les slots occupés, et se
+mesure entre deux relevés. Il ne se confond pas avec la vitesse vue par une
+requête : à six requêtes simultanées, 150 tok/s au total font environ 25 tok/s
+pour chacune.
+
+### Définitions des analyses
+
+Elles sont écrites une seule fois, dans `gateway/insights_data.py`, et partagées
+par toutes les vues.
+
+| Terme | Définition |
+|---|---|
+| Réussite | Statut `200` (ou absent, lignes anciennes). Percentiles, vitesses et cache ne portent que sur elles |
+| Abandon | Statut `499` : le client est parti. Ce n'est pas une erreur |
+| Refus | Requête rejetée avant le modèle. Comptée par minute dans la table `refusals`, jamais dans `usage_log` |
+| Disponibilité | Réussites ÷ (réussites + erreurs serveur + refus faute de service). Quota, débit et clé invalide n'y entrent pas |
+| Attente | File de capacité et chargement (`admission_ms`), plus attente d'un slot (durée − prompt − génération) |
+| Vitesse | Tokens générés ÷ temps de génération, à partir de deux tokens |
+| Simultanéité | Reconstruite depuis les fins et durées journalisées, à la seconde près : le pic est une estimation |
+
+Une comparaison à la période précédente est absente (`null`) quand l'historique ne
+la couvre pas en entier.
+
+### Raisons de refus
+
+`auth_missing`, `auth_invalid`, `rate_limit`, `quota`, `bad_request`,
+`model_unknown`, `model_disabled`, `capability`, `queue_full`, `queue_timeout`,
+`model_reserved`, `no_capacity`, `load_failed`, `internal`. Un nom de modèle
+inconnu n'est jamais enregistré. Les refus sont écrits toutes les dix secondes,
+agrégés : une rafale de clés invalides coûte une ligne par minute. `GET /v1/models`
+et `/v1/capacity` ne sont pas comptés.
