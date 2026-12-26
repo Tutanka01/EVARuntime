@@ -31,12 +31,15 @@ from background import drain_pending
 from config import SECRET_MIN_LENGTH, settings
 import config_cards_api
 import events_api
+import insights_api
+import live_stats
 from hub_pull import hub_pull_runner
 from integrity import attest_model_artifacts
 from llama_version import enforce_llama_min_build
 from metrics import router as metrics_router
 import perf_api
 import runtime_api
+import telemetry_api
 from perf_scheduler import scheduler as autotune_scheduler
 from model_manager import model_manager
 from model_registry import IntegrityError
@@ -50,6 +53,7 @@ from proxy import (
 from rate_limiter import check_rate_limit
 from readiness import caller_is_privileged, evaluate_readiness
 from request_context import REQUEST_ID_HEADER, resolve_request_id, set_request_id
+from telemetry_collector import collector as telemetry_collector
 from version import VERSION
 
 # Alias conservé pour les intégrations et tests qui instrumentaient l'ancien
@@ -199,12 +203,16 @@ async def _retention_loop() -> None:
             counts = await db.run_retention_pass(
                 settings.usage_retention_days,
                 settings.migration_backups_to_keep,
+                settings.telemetry_retention_days,
             )
-            if counts["usage_deleted"] or counts["backups_purged"]:
+            if any(counts.values()):
                 log.info(
-                    "Rétention RGPD : %d entrée(s) usage_log supprimée(s), "
-                    "%d sauvegarde(s) pre-migration purgée(s).",
+                    "Rétention : %d entrée(s) usage_log, %d refus agrégé(s) et "
+                    "%d relevé(s) de télémétrie supprimé(s), %d sauvegarde(s) "
+                    "pre-migration purgée(s).",
                     counts["usage_deleted"],
+                    counts["refusals_deleted"],
+                    counts["telemetry_deleted"],
                     counts["backups_purged"],
                 )
         except asyncio.CancelledError:
@@ -362,6 +370,10 @@ async def lifespan(app: FastAPI):
     # Créé une fois ici, réutilisé par toutes les requêtes proxy (keep-alive),
     # fermé au shutdown. Jamais recréé par requête.
     init_http_client()
+    # Refus agrégés (écriture périodique) et collecteur de télémétrie : après
+    # la base et le gestionnaire de modèles, dont ils dépendent.
+    live_stats.start()
+    telemetry_collector.start()
 
     global _preload_task, _attest_task
     _attest_task = asyncio.create_task(
@@ -389,6 +401,11 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
         _preload_task = None
+
+    # Avant le déchargement : le collecteur ne sonde plus un llama-server en
+    # cours d'arrêt.
+    await telemetry_collector.stop()
+    telemetry_api.clear_cache()
 
     # Un téléchargement Hugging Face en cours tourne dans un thread : il
     # s'arrête au bloc suivant et garde son partiel pour une reprise.
@@ -421,6 +438,7 @@ async def lifespan(app: FastAPI):
     remaining = await drain_pending(settings.shutdown_background_flush_seconds)
     if remaining:
         log.info("Flush des tâches d'arrière-plan : %d encore en cours.", remaining)
+    await live_stats.stop()
     perf_api.detach_persistence()
     events_api.detach_persistence()
     # Après le flush : les dernières lignes d'usage passent par la connexion
@@ -463,6 +481,8 @@ app.include_router(perf_api.router)
 app.include_router(config_cards_api.router)
 app.include_router(runtime_api.router)
 app.include_router(metrics_router)
+app.include_router(telemetry_api.router)
+app.include_router(insights_api.router)
 
 
 # ── Middleware de logging des requêtes ────────────────────────────────────────
@@ -640,12 +660,14 @@ class RequestLogMiddleware:
 
 
 _SILENT_PATHS = ("/health", "/v1/models")
+# Interrogées en boucle par la console ouverte.
+_SILENT_PREFIXES = ("/admin/metrics", "/admin/telemetry")
 
 
 def _log_access(scope: Scope, status_code: int, start: float, request_id: str) -> None:
     duration_ms = int((time.monotonic() - start) * 1000)
     path = URL(scope=scope).path
-    if not path.startswith("/admin/metrics") and path not in _SILENT_PATHS:
+    if not path.startswith(_SILENT_PREFIXES) and path not in _SILENT_PATHS:
         log.info(
             "%s %s %d %dms rid=%s",
             scope["method"],

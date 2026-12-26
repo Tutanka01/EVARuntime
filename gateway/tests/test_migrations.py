@@ -604,10 +604,11 @@ def _usage_columns(path: Path) -> dict[str, str]:
         conn.close()
 
 
-def test_migration_6_is_last_and_adds_only_numeric_columns() -> None:
-    migration = db.MIGRATIONS[-1]
-    assert migration.version == 6 == db.SCHEMA_VERSION
+def test_migration_6_keeps_its_place_and_schema_version_is_the_last_one() -> None:
+    migration = db.MIGRATIONS[5]
+    assert migration.version == 6
     assert migration.apply is not None and migration.statements == ()
+    assert db.SCHEMA_VERSION == db.MIGRATIONS[-1].version == 8
 
 
 @pytest.mark.anyio
@@ -633,7 +634,7 @@ async def test_migration_6_adds_nullable_integer_columns_to_existing_rows(
 
     await db.init_db()
 
-    assert _user_version(temp_db) == 6
+    assert _user_version(temp_db) == db.SCHEMA_VERSION
     columns = _usage_columns(temp_db)
     assert all(columns[name] == "INTEGER" for name in _SHAPE_COLUMNS)
     backups = _backups(temp_db)
@@ -659,7 +660,7 @@ async def test_migration_6_tolerates_columns_already_present(temp_db, monkeypatc
 
     await db.init_db()
 
-    assert _user_version(temp_db) == 6
+    assert _user_version(temp_db) == db.SCHEMA_VERSION
     assert set(_SHAPE_COLUMNS) <= set(_usage_columns(temp_db))
     await db.close_shared_db()
 
@@ -684,4 +685,78 @@ async def test_new_db_stores_and_returns_request_shape_without_user_columns(temp
     # Positive control : la requête voit bien des colonnes, et aucune n'identifie quelqu'un.
     assert set(timed) >= set(_SHAPE_COLUMNS)
     assert not {"user_id", "api_key_id", "request_id", "username"} & set(timed)
+    await db.close_shared_db()
+
+
+# ── Migrations 7 et 8 : contexte des requêtes, refus agrégés, télémétrie ──────
+
+def _table_names(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        conn.close()
+
+
+@pytest.mark.anyio
+async def test_migrations_7_and_8_upgrade_a_v6_base_without_touching_rows(temp_db, monkeypatch) -> None:
+    await _init_at_version(monkeypatch, 6)
+    context = {name for name, _ in db._USAGE_CONTEXT_COLUMNS}
+    assert not context & set(_usage_columns(temp_db))
+    assert not {"refusals", "telemetry_samples"} & _table_names(temp_db)
+    user = await db.create_user(username="ctx")
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.execute(
+            "INSERT INTO usage_log (user_id, model, total_tokens, status_code) VALUES (?, 'm', 7, 200)",
+            (user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    await db.close_shared_db()
+
+    await db.init_db()
+
+    assert _user_version(temp_db) == 8
+    assert context <= set(_usage_columns(temp_db))
+    assert {"refusals", "telemetry_samples"} <= _table_names(temp_db)
+    assert "idx_usage_model_time" in _usage_indexes(temp_db)
+    conn = sqlite3.connect(temp_db)
+    try:
+        row = conn.execute("SELECT total_tokens, endpoint, admission_ms, node FROM usage_log").fetchone()
+        plan = " ".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM usage_log "
+                "WHERE model = ? AND timestamp >= ? AND timestamp < ?",
+                ("m", "2026-01-01 00:00:00", "2026-01-02 00:00:00"),
+            )
+        )
+    finally:
+        conn.close()
+    assert row == (7, None, None, None)  # jamais un zéro qui passerait pour une mesure
+    assert "idx_usage_model_time" in plan, plan
+    await db.close_shared_db()
+
+
+@pytest.mark.anyio
+async def test_log_usage_stores_the_request_context(temp_db) -> None:
+    await db.init_db()
+    user = await db.create_user(username="ctx")
+    await db.log_usage(
+        user["id"], None, "m", 100, 20, 900, 200, "r-ctx",
+        endpoint="chat", stream=True, finish_reason="length", admission_ms=1500,
+        draft_tokens=30, draft_accepted=21, has_tools=False, has_images=True, node="n1",
+    )
+    await db.log_usage(user["id"], None, "m", 5, 0, 30, 502, "r-bare")
+    conn = sqlite3.connect(temp_db)
+    try:
+        rows = conn.execute(
+            "SELECT endpoint, stream, finish_reason, admission_ms, draft_tokens, draft_accepted, "
+            "has_tools, has_images, node FROM usage_log ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("chat", 1, "length", 1500, 30, 21, 0, 1, "n1"), (None,) * 9]
     await db.close_shared_db()

@@ -783,8 +783,9 @@ def rule_parallel(ctx: Context) -> list[Finding]:
         "throughput.slots", "throughput", severity,
         title,
         f"{head} Avec {max(target, parallel)} slots et un cache KV partagé (kv_unified), elles "
-        "avancent ensemble ; la mémoire du cache ne change pas, seuls les buffers de calcul "
-        "grossissent un peu.",
+        "démarrent sans attendre, mais se partagent le calcul : chacune avance moins vite, et le "
+        "débit total peut n'augmenter que de peu. La mémoire du cache ne change pas, seuls les "
+        "buffers de calcul grossissent un peu.",
         confidence,
         patch=_llama(**change),
         action=dict(_AB_TEST),

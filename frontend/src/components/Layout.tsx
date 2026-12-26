@@ -1,6 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Activity,
+  Blocks,
+  Gauge,
+  LayoutDashboard,
+  ShieldCheck,
   Users,
   BarChart3,
   Server,
@@ -17,29 +21,46 @@ import {
 } from "lucide-react";
 import type { GatewayStatus } from "../types/api";
 import { formatGb } from "../lib/format";
+import { routeHref, useHash, type RouteId } from "../lib/urlState";
 import { EvaMark } from "./EvaMark";
 import { ProgressBar } from "./ProgressBar";
-
-export type RouteId = "overview" | "models" | "users" | "usage" | "system";
 
 interface NavItem {
   id: RouteId;
   label: string;
-  section: "ops" | "infra";
   icon: typeof Activity;
 }
 
-const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "Vue d'ensemble", section: "ops", icon: Activity },
-  { id: "models", label: "Modèles & Tuning", section: "ops", icon: Layers },
-  { id: "users", label: "Utilisateurs & Clés", section: "ops", icon: Users },
-  { id: "usage", label: "Usage & Exports", section: "ops", icon: BarChart3 },
-  { id: "system", label: "Système & Cluster", section: "infra", icon: Server },
+/** Du constat à la cause : piloter, analyser, puis agir. */
+const NAV_SECTIONS: { heading: string; items: NavItem[] }[] = [
+  {
+    heading: "Pilotage",
+    items: [
+      { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
+      { id: "live", label: "Direct", icon: Activity },
+    ],
+  },
+  {
+    heading: "Analyse",
+    items: [
+      { id: "performance", label: "Performance", icon: Gauge },
+      { id: "capacity", label: "Capacité", icon: Blocks },
+      { id: "reliability", label: "Fiabilité", icon: ShieldCheck },
+      { id: "usage", label: "Trafic & requêtes", icon: BarChart3 },
+    ],
+  },
+  {
+    heading: "Gestion",
+    items: [
+      { id: "models", label: "Modèles", icon: Layers },
+      { id: "users", label: "Utilisateurs & clés", icon: Users },
+    ],
+  },
+  { heading: "Infrastructure", items: [{ id: "system", label: "Système", icon: Server }] },
 ];
 
 interface LayoutProps {
   route: RouteId;
-  onNavigate: (r: RouteId) => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onLock: () => void;
@@ -62,7 +83,6 @@ function formatClock(d: Date | null): string {
 
 export function Layout({
   route,
-  onNavigate,
   theme,
   onToggleTheme,
   onLock,
@@ -76,6 +96,13 @@ export function Layout({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setMobileOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileOpen]);
+
   const budget = status?.vram_budget;
   const isCluster = budget?.nodes !== null && budget?.nodes !== undefined;
   const netBudget = budget?.budget_net_gb ?? budget?.total_gb ?? 0;
@@ -85,54 +112,51 @@ export function Layout({
   const totalModels = status?.models.length ?? 0;
   const waiters = status?.capacity_queue?.waiters ?? 0;
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === route);
+  const currentNav = NAV_SECTIONS.flatMap((g) => g.items).find((n) => n.id === route);
+  // Les liens d'analyse portent les filtres courants : à relire quand l'URL change.
+  useHash();
 
-  const renderNavGroup = (section: "ops" | "infra", heading: string) => {
-    const groupItems = NAV_ITEMS.filter((i) => i.section === section);
-    return (
-      <div className="space-y-0.5">
-        {!collapsed && (
-          <div className="px-2.5 pt-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-faint)]">
-            {heading}
-          </div>
-        )}
-        {groupItems.map((item) => {
-          const Icon = item.icon;
-          const active = route === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onNavigate(item.id);
-                setMobileOpen(false);
-              }}
-              title={collapsed ? item.label : undefined}
-              className={`w-full flex items-center justify-between gap-2 px-2.5 h-8 rounded-md text-xs transition-colors cursor-pointer ${
-                active
-                  ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-              }`}
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Icon
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
-                  }`}
-                />
-                {!collapsed && <span className="truncate">{item.label}</span>}
+  const navigation = NAV_SECTIONS.map(({ heading, items }, section) => (
+    <div key={heading} role="group" aria-label={heading} className="space-y-0.5">
+      {collapsed ? (
+        section > 0 && <div className="mx-2 my-1 border-t border-[var(--border-subtle)]" />
+      ) : (
+        <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">{heading}</div>
+      )}
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = route === item.id;
+        return (
+          <a
+            key={item.id}
+            href={routeHref(item.id)}
+            aria-current={active ? "page" : undefined}
+            aria-label={collapsed ? item.label : undefined}
+            onClick={() => setMobileOpen(false)}
+            title={collapsed ? item.label : undefined}
+            className={`w-full flex items-center justify-between gap-2 px-2.5 h-8 rounded-md text-xs transition-colors ${
+              active
+                ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            }`}
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <Icon
+                className={`w-3.5 h-3.5 shrink-0 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
+                aria-hidden="true"
+              />
+              {!collapsed && <span className="truncate">{item.label}</span>}
+            </span>
+            {!collapsed && item.id === "models" && totalModels > 0 && (
+              <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                {readyCount}/{totalModels}
               </span>
-              {!collapsed && item.id === "models" && totalModels > 0 && (
-                <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                  {readyCount}/{totalModels}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
+            )}
+          </a>
+        );
+      })}
+    </div>
+  ));
 
   const sidebarContent = (
     <>
@@ -164,9 +188,8 @@ export function Layout({
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 px-2 py-2 space-y-3 overflow-y-auto">
-        {renderNavGroup("ops", "Exploitation")}
-        {renderNavGroup("infra", "Infrastructure")}
+      <nav aria-label="Vues de la console" className="flex-1 px-2 py-2 space-y-2 overflow-y-auto">
+        {navigation}
       </nav>
 
       {/* Bottom VRAM & collapse */}
@@ -237,6 +260,7 @@ export function Layout({
           <aside className="w-60 h-full flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] relative">
             <button
               type="button"
+              autoFocus
               onClick={() => setMobileOpen(false)}
               aria-label="Fermer le menu"
               className="absolute top-2.5 right-2.5 p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"

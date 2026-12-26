@@ -86,3 +86,26 @@ def test_sans_speculative_ni_trafic_aucun_ratio_invente() -> None:
 def test_ligne_illisible_sautee() -> None:
     raw = llama_metrics.parse_prometheus("llamacpp:requests_processing abc\nbroken\n")
     assert raw == {}
+
+
+def test_parse_prometheus_rejette_nan_et_inf() -> None:
+    raw = llama_metrics.parse_prometheus(
+        "llamacpp:requests_processing NaN\n"
+        "llamacpp:requests_deferred +Inf\n"
+        "llamacpp:predicted_tokens_seconds -Inf\n"
+        "llamacpp:prompt_tokens_seconds 1e309\n"
+        "llamacpp:tokens_predicted_total 42.5\n"
+    )
+    assert raw == {"llamacpp:tokens_predicted_total": 42.5}
+
+
+def test_accepted_per_position_notation_scientifique_et_valeurs_invalides() -> None:
+    text = (
+        '# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total test\n'
+        '# llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 999\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 1.5e+06\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 2E+03 1700000000\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="2"} 1.5invalide\n'
+        'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="3"} 1e500\n'
+    )
+    assert llama_metrics.accepted_per_position(text) == [1_500_000.0, 2000.0]

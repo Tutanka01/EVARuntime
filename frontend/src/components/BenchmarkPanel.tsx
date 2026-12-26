@@ -9,7 +9,7 @@ import {
   TrendingDown,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatDateTime, formatGb, formatMs, formatPct } from "../lib/format";
+import { formatDateTime, formatDecimal, formatGb, formatMs, formatPct } from "../lib/format";
 import type { BenchmarkJob, ModelStatus } from "../types/api";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
@@ -84,7 +84,7 @@ function DeltaTag({
         <TrendingDown className="w-2.5 h-2.5" />
       )}
       {sign}
-      {value.toFixed(1)}%
+      {formatDecimal(value, 1, 1)} %
     </span>
   );
 }
@@ -202,7 +202,7 @@ export function BenchmarkPanel({
       onVramCalibrated(updated);
       onNotify(
         "success",
-        `VRAM calibrée appliquée sur « ${model.id} » : ${recommendedGb.toFixed(1)} Go.`
+        `VRAM calibrée appliquée sur « ${model.id} » : ${formatDecimal(recommendedGb, 1, 1)} Go.`
       );
     } catch (err) {
       const msg =
@@ -406,7 +406,7 @@ export function BenchmarkPanel({
                     <div className="text-sm font-semibold font-mono tabular-nums text-[var(--text-primary)] mt-1">
                       {activeJob.cold_start_seconds !== null &&
                       activeJob.cold_start_seconds !== undefined
-                        ? `${activeJob.cold_start_seconds.toFixed(1)} s`
+                        ? `${formatDecimal(activeJob.cold_start_seconds, 1, 1)} s`
                         : "déjà chargé"}
                     </div>
                   </div>
@@ -440,7 +440,7 @@ export function BenchmarkPanel({
                           {activeJob.aggregate_tokens_per_second} tok/s
                         </strong>
                         {activeJob.decode_spread_pct != null &&
-                          ` · écart entre passes de génération ${activeJob.decode_spread_pct.toFixed(1)} %`}
+                          ` · écart entre passes de génération ${formatDecimal(activeJob.decode_spread_pct, 1, 1)} %`}
                       </p>
                     )}
                     {(activeJob.notes ?? []).map((n) => (
@@ -459,7 +459,7 @@ export function BenchmarkPanel({
                       <div className="text-xs text-[var(--text-secondary)]">
                         Appliquer le budget VRAM calibré (
                         <strong className="font-mono text-[var(--text-primary)]">
-                          {activeJob.recommended_vram_gb.toFixed(1)} Go
+                          {formatDecimal(activeJob.recommended_vram_gb, 1, 1)} Go
                         </strong>
                         ) dans <code className="font-mono">models.yaml</code> ?
                         <p className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
@@ -477,7 +477,7 @@ export function BenchmarkPanel({
                       >
                         {applyingVram
                           ? "Application…"
-                          : `Appliquer (${activeJob.recommended_vram_gb.toFixed(1)} Go)`}
+                          : `Appliquer (${formatDecimal(activeJob.recommended_vram_gb, 1, 1)} Go)`}
                       </Button>
                     </div>
                   )}

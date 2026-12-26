@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import type { MemoryComponent, MemoryPlan } from "../types/api";
 import { SERIES_BG, SERIES_FILL, SOURCE_META, slotOf } from "../lib/advice";
-import { formatGb } from "../lib/format";
+import { formatDecimal, formatGb } from "../lib/format";
 import { Badge } from "./Badge";
 
 /**
@@ -72,8 +72,8 @@ export function MemoryBar({ plan }: { plan: MemoryPlan }) {
         width="100%"
         height="26"
         role="img"
-        aria-label={`Empreinte ${plan.footprint_gb.toFixed(1)} Go sur un budget de ${plan.budget_gb.toFixed(1)} Go : ${parts
-          .map((c) => `${c.label} ${amount(c).toFixed(2)} Go`)
+        aria-label={`Empreinte ${formatDecimal(plan.footprint_gb, 1, 1)} Go sur un budget de ${formatDecimal(plan.budget_gb, 1, 1)} Go : ${parts
+          .map((c) => `${c.label} ${formatDecimal(amount(c), 2, 2)} Go`)
           .join(", ")}`}
         className="block overflow-visible"
       >
@@ -106,7 +106,7 @@ export function MemoryBar({ plan }: { plan: MemoryPlan }) {
                 onMouseEnter={() => setFocus(c.key)}
                 onMouseLeave={() => setFocus(null)}
               >
-                <title>{`${c.label} : ${amount(c).toFixed(2)} Go (${SOURCE_META[c.source].label})`}</title>
+                <title>{`${c.label} : ${formatDecimal(amount(c), 2, 2)} Go (${SOURCE_META[c.source].label})`}</title>
               </rect>
               {c.source === "estimated" && (
                 <rect

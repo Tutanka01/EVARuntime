@@ -27,7 +27,7 @@ from advisor import discovery, drafts, report, rules, usage
 from auth import require_admin
 from bootstrap import hub
 from config import settings
-from metrics import _collect_llama_metrics_local
+from metrics import _collect_llama_metrics
 from model_manager import model_manager
 from schemas import DraftSearchRequest, DraftSearchResponse, ModelAdviceResponse
 from tuning import detect_hardware_profile
@@ -109,7 +109,8 @@ async def gather_inputs(model_id: str) -> report.Inputs:
     budget = _max_model_capacity_gb() or hw.budget_net_gb
 
     stored = load_report.latest(model_id)
-    live = (await _collect_llama_metrics_local()).get(model_id)
+    # Relevé du collecteur : lire `/metrics` ici remettrait ses jauges à zéro.
+    live = (await _collect_llama_metrics()).get(model_id)
     rows: list[dict] = []
     try:
         rows = await db.get_model_traffic_samples(model_id, USAGE_WINDOW_HOURS)

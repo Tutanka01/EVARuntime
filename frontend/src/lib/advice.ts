@@ -1,3 +1,4 @@
+import { formatDecimal } from "./format";
 import type {
   AdviceConfidence,
   AdvicePatch,
@@ -235,5 +236,5 @@ export function buildUpdatePayload(
 export function formatDeltaGb(delta: number | null | undefined): string | null {
   if (delta === null || delta === undefined || Math.abs(delta) < 0.05) return null;
   const sign = delta > 0 ? "+" : "−";
-  return `${sign}${Math.abs(delta).toFixed(Math.abs(delta) < 1 ? 2 : 1)} Go`;
+  return `${sign}${formatDecimal(Math.abs(delta), Math.abs(delta) < 1 ? 2 : 1, Math.abs(delta) < 1 ? 2 : 1)} Go`;
 }

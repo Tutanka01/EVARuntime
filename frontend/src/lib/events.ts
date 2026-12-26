@@ -1,4 +1,5 @@
 import type { BadgeTone } from "../components/Badge";
+import { formatDecimal } from "./format";
 import type { ModelEvent, ModelEventKind, ModelIncidentSummary } from "../types/api";
 
 // Libellés du journal des événements d'un modèle (GET /admin/models/{id}/events).
@@ -66,7 +67,7 @@ export function eventFacts(event: ModelEvent): string[] {
   const d = event.data ?? {};
   const out: string[] = [];
   if (d.exit) out.push(d.exit);
-  if (typeof d.load_seconds === "number") out.push(`${d.load_seconds.toFixed(1)} s`);
+  if (typeof d.load_seconds === "number") out.push(`${formatDecimal(d.load_seconds)} s`);
   if (d.evicted_for) out.push(`pour ${d.evicted_for}`);
   if (typeof d.idle_seconds === "number" && event.kind === "idle_unloaded") {
     out.push(`inactif ${Math.round(d.idle_seconds)} s`);

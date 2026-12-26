@@ -318,7 +318,7 @@ pas apparié. Dans ces cas, déclarez le modèle à la main.
 
 #### Depuis la console d'administration
 
-**Modèles & Tuning → Hugging Face** fait le même parcours depuis le navigateur
+**Modèles → Hugging Face** fait le même parcours depuis le navigateur
 (API : [`/admin/hub/*`](admin.md#télécharger-un-modèle-depuis-hugging-face)) :
 estimation de chaque quantisation au contexte choisi, quantisation conseillée,
 licence à accepter par une case, puis téléchargement de fond avec avancement,
@@ -1969,6 +1969,13 @@ MAX_NEW_TOKENS_PER_REQUEST=0
 USAGE_RETENTION_DAYS=365
 MIGRATION_BACKUPS_TO_KEEP=2
 
+# ── Télémétrie de la console ──────────────────────────────────────────────────
+# Relevé GPU, hôte et llama-server toutes les N secondes (2 à 60) ; agrégats par
+# minute gardés N jours (0 = jamais purgés). Voir docs/observability.md §7.
+TELEMETRY_ENABLED=true
+TELEMETRY_INTERVAL_SECONDS=5
+TELEMETRY_RETENTION_DAYS=30
+
 # ── Secrets (générés par install.sh — ne pas modifier manuellement) ───────────
 # IMPORTANT : les routes /admin répondent 503 tant qu'ADMIN_SECRET est vide,
 # laissé à une valeur d'exemple CHANGE_ME_* ou plus court que 32 caractères.
@@ -2476,17 +2483,21 @@ sudo grep ADMIN_SECRET /etc/llm-gateway/env
 
 ### Ce que le dashboard affiche
 
-| Section | Contenu |
-|---------|---------|
-| **KPI cards** | Requêtes aujourd'hui (Δ% vs hier), tokens, utilisateurs actifs (7j), latence moyenne, taux d'erreur |
-| **Budget VRAM** | VRAM totale / utilisée / disponible, état de chaque modèle chargé |
-| **Requêtes / heure** | Graphique ligne, dernières 24h/7j/30j, avec courbe d'erreurs |
-| **Token usage** | Graphique barres empilées (prompt vs completion), dernières 24h/7j/30j |
-| **Distribution HTTP** | Graphique donut des codes de statut (200, 429, 503…) |
-| **Tableau utilisateurs** | Requêtes, tokens consommés, barre de quota, RPM, dernière activité |
-| **Statut système** | État de chaque modèle chargé (READY/LOADING), VRAM par modèle, métriques llama-server en direct |
+La console organise le suivi et l'administration en **9 vues** réparties en **4 sections** (détail dans [docs/admin.md](admin.md#console-dadministration-web-recommandée)) :
 
-Le dashboard se rafraîchit automatiquement toutes les **30 secondes**.
+| Section | Vue | Contenu |
+|---------|-----|---------|
+| **Pilotage** | **Vue d'ensemble** | Indicateurs 24 h comparés aux 24 h précédentes, points d'attention, état temps réel des modèles et événements récents |
+| **Pilotage** | **Direct** | Débit réel (`tok/s`), occupation des slots un par un, file de capacité, GPU, hôte et historique de 15 min à 30 j |
+| **Analyse** | **Performance** | Premier token (TTFT) et durées (p50/p95/p99), vitesse de génération, décomposition des phases et taux de cache de prompt |
+| **Analyse** | **Capacité** | Simultanéité reconstruite, attente, vitesse selon la charge, heures chargées et taille des requêtes face au contexte |
+| **Analyse** | **Fiabilité** | Issues des requêtes, codes HTTP, refus par raison, abandons (`499`), présence en mémoire et journal des incidents |
+| **Analyse** | **Trafic & requêtes** | Volumes, consommateurs, routes, tailles, exports CSV et journal détaillé des requêtes chronométrées |
+| **Gestion** | **Modèles** | Registre, état live (`READY`/`LOADING`/`UNLOADED`), diagnostic, tuning, benchmarks/labo et téléchargement Hugging Face |
+| **Gestion** | **Utilisateurs & clés** | Comptes, quotas 30 jours, clés API, anonymisation RGPD et fiche détaillée par utilisateur (`#/users/<nom>`) |
+| **Infrastructure** | **Système** | Inventaire matériel, readiness `/ready`, runtime `llama.cpp`, nœuds cluster (statut/drain), file de capacité et base |
+
+La console se rafraîchit automatiquement toutes les **15 secondes** lorsque l'onglet est visible, et la vue **Direct** toutes les **5 secondes** (avec mise en pause).
 
 ### Endpoints metrics (pour l'automatisation)
 

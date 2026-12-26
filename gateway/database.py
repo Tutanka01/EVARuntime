@@ -28,6 +28,7 @@ from typing import AsyncGenerator, Awaitable, Callable, Sequence
 
 import aiosqlite
 
+import insights_data
 from aio_compat import wait_for
 from config import settings
 
@@ -557,6 +558,29 @@ async def _ensure_usage_shape_columns(db: aiosqlite.Connection) -> None:
             await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} INTEGER")
 
 
+# Contexte technique d'une requête : ni prompt, ni réponse, ni texte libre.
+_USAGE_CONTEXT_COLUMNS = (
+    ("endpoint", "TEXT"),
+    ("stream", "INTEGER"),
+    ("finish_reason", "TEXT"),
+    ("admission_ms", "INTEGER"),
+    ("draft_tokens", "INTEGER"),
+    ("draft_accepted", "INTEGER"),
+    ("has_tools", "INTEGER"),
+    ("has_images", "INTEGER"),
+    ("node", "TEXT"),
+)
+
+
+async def _ensure_usage_context_columns(db: aiosqlite.Connection) -> None:
+    """Colonnes de contexte de `usage_log`, nullables : NULL = non mesuré, jamais zéro."""
+    rows = await (await db.execute("PRAGMA table_info(usage_log)")).fetchall()
+    present = {row["name"] for row in rows}
+    for column, sql_type in _USAGE_CONTEXT_COLUMNS:
+        if column not in present:
+            await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} {sql_type}")
+
+
 # Liste ordonnée des migrations. Ajouter une entrée en fin de tuple, jamais
 # réécrire une entrée déjà livrée (une base en production l'a déjà appliquée).
 MIGRATIONS: tuple[Migration, ...] = (
@@ -646,6 +670,50 @@ MIGRATIONS: tuple[Migration, ...] = (
         # texte libre ; NULL quand le runtime ne les a pas fournis. Elles
         # servent au profil de trafic du conseiller (`advisor/usage.py`).
         apply=_ensure_usage_shape_columns,
+    ),
+    Migration(
+        version=7,
+        description="Colonnes de contexte de usage_log (route, fin, admission, draft, nœud)",
+        # Route appelée, mode streaming, raison de fin, attente avant le modèle
+        # (file de capacité + chargement), tokens draftés/acceptés, présence
+        # d'outils ou d'images, nœud. Des étiquettes à vocabulaire fermé et des
+        # nombres : ni prompt, ni réponse, ni texte libre.
+        apply=_ensure_usage_context_columns,
+    ),
+    Migration(
+        version=8,
+        description="Tables refusals et telemetry_samples (refus agrégés, historique de télémétrie)",
+        # `refusals` : requêtes refusées AVANT le modèle (clé invalide, débit,
+        # quota, file pleine…), agrégées par minute. Un compteur par clé
+        # primaire, jamais une ligne par refus : une rafale de 401 ne doit pas
+        # pouvoir faire grossir la base. `user_id` = 0 : non attribuable.
+        # `telemetry_samples` : moyennes et maxima par minute des capteurs
+        # (GPU, hôte, gateway, modèles). Aucune donnée d'utilisateur.
+        statements=(
+            "CREATE TABLE IF NOT EXISTS refusals ("
+            " minute   TEXT    NOT NULL,"
+            " reason   TEXT    NOT NULL,"
+            " status   INTEGER NOT NULL,"
+            " model    TEXT    NOT NULL DEFAULT '',"
+            " endpoint TEXT    NOT NULL DEFAULT '',"
+            " user_id  INTEGER NOT NULL DEFAULT 0,"
+            " count    INTEGER NOT NULL DEFAULT 0,"
+            " PRIMARY KEY (minute, reason, status, model, endpoint, user_id)"
+            ") WITHOUT ROWID",
+            "CREATE INDEX IF NOT EXISTS idx_refusals_user "
+            "ON refusals(user_id, minute)",
+            "CREATE TABLE IF NOT EXISTS telemetry_samples ("
+            " ts      INTEGER NOT NULL,"
+            " scope   TEXT    NOT NULL,"
+            " key     TEXT    NOT NULL,"
+            " payload TEXT    NOT NULL,"
+            " PRIMARY KEY (scope, key, ts)"
+            ") WITHOUT ROWID",
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_ts "
+            "ON telemetry_samples(ts)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_model_time "
+            "ON usage_log(model, timestamp)",
+        ),
     ),
 )
 
@@ -1252,6 +1320,17 @@ async def merge_smoke_residue(user_ids: list[int]) -> int:
         moves = [(smoke_id, user_id) for (user_id,) in targets]
         await db.executemany("UPDATE usage_log SET user_id = ? WHERE user_id = ?", moves)
         await db.executemany("UPDATE api_keys SET user_id = ? WHERE user_id = ?", moves)
+        await db.executemany(
+            """
+            INSERT INTO refusals (minute, reason, status, model, endpoint, user_id, count)
+            SELECT minute, reason, status, model, endpoint, ?, count
+            FROM refusals WHERE user_id = ?
+            ON CONFLICT (minute, reason, status, model, endpoint, user_id)
+            DO UPDATE SET count = count + excluded.count
+            """,
+            moves,
+        )
+        await db.executemany("DELETE FROM refusals WHERE user_id = ?", targets)
         await db.executemany("DELETE FROM users WHERE id = ?", targets)
         await db.commit()
     return len(targets)
@@ -1389,12 +1468,23 @@ async def log_usage(
     prompt_ms: int | None = None,
     predicted_ms: int | None = None,
     ttft_ms: int | None = None,
+    endpoint: str | None = None,
+    stream: bool | None = None,
+    finish_reason: str | None = None,
+    admission_ms: int | None = None,
+    draft_tokens: int | None = None,
+    draft_accepted: int | None = None,
+    has_tools: bool | None = None,
+    has_images: bool | None = None,
+    node: str | None = None,
 ) -> None:
     """
     Une ligne d'usage, sur la connexion partagée d'écriture (autocommit).
 
-    Les quatre derniers champs (forme de la requête) sont des entiers déjà
-    bornés par l'appelant, ou None quand le runtime ne les a pas rapportés.
+    Les champs nommés sont des nombres déjà bornés ou des étiquettes à
+    vocabulaire fermé, choisis par l'appelant ; None quand l'information n'a
+    pas été mesurée. `duration_ms` court depuis que le modèle est prêt :
+    `admission_ms` (file de capacité et chargement) s'y ajoute.
     """
     async with _hot_db("write") as db:
         await db.execute(
@@ -1403,14 +1493,18 @@ async def log_usage(
                 (user_id, api_key_id, model,
                  prompt_tokens, completion_tokens, total_tokens,
                  duration_ms, status_code, request_id,
-                 cached_tokens, prompt_ms, predicted_ms, ttft_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 cached_tokens, prompt_ms, predicted_ms, ttft_ms,
+                 endpoint, stream, finish_reason, admission_ms,
+                 draft_tokens, draft_accepted, has_tools, has_images, node)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, key_id, model,
                 prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
                 duration_ms, status_code, request_id,
                 cached_tokens, prompt_ms, predicted_ms, ttft_ms,
+                endpoint, stream, finish_reason, admission_ms,
+                draft_tokens, draft_accepted, has_tools, has_images, node,
             ),
         )
     _record_quota_usage(user_id, prompt_tokens + completion_tokens)
@@ -1448,43 +1542,94 @@ async def delete_usage_older_than(days: int) -> int:
 
 async def purge_usage_older_than(days: int) -> int:
     """
-    Purge de rétention MANUELLE (opt-in) des entrées `usage_log` plus anciennes
-    que `days` jours, puis `VACUUM` complet pour restituer l'espace disque.
+    Purge de rétention MANUELLE (opt-in) des entrées `usage_log` et `refusals`
+    plus anciennes que `days` jours, puis `VACUUM` complet pour restituer
+    l'espace disque.
 
     Le `timestamp` est stocké en UTC au format SQLite (`datetime('now')`), donc la
     comparaison à `datetime('now', '-N days')` est correcte. Retourne le nombre de
-    lignes supprimées. À exécuter hors ligne (VACUUM verrouille la base) — la
-    rétention automatique quotidienne passe par `delete_usage_older_than`,
-    qui ne fait pas de VACUUM. Le VACUUM s'exécute sur la MÊME connexion que
-    le DELETE : une seconde connexion porte encore des statements ouverts.
+    lignes `usage_log` supprimées. À exécuter hors ligne (VACUUM verrouille la
+    base) — la rétention automatique quotidienne passe par
+    `delete_usage_older_than`, qui ne fait pas de VACUUM. Le VACUUM s'exécute
+    sur la MÊME connexion que le DELETE : une seconde connexion porte encore des
+    statements ouverts.
     """
     if days < 0:
         raise ValueError("days doit être >= 0")
     async with get_db() as db:
-        deleted = await _delete_usage_rows(db, days)
+        cursor = await db.execute(
+            "DELETE FROM usage_log WHERE timestamp < datetime('now', ? || ' days')",
+            (f"-{days}",),
+        )
+        deleted = cursor.rowcount
+        await db.execute(
+            "DELETE FROM refusals WHERE minute < strftime('%Y-%m-%d %H:%M', 'now', ? || ' days')",
+            (f"-{days}",),
+        )
+        await db.commit()
         # VACUUM complet (pas de PRAGMA incremental_vacuum : auto_vacuum n'est pas
         # activé, et on ne le change pas sur une base existante).
         await db.execute("VACUUM")
-        return deleted
+    if deleted:
+        forget_quota_totals()
+    return deleted
 
 
-async def run_retention_pass(usage_days: int, bak_keep: int) -> dict[str, int]:
+async def delete_telemetry_older_than(days: int) -> int:
+    """Supprime l'historique de télémétrie au-delà de `days` jours (sans VACUUM)."""
+    if days < 0:
+        raise ValueError("days doit être >= 0")
+    async with get_db() as db:
+        cursor = await db.execute(
+            "DELETE FROM telemetry_samples "
+            "WHERE ts < CAST(strftime('%s', 'now', ? || ' days') AS INTEGER)",
+            (f"-{days}",),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def delete_refusals_older_than(days: int) -> int:
+    """Supprime les refus agrégés au-delà de `days` jours (même durée que usage_log)."""
+    if days < 0:
+        raise ValueError("days doit être >= 0")
+    async with get_db() as db:
+        cursor = await db.execute(
+            "DELETE FROM refusals WHERE minute < strftime('%Y-%m-%d %H:%M', 'now', ? || ' days')",
+            (f"-{days}",),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def run_retention_pass(
+    usage_days: int, bak_keep: int, telemetry_days: int = 0
+) -> dict[str, int]:
     """
     Une passe de rétention RGPD, appelée par le lifespan de la gateway au
     démarrage puis toutes les 24 h : usage_log au-delà de `usage_days` jours
-    (0 = désactivé) et sauvegardes pre-migration au-delà des `bak_keep` plus
-    récentes.
+    (0 = désactivé), refus agrégés sur la même durée, historique de télémétrie
+    au-delà de `telemetry_days` jours (0 = désactivé) et sauvegardes
+    pre-migration au-delà des `bak_keep` plus récentes.
 
     Vivre-sûr : suppression seule, jamais de VACUUM (la purge des .bak est
     sync FS — déportée hors de la boucle d'événements).
     """
-    deleted_usage = 0
+    deleted_usage = deleted_refusals = deleted_telemetry = 0
     if usage_days > 0:
         deleted_usage = await delete_usage_older_than(usage_days)
+        deleted_refusals = await delete_refusals_older_than(usage_days)
+    if telemetry_days > 0:
+        deleted_telemetry = await delete_telemetry_older_than(telemetry_days)
     purged_backups = await asyncio.to_thread(
         purge_pre_migration_backups, settings.db_path, bak_keep
     )
-    return {"usage_deleted": deleted_usage, "backups_purged": purged_backups}
+    return {
+        "usage_deleted": deleted_usage,
+        "refusals_deleted": deleted_refusals,
+        "telemetry_deleted": deleted_telemetry,
+        "backups_purged": purged_backups,
+    }
 
 
 _BARE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -1621,7 +1766,7 @@ async def get_usage_daily(
                 COALESCE(SUM(l.total_tokens), 0)        AS total_tokens,
                 -- Même définition de l'erreur que le dashboard (get_timeseries).
                 COUNT(CASE WHEN l.status_code IS NOT NULL
-                           AND l.status_code != 200 THEN 1 END) AS error_count
+                           AND l.status_code NOT IN (200, 499) THEN 1 END) AS error_count
             FROM usage_log l
             {where}
             GROUP BY day, l.model
@@ -1638,70 +1783,87 @@ async def get_overview_stats() -> dict:
     """
     Agrégats KPI pour le dashboard :
     - Compteurs aujourd'hui et hier (pour Δ%)
-    - Compteurs sur les dernières 24h
+    - Compteurs, erreurs, abandons, refus et latence sur les dernières 24h
     - Utilisateurs actifs sur 7 jours
-    - Taux d'erreur sur 24h
+
+    Mêmes définitions que `/admin/insights/*` (`insights_data`) :
+    - `errors_24h` et `error_rate_24h` : réponses 4xx et 5xx du modèle, rapportées
+      à toutes les requêtes journalisées. Un client parti avant la fin (499) n'est
+      pas une erreur, il est compté dans `aborted_24h` ; un refus avant le modèle
+      n'est pas journalisé, il est compté dans `refused_24h` ;
+    - `avg_latency_24h_ms` : requêtes réussies seulement. Un échec immédiat ou un
+      abandon ferait passer un service lent pour rapide.
     """
     async with get_db() as db:
         row = await (await db.execute(
-            """
+            f"""
             SELECT
                 -- Aujourd'hui (UTC)
-                COUNT(CASE WHEN date(timestamp) = date('now') THEN 1 END)
+                COUNT(CASE WHEN date(l.timestamp) = date('now') THEN 1 END)
                     AS requests_today,
-                COALESCE(SUM(CASE WHEN date(timestamp) = date('now')
-                    THEN total_tokens END), 0)
+                COALESCE(SUM(CASE WHEN date(l.timestamp) = date('now')
+                    THEN l.total_tokens END), 0)
                     AS tokens_today,
-                COALESCE(SUM(CASE WHEN date(timestamp) = date('now')
-                    THEN prompt_tokens END), 0)
+                COALESCE(SUM(CASE WHEN date(l.timestamp) = date('now')
+                    THEN l.prompt_tokens END), 0)
                     AS prompt_tokens_today,
-                COALESCE(SUM(CASE WHEN date(timestamp) = date('now')
-                    THEN completion_tokens END), 0)
+                COALESCE(SUM(CASE WHEN date(l.timestamp) = date('now')
+                    THEN l.completion_tokens END), 0)
                     AS completion_tokens_today,
 
                 -- Hier (pour calcul Δ%)
-                COUNT(CASE WHEN date(timestamp) = date('now', '-1 day') THEN 1 END)
+                COUNT(CASE WHEN date(l.timestamp) = date('now', '-1 day') THEN 1 END)
                     AS requests_yesterday,
-                COALESCE(SUM(CASE WHEN date(timestamp) = date('now', '-1 day')
-                    THEN total_tokens END), 0)
+                COALESCE(SUM(CASE WHEN date(l.timestamp) = date('now', '-1 day')
+                    THEN l.total_tokens END), 0)
                     AS tokens_yesterday,
 
                 -- 24 dernières heures
-                COUNT(CASE WHEN timestamp >= datetime('now', '-24 hours') THEN 1 END)
+                COUNT(CASE WHEN l.timestamp >= datetime('now', '-24 hours') THEN 1 END)
                     AS requests_24h,
-                COALESCE(SUM(CASE WHEN timestamp >= datetime('now', '-24 hours')
-                    THEN total_tokens END), 0)
+                COALESCE(SUM(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    THEN l.total_tokens END), 0)
                     AS tokens_24h,
-
-                -- Erreurs 24h (status != 200)
-                COUNT(CASE WHEN timestamp >= datetime('now', '-24 hours')
-                    AND status_code IS NOT NULL AND status_code != 200 THEN 1 END)
+                COALESCE(SUM(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    THEN l.prompt_tokens END), 0)
+                    AS prompt_tokens_24h,
+                COALESCE(SUM(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    THEN l.completion_tokens END), 0)
+                    AS completion_tokens_24h,
+                COUNT(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    AND {insights_data.ERROR} THEN 1 END)
                     AS errors_24h,
-
-                -- Latence moyenne 24h
-                AVG(CASE WHEN timestamp >= datetime('now', '-24 hours')
-                    AND duration_ms IS NOT NULL THEN duration_ms END)
+                COUNT(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    AND {insights_data.ABORTED} THEN 1 END)
+                    AS aborted_24h,
+                AVG(CASE WHEN l.timestamp >= datetime('now', '-24 hours')
+                    AND {insights_data.OK} THEN l.duration_ms END)
                     AS avg_latency_24h_ms,
 
                 -- Total utilisateurs ayant fait au moins une requête en 7j
-                COUNT(DISTINCT CASE WHEN timestamp >= datetime('now', '-7 days')
-                    THEN user_id END)
+                COUNT(DISTINCT CASE WHEN l.timestamp >= datetime('now', '-7 days')
+                    THEN l.user_id END)
                     AS active_users_7d
-            FROM usage_log
+            FROM usage_log l
             -- Fenêtre la plus large utilisée ci-dessus (7 jours) : aujourd'hui,
             -- hier et les 24 h y sont inclus. Prédicat sargable sur
             -- idx_usage_timestamp — sans lui, chaque rafraîchissement du
             -- dashboard (30 s par onglet) parcourait toute la table.
-            WHERE timestamp >= datetime('now', '-7 days')
+            WHERE l.timestamp >= datetime('now', '-7 days')
             """
         )).fetchone()
 
         total_users_row = await (await db.execute(
             "SELECT COUNT(*) AS n FROM users WHERE is_active = 1"
         )).fetchone()
+        refused_row = await (await db.execute(
+            "SELECT COALESCE(SUM(count), 0) AS n FROM refusals "
+            "WHERE minute >= strftime('%Y-%m-%d %H:%M', 'now', '-24 hours')"
+        )).fetchone()
 
     result = dict(row)
     result["total_users"] = total_users_row["n"] if total_users_row else 0
+    result["refused_24h"] = refused_row["n"]
 
     # Taux d'erreur 24h
     r24h = result["requests_24h"] or 0
@@ -1733,7 +1895,7 @@ async def get_timeseries(bucket: str = "hour", lookback_hours: int = 24) -> list
                 COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                 COALESCE(SUM(total_tokens), 0)      AS total_tokens,
                 COUNT(CASE WHEN status_code IS NOT NULL
-                           AND status_code != 200 THEN 1 END) AS error_count,
+                           AND status_code NOT IN (200, 499) THEN 1 END) AS error_count,
                 AVG(duration_ms)                 AS avg_latency_ms
             FROM usage_log
             WHERE timestamp >= datetime('now', ? || ' hours')
@@ -1769,7 +1931,7 @@ async def get_user_period_stats(period_days: int = 30) -> list[dict]:
                 COALESCE(SUM(l.prompt_tokens), 0)    AS prompt_tokens,
                 COALESCE(SUM(l.completion_tokens), 0) AS completion_tokens,
                 COUNT(CASE WHEN l.status_code IS NOT NULL
-                           AND l.status_code != 200 THEN 1 END) AS error_count,
+                           AND l.status_code NOT IN (200, 499) THEN 1 END) AS error_count,
                 AVG(l.duration_ms)                   AS avg_latency_ms,
                 MAX(l.timestamp)                     AS last_request,
                 -- Toujours sur 30 jours fixes pour le calcul de quota mensuel
@@ -1814,17 +1976,19 @@ async def get_latency_samples(
     limit: int = 10_000,
 ) -> list[int]:
     """
-    Retourne les durées brutes (ms) pour le calcul des percentiles en Python.
+    Durées brutes (ms) des requêtes RÉUSSIES, la plus récente d'abord, pour le
+    calcul des percentiles en Python : un refus du modèle en 5 ms ou un client
+    parti en route ne dit rien de la latence servie.
     On utilise l'index idx_usage_timestamp.
     """
     async with get_db() as db:
         rows = await (await db.execute(
-            """
-            SELECT duration_ms
-            FROM usage_log
-            WHERE timestamp >= datetime('now', ? || ' hours')
-              AND duration_ms IS NOT NULL
-            ORDER BY timestamp DESC
+            f"""
+            SELECT l.duration_ms
+            FROM usage_log l
+            WHERE l.timestamp >= datetime('now', ? || ' hours')
+              AND l.duration_ms IS NOT NULL AND {insights_data.OK}
+            ORDER BY l.timestamp DESC
             LIMIT ?
             """,
             (f"-{period_hours}", limit),
