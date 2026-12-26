@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from insights_schemas import UserInsights
 from model_registry import (
     CACHE_RAM_MIB_MAX,
     DRAFT_CAPABLE_SPEC_TYPES,
@@ -262,6 +263,7 @@ class UserUsageResponse(BaseModel):
     by_key: list[UserUsageKey]
     status_codes: list[UserUsageStatus]
     heatmap: list[UserUsageHeatCell]
+    insights: UserInsights
 
 
 # ── Registre des modèles ──────────────────────────────────────────────────────

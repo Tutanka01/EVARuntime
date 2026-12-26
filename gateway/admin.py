@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 import database as db
 import hub_pull
+import insights_cache
 import load_report
 import model_events
 import rate_limiter
@@ -1358,6 +1359,7 @@ async def _register_model_entry(body: ModelEntryCreate) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
+    insights_cache.invalidate()
     log.info("Admin : nouveau modèle enregistré '%s'", body.id)
     model_dict = model.to_dict()
     return {
@@ -1490,6 +1492,7 @@ async def update_model(
         )
 
     model_events.record(model_id, model_events.CONFIG_CHANGED, source="admin", data={"changed_keys": sorted(updates)})
+    insights_cache.invalidate()
 
     # Avertissement KV cache si vram_gb ou llama_params ont changé
     if "vram_gb" in updates or "llama_params" in updates:
@@ -1541,6 +1544,7 @@ async def delete_model(
 
     # Un futur modèle du même nom ne doit pas hériter de ce relevé mémoire.
     load_report.forget(model_id)
+    insights_cache.invalidate()
     log.info("Admin : modèle '%s' supprimé du registre", model_id)
     return {"message": f"Modèle '{model_id}' supprimé du registre."}
 
@@ -1715,6 +1719,7 @@ async def create_user(
                 detail="Un utilisateur avec ce nom ou cet email existe déjà."
             )
         raise
+    insights_cache.invalidate()
     return user
 
 
@@ -1762,6 +1767,7 @@ async def update_user(
         raise HTTPException(status_code=422, detail="Aucun champ à mettre à jour.")
 
     updated = await db.update_user(user["id"], **updates)
+    insights_cache.invalidate()
     return updated
 
 
@@ -1786,6 +1792,7 @@ async def create_key(
         name=body.name,
         expires_at=body.expires_at,
     )
+    insights_cache.invalidate()
 
     # On journalise l'`id` technique, jamais le `username` : celui-ci est une
     # donnée personnelle, et l'anonymisation RGPD (COR-002) serait vaine si le
@@ -1854,6 +1861,9 @@ async def anonymize_user(
     if result is None:  # pragma: no cover — la ligne vient d'être lue
         raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable.")
 
+    # DEC-001 / RGPD : effacer aussitôt toute vue d'analyse qui porterait l'ancien nom.
+    insights_cache.invalidate()
+
     # Journalisation volontairement sans donnée personnelle : ni le nom effacé,
     # ni l'e-mail, ni les notes ne doivent réapparaître dans les logs (§14).
     log.info(
@@ -1893,6 +1903,7 @@ async def revoke_key(
             detail=f"Aucune clé active avec le préfixe '{key_prefix}'."
         )
 
+    insights_cache.invalidate()
     log.info("Clé révoquée : préfixe '%s'", key_prefix)
     return {"message": f"Clé '{key_prefix}' révoquée avec succès."}
 

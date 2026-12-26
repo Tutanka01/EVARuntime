@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Download, Loader2, Search, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatExactInt, formatGb } from "../lib/format";
+import { formatDecimal, formatExactInt, formatGb } from "../lib/format";
 import type {
   AdviceFinding,
   AdvicePatch,
@@ -154,7 +154,7 @@ function ActiveSpecBanner({
     details.push(formatGb(advice.draft_gguf.file_size_gb, 2));
   }
   if (advice.live?.speculative_mean_accepted != null) {
-    details.push(`${advice.live.speculative_mean_accepted.toFixed(1)} tok/passe`);
+    details.push(`${formatDecimal(advice.live.speculative_mean_accepted, 1, 1)} tok/passe`);
   }
   if (advice.live?.speculative_drafts_total != null && advice.live.speculative_drafts_total > 0) {
     details.push(`${formatExactInt(advice.live.speculative_drafts_total)} prop.`);
@@ -224,7 +224,7 @@ function CandidateRow({
         {formatGb(c.size_gb, 2)}
       </td>
       <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
-        {(c.size_ratio * 100).toFixed(c.size_ratio < 0.1 ? 1 : 0)} %
+        {formatDecimal(c.size_ratio * 100, c.size_ratio < 0.1 ? 1 : 0, c.size_ratio < 0.1 ? 1 : 0)} %
       </td>
       <td className="py-2 px-2 whitespace-nowrap">
         <CompatBadge c={c} />
@@ -304,6 +304,7 @@ function Alternatives({
 
 function CandidateTable({ children }: { children: React.ReactNode }) {
   return (
+    <div className="overflow-x-auto">
     <table className="w-full text-xs">
       <thead>
         <tr className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
@@ -318,6 +319,7 @@ function CandidateTable({ children }: { children: React.ReactNode }) {
       </thead>
       <tbody className="divide-y divide-[var(--border-subtle)]">{children}</tbody>
     </table>
+    </div>
   );
 }
 
@@ -509,7 +511,7 @@ export function DraftFinder({
                     ? "échec"
                     : job.status === "cancelled"
                       ? "annulé"
-                      : `${pct.toFixed(0)} %`}
+                      : `${formatDecimal(pct, 0)} %`}
               </span>
             </div>
             {running && <ProgressBar value={pct} size="xs" label="Téléchargement du draft" />}

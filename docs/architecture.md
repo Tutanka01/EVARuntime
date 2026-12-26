@@ -1607,9 +1607,20 @@ usage_log
   model, prompt_tokens, completion_tokens, total_tokens
   duration_ms, status_code, request_id
   cached_tokens, prompt_ms, predicted_ms, ttft_ms   (migration 6, NULL si non rapportés)
+  endpoint, stream, finish_reason, admission_ms, draft_tokens, draft_accepted,
+  has_tools, has_images, node                       (migration 7, NULL si non mesurés)
+
+refusals                                            (migration 8)
+  minute, reason, status, model, endpoint, user_id, count
+  PK (minute, reason, status, model, endpoint, user_id) ; user_id = 0 : non attribuable
+
+telemetry_samples                                   (migration 8)
+  ts (début de minute, epoch), scope (gateway | model | gpu | host), key, payload (JSON)
+  PK (scope, key, ts)
 
 Index : usage_log(user_id, timestamp, total_tokens), usage_log(timestamp),
-        api_keys(key_hash), api_keys(user_id)
+        usage_log(model, timestamp), refusals(user_id, minute),
+        telemetry_samples(ts), api_keys(key_hash), api_keys(user_id)
 ```
 
 Le champ `model` dans `usage_log` stocke l'ID du modèle tel que résolu
@@ -1635,14 +1646,32 @@ de texte libre — des nombres seulement, que l'anonymisation n'a donc rien à
 effacer. Un retour à une version antérieure du code exige, comme pour toute
 migration, de restaurer la base (voir la procédure ci-dessous).
 
+**Contexte de la requête (migration 7).** Des étiquettes à vocabulaire fermé
+(`endpoint`, `finish_reason`, `node`) et des nombres. `admission_ms` va de
+l'arrivée au modèle prêt (file de capacité et chargement) ; `duration_ms` et
+`ttft_ms` prennent la suite, donc la durée ressentie est leur somme. Une requête
+laisse une trace et une seule : une ligne `usage_log` si elle a atteint le modèle,
+sinon un refus agrégé (`gateway/live_stats.py`).
+
+**Refus et télémétrie (migration 8).** `refusals` compte par minute (indexée
+sur `(user_id, minute)`), purgée avec `USAGE_RETENTION_DAYS` ; elle ne porte
+qu'un `user_id`, jamais un nom. `telemetry_samples` garde la moyenne et le
+maximum de chaque minute (`gateway/telemetry_collector.py`, indexée sur `ts`),
+purgés avec `TELEMETRY_RETENTION_DAYS`. La migration ajoute aussi l'index
+`idx_usage_model_time` sur `usage_log(model, timestamp)` pour les requêtes
+d'analyse filtrées par modèle. Définitions et détails : `docs/observability.md`,
+section 7.
+
 L'index `idx_usage_user_time_tokens` (migration 3) **couvre** le contrôle de
 quota mensuel, exécuté à chaque requête d'un compte limité : la somme des
 `total_tokens` sur 30 jours est lue dans l'index, sans accès à la table
 (21 ms → 3,6 ms pour 200 000 lignes sur la fenêtre). Il remplace
-`idx_usage_user_time`, son préfixe strict. L'aperçu du dashboard
-(`get_overview_stats`, rafraîchi toutes les 30 s par onglet) borne son
-parcours à sa fenêtre la plus large, 7 jours, par un prédicat sur
-`idx_usage_timestamp` au lieu de lire toute la table.
+`idx_usage_user_time`, son préfixe strict. La vue d'ensemble de la console
+(`OverviewView`, rafraîchie toutes les 15 s lorsque l'onglet est visible)
+interroge `/admin/insights/overview`, tandis que l'aperçu historique
+`/admin/metrics/overview` (`get_overview_stats`) borne son parcours à sa
+fenêtre la plus large, 7 jours, par un prédicat sur `idx_usage_timestamp` au
+lieu de lire toute la table.
 
 ### Migrations versionnées
 
@@ -2183,7 +2212,9 @@ Navigateur admin
   ├─ GET /admin/ui/*      ──► FileResponse(static/admin/*) [assets hashés, CSP stricte]
   │
   └─ GET /admin/metrics/overview
-     GET /admin/metrics/llama         ← interroge TOUS les modèles READY
+     GET /admin/metrics/llama         ← dernier relevé du collecteur (sinon sondage direct)
+     GET /admin/telemetry/live|history ← collecteur : mémoire (1 h) puis SQLite (minutes)
+     GET /admin/insights/*            ← analyses en lecture seule, calculées hors boucle asyncio
      POST /admin/models/inspect       ← header GGUF (gguf_meta) + 3 presets (tuning)
      POST /admin/models/{id}/benchmark ← charge déterministe & calibration VRAM 1-clic
      POST /admin/models/{id}/experiments ← labo : A/B et auto-tune en exclusivité
@@ -2198,13 +2229,23 @@ Navigateur admin
 
 ### Calcul des percentiles de latence
 
-SQLite ne supporte pas `PERCENTILE_CONT`. Calcul en Python :
+SQLite ne supporte pas `PERCENTILE_CONT`. Les percentiles sont calculés en
+Python sur les seules requêtes réussies (`get_latency_samples`, `status_code`
+nul ou `200`) :
+
+- **`GET /admin/metrics/overview`** (`metrics_overview`) : fenêtre de **24 h**,
+  jusqu'à **100 000** échantillons les plus récents, rang le plus proche via
+  `insights_stats.percentile` (`p50`, `p95`, `p99`) :
 
 ```python
-samples = await db.get_latency_samples(period_hours=168, limit=10_000)
-samples.sort()
-p95 = samples[int(0.95 * len(samples))]
+latency_samples = await db.get_latency_samples(period_hours=24, limit=100_000)
+latency_samples.sort()
+p50, p95, p99 = (percentile(latency_samples, p) for p in (50, 95, 99))
 ```
+
+- **`GET /admin/metrics/prometheus`** (`eva_request_latency_seconds`) : fenêtre
+  de **7 jours** (`period_hours=168`, 10 000 échantillons par défaut) sur les
+  requêtes réussies, convertis en secondes (`quantile` `0.5`, `0.95`, `0.99`).
 
 Le chemin chaud ajoute aussi trois histogrammes en mémoire exposés par
 `/admin/metrics/prometheus` : TTFT du premier delta SSE significatif (contenu,
@@ -2343,6 +2384,12 @@ Le heartbeat reste une lecture mémoire sans sous-processus ; son champ optionne
 `gpu_measurement` permet une mise à jour progressive des agents et de
 l'orchestrateur. L'endpoint protégé `GET /agent/gpus` force au besoin une
 actualisation et expose le diagnostic détaillé.
+
+Pour la télémétrie de la console et Prometheus, chaque agent expose aussi la
+route additive `GET /agent/telemetry` (GPU, hôte, modèles et slots du nœud ;
+nombres et codes uniquement, sans changer `NODE_PROTOCOL_VERSION = 2`). Sur un
+agent antérieur qui répond `404`, l'orchestrateur se replie automatiquement sur
+`GET /agent/metrics` jusqu'à ce que l'`agent_version` du nœud change.
 
 Le heartbeat porte aussi l'identité de l'agent : `agent_version` (version
 produit, `gateway/version.py`, au lieu d'un `1.0.0` codé en dur) et

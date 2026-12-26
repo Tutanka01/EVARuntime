@@ -150,6 +150,14 @@ _BOUNDS: dict[str, tuple[Callable[[float], bool], str]] = {
         "default_monthly_token_limit doit être compris entre 0 et "
         f"{MAX_SQLITE_INTEGER}, reçu : {{v}}",
     ),
+    "telemetry_interval_seconds": (
+        lambda v: math.isfinite(v) and 2.0 <= v <= 60.0,
+        "telemetry_interval_seconds doit être compris entre 2 et 60, reçu : {v}",
+    ),
+    "telemetry_retention_days": (
+        lambda v: 0 <= v <= 365,
+        "telemetry_retention_days doit être compris entre 0 (pas de purge) et 365, reçu : {v}",
+    ),
     "autotune_schedule_min_interval_days": (
         lambda v: 1 <= v <= 365,
         "autotune_schedule_min_interval_days doit être compris entre 1 et 365, reçu : {v}",
@@ -360,6 +368,16 @@ class Settings(BaseSettings):
     # ce qui empêche une copie de survivre indéfiniment à `anonymize_user`.
     migration_backups_to_keep: int = 2
 
+    # ── Télémétrie de la console (collecteur interne) ─────────────────────────
+    # Un seul collecteur lit les capteurs (GPU, hôte, llama-server) : les vues
+    # de la console et l'exposition Prometheus lisent son dernier relevé, donc
+    # ouvrir dix onglets ne multiplie aucune sonde. False = pas de collecte.
+    telemetry_enabled: bool = True
+    # Intervalle entre deux relevés (s). L'historique fin (1 h) reste en mémoire.
+    telemetry_interval_seconds: float = 5.0
+    # Moyennes par minute conservées dans SQLite, en jours. 0 = pas de purge.
+    telemetry_retention_days: int = 30
+
     # ── Gateway réseau ─────────────────────────────────────────────────────────
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8000
@@ -481,6 +499,8 @@ class Settings(BaseSettings):
         "readiness_cache_ttl_seconds",
         "usage_retention_days",
         "migration_backups_to_keep",
+        "telemetry_interval_seconds",
+        "telemetry_retention_days",
         "gateway_port",
         "default_rpm_limit",
         "default_monthly_token_limit",

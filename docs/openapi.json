@@ -223,6 +223,51 @@
         "title": "AdviceSummaryResponse",
         "type": "object"
       },
+      "AttentionItem": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "href": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Href"
+          },
+          "severity": {
+            "enum": [
+              "critical",
+              "warning",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "title",
+          "detail",
+          "href"
+        ],
+        "title": "AttentionItem",
+        "type": "object"
+      },
       "AutotuneScheduleModelResponse": {
         "description": "Dernier auto-tune connu d'un modèle candidat de l'ordonnanceur.",
         "properties": {
@@ -790,6 +835,337 @@
         "title": "BootstrapTransitionStatus",
         "type": "object"
       },
+      "CapacityHeatCell": {
+        "properties": {
+          "concurrency_avg": {
+            "title": "Concurrency Avg",
+            "type": "number"
+          },
+          "concurrency_peak": {
+            "title": "Concurrency Peak",
+            "type": "integer"
+          },
+          "hour": {
+            "title": "Hour",
+            "type": "integer"
+          },
+          "weekday": {
+            "description": "0 = lundi … 6 = dimanche, heure locale (`tz`)",
+            "title": "Weekday",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "weekday",
+          "hour",
+          "concurrency_avg",
+          "concurrency_peak"
+        ],
+        "title": "CapacityHeatCell",
+        "type": "object"
+      },
+      "CapacityInsights": {
+        "properties": {
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "heatmap": {
+            "items": {
+              "$ref": "#/components/schemas/CapacityHeatCell"
+            },
+            "title": "Heatmap",
+            "type": "array"
+          },
+          "loads": {
+            "$ref": "#/components/schemas/CapacityLoads"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "occupancy": {
+            "items": {
+              "$ref": "#/components/schemas/OccupancyLevel"
+            },
+            "title": "Occupancy",
+            "type": "array"
+          },
+          "per_model": {
+            "items": {
+              "$ref": "#/components/schemas/CapacityModel"
+            },
+            "title": "Per Model",
+            "type": "array"
+          },
+          "period": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "request_sizes": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Request Sizes",
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/CapacityPoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots"
+          },
+          "speed_by_concurrency": {
+            "items": {
+              "$ref": "#/components/schemas/ConcurrencySpeed"
+            },
+            "title": "Speed By Concurrency",
+            "type": "array"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "period",
+          "to",
+          "bucket_seconds",
+          "model",
+          "models",
+          "slots",
+          "series",
+          "occupancy",
+          "speed_by_concurrency",
+          "heatmap",
+          "per_model",
+          "request_sizes",
+          "loads"
+        ],
+        "title": "CapacityInsights",
+        "type": "object"
+      },
+      "CapacityLoads": {
+        "properties": {
+          "admission_p95_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Attente avant le modèle de ces requêtes",
+            "title": "Admission P95 Ms"
+          },
+          "affected_requests": {
+            "description": "Requêtes arrivées pendant un chargement de leur modèle",
+            "title": "Affected Requests",
+            "type": "integer"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "seconds_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seconds P50"
+          },
+          "seconds_total": {
+            "title": "Seconds Total",
+            "type": "number"
+          }
+        },
+        "required": [
+          "count",
+          "seconds_p50",
+          "seconds_total",
+          "affected_requests",
+          "admission_p95_ms"
+        ],
+        "title": "CapacityLoads",
+        "type": "object"
+      },
+      "CapacityModel": {
+        "properties": {
+          "concurrency_p95": {
+            "title": "Concurrency P95",
+            "type": "integer"
+          },
+          "concurrency_peak": {
+            "title": "Concurrency Peak",
+            "type": "integer"
+          },
+          "ctx_per_request": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ctx Per Request"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "saturated_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Saturated Ratio"
+          },
+          "slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots"
+          },
+          "tokens_max": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Max"
+          },
+          "tokens_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens P95"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "model",
+          "slots",
+          "concurrency_p95",
+          "concurrency_peak",
+          "saturated_ratio",
+          "wait_p95",
+          "ctx_per_request",
+          "tokens_p95",
+          "tokens_max"
+        ],
+        "title": "CapacityModel",
+        "type": "object"
+      },
+      "CapacityPoint": {
+        "properties": {
+          "concurrency_avg": {
+            "title": "Concurrency Avg",
+            "type": "number"
+          },
+          "concurrency_peak": {
+            "title": "Concurrency Peak",
+            "type": "integer"
+          },
+          "refused": {
+            "description": "Refus faute de capacité seulement",
+            "title": "Refused",
+            "type": "integer"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "t",
+          "concurrency_avg",
+          "concurrency_peak",
+          "wait_p95",
+          "refused"
+        ],
+        "title": "CapacityPoint",
+        "type": "object"
+      },
       "CapacityQueueStatusResponse": {
         "description": "État de la queue d'admission VRAM locale.",
         "properties": {
@@ -817,6 +1193,108 @@
           "timeout_seconds"
         ],
         "title": "CapacityQueueStatusResponse",
+        "type": "object"
+      },
+      "ConcurrencySpeed": {
+        "properties": {
+          "decode_tps_p10": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P10"
+          },
+          "decode_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P50"
+          },
+          "decode_tps_p90": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P90"
+          },
+          "level": {
+            "title": "Level",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "total_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Tps"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "level",
+          "requests",
+          "decode_tps_p50",
+          "decode_tps_p10",
+          "decode_tps_p90",
+          "total_tps",
+          "wait_p95"
+        ],
+        "title": "ConcurrencySpeed",
+        "type": "object"
+      },
+      "ConcurrentRequest": {
+        "description": "Une requête simultanée, sans identité.",
+        "properties": {
+          "ended_at": {
+            "title": "Ended At",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "started_at",
+          "ended_at"
+        ],
+        "title": "ConcurrentRequest",
         "type": "object"
       },
       "ConfigCard": {
@@ -1849,6 +2327,24 @@
         "title": "DraftSearchResponse",
         "type": "object"
       },
+      "EndpointCount": {
+        "properties": {
+          "endpoint": {
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "endpoint",
+          "requests"
+        ],
+        "title": "EndpointCount",
+        "type": "object"
+      },
       "ExperimentObjectiveResponse": {
         "properties": {
           "cache_ratio": {
@@ -2535,6 +3031,171 @@
         "title": "ExperimentVariantRequest",
         "type": "object"
       },
+      "FinishReasonCount": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "count"
+        ],
+        "title": "FinishReasonCount",
+        "type": "object"
+      },
+      "FleetEvent": {
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "model_id",
+          "kind",
+          "source",
+          "detail",
+          "data",
+          "acknowledged_at"
+        ],
+        "title": "FleetEvent",
+        "type": "object"
+      },
+      "FleetEvents": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FleetEvent"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "items",
+          "next_before"
+        ],
+        "title": "FleetEvents",
+        "type": "object"
+      },
+      "FleetReference": {
+        "properties": {
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "decode_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P50"
+          },
+          "ttft_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P50"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "ttft_p50",
+          "decode_tps_p50",
+          "wait_p95",
+          "cache_hit_ratio"
+        ],
+        "title": "FleetReference",
+        "type": "object"
+      },
       "GatewayStatus": {
         "description": "Statut complet de la gateway — retourné par GET /admin/status.",
         "properties": {
@@ -2688,6 +3349,58 @@
           "file_size_gb"
         ],
         "title": "GgufSummaryResponse",
+        "type": "object"
+      },
+      "GpuHistory": {
+        "properties": {
+          "index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Index"
+          },
+          "metrics": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Metrics",
+            "type": "object"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "node": {
+            "title": "Node",
+            "type": "string"
+          },
+          "uuid": {
+            "title": "Uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node",
+          "uuid",
+          "name",
+          "metrics"
+        ],
+        "title": "GpuHistory",
         "type": "object"
       },
       "GpuVramMeasurementResponse": {
@@ -2936,6 +3649,60 @@
           "cpu_cores"
         ],
         "title": "HardwareProfileResponse",
+        "type": "object"
+      },
+      "HistoryMarker": {
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "t",
+          "kind",
+          "model_id"
+        ],
+        "title": "HistoryMarker",
+        "type": "object"
+      },
+      "HostHistory": {
+        "properties": {
+          "metrics": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Metrics",
+            "type": "object"
+          },
+          "node": {
+            "title": "Node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node",
+          "metrics"
+        ],
+        "title": "HostHistory",
         "type": "object"
       },
       "HubLicenseRefResponse": {
@@ -3649,6 +4416,295 @@
         "title": "HubVisionResponse",
         "type": "object"
       },
+      "InsightHistogramBin": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "from": {
+            "title": "From",
+            "type": "number"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "count"
+        ],
+        "title": "InsightHistogramBin",
+        "type": "object"
+      },
+      "InsightKpi": {
+        "properties": {
+          "previous": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous"
+          },
+          "spark": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Spark",
+            "type": "array"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value",
+          "previous",
+          "spark"
+        ],
+        "title": "InsightKpi",
+        "type": "object"
+      },
+      "InsightMarker": {
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "t",
+          "kind",
+          "model_id"
+        ],
+        "title": "InsightMarker",
+        "type": "object"
+      },
+      "InsightPercentiles": {
+        "properties": {
+          "n": {
+            "description": "Requêtes qui portent la mesure",
+            "title": "N",
+            "type": "integer"
+          },
+          "p10": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P10"
+          },
+          "p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50"
+          },
+          "p90": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P90"
+          },
+          "p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95"
+          },
+          "p99": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P99"
+          }
+        },
+        "required": [
+          "p10",
+          "p50",
+          "p90",
+          "p95",
+          "p99",
+          "n"
+        ],
+        "title": "InsightPercentiles",
+        "type": "object"
+      },
+      "InsightPhases": {
+        "description": "Décomposition moyenne d'une requête réussie et chronométrée.",
+        "properties": {
+          "admission_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Ms"
+          },
+          "generation_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Ms"
+          },
+          "prompt_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Ms"
+          },
+          "slot_wait_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Wait Ms"
+          }
+        },
+        "required": [
+          "admission_ms",
+          "slot_wait_ms",
+          "prompt_ms",
+          "generation_ms"
+        ],
+        "title": "InsightPhases",
+        "type": "object"
+      },
+      "KeyAttention": {
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "key_prefix": {
+            "title": "Key Prefix",
+            "type": "string"
+          },
+          "last_used": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used"
+          },
+          "reason": {
+            "enum": [
+              "expired",
+              "expires_soon",
+              "never_used",
+              "dormant"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "key_prefix",
+          "reason",
+          "expires_at",
+          "last_used",
+          "created_at"
+        ],
+        "title": "KeyAttention",
+        "type": "object"
+      },
       "KeyCreate": {
         "properties": {
           "expires_at": {
@@ -3790,6 +4846,1052 @@
           "expires_at"
         ],
         "title": "KeyResponse",
+        "type": "object"
+      },
+      "LiveDisk": {
+        "properties": {
+          "free_bytes": {
+            "title": "Free Bytes",
+            "type": "integer"
+          },
+          "role": {
+            "maxLength": 32,
+            "title": "Role",
+            "type": "string"
+          },
+          "total_bytes": {
+            "title": "Total Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "total_bytes",
+          "free_bytes"
+        ],
+        "title": "LiveDisk",
+        "type": "object"
+      },
+      "LiveGateway": {
+        "properties": {
+          "active_users_5m": {
+            "title": "Active Users 5M",
+            "type": "integer"
+          },
+          "cpu_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Pct"
+          },
+          "event_loop_lag_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Loop Lag Ms"
+          },
+          "in_flight": {
+            "title": "In Flight",
+            "type": "integer"
+          },
+          "queue_enabled": {
+            "title": "Queue Enabled",
+            "type": "boolean"
+          },
+          "queue_max": {
+            "title": "Queue Max",
+            "type": "integer"
+          },
+          "queue_waiters": {
+            "title": "Queue Waiters",
+            "type": "integer"
+          },
+          "refusals_per_minute": {
+            "title": "Refusals Per Minute",
+            "type": "number"
+          },
+          "requests_per_minute": {
+            "title": "Requests Per Minute",
+            "type": "number"
+          },
+          "reserved_tokens": {
+            "title": "Reserved Tokens",
+            "type": "integer"
+          },
+          "rss_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Bytes"
+          },
+          "streaming": {
+            "title": "Streaming",
+            "type": "integer"
+          },
+          "uptime_seconds": {
+            "title": "Uptime Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "uptime_seconds",
+          "in_flight",
+          "streaming",
+          "requests_per_minute",
+          "refusals_per_minute",
+          "active_users_5m",
+          "reserved_tokens",
+          "queue_enabled",
+          "queue_waiters",
+          "queue_max"
+        ],
+        "title": "LiveGateway",
+        "type": "object"
+      },
+      "LiveGpu": {
+        "properties": {
+          "clock_mem_mhz": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clock Mem Mhz"
+          },
+          "clock_sm_max_mhz": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clock Sm Max Mhz"
+          },
+          "clock_sm_mhz": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clock Sm Mhz"
+          },
+          "ecc_uncorrected": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ecc Uncorrected"
+          },
+          "fan_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fan Pct"
+          },
+          "index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Index"
+          },
+          "memory_total_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Total Mb"
+          },
+          "memory_used_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Used Mb"
+          },
+          "memory_utilization_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Utilization Pct"
+          },
+          "name": {
+            "maxLength": 160,
+            "title": "Name",
+            "type": "string"
+          },
+          "node": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Node",
+            "type": "string"
+          },
+          "pcie_gen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pcie Gen"
+          },
+          "pcie_width": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pcie Width"
+          },
+          "power_limit_w": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Power Limit W"
+          },
+          "power_w": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Power W"
+          },
+          "processes": {
+            "items": {
+              "$ref": "#/components/schemas/LiveGpuProcess"
+            },
+            "maxItems": 256,
+            "title": "Processes",
+            "type": "array"
+          },
+          "pstate": {
+            "anyOf": [
+              {
+                "maxLength": 8,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pstate"
+          },
+          "temperature_c": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature C"
+          },
+          "temperature_limit_c": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature Limit C"
+          },
+          "throttle_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Throttle Reasons",
+            "type": "array"
+          },
+          "utilization_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Utilization Pct"
+          },
+          "uuid": {
+            "maxLength": 160,
+            "title": "Uuid",
+            "type": "string"
+          },
+          "visible": {
+            "title": "Visible",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "uuid",
+          "name",
+          "visible"
+        ],
+        "title": "LiveGpu",
+        "type": "object"
+      },
+      "LiveGpuProcess": {
+        "properties": {
+          "memory_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Mb"
+          },
+          "model_id": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Id"
+          },
+          "name": {
+            "maxLength": 64,
+            "title": "Name",
+            "type": "string"
+          },
+          "pid": {
+            "title": "Pid",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "name"
+        ],
+        "title": "LiveGpuProcess",
+        "type": "object"
+      },
+      "LiveHost": {
+        "properties": {
+          "cores": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cores"
+          },
+          "cpu_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Pct"
+          },
+          "disk_read_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Read Bps"
+          },
+          "disk_write_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Write Bps"
+          },
+          "disks": {
+            "items": {
+              "$ref": "#/components/schemas/LiveDisk"
+            },
+            "maxItems": 64,
+            "title": "Disks",
+            "type": "array"
+          },
+          "load_15m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load 15M"
+          },
+          "load_1m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load 1M"
+          },
+          "load_5m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load 5M"
+          },
+          "memory_available_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Available Bytes"
+          },
+          "memory_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Total Bytes"
+          },
+          "network_rx_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Rx Bps"
+          },
+          "network_tx_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Tx Bps"
+          },
+          "node": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Node",
+            "type": "string"
+          },
+          "swap_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Swap Total Bytes"
+          },
+          "swap_used_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Swap Used Bytes"
+          },
+          "unified_memory": {
+            "default": false,
+            "title": "Unified Memory",
+            "type": "boolean"
+          }
+        },
+        "title": "LiveHost",
+        "type": "object"
+      },
+      "LiveModel": {
+        "properties": {
+          "acceptance_by_position": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "title": "Acceptance By Position",
+            "type": "array"
+          },
+          "acceptance_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acceptance Ratio"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "context_total_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Total Tokens"
+          },
+          "context_used_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Used Tokens"
+          },
+          "cpu_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Pct"
+          },
+          "ctx_per_request": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ctx Per Request"
+          },
+          "decode_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps"
+          },
+          "gpu_memory_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gpu Memory Mb"
+          },
+          "id": {
+            "maxLength": 256,
+            "title": "Id",
+            "type": "string"
+          },
+          "idle_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Seconds"
+          },
+          "idle_timeout_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Timeout Seconds"
+          },
+          "longest_sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longest Sequence"
+          },
+          "node": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Node",
+            "type": "string"
+          },
+          "per_request_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Request Tps"
+          },
+          "prefill_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps"
+          },
+          "requests_deferred": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests Deferred"
+          },
+          "rss_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Bytes"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/LiveSlot"
+            },
+            "maxItems": 256,
+            "title": "Slots",
+            "type": "array"
+          },
+          "slots_busy": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots Busy"
+          },
+          "slots_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots Total"
+          },
+          "state": {
+            "maxLength": 32,
+            "title": "State",
+            "type": "string"
+          },
+          "tokens_per_decode": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Per Decode"
+          },
+          "uptime_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uptime Seconds"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "title": "LiveModel",
+        "type": "object"
+      },
+      "LiveSlot": {
+        "properties": {
+          "busy_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Seconds"
+          },
+          "context_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Tokens"
+          },
+          "decoded": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decoded"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "n_ctx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "N Ctx"
+          },
+          "phase": {
+            "enum": [
+              "idle",
+              "prompt",
+              "generation"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "prompt_cached": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Cached"
+          },
+          "prompt_processed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Processed"
+          },
+          "tokens_per_second": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Per Second"
+          }
+        },
+        "required": [
+          "id",
+          "phase"
+        ],
+        "title": "LiveSlot",
+        "type": "object"
+      },
+      "LiveSnapshot": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "gateway": {
+            "$ref": "#/components/schemas/LiveGateway"
+          },
+          "gpus": {
+            "items": {
+              "$ref": "#/components/schemas/LiveGpu"
+            },
+            "title": "Gpus",
+            "type": "array"
+          },
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/LiveHost"
+            },
+            "title": "Hosts",
+            "type": "array"
+          },
+          "interval_seconds": {
+            "title": "Interval Seconds",
+            "type": "number"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/LiveModel"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "stale": {
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/LiveTotals"
+          },
+          "ts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ts"
+          },
+          "unavailable": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Unavailable",
+            "type": "object"
+          }
+        },
+        "required": [
+          "enabled",
+          "interval_seconds",
+          "stale",
+          "unavailable",
+          "gateway",
+          "totals",
+          "models",
+          "gpus",
+          "hosts"
+        ],
+        "title": "LiveSnapshot",
+        "type": "object"
+      },
+      "LiveTotals": {
+        "properties": {
+          "decode_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps"
+          },
+          "prefill_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps"
+          },
+          "requests_deferred": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests Deferred"
+          },
+          "slots_busy": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots Busy"
+          },
+          "slots_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots Total"
+          }
+        },
+        "title": "LiveTotals",
         "type": "object"
       },
       "LlamaParamsSchema": {
@@ -4407,6 +6509,231 @@
         "title": "ModelAdviceResponse",
         "type": "object"
       },
+      "ModelComparisonRow": {
+        "properties": {
+          "acceptance_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acceptance Ratio"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "concurrency_peak": {
+            "title": "Concurrency Peak",
+            "type": "integer"
+          },
+          "crashes": {
+            "title": "Crashes",
+            "type": "integer"
+          },
+          "ctx_per_request": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ctx Per Request"
+          },
+          "decode_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P50"
+          },
+          "error_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Ratio"
+          },
+          "evictions": {
+            "title": "Evictions",
+            "type": "integer"
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Request"
+          },
+          "load_seconds_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Seconds P50"
+          },
+          "loads": {
+            "title": "Loads",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "prefill_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps P50"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots"
+          },
+          "state": {
+            "description": "État courant ; « removed » si le modèle a quitté le registre",
+            "title": "State",
+            "type": "string"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "tokens_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens P95"
+          },
+          "trend": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Trend",
+            "type": "array"
+          },
+          "truncated_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Truncated Ratio"
+          },
+          "ttft_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P50"
+          },
+          "ttft_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P95"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "model",
+          "state",
+          "requests",
+          "tokens",
+          "error_ratio",
+          "truncated_ratio",
+          "ttft_p50",
+          "ttft_p95",
+          "decode_tps_p50",
+          "prefill_tps_p50",
+          "wait_p95",
+          "cache_hit_ratio",
+          "acceptance_ratio",
+          "concurrency_peak",
+          "slots",
+          "ctx_per_request",
+          "tokens_p95",
+          "loads",
+          "load_seconds_p50",
+          "crashes",
+          "evictions",
+          "last_request",
+          "trend"
+        ],
+        "title": "ModelComparisonRow",
+        "type": "object"
+      },
       "ModelEntryCreate": {
         "additionalProperties": false,
         "description": "Corps de requête pour POST /admin/models.",
@@ -4827,6 +7154,42 @@
         "title": "ModelFilesResponse",
         "type": "object"
       },
+      "ModelHistory": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "metrics": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Metrics",
+            "type": "object"
+          },
+          "node": {
+            "title": "Node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "node",
+          "metrics"
+        ],
+        "title": "ModelHistory",
+        "type": "object"
+      },
       "ModelIncidentSummary": {
         "description": "Dernier incident non acquitté d'un modèle (échec de chargement, crash).",
         "properties": {
@@ -4889,6 +7252,37 @@
           "presets"
         ],
         "title": "ModelInspectResponse",
+        "type": "object"
+      },
+      "ModelResidency": {
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "segments": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            "title": "Segments",
+            "type": "array"
+          }
+        },
+        "required": [
+          "model",
+          "segments"
+        ],
+        "title": "ModelResidency",
         "type": "object"
       },
       "ModelStatusResponse": {
@@ -5129,6 +7523,1477 @@
           "llama_params"
         ],
         "title": "ModelStatusResponse",
+        "type": "object"
+      },
+      "ModelsInsights": {
+        "properties": {
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelComparisonRow"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "period": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "period",
+          "to",
+          "bucket_seconds",
+          "models"
+        ],
+        "title": "ModelsInsights",
+        "type": "object"
+      },
+      "OccupancyLevel": {
+        "properties": {
+          "level": {
+            "title": "Level",
+            "type": "integer"
+          },
+          "seconds": {
+            "title": "Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "level",
+          "seconds"
+        ],
+        "title": "OccupancyLevel",
+        "type": "object"
+      },
+      "OutcomeCounts": {
+        "properties": {
+          "aborted": {
+            "title": "Aborted",
+            "type": "integer"
+          },
+          "client_error": {
+            "title": "Client Error",
+            "type": "integer"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "integer"
+          },
+          "refused": {
+            "title": "Refused",
+            "type": "integer"
+          },
+          "server_error": {
+            "title": "Server Error",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "client_error",
+          "server_error",
+          "aborted",
+          "refused"
+        ],
+        "title": "OutcomeCounts",
+        "type": "object"
+      },
+      "OutcomePoint": {
+        "properties": {
+          "aborted": {
+            "title": "Aborted",
+            "type": "integer"
+          },
+          "client_error": {
+            "title": "Client Error",
+            "type": "integer"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "integer"
+          },
+          "refused": {
+            "title": "Refused",
+            "type": "integer"
+          },
+          "server_error": {
+            "title": "Server Error",
+            "type": "integer"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "client_error",
+          "server_error",
+          "aborted",
+          "refused",
+          "t"
+        ],
+        "title": "OutcomePoint",
+        "type": "object"
+      },
+      "OverviewInsights": {
+        "properties": {
+          "attention": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionItem"
+            },
+            "title": "Attention",
+            "type": "array"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "kpis": {
+            "$ref": "#/components/schemas/OverviewKpis"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "kpis",
+          "attention"
+        ],
+        "title": "OverviewInsights",
+        "type": "object"
+      },
+      "OverviewKpis": {
+        "properties": {
+          "active_users": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "availability": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "cache_hit_ratio": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "completion_tokens": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "decode_tps_p50": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "prompt_tokens": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "refused": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "requests": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "ttft_p50_ms": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "ttft_p95_ms": {
+            "$ref": "#/components/schemas/InsightKpi"
+          },
+          "wait_p95_ms": {
+            "$ref": "#/components/schemas/InsightKpi"
+          }
+        },
+        "required": [
+          "requests",
+          "tokens",
+          "prompt_tokens",
+          "completion_tokens",
+          "active_users",
+          "availability",
+          "refused",
+          "ttft_p50_ms",
+          "ttft_p95_ms",
+          "decode_tps_p50",
+          "wait_p95_ms",
+          "cache_hit_ratio"
+        ],
+        "title": "OverviewKpis",
+        "type": "object"
+      },
+      "PerformanceHistograms": {
+        "properties": {
+          "decode_tps": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Decode Tps",
+            "type": "array"
+          },
+          "duration_ms": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Duration Ms",
+            "type": "array"
+          },
+          "ttft_ms": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Ttft Ms",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ttft_ms",
+          "duration_ms",
+          "decode_tps"
+        ],
+        "title": "PerformanceHistograms",
+        "type": "object"
+      },
+      "PerformanceInsights": {
+        "properties": {
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "histograms": {
+            "$ref": "#/components/schemas/PerformanceHistograms"
+          },
+          "markers": {
+            "items": {
+              "$ref": "#/components/schemas/InsightMarker"
+            },
+            "title": "Markers",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "period": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PerformanceSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/PerformancePoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/PerformanceSummary"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          },
+          "ttft_by_prompt": {
+            "items": {
+              "$ref": "#/components/schemas/TtftByPrompt"
+            },
+            "title": "Ttft By Prompt",
+            "type": "array"
+          }
+        },
+        "required": [
+          "from",
+          "period",
+          "to",
+          "bucket_seconds",
+          "model",
+          "models",
+          "summary",
+          "previous",
+          "series",
+          "histograms",
+          "ttft_by_prompt",
+          "markers"
+        ],
+        "title": "PerformanceInsights",
+        "type": "object"
+      },
+      "PerformancePoint": {
+        "properties": {
+          "acceptance_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acceptance Ratio"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "decode_tps_p10": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P10"
+          },
+          "decode_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P50"
+          },
+          "decode_tps_p90": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P90"
+          },
+          "duration_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration P50"
+          },
+          "duration_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration P95"
+          },
+          "phases": {
+            "$ref": "#/components/schemas/InsightPhases"
+          },
+          "prefill_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps P50"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          },
+          "ttft_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P50"
+          },
+          "ttft_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P95"
+          },
+          "ttft_p99": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P99"
+          },
+          "wait_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P50"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "t",
+          "requests",
+          "ttft_p50",
+          "ttft_p95",
+          "ttft_p99",
+          "duration_p50",
+          "duration_p95",
+          "wait_p50",
+          "wait_p95",
+          "decode_tps_p50",
+          "decode_tps_p10",
+          "decode_tps_p90",
+          "prefill_tps_p50",
+          "cache_hit_ratio",
+          "acceptance_ratio",
+          "phases"
+        ],
+        "title": "PerformancePoint",
+        "type": "object"
+      },
+      "PerformanceSummary": {
+        "properties": {
+          "acceptance_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acceptance Ratio"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "decode_tps": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          },
+          "duration_ms": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          },
+          "phases": {
+            "$ref": "#/components/schemas/InsightPhases"
+          },
+          "prefill_tps": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "streamed": {
+            "title": "Streamed",
+            "type": "integer"
+          },
+          "timed": {
+            "title": "Timed",
+            "type": "integer"
+          },
+          "ttft_ms": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          },
+          "wait_ms": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          }
+        },
+        "required": [
+          "requests",
+          "timed",
+          "streamed",
+          "ttft_ms",
+          "duration_ms",
+          "wait_ms",
+          "decode_tps",
+          "prefill_tps",
+          "cache_hit_ratio",
+          "acceptance_ratio",
+          "phases"
+        ],
+        "title": "PerformanceSummary",
+        "type": "object"
+      },
+      "PostureGateway": {
+        "properties": {
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "integer"
+          },
+          "uptime_seconds": {
+            "title": "Uptime Seconds",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "started_at",
+          "uptime_seconds",
+          "mode",
+          "schema_version"
+        ],
+        "title": "PostureGateway",
+        "type": "object"
+      },
+      "PostureInsights": {
+        "properties": {
+          "gateway": {
+            "$ref": "#/components/schemas/PostureGateway"
+          },
+          "integrity": {
+            "items": {
+              "$ref": "#/components/schemas/PostureIntegrity"
+            },
+            "title": "Integrity",
+            "type": "array"
+          },
+          "keys": {
+            "$ref": "#/components/schemas/PostureKeys"
+          },
+          "quotas": {
+            "items": {
+              "$ref": "#/components/schemas/PostureQuota"
+            },
+            "title": "Quotas",
+            "type": "array"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/PostureStorage"
+          }
+        },
+        "required": [
+          "gateway",
+          "storage",
+          "keys",
+          "quotas",
+          "integrity"
+        ],
+        "title": "PostureInsights",
+        "type": "object"
+      },
+      "PostureIntegrity": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "sha256": {
+            "enum": [
+              "configured",
+              "missing"
+            ],
+            "title": "Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "enabled",
+          "sha256"
+        ],
+        "title": "PostureIntegrity",
+        "type": "object"
+      },
+      "PostureKeys": {
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "integer"
+          },
+          "attention": {
+            "items": {
+              "$ref": "#/components/schemas/KeyAttention"
+            },
+            "title": "Attention",
+            "type": "array"
+          },
+          "dormant": {
+            "title": "Dormant",
+            "type": "integer"
+          },
+          "expired": {
+            "title": "Expired",
+            "type": "integer"
+          },
+          "expires_soon": {
+            "title": "Expires Soon",
+            "type": "integer"
+          },
+          "never_used": {
+            "title": "Never Used",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active",
+          "expired",
+          "expires_soon",
+          "never_used",
+          "dormant",
+          "attention"
+        ],
+        "title": "PostureKeys",
+        "type": "object"
+      },
+      "PostureQuota": {
+        "properties": {
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "projected_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Projected Ratio"
+          },
+          "ratio": {
+            "title": "Ratio",
+            "type": "number"
+          },
+          "used": {
+            "title": "Used",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "used",
+          "limit",
+          "ratio",
+          "projected_ratio"
+        ],
+        "title": "PostureQuota",
+        "type": "object"
+      },
+      "PostureStorage": {
+        "properties": {
+          "database_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database Bytes"
+          },
+          "oldest_usage": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Usage"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PostureTable"
+            },
+            "title": "Tables",
+            "type": "array"
+          },
+          "telemetry_retention_days": {
+            "title": "Telemetry Retention Days",
+            "type": "integer"
+          },
+          "usage_retention_days": {
+            "title": "Usage Retention Days",
+            "type": "integer"
+          },
+          "wal_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wal Bytes"
+          }
+        },
+        "required": [
+          "database_bytes",
+          "wal_bytes",
+          "tables",
+          "oldest_usage",
+          "usage_retention_days",
+          "telemetry_retention_days"
+        ],
+        "title": "PostureStorage",
+        "type": "object"
+      },
+      "PostureTable": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rows": {
+            "title": "Rows",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "rows"
+        ],
+        "title": "PostureTable",
+        "type": "object"
+      },
+      "RefusalBreakdown": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "last_at": {
+            "title": "Last At",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          },
+          "users": {
+            "title": "Users",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reason",
+          "status",
+          "count",
+          "last_at",
+          "users"
+        ],
+        "title": "RefusalBreakdown",
+        "type": "object"
+      },
+      "RefusalPoint": {
+        "properties": {
+          "by_reason": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Reason",
+            "type": "object"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "t",
+          "by_reason"
+        ],
+        "title": "RefusalPoint",
+        "type": "object"
+      },
+      "ReliabilityInsights": {
+        "properties": {
+          "availability": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Availability"
+          },
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/FleetEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "finish_reasons": {
+            "items": {
+              "$ref": "#/components/schemas/FinishReasonCount"
+            },
+            "title": "Finish Reasons",
+            "type": "array"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "per_model": {
+            "items": {
+              "$ref": "#/components/schemas/ReliabilityModel"
+            },
+            "title": "Per Model",
+            "type": "array"
+          },
+          "period": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutcomeCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "previous_availability": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Availability"
+          },
+          "refusal_series": {
+            "items": {
+              "$ref": "#/components/schemas/RefusalPoint"
+            },
+            "title": "Refusal Series",
+            "type": "array"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/components/schemas/RefusalBreakdown"
+            },
+            "title": "Refusals",
+            "type": "array"
+          },
+          "residency": {
+            "items": {
+              "$ref": "#/components/schemas/ModelResidency"
+            },
+            "title": "Residency",
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/OutcomePoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "status_codes": {
+            "items": {
+              "$ref": "#/components/schemas/StatusCodeCount"
+            },
+            "title": "Status Codes",
+            "type": "array"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/OutcomeCounts"
+          }
+        },
+        "required": [
+          "from",
+          "period",
+          "to",
+          "bucket_seconds",
+          "model",
+          "models",
+          "totals",
+          "previous",
+          "availability",
+          "previous_availability",
+          "series",
+          "status_codes",
+          "refusals",
+          "refusal_series",
+          "finish_reasons",
+          "per_model",
+          "residency",
+          "events"
+        ],
+        "title": "ReliabilityInsights",
+        "type": "object"
+      },
+      "ReliabilityModel": {
+        "properties": {
+          "crashes": {
+            "title": "Crashes",
+            "type": "integer"
+          },
+          "evictions": {
+            "title": "Evictions",
+            "type": "integer"
+          },
+          "load_failures": {
+            "title": "Load Failures",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/OutcomeCounts"
+          },
+          "truncated_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Truncated Ratio"
+          }
+        },
+        "required": [
+          "model",
+          "totals",
+          "truncated_ratio",
+          "crashes",
+          "load_failures",
+          "evictions"
+        ],
+        "title": "ReliabilityModel",
+        "type": "object"
+      },
+      "RequestDetail": {
+        "properties": {
+          "concurrent": {
+            "items": {
+              "$ref": "#/components/schemas/ConcurrentRequest"
+            },
+            "title": "Concurrent",
+            "type": "array"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestRow"
+          },
+          "typical": {
+            "$ref": "#/components/schemas/TypicalRequest"
+          }
+        },
+        "required": [
+          "request",
+          "concurrent",
+          "typical"
+        ],
+        "title": "RequestDetail",
+        "type": "object"
+      },
+      "RequestFeatures": {
+        "properties": {
+          "measured": {
+            "title": "Measured",
+            "type": "integer"
+          },
+          "streamed": {
+            "title": "Streamed",
+            "type": "integer"
+          },
+          "with_images": {
+            "title": "With Images",
+            "type": "integer"
+          },
+          "with_tools": {
+            "title": "With Tools",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "measured",
+          "streamed",
+          "with_tools",
+          "with_images"
+        ],
+        "title": "RequestFeatures",
+        "type": "object"
+      },
+      "RequestList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RequestRow"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "offset",
+          "limit"
+        ],
+        "title": "RequestList",
+        "type": "object"
+      },
+      "RequestRow": {
+        "properties": {
+          "admission_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Ms"
+          },
+          "cached_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cached Tokens"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "decode_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps"
+          },
+          "draft_accepted": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Accepted"
+          },
+          "draft_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Tokens"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "ended_at": {
+            "title": "Ended At",
+            "type": "integer"
+          },
+          "endpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoint"
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finish Reason"
+          },
+          "generation_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Ms"
+          },
+          "has_images": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Images"
+          },
+          "has_tools": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Tools"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "key_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Prefix"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "node": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node"
+          },
+          "prefill_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps"
+          },
+          "prompt_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Ms"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "slot_wait_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Wait Ms"
+          },
+          "started_at": {
+            "description": "Arrivée estimée : fin - durée - admission",
+            "title": "Started At",
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "stream": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stream"
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft Ms"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "request_id",
+          "started_at",
+          "ended_at",
+          "username",
+          "key_prefix",
+          "model",
+          "node",
+          "endpoint",
+          "stream",
+          "status",
+          "finish_reason",
+          "prompt_tokens",
+          "cached_tokens",
+          "completion_tokens",
+          "admission_ms",
+          "slot_wait_ms",
+          "prompt_ms",
+          "generation_ms",
+          "ttft_ms",
+          "duration_ms",
+          "decode_tps",
+          "prefill_tps",
+          "draft_tokens",
+          "draft_accepted",
+          "has_tools",
+          "has_images"
+        ],
+        "title": "RequestRow",
         "type": "object"
       },
       "RuntimeActionRequest": {
@@ -5567,6 +9432,33 @@
         "title": "SpeculativeParamsSchema",
         "type": "object"
       },
+      "StatusCodeCount": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "model",
+              "gateway"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "source",
+          "count"
+        ],
+        "title": "StatusCodeCount",
+        "type": "object"
+      },
       "SystemHardwareResponse": {
         "properties": {
           "cluster_mode": {
@@ -5608,6 +9500,452 @@
           "vram_budget"
         ],
         "title": "SystemHardwareResponse",
+        "type": "object"
+      },
+      "TelemetryHistory": {
+        "properties": {
+          "gateway": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Gateway",
+            "type": "object"
+          },
+          "gpus": {
+            "items": {
+              "$ref": "#/components/schemas/GpuHistory"
+            },
+            "title": "Gpus",
+            "type": "array"
+          },
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/HostHistory"
+            },
+            "title": "Hosts",
+            "type": "array"
+          },
+          "markers": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryMarker"
+            },
+            "title": "Markers",
+            "type": "array"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelHistory"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "step_seconds": {
+            "title": "Step Seconds",
+            "type": "integer"
+          },
+          "ts": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Ts",
+            "type": "array"
+          },
+          "window": {
+            "enum": [
+              "15m",
+              "1h",
+              "6h",
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Window",
+            "type": "string"
+          }
+        },
+        "required": [
+          "window",
+          "step_seconds",
+          "ts",
+          "gateway",
+          "models",
+          "gpus",
+          "hosts",
+          "markers"
+        ],
+        "title": "TelemetryHistory",
+        "type": "object"
+      },
+      "TopUser": {
+        "properties": {
+          "last_request": {
+            "title": "Last Request",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "requests",
+          "tokens",
+          "last_request"
+        ],
+        "title": "TopUser",
+        "type": "object"
+      },
+      "TrafficHeatCell": {
+        "properties": {
+          "hour": {
+            "title": "Hour",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          },
+          "weekday": {
+            "description": "0 = lundi … 6 = dimanche, heure locale (`tz`)",
+            "title": "Weekday",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "weekday",
+          "hour",
+          "requests",
+          "tokens"
+        ],
+        "title": "TrafficHeatCell",
+        "type": "object"
+      },
+      "TrafficInsights": {
+        "properties": {
+          "bucket_seconds": {
+            "title": "Bucket Seconds",
+            "type": "integer"
+          },
+          "completion_sizes": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Completion Sizes",
+            "type": "array"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/EndpointCount"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "features": {
+            "$ref": "#/components/schemas/RequestFeatures"
+          },
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "heatmap": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficHeatCell"
+            },
+            "title": "Heatmap",
+            "type": "array"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficModel"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "period": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrafficPrevious"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt_sizes": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Prompt Sizes",
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficPoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "to": {
+            "title": "To",
+            "type": "integer"
+          },
+          "top_users": {
+            "items": {
+              "$ref": "#/components/schemas/TopUser"
+            },
+            "title": "Top Users",
+            "type": "array"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/TrafficTotals"
+          }
+        },
+        "required": [
+          "from",
+          "period",
+          "to",
+          "bucket_seconds",
+          "totals",
+          "previous",
+          "series",
+          "models",
+          "heatmap",
+          "endpoints",
+          "features",
+          "prompt_sizes",
+          "completion_sizes",
+          "top_users"
+        ],
+        "title": "TrafficInsights",
+        "type": "object"
+      },
+      "TrafficModel": {
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "tokens": {
+            "title": "Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model",
+          "requests",
+          "tokens"
+        ],
+        "title": "TrafficModel",
+        "type": "object"
+      },
+      "TrafficPoint": {
+        "properties": {
+          "by_model": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Tokens par modèle",
+            "title": "By Model",
+            "type": "object"
+          },
+          "cached_tokens": {
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "t": {
+            "title": "T",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "t",
+          "requests",
+          "prompt_tokens",
+          "cached_tokens",
+          "completion_tokens",
+          "by_model"
+        ],
+        "title": "TrafficPoint",
+        "type": "object"
+      },
+      "TrafficPrevious": {
+        "properties": {
+          "active_users": {
+            "title": "Active Users",
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requests",
+          "prompt_tokens",
+          "completion_tokens",
+          "active_users"
+        ],
+        "title": "TrafficPrevious",
+        "type": "object"
+      },
+      "TrafficTotals": {
+        "properties": {
+          "active_users": {
+            "title": "Active Users",
+            "type": "integer"
+          },
+          "cached_tokens": {
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "peak_rpm": {
+            "title": "Peak Rpm",
+            "type": "integer"
+          },
+          "peak_rpm_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peak Rpm At"
+          },
+          "prompt_tokens": {
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requests",
+          "prompt_tokens",
+          "completion_tokens",
+          "active_users",
+          "cached_tokens",
+          "peak_rpm",
+          "peak_rpm_at"
+        ],
+        "title": "TrafficTotals",
+        "type": "object"
+      },
+      "TtftByPrompt": {
+        "properties": {
+          "from": {
+            "title": "From",
+            "type": "integer"
+          },
+          "requests": {
+            "title": "Requests",
+            "type": "integer"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To"
+          },
+          "ttft_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P50"
+          },
+          "ttft_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P95"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "requests",
+          "ttft_p50",
+          "ttft_p95"
+        ],
+        "title": "TtftByPrompt",
         "type": "object"
       },
       "TuningPresetResponse": {
@@ -5671,6 +10009,74 @@
           "llama_params"
         ],
         "title": "TuningPresetResponse",
+        "type": "object"
+      },
+      "TypicalRequest": {
+        "properties": {
+          "decode_tps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "prompt_tokens": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Tokens"
+          },
+          "ttft_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft Ms"
+          },
+          "wait_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Ms"
+          }
+        },
+        "required": [
+          "ttft_ms",
+          "duration_ms",
+          "decode_tps",
+          "wait_ms",
+          "prompt_tokens"
+        ],
+        "title": "TypicalRequest",
         "type": "object"
       },
       "UsageDailyEntry": {
@@ -6115,6 +10521,200 @@
           "username"
         ],
         "title": "UserCreate",
+        "type": "object"
+      },
+      "UserInsightPoint": {
+        "properties": {
+          "bucket": {
+            "title": "Bucket",
+            "type": "string"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Hit Ratio"
+          },
+          "decode_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Tps P50"
+          },
+          "refused": {
+            "title": "Refused",
+            "type": "integer"
+          },
+          "ttft_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P50"
+          },
+          "ttft_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttft P95"
+          },
+          "wait_p95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95"
+          }
+        },
+        "required": [
+          "bucket",
+          "ttft_p50",
+          "ttft_p95",
+          "decode_tps_p50",
+          "wait_p95",
+          "refused",
+          "cache_hit_ratio"
+        ],
+        "title": "UserInsightPoint",
+        "type": "object"
+      },
+      "UserInsights": {
+        "properties": {
+          "completion_sizes": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Completion Sizes",
+            "type": "array"
+          },
+          "decode_tps": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/EndpointCount"
+            },
+            "title": "Endpoints",
+            "type": "array"
+          },
+          "features": {
+            "$ref": "#/components/schemas/RequestFeatures"
+          },
+          "finish_reasons": {
+            "items": {
+              "$ref": "#/components/schemas/FinishReasonCount"
+            },
+            "title": "Finish Reasons",
+            "type": "array"
+          },
+          "fleet": {
+            "$ref": "#/components/schemas/FleetReference"
+          },
+          "phases": {
+            "$ref": "#/components/schemas/InsightPhases"
+          },
+          "prefill_tps_p50": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefill Tps P50"
+          },
+          "prompt_sizes": {
+            "items": {
+              "$ref": "#/components/schemas/InsightHistogramBin"
+            },
+            "title": "Prompt Sizes",
+            "type": "array"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/components/schemas/UserRefusals"
+            },
+            "title": "Refusals",
+            "type": "array"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/UserInsightPoint"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "wait_ms": {
+            "$ref": "#/components/schemas/InsightPercentiles"
+          }
+        },
+        "required": [
+          "wait_ms",
+          "decode_tps",
+          "prefill_tps_p50",
+          "phases",
+          "series",
+          "refusals",
+          "finish_reasons",
+          "endpoints",
+          "features",
+          "prompt_sizes",
+          "completion_sizes",
+          "fleet"
+        ],
+        "title": "UserInsights",
+        "type": "object"
+      },
+      "UserRefusals": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "last_at": {
+            "title": "Last At",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reason",
+          "status",
+          "count",
+          "last_at"
+        ],
+        "title": "UserRefusals",
         "type": "object"
       },
       "UserResponse": {
@@ -6693,6 +11293,9 @@
             "title": "Heatmap",
             "type": "array"
           },
+          "insights": {
+            "$ref": "#/components/schemas/UserInsights"
+          },
           "previous": {
             "anyOf": [
               {
@@ -6748,7 +11351,8 @@
           "by_model",
           "by_key",
           "status_codes",
-          "heatmap"
+          "heatmap",
+          "insights"
         ],
         "title": "UserUsageResponse",
         "type": "object"
@@ -7942,6 +12546,868 @@
         ]
       }
     },
+    "/admin/insights/capacity": {
+      "get": {
+        "description": "Simultanéité reconstruite, attente, vitesse selon la charge et chargements.",
+        "operationId": "insights_capacity_admin_insights_capacity_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          },
+          {
+            "description": "Minutes à ajouter à UTC pour obtenir l'heure locale",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Minutes à ajouter à UTC pour obtenir l'heure locale",
+              "maximum": 840,
+              "minimum": -840,
+              "title": "Tz",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Capacity",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/events": {
+      "get": {
+        "description": "Événements de cycle de vie de tous les modèles, le plus récent d'abord.",
+        "operationId": "insights_events_admin_insights_events_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetEvents"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Events",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/models": {
+      "get": {
+        "description": "Une ligne par modèle du registre ou ayant servi sur la période.",
+        "operationId": "insights_models_admin_insights_models_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelsInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Models",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/overview": {
+      "get": {
+        "description": "Indicateurs des 24 dernières heures, comparés aux 24 précédentes, et points d'attention.",
+        "operationId": "insights_overview_route_admin_insights_overview_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Overview Route",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/performance": {
+      "get": {
+        "description": "Latence, vitesse et décomposition du temps des requêtes réussies.",
+        "operationId": "insights_performance_admin_insights_performance_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerformanceInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Performance",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/posture": {
+      "get": {
+        "description": "Version, stockage, clés à revoir, quotas et empreintes déclarées.",
+        "operationId": "insights_posture_route_admin_insights_posture_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostureInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Posture Route",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/reliability": {
+      "get": {
+        "description": "Réussites, erreurs, abandons, refus, présence en mémoire et événements.",
+        "operationId": "insights_reliability_admin_insights_reliability_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReliabilityInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Reliability",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/requests": {
+      "get": {
+        "description": "Journal des requêtes, filtré, trié (décroissant) et paginé ; `total` est exact.",
+        "operationId": "insights_requests_list_admin_insights_requests_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fin de requête au plus tôt (ISO 8601, UTC par défaut) ; remplace `period`",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fin de requête au plus tôt (ISO 8601, UTC par défaut) ; remplace `period`",
+              "title": "From"
+            }
+          },
+          {
+            "description": "Fin de requête, exclue (défaut : maintenant)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fin de requête, exclue (défaut : maintenant)",
+              "title": "To"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          },
+          {
+            "in": "query",
+            "name": "username",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Username"
+            }
+          },
+          {
+            "in": "query",
+            "name": "endpoint",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Endpoint"
+            }
+          },
+          {
+            "in": "query",
+            "name": "finish",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Finish"
+            }
+          },
+          {
+            "description": "`error` réunit `client_error` (4xx) et `server_error` (5xx)",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "ok",
+                    "error",
+                    "client_error",
+                    "server_error",
+                    "aborted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`error` réunit `client_error` (4xx) et `server_error` (5xx)",
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "min_duration_ms",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Min Duration Ms"
+            }
+          },
+          {
+            "description": "Début d'un identifiant de requête",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Début d'un identifiant de requête",
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "recent",
+              "enum": [
+                "recent",
+                "duration",
+                "ttft",
+                "wait",
+                "tokens"
+              ],
+              "title": "Sort",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Requests List",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/requests/{request_id}": {
+      "get": {
+        "description": "Une requête, celles qui étaient actives en même temps (anonymes) et les médianes du modèle.",
+        "operationId": "insights_request_detail_admin_insights_requests__request_id__get",
+        "parameters": [
+          {
+            "description": "`id` d'une ligne de la liste",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "description": "`id` d'une ligne de la liste",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Request Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Request Detail",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
+    "/admin/insights/traffic": {
+      "get": {
+        "description": "Volumes, routes, heures, tailles et premiers utilisateurs, d'un modèle ou de\ntous ; `models` compare toujours tous les modèles.",
+        "operationId": "insights_traffic_admin_insights_traffic_get",
+        "parameters": [
+          {
+            "description": "Période glissante, jusqu'à maintenant",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "default": "24h",
+              "description": "Période glissante, jusqu'à maintenant",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Period",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Limiter à un modèle",
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Limiter à un modèle",
+              "title": "Model"
+            }
+          },
+          {
+            "description": "Minutes à ajouter à UTC pour obtenir l'heure locale",
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Minutes à ajouter à UTC pour obtenir l'heure locale",
+              "maximum": 840,
+              "minimum": -840,
+              "title": "Tz",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrafficInsights"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Insights Traffic",
+        "tags": [
+          "insights"
+        ]
+      }
+    },
     "/admin/keys/{key_prefix}": {
       "delete": {
         "description": "Révoque une clé API par son préfixe (ex: 'llmgw-abc12345').\nLa révocation est immédiate — la prochaine requête avec cette clé recevra un 401.",
@@ -7994,7 +13460,7 @@
     },
     "/admin/metrics/llama": {
       "get": {
-        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nClés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).\n`kv_cache_usage_ratio` n'est plus publié par llama-server b13079 : il vaut\nNone ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le\nremplacent pour dimensionner slots et contexte.",
+        "description": "Métriques temps réel de llama-server (format Prometheus → JSON).\nInterroge tous les modèles actuellement chargés (état READY).\nRetourne {} si aucun modèle n'est chargé ou en cas d'erreur.\n\nEn mode cluster, l'agrégation est déléguée au ClusterManager et les entrées\nportent un champ \"node\" (node_id) — {} si l'agrégation n'est pas disponible.\n\nClés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).\n`kv_cache_usage_ratio` n'est plus publié par llama-server : il vaut\nNone ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le\nremplacent pour dimensionner slots et contexte.\n\n`decode_tokens_per_second` est le débit TOTAL du modèle ; `tokens_per_second`\nreste la vitesse vue par une requête. Le premier, comme\n`prefill_tokens_per_second` et `slots_total`, vaut None sans collecteur.",
         "operationId": "metrics_llama_admin_metrics_llama_get",
         "responses": {
           "200": {
@@ -9389,6 +14855,90 @@
         "summary": "Get System Hardware",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/admin/telemetry/history": {
+      "get": {
+        "description": "Séries complètes et alignées : un intervalle sans relevé vaut `null`.\n`<métrique>` est la moyenne ; `<métrique>_max` s'y ajoute dès 6 h.",
+        "operationId": "telemetry_history_admin_telemetry_history_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "window",
+            "required": false,
+            "schema": {
+              "default": "1h",
+              "enum": [
+                "15m",
+                "1h",
+                "6h",
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "title": "Window",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryHistory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Telemetry History",
+        "tags": [
+          "telemetry"
+        ]
+      }
+    },
+    "/admin/telemetry/live": {
+      "get": {
+        "description": "Dernier relevé. `stale` : plus vieux que trois intervalles ; `null` : non mesuré.",
+        "operationId": "telemetry_live_admin_telemetry_live_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Telemetry Live",
+        "tags": [
+          "telemetry"
         ]
       }
     },

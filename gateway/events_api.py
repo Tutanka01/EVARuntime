@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 import database as db
+import insights_cache
 import model_events
 from auth import require_admin
 from background import fire_and_forget
@@ -83,6 +84,7 @@ async def acknowledge_model_events(
     async with _lock():
         count = await db.acknowledge_model_events(model_id)
     model_events.acknowledge(model_id)
+    insights_cache.invalidate()
     log.info("Admin : événements de '%s' acquittés (%d).", model_id, count)
     return {"model_id": model_id, "acknowledged": count}
 

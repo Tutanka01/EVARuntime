@@ -18,10 +18,11 @@ import secrets
 import time
 from collections import OrderedDict
 
-from fastapi import HTTPException, Security
+from fastapi import HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 import database as db
+import live_stats
 from background import fire_and_forget
 
 log = logging.getLogger(__name__)
@@ -31,12 +32,24 @@ _bearer = HTTPBearer(auto_error=False)
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Security(_bearer),
+    # `Request` et non `Request | None` : FastAPI ne l'injecte que sous ce type.
+    request: Request = None,
 ) -> dict:
     """
     Dependency FastAPI : injecte le dict user+key dans les routes protégées.
     Lève HTTPException 401 si invalide.
+
+    Passage obligé de toute requête d'inférence, exactement une fois : c'est
+    ici que son arrivée est comptée. `endpoint` est vide sur les autres routes
+    (`/v1/models`, `/v1/capacity`), qui ne comptent ni arrivée ni refus.
     """
+    endpoint = live_stats.endpoint_for_scope(request.scope) if request is not None else ""
+    if endpoint:
+        live_stats.note_arrival()
+
     if not credentials or credentials.scheme.lower() != "bearer":
+        if endpoint:
+            live_stats.record_refusal("auth_missing", 401, endpoint=endpoint)
         raise HTTPException(
             status_code=401,
             detail={
@@ -51,9 +64,16 @@ async def get_current_user(
         )
 
     raw_key = credentials.credentials
-    user = await db.lookup_key(raw_key)
+    try:
+        user = await db.lookup_key(raw_key)
+    except Exception:
+        if endpoint:
+            live_stats.record_refusal("internal", 500, endpoint=endpoint)
+        raise
 
     if user is None:
+        if endpoint:
+            live_stats.record_refusal("auth_invalid", 401, endpoint=endpoint)
         log.warning("Tentative d'authentification avec une clé invalide ou révoquée.")
         raise HTTPException(
             status_code=401,

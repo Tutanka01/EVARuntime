@@ -16,9 +16,10 @@ import asyncio
 import time
 from collections import deque
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 
 import database as db
+import live_stats
 from auth import get_current_user
 
 
@@ -80,6 +81,11 @@ _in_flight_tokens: dict[object, int] = {}
 def in_flight_tokens(user_id: object) -> int:
     """Tokens actuellement réservés ou streamés (non encore persistés) pour `user_id`."""
     return _in_flight_tokens.get(user_id, 0)
+
+
+def total_in_flight_tokens() -> int:
+    """Tokens réservés par toutes les requêtes en vol des comptes à quota."""
+    return sum(_in_flight_tokens.values())
 
 
 def reset_in_flight_quotas() -> None:
@@ -243,14 +249,24 @@ async def acquire_quota_lease(
 
 async def check_rate_limit(
     user: dict = Depends(get_current_user),
+    request: Request = None,
 ) -> dict:
     """
     Dependency FastAPI combinant auth + rate limiting + quota mensuel.
     Injecter cette dependency dans toutes les routes /v1/*.
     """
+    endpoint = live_stats.endpoint_for_scope(request.scope) if request is not None else ""
+
+    def refused(reason: str, status: int) -> None:
+        if endpoint:
+            live_stats.record_refusal(
+                reason, status, endpoint=endpoint, user_id=user["user_id"]
+            )
+
     rpm_limit = user.get("rpm_limit", 20)
 
     if rpm_limit > 0 and not await _limiter.is_allowed(user["user_id"], rpm_limit):
+        refused("rate_limit", 429)
         raise HTTPException(
             status_code=429,
             detail={
@@ -271,10 +287,14 @@ async def check_rate_limit(
     # le dashboard (tokens_30d). 0 = illimité. Inclut les tokens en vol.
     monthly_limit = int(user.get("monthly_token_limit") or 0)
     if monthly_limit > 0:
-        used = await db.tokens_used_for_quota(user["user_id"]) + in_flight_tokens(
-            user["user_id"]
-        )
+        try:
+            persisted = await db.tokens_used_for_quota(user["user_id"])
+        except Exception:
+            refused("internal", 500)
+            raise
+        used = persisted + in_flight_tokens(user["user_id"])
         if used >= monthly_limit:
+            refused("quota", 429)
             raise HTTPException(
                 status_code=429,
                 detail={

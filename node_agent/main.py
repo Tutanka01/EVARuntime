@@ -58,6 +58,7 @@ from integrity import attest_model_artifacts
 import llama_metrics
 from llama_version import enforce_llama_min_build
 from model_registry import IntegrityError, ModelPathError, ModelRegistry
+from node_telemetry import NodeTelemetry
 from server_manager import ModelState, ServerManager, format_url_host
 from version import VERSION as PRODUCT_VERSION  # → gateway/version.py
 from cluster.node_protocol import (
@@ -436,6 +437,13 @@ def _failure_response(operation: _LoadOperation, error_code: str) -> LoadRespons
     )
 
 
+# La gateway attend cette réponse 3 s (timeout de santé de `node_client`) : les
+# sondes plus lentes livrent leur relevé à l'appel suivant.
+_TELEMETRY_GRACE_SECONDS = 1.5
+_TELEMETRY_MIN_INTERVAL_SECONDS = 1.5
+_TELEMETRY_MAX_AGE_SECONDS = 30.0
+
+
 def _build_llama_metrics_client() -> httpx.AsyncClient:
     """
     Client de collecte des métriques llama-server du nœud.
@@ -479,6 +487,11 @@ class _AgentState:
         # Client de collecte des métriques, partagé entre les appels
         # /agent/metrics (pool de connexions réutilisé) et fermé à l'arrêt.
         self._metrics_client: httpx.AsyncClient | None = None
+        # Sondes de /agent/telemetry, créées au premier appel : sans
+        # orchestrateur qui interroge, l'agent ne mesure rien.
+        self._telemetry: NodeTelemetry | None = None
+        self._telemetry_lock = asyncio.Lock()
+        self._telemetry_sample: tuple[float, dict] | None = None
         # La mesure matérielle est indépendante des estimations de modèles
         # utilisées pour l'admission. Elle reste disponible dans /health même
         # lorsque nvidia-smi est absent : l'état `unavailable` est publié au
@@ -1369,6 +1382,11 @@ class _AgentState:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Avant `unload_all` : les sondes ne lisent plus un llama-server en cours d'arrêt.
+        async with self._telemetry_lock:
+            if self._telemetry is not None:
+                probes, self._telemetry = self._telemetry, None
+                await probes.stop()
         try:
             await self.unload_all()
         finally:
@@ -1473,6 +1491,37 @@ class _AgentState:
             if sample is not None:
                 result[model_id] = sample
         return result
+
+    async def telemetry(self) -> dict:
+        """
+        Relevé GPU, hôte et modèles du nœud, cadencé par l'orchestrateur : les
+        débits se calculent entre deux appels. Des appels rapprochés partagent
+        le même relevé, faute de quoi l'intervalle deviendrait trop court.
+        """
+        async with self._telemetry_lock:
+            if self._closing:
+                raise HTTPException(status_code=503, detail="Agent en cours d'arrêt.")
+            now = time.monotonic()
+            if (
+                self._telemetry_sample is not None
+                and now - self._telemetry_sample[0] < _TELEMETRY_MIN_INTERVAL_SECONDS
+            ):
+                return self._telemetry_sample[1]
+            if self._telemetry is None:
+                self._telemetry = NodeTelemetry(
+                    settings.node_id,
+                    managers=lambda: self._managers,
+                    disk_roles=lambda: [
+                        *(("models", Path(p)) for p in settings.allowed_model_dirs_list()),
+                        ("logs", settings.log_dir),
+                    ],
+                    cuda_visible_devices=settings.cuda_visible_devices,
+                )
+            sample = await self._telemetry.sample(
+                _TELEMETRY_GRACE_SECONDS, _TELEMETRY_MAX_AGE_SECONDS
+            )
+            self._telemetry_sample = time.monotonic(), sample
+            return sample
 
     async def _scrape_llama_metrics(
         self, client: httpx.AsyncClient, model_id: str, mgr
@@ -1684,6 +1733,19 @@ async def agent_metrics(
     Ne renvoie jamais de contenu de prompt.
     """
     return await state.agent_metrics()
+
+
+@app.get("/agent/telemetry")
+async def agent_telemetry(
+    _: None = Depends(require_agent_secret),
+    state: _AgentState = Depends(_get_state),
+) -> dict:
+    """
+    Relevé GPU, hôte et modèles du nœud (forme : `telemetry_schemas`,
+    `NodeTelemetryPayload`). Additif au protocole : une gateway antérieure
+    l'ignore. Des nombres et des codes ; ni chemin, ni contenu de prompt.
+    """
+    return await state.telemetry()
 
 
 @app.post("/agent/models/load", response_model=LoadResponse)
