@@ -119,6 +119,33 @@ def test_etats_recurrents_comptes_a_part() -> None:
     assert report["target"]["recurrent_device_mib"] == 150.5
 
 
+def test_kv_hybride_et_indexeur_k_seul_sommes() -> None:
+    # Format réel llama-server b13671 (-lv 4) sur NemoChonk (8 couches MQA +
+    # 8 couches indexeur K-only + 32 couches SSM récurrentes).
+    parser = _parse(
+        "0.03.149.465 I load_tensors:        CUDA0 model buffer size = 50075.51 MiB\n"
+        "0.03.149.466 I load_tensors:    CUDA_Host model buffer size =   816.00 MiB\n"
+        "0.10.400.000 I llama_context: n_ctx                 = 131072\n"
+        "0.10.400.001 I llama_context: n_ctx_seq             = 131072\n"
+        "0.10.456.362 I llama_kv_cache:      CUDA0 KV buffer size =  1024.00 MiB\n"
+        "0.10.456.369 I llama_kv_cache: size = 1024.00 MiB (131072 cells,   8 layers,  4/1 seqs), "
+        "K (f16):  512.00 MiB, V (f16):  512.00 MiB\n"
+        "0.10.464.955 I llama_memory_recurrent:      CUDA0 RS buffer size =   216.75 MiB\n"
+        "0.10.475.738 I llama_kv_cache:      CUDA0 KV buffer size =   256.00 MiB\n"
+        "0.10.475.742 I llama_kv_cache: size =  256.00 MiB (131072 cells,   8 layers,  4/1 seqs), "
+        "K (f16):  256.00 MiB\n"
+        "0.11.599.000 I srv  server_run_i: model loaded\n"
+    )
+    assert parser.complete
+    report = parser.report()
+    assert report is not None
+    target = report["target"]
+    assert target["kv_device_mib"] == pytest.approx(1280.0)
+    assert target["recurrent_device_mib"] == pytest.approx(216.75)
+    assert target["kv_bytes_per_token"] == pytest.approx(1280 * 1024 * 1024 / 131072)
+    assert target["kv_caches"][1]["type_v"] == "none"
+
+
 def test_rien_alloue_pas_de_releve() -> None:
     parser = _parse("build: 13079\nmain: model loaded\n")
     assert parser.complete

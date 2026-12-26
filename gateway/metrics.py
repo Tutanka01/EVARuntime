@@ -14,6 +14,7 @@ Endpoints :
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from typing import Literal
@@ -23,12 +24,15 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import PlainTextResponse
 
 import database as db
+import live_stats
 import llama_metrics
 import model_events
 from auth import require_admin
+from insights_stats import percentile
 from model_manager import model_manager
 from server_manager import ModelState
 from telemetry import snapshots as telemetry_snapshots
+from telemetry_collector import collector as telemetry_collector
 
 log = logging.getLogger(__name__)
 
@@ -206,6 +210,33 @@ def _period_to_days(period: str) -> int:
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+# Au-delà, les percentiles portent sur les requêtes les plus récentes.
+_OVERVIEW_LATENCY_LIMIT = 100_000
+# Au-delà, le tri quitte la boucle asyncio pour ne pas ralentir le trafic.
+_SORT_OFFLOAD_THRESHOLD = 4_096
+
+
+def _compute_overview_percentiles(
+    samples: list[int],
+) -> tuple[float | None, float | None, float | None]:
+    samples.sort()
+    return (
+        percentile(samples, 50),
+        percentile(samples, 95),
+        percentile(samples, 99),
+    )
+
+
+def _compute_prometheus_percentiles(
+    samples: list[int],
+) -> tuple[tuple[str, float | None], ...]:
+    samples.sort()
+    return tuple(
+        (q, _percentile(samples, p))
+        for q, p in (("0.5", 0.50), ("0.95", 0.95), ("0.99", 0.99))
+    )
+
+
 @router.get("/overview")
 async def metrics_overview(
     _: None = Depends(require_admin),
@@ -216,13 +247,14 @@ async def metrics_overview(
     """
     overview = await db.get_overview_stats()
 
-    # Percentiles latence (7 derniers jours pour avoir assez de données)
-    latency_samples = await db.get_latency_samples(period_hours=168)
-    latency_samples.sort()
-
-    p50 = _percentile(latency_samples, 0.50)
-    p95 = _percentile(latency_samples, 0.95)
-    p99 = _percentile(latency_samples, 0.99)
+    # Même fenêtre et mêmes requêtes que `avg_latency_24h_ms` : réussies, sur 24 h.
+    latency_samples = await db.get_latency_samples(period_hours=24, limit=_OVERVIEW_LATENCY_LIMIT)
+    if len(latency_samples) >= _SORT_OFFLOAD_THRESHOLD:
+        p50, p95, p99 = await asyncio.to_thread(
+            _compute_overview_percentiles, latency_samples
+        )
+    else:
+        p50, p95, p99 = _compute_overview_percentiles(latency_samples)
 
     return {
         **overview,
@@ -297,7 +329,15 @@ _LLAMA_GAUGES: tuple[tuple[str, str, str], ...] = (
     ("eva_llama_kv_cache_usage_ratio", "kv_cache_usage_ratio",
      "Occupation du cache KV llama-server (0–1) ; vide avec le runtime épinglé."),
     ("eva_llama_tokens_per_second", "tokens_per_second",
-     "Vitesse de génération llama-server (tokens/s)."),
+     "Vitesse de génération vue par UNE requête (tokens/s), pas le débit total."),
+    ("eva_llama_decode_tokens_per_second", "decode_tokens_per_second",
+     "Débit de génération TOTAL du modèle, toutes requêtes confondues (tokens/s)."),
+    ("eva_llama_prefill_tokens_per_second", "prefill_tokens_per_second",
+     "Débit total d'évaluation des prompts, hors cache (tokens/s)."),
+    ("eva_llama_slots_busy", "slots_busy",
+     "Slots llama-server occupés par une requête."),
+    ("eva_llama_slots_total", "slots_total",
+     "Slots llama-server du modèle."),
     ("eva_llama_requests_processing", "requests_processing",
      "Requêtes en cours d'inférence sur llama-server."),
     ("eva_llama_requests_deferred", "requests_deferred",
@@ -356,7 +396,11 @@ async def _collect_llama_metrics_local() -> dict[str, dict]:
 
 async def _collect_llama_metrics() -> dict[str, dict]:
     """
-    Collecte les métriques llama-server, local OU cluster.
+    Métriques llama-server, local OU cluster.
+
+    Le dernier relevé du collecteur de télémétrie fait foi tant qu'il est
+    frais : lire `/metrics` remet des jauges à zéro, deux lecteurs se les
+    voleraient. Sinon (collecteur inactif ou en retard), sondage direct :
 
     - Local : interroge directement les sous-processus READY.
     - Cluster : délègue au ClusterManager (agrégation par nœud) si celui-ci
@@ -366,6 +410,9 @@ async def _collect_llama_metrics() -> dict[str, dict]:
     dict retourné par le manager) pour éviter les collisions de model_id entre
     nœuds.
     """
+    collected = telemetry_collector.llama_metrics()
+    if collected is not None:
+        return collected
     collector = getattr(model_manager, "collect_llama_metrics", None)
     if collector is not None:
         try:
@@ -389,9 +436,13 @@ async def metrics_llama(
     portent un champ "node" (node_id) — {} si l'agrégation n'est pas disponible.
 
     Clés par modèle : voir `llama_metrics.shape` (noms du runtime épinglé).
-    `kv_cache_usage_ratio` n'est plus publié par llama-server b13079 : il vaut
+    `kv_cache_usage_ratio` n'est plus publié par llama-server : il vaut
     None ; `busy_slots_per_decode`, `n_tokens_max` et `requests_deferred` le
     remplacent pour dimensionner slots et contexte.
+
+    `decode_tokens_per_second` est le débit TOTAL du modèle ; `tokens_per_second`
+    reste la vitesse vue par une requête. Le premier, comme
+    `prefill_tokens_per_second` et `slots_total`, vaut None sans collecteur.
     """
     return await _collect_llama_metrics()
 
@@ -406,6 +457,64 @@ _EVENT_COUNTERS: tuple[tuple[str, str, str], ...] = (
     ("eva_model_evictions_total", model_events.EVICTED,
      "Évictions LRU pour faire place à un autre modèle (depuis le démarrage)."),
 )
+
+# (nom exposé, clé du relevé, facteur, aide)
+_GPU_GAUGES: tuple[tuple[str, str, float, str], ...] = (
+    ("eva_gpu_utilization_ratio", "utilization_pct", 0.01,
+     "Part du temps où le GPU exécute au moins un calcul (0–1)."),
+    ("eva_gpu_temperature_celsius", "temperature_c", 1, "Température du GPU (°C)."),
+    ("eva_gpu_power_watts", "power_w", 1, "Puissance consommée par le GPU (W)."),
+)
+_HOST_GAUGES: tuple[tuple[str, str, float, str], ...] = (
+    ("eva_host_cpu_ratio", "cpu_pct", 0.01, "Part de CPU occupée sur l'hôte (0–1)."),
+    ("eva_host_load1", "load_1m", 1, "Charge moyenne de l'hôte sur 1 minute."),
+    ("eva_host_memory_total_bytes", "memory_total_bytes", 1, "Mémoire de l'hôte (octets)."),
+    ("eva_host_memory_available_bytes", "memory_available_bytes", 1,
+     "Mémoire de l'hôte disponible sans pagination (octets)."),
+)
+_GATEWAY_GAUGES: tuple[tuple[str, str, float, str], ...] = (
+    ("eva_requests_in_flight", "in_flight", 1, "Requêtes d'inférence en vol."),
+    ("eva_requests_streaming", "streaming", 1, "Streams SSE en cours."),
+    ("eva_capacity_queue_waiters", "queue_waiters", 1,
+     "Requêtes en attente dans la file de capacité."),
+    ("eva_event_loop_lag_seconds", "event_loop_lag_ms", 0.001,
+     "Pire retard de la boucle asyncio depuis le relevé précédent (secondes)."),
+)
+
+
+def _write_gauges(
+    writer: _PromWriter,
+    gauges: tuple[tuple[str, str, float, str], ...],
+    entries: list[tuple[dict, dict[str, str]]],
+) -> None:
+    for name, key, factor, help_text in gauges:
+        writer.declare(name, "gauge", help_text)
+        for entry, labels in entries:
+            value = entry.get(key)
+            if _is_finite_number(value):
+                writer.sample(name, round(value * factor, 6), labels)
+
+
+def _write_telemetry(writer: _PromWriter) -> None:
+    """Relevé du collecteur ; rien de périmé n'est exposé comme actuel."""
+    snapshot = telemetry_collector.latest()
+    if snapshot is not None and not snapshot["stale"]:
+        _write_gauges(writer, _GPU_GAUGES, [
+            (gpu, {"node": gpu["node"], "gpu_uuid": gpu["uuid"]})
+            for gpu in snapshot["gpus"] if gpu["visible"]
+        ])
+        _write_gauges(writer, _HOST_GAUGES, [
+            (host, {"node": host["node"]}) for host in snapshot["hosts"]
+        ])
+        _write_gauges(writer, _GATEWAY_GAUGES, [(snapshot["gateway"], {})])
+
+    writer.declare(
+        "eva_refusals_total", "counter",
+        "Requêtes refusées avant le modèle, par raison (depuis le démarrage).",
+    )
+    for reason, count in live_stats.refusal_totals().items():
+        writer.sample("eva_refusals_total", count, {"reason": reason})
+
 
 @router.get("/prometheus", response_class=PlainTextResponse)
 async def metrics_prometheus(
@@ -460,9 +569,11 @@ async def metrics_prometheus(
     )
     try:
         samples = await db.get_latency_samples(period_hours=168)
-        samples.sort()
-        for q, p in (("0.5", 0.50), ("0.95", 0.95), ("0.99", 0.99)):
-            ms = _percentile(samples, p)
+        if len(samples) >= _SORT_OFFLOAD_THRESHOLD:
+            quantiles = await asyncio.to_thread(_compute_prometheus_percentiles, samples)
+        else:
+            quantiles = _compute_prometheus_percentiles(samples)
+        for q, ms in quantiles:
             if ms is not None:
                 w.sample(
                     "eva_request_latency_seconds", ms / 1000.0, {"quantile": q}
@@ -569,6 +680,12 @@ async def metrics_prometheus(
 
     # ── TTFT, chargement modèle et attente de capacité ────────────────────────
     _write_runtime_histograms(w)
+
+    # ── GPU, hôte, trafic instantané et refus ─────────────────────────────────
+    try:
+        _write_telemetry(w)
+    except Exception:
+        log.exception("Télémétrie indisponible pour l'exposition prometheus")
 
     # ── Métriques llama.cpp par modèle (local ou cluster) ─────────────────────
     llama = await _collect_llama_metrics()

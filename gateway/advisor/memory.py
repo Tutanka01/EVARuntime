@@ -65,6 +65,7 @@ _HYBRID_KV_SHARE: dict[str, float] = {
     "qwen35": 0.25,
     "qwen35moe": 0.25,
     "qwen3next": 0.25,
+    "nemochonk": 0.2,
 }
 # Plafond du prompt cache hôte quand `cache_ram_mib` n'est pas réglé : le défaut
 # de `--cache-ram` est 8192 Mio, -1 = sans limite, 0 = désactivé (README de
@@ -196,8 +197,18 @@ def _kv_bytes(cache_type: str) -> float:
 
 
 def kv_layers(header: GgufHeader) -> tuple[int | None, Source]:
-    """Couches porteuses d'un cache KV : comptées dans la table des tenseurs si possible."""
-    if header.tensors and header.tensors.kv_layer_count:
+    """
+    Couches porteuses d'un cache KV : tableau `head_count_kv` en priorité
+    (certains hybrides SSM nomment aussi `blk.N.attn_k.weight` sur les couches
+    récurrentes), sinon table des tenseurs, sinon heuristique ou `block_count`.
+    """
+    if header.kv_layer_count_meta is not None:
+        return header.kv_layer_count_meta, "computed"
+    if (
+        header.tensors
+        and header.tensors.kv_layer_count
+        and not (header.split_count and header.split_count > 1)
+    ):
         return header.tensors.kv_layer_count, "computed"
     if not header.block_count:
         return None, "estimated"
@@ -234,14 +245,38 @@ def estimate_kv(
 ) -> KvCost | None:
     """Coût du cache KV déduit de l'en-tête (`computed`), None si l'en-tête est muet."""
     n_layers, layers_source = kv_layers(header)
-    heads = header.kv_head_count
     key_len = header.head_dim
-    if not (n_layers and heads and key_len):
+    if not (n_layers and key_len):
         return None
+    use_heads_total = (
+        header.kv_heads_total is not None
+        and header.kv_layer_count_meta == n_layers
+    )
+    if use_heads_total:
+        if header.kv_heads_total <= 0:
+            return None
+        avg_heads = header.kv_heads_total / n_layers
+    else:
+        heads = header.kv_head_count
+        if not heads:
+            return None
+        avg_heads = float(heads)
     value_len = header.value_length or key_len
-    per_layer = heads * (key_len * _kv_bytes(cache_type_k) + value_len * _kv_bytes(cache_type_v))
+    bk = _kv_bytes(cache_type_k)
+    bv = _kv_bytes(cache_type_v)
+    per_head = key_len * bk + value_len * bv
+    indexer_per_layer = (
+        header.indexer_key_length * bk
+        if header.indexer_key_length and header.indexer_key_length > 0
+        else 0.0
+    )
+    per_layer = avg_heads * per_head + indexer_per_layer
     n_swa = swa_layers(header, n_layers)
-    growing = (n_layers - n_swa) * per_layer
+    n_growing = n_layers - n_swa
+    if n_swa == 0 and use_heads_total and header.kv_heads_total is not None:
+        growing = header.kv_heads_total * per_head + n_layers * indexer_per_layer
+    else:
+        growing = n_growing * per_layer
     fixed = 0.0
     note = None
     if n_swa and header.sliding_window:
@@ -385,9 +420,12 @@ def plan(
     else:
         notes.append("Dimensions d'attention absentes de l'en-tête : cache KV non chiffré.")
 
-    # Tête MTP : un second contexte, une couche de KV par tête prédictive.
+    # Tête MTP intégrée : un second contexte, une couche de KV par tête prédictive.
     spec_type = (speculative or {}).get("type")
-    if spec_type == "mtp" and header.nextn_predict_layers and kv is not None:
+    has_external_draft = spec_type in DRAFT_MODEL_SPEC_TYPES or (
+        spec_type == "mtp" and bool((speculative or {}).get("draft_path"))
+    )
+    if spec_type == "mtp" and not has_external_draft and header.nextn_predict_layers and kv is not None:
         layers, _ = kv_layers(header)
         if layers:
             per_layer = kv.per_token_bytes / max(1, layers - swa_layers(header, layers))
@@ -423,11 +461,10 @@ def plan(
             "measured",
         ))
 
-    # Modèle draft (draft, eagle3, dflash : un GGUF chargé à part) : poids + cache
-    # KV dimensionné sur le contexte de la cible. Pour une tête EAGLE-3/DFlash le
-    # KV est une estimation d'après son propre en-tête, non mesurée.
+    # Modèle draft (draft, eagle3, dflash, dflash2, ou mtp compagnon : un GGUF
+    # chargé à part) : poids + cache KV dimensionné sur le contexte de la cible.
     draft_kv: KvCost | None = None
-    if spec_type in DRAFT_MODEL_SPEC_TYPES:
+    if has_external_draft:
         draft_ctk = str((speculative or {}).get("draft_cache_type_k") or DRAFT_CACHE_DEFAULT)
         draft_ctv = str((speculative or {}).get("draft_cache_type_v") or DRAFT_CACHE_DEFAULT)
         same_draft = m_draft and m_spec.get("draft_path") == (speculative or {}).get("draft_path")

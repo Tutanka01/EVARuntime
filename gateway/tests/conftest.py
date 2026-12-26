@@ -59,3 +59,8 @@ def _reset_last_used_debounce():
     database = sys.modules.get("database")
     if database is not None:
         database.reset_quota_cache()
+    # Compteurs de trafic et refus en attente : un test ne doit ni hériter de
+    # ceux d'un autre, ni les verser dans sa propre base.
+    live_stats = sys.modules.get("live_stats")
+    if live_stats is not None:
+        live_stats.reset()

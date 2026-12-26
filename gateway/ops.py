@@ -62,6 +62,13 @@ ACTIVE_STATES = frozenset({"active", "running"})
 PROBE_TIMEOUT_S = 2.0
 # Borne des petites commandes de lecture (launchctl print, git rev-parse…).
 QUERY_TIMEOUT_S = 5.0
+# Attente de la fin réelle d'un arrêt launchd : au-delà d'ExitTimeOut (480 s,
+# com.evaruntime.gateway.plist), launchd a déjà tué le processus lui-même.
+LAUNCHD_STOP_WAIT_S = 500.0
+
+# À afficher avant un arrêt ou un redémarrage : il peut durer, et ce n'est pas
+# un blocage (--timeout-graceful-shutdown des unités livrées).
+STOP_NOTICE = "Les réponses en cours ont jusqu'à 5 min pour se terminer ; nouvelles requêtes refusées d'ici là."
 
 
 class OpsError(RuntimeError):
@@ -171,13 +178,13 @@ def _as_root(argv: list[str]) -> list[str]:
     return argv if os.geteuid() == 0 else ["sudo", *argv]
 
 
-def _run(argv: list[str]) -> None:
+def _run(argv: list[str], accepted: tuple[int, ...] = (0,)) -> None:
     """Commande de pilotage : sortie visible de l'opérateur, échec → OpsError."""
     try:
         completed = subprocess.run(argv, check=False)
     except OSError as exc:
         raise OpsError(f"impossible d'exécuter {argv[0]} : {exc}") from exc
-    if completed.returncode != 0:
+    if completed.returncode not in accepted:
         raise OpsError(f"`{' '.join(argv)}` a échoué (code {completed.returncode}).")
 
 
@@ -243,7 +250,26 @@ def service_stop() -> None:
         _run(_as_root(["systemctl", "stop", SYSTEMD_UNIT]))
     elif _launchd_loaded():
         # bootout, pas kill : KeepAlive relancerait aussitôt un processus tué.
-        _run(_as_root(["launchctl", "bootout", LAUNCHD_TARGET]))
+        # 36 (EINPROGRESS) : arrêt accepté, encore en cours — on l'attend.
+        _run(_as_root(["launchctl", "bootout", LAUNCHD_TARGET]), accepted=(0, 36))
+        _wait_launchd_gone()
+
+
+def _wait_launchd_gone() -> None:
+    """
+    Attend que le job launchd ait disparu. `bootout` rend la main avant la fin
+    du processus : un `start` lancé aussitôt échouerait sur un job encore chargé.
+    (`kickstart -k`, lui, attend la fin de l'ancien processus.)
+    """
+    deadline = time.monotonic() + LAUNCHD_STOP_WAIT_S
+    while True:
+        printed = _launchd_print()
+        # None = launchctl n'a pas répondu : on ne sait pas, on redemande.
+        if printed is not None and printed.returncode != 0:
+            return
+        if time.monotonic() >= deadline:
+            raise OpsError(f"{LAUNCHD_LABEL} toujours en cours d'arrêt après {LAUNCHD_STOP_WAIT_S:.0f} s.")
+        time.sleep(0.5)
 
 
 def service_restart() -> None:

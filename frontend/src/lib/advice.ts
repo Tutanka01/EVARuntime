@@ -1,3 +1,4 @@
+import { formatDecimal } from "./format";
 import type {
   AdviceConfidence,
   AdvicePatch,
@@ -9,7 +10,6 @@ import type {
   SpeculativeParams,
 } from "../types/api";
 import type { BadgeTone } from "../components/Badge";
-import { isDraftFileType } from "./llamaCmd";
 
 export const SEVERITY_META: Record<
   AdviceSeverity,
@@ -116,7 +116,13 @@ export interface DiffRow {
 
 function speculativeSummary(s: Partial<SpeculativeParams> | null | undefined): string {
   if (!s || !s.type) return "désactivé";
-  if (s.type === "draft" || s.type === "eagle3" || s.type === "dflash") {
+  if (
+    s.type === "draft" ||
+    s.type === "eagle3" ||
+    s.type === "dflash" ||
+    s.type === "dflash2" ||
+    (s.type === "mtp" && s.draft_path)
+  ) {
     return `${s.type} (${formatParamValue(s.draft_path ?? "?")})`;
   }
   return s.type;
@@ -155,8 +161,8 @@ export function patchDiff(patch: AdvicePatch, config: ModelAdvice["config"]): Di
     if (next !== null) {
       const keys = new Set([...Object.keys(next), ...Object.keys(current ?? {})]);
       keys.delete("type");
-      // Le résumé « désactivé → draft (fichier) » nomme déjà le fichier.
-      if (isDraftFileType(next.type ?? "disabled") && current?.type !== next.type) {
+      // Le résumé « désactivé → draft/mtp (fichier) » nomme déjà le fichier.
+      if (next.draft_path && current?.type !== next.type) {
         keys.delete("draft_path");
       }
       for (const key of keys) {
@@ -230,5 +236,5 @@ export function buildUpdatePayload(
 export function formatDeltaGb(delta: number | null | undefined): string | null {
   if (delta === null || delta === undefined || Math.abs(delta) < 0.05) return null;
   const sign = delta > 0 ? "+" : "−";
-  return `${sign}${Math.abs(delta).toFixed(Math.abs(delta) < 1 ? 2 : 1)} Go`;
+  return `${sign}${formatDecimal(Math.abs(delta), Math.abs(delta) < 1 ? 2 : 1, Math.abs(delta) < 1 ? 2 : 1)} Go`;
 }

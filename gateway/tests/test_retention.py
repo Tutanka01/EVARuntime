@@ -173,13 +173,24 @@ async def test_delete_usage_negatif_refuse(temp_db):
 
 @pytest.mark.anyio
 async def test_purge_usage_manuelle_supprime_et_fonctionne_hors_ligne(temp_db):
-    """Le chemin CLI manuel (delete + VACUUM) reste opérationnel."""
-    await _init_and_seed(ages_days=[400])
+    """Le chemin CLI manuel (delete + VACUUM) purge usage_log ET refusals."""
+    await _init_and_seed(ages_days=[10, 400])
+    async with db.get_db() as conn:
+        for days in (10, 400):
+            await conn.execute(
+                "INSERT INTO refusals (minute, reason, status, count) "
+                "VALUES (strftime('%Y-%m-%d %H:%M', 'now', ?), 'rate_limit', 429, 2)",
+                (f"-{days} days",),
+            )
+        await conn.commit()
 
     deleted = await db.purge_usage_older_than(365)
 
     assert deleted == 1
-    assert await _usage_count() == 0
+    assert await _usage_count() == 1
+    async with db.get_db() as conn:
+        refusals_left = (await (await conn.execute("SELECT COUNT(*) FROM refusals")).fetchone())[0]
+    assert refusals_left == 1
 
 
 # ── Passe orchestrée (lifespan) ───────────────────────────────────────────────
@@ -196,7 +207,9 @@ async def test_run_retention_pass_combine_usage_et_backups(temp_db, monkeypatch)
         settings.usage_retention_days, settings.migration_backups_to_keep
     )
 
-    assert counts == {"usage_deleted": 2, "backups_purged": 2}
+    assert counts == {
+        "usage_deleted": 2, "refusals_deleted": 0, "telemetry_deleted": 0, "backups_purged": 2,
+    }
     assert await _usage_count() == 1
     assert len(list(temp_db.parent.glob(f"{temp_db.name}.pre-migration.*.bak"))) == 1
 
@@ -213,8 +226,38 @@ async def test_run_retention_pass_desactive_usage_si_zero(temp_db, monkeypatch):
         settings.usage_retention_days, settings.migration_backups_to_keep
     )
 
-    assert counts == {"usage_deleted": 0, "backups_purged": 0}
+    assert counts == {
+        "usage_deleted": 0, "refusals_deleted": 0, "telemetry_deleted": 0, "backups_purged": 0,
+    }
     assert await _usage_count() == 1  # la ligne ancienne est conservée
+
+
+@pytest.mark.anyio
+async def test_run_retention_pass_borne_refus_et_telemetrie(temp_db):
+    """Chaque historique suit sa propre durée ; 0 jour ne purge rien."""
+    await db.init_db()
+    async with db.get_db() as conn:
+        for days in (1, 40, 400):
+            await conn.execute(
+                "INSERT INTO refusals (minute, reason, status, count) "
+                "VALUES (strftime('%Y-%m-%d %H:%M', 'now', ?), 'rate_limit', 429, 3)",
+                (f"-{days} days",),
+            )
+            await conn.execute(
+                "INSERT INTO telemetry_samples (ts, scope, key, payload) "
+                "VALUES (CAST(strftime('%s', 'now', ?) AS INTEGER), 'host', 'local', '{}')",
+                (f"-{days} days",),
+            )
+        await conn.commit()
+
+    assert await db.run_retention_pass(0, 2, 0) == {
+        "usage_deleted": 0, "refusals_deleted": 0, "telemetry_deleted": 0, "backups_purged": 0,
+    }
+    counts = await db.run_retention_pass(365, 2, 30)
+
+    assert counts == {
+        "usage_deleted": 0, "refusals_deleted": 1, "telemetry_deleted": 2, "backups_purged": 0,
+    }
 
 
 # ── Validation des réglages ───────────────────────────────────────────────────

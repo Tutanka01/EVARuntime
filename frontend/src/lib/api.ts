@@ -1,4 +1,5 @@
 import type {
+  AutotuneSchedule,
   BenchmarkJob,
   ConfigCard,
   Experiment,
@@ -137,9 +138,10 @@ interface RequestOptions {
   tokenOverride?: string;
   acceptNonOkStatuses?: number[];
   skipAuthExpiredHook?: boolean;
+  signal?: AbortSignal;
 }
 
-async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const token = opts.tokenOverride ?? getStoredToken();
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -156,6 +158,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     credentials: "same-origin",
+    signal: opts.signal,
   });
 
   const contentType = resp.headers.get("content-type") ?? "";
@@ -211,6 +214,8 @@ export const api = {
 
   getSystemHardware: () =>
     request<SystemHardwareResponse>("/admin/system/hardware"),
+
+  getAutotuneSchedule: () => request<AutotuneSchedule>("/admin/autotune/schedule"),
 
   getCluster: () => request<ClusterResponse>("/admin/cluster"),
 

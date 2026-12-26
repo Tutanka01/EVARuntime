@@ -1,4 +1,6 @@
 @import "tailwindcss";
+/* La galerie de développement n'est pas livrée : ses classes non plus. */
+@source not "../dev";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -81,6 +83,30 @@
   --heat-3: #5f5fee;
   --heat-4: #4338ca;
   --heat-5: #312e81;
+
+  /* Rôles des graphes : une couleur = un sens, dans toute la console. Suites
+     validées (luminance, chroma, daltonisme, contraste) dans l'ordre d'empilement. */
+  --role-admission: #b45309;
+  --role-wait: #db8a00;
+  --role-prompt: #7c86f7;
+  --role-generation: #4338ca;
+  --role-cache: #0d9488;
+  /* Encre d'un texte posé sur la couleur (blanc par défaut ; contraste ≥ 4,5:1 WCAG AA). */
+  --role-wait-ink: #111113;
+  --role-prompt-ink: #111113;
+  --role-cache-ink: #111113;
+  --outcome-ok: #1c9d63;
+  --outcome-ok-ink: #111113;
+  --outcome-aborted: #4a90c8;
+  --outcome-aborted-ink: #111113;
+  --outcome-client: #d97f00;
+  --outcome-client-ink: #111113;
+  --outcome-refused: #8b3fe0;
+  --outcome-server: #dc2626;
+  /* Contexte, « Autres », comparaison : jamais une série à part entière. */
+  --series-neutral: #a1a1aa;
+  --plot-grid: rgba(9, 9, 11, 0.07);
+  --plot-void: rgba(9, 9, 11, 0.025);
 }
 
 html.dark {
@@ -99,8 +125,8 @@ html.dark {
 
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
-  --text-faint: #52525b;
+  --text-muted: #8a8a94;
+  --text-faint: #5f5f69;
 
   --btn-primary-bg: #f4f4f5;
   --btn-primary-hover: #e4e4e7;
@@ -151,6 +177,24 @@ html.dark {
   --heat-3: #7076f5;
   --heat-4: #98a3fb;
   --heat-5: #c7d2fe;
+
+  --role-admission: #a84b08;
+  --role-wait: #d08808;
+  --role-prompt: #514aea;
+  --role-generation: #818cf8;
+  --role-cache: #0fa694;
+  --role-prompt-ink: #ffffff;
+  --role-generation-ink: #111113;
+  --outcome-ok: #1fa35c;
+  --outcome-aborted: #3b8bd0;
+  --outcome-client: #d08808;
+  --outcome-refused: #a45cf0;
+  --outcome-refused-ink: #111113;
+  --outcome-server: #ef4444;
+  --outcome-server-ink: #111113;
+  --series-neutral: #7c7c86;
+  --plot-grid: rgba(255, 255, 255, 0.07);
+  --plot-void: rgba(255, 255, 255, 0.025);
 }
 
 @layer base {
@@ -290,23 +334,60 @@ html.dark {
   background-color: var(--text-muted);
 }
 
-/* ── Fixed chart wrapper heights (no inline styles) ────────────────────────── */
-.eva-chart-h-72 {
-  position: relative;
-  height: 17.5rem;
-  width: 100%;
+/* ── Graphes : états et transitions ────────────────────────────────────────── */
+.eva-skeleton {
+  border-radius: 4px;
+  background-color: var(--bg-subtle);
+  animation: eva-pulse 1.6s ease-in-out infinite;
 }
 
-.eva-chart-h-64 {
-  position: relative;
-  height: 15.5rem;
-  width: 100%;
+/* Joué au seul montage : un sondage met le tracé à jour sans le rejouer. */
+.eva-appear {
+  animation: eva-appear 220ms ease-out;
 }
 
-.eva-chart-h-48 {
-  position: relative;
-  height: 12rem;
-  width: 100%;
+.eva-popover {
+  animation: eva-appear 100ms ease-out;
+}
+
+/* Glisser le doigt sur un graphe lit les valeurs ; le défilement vertical reste. */
+.eva-plot {
+  touch-action: pan-y;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.eva-plot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* Libellé posé sur le tracé : détouré par la surface pour rester lisible. */
+.eva-halo {
+  paint-order: stroke;
+  stroke: var(--bg-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+@keyframes eva-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+@keyframes eva-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* ── Subtle custom scrollbars ──────────────────────────────────────────────── */

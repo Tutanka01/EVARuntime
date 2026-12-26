@@ -586,3 +586,39 @@ def test_prometheus_labels_cluster_duplicate_copy_with_real_model(
     assert 'model="m1",node="a"' in body or 'node="a",model="m1"' in body
     assert 'model="m1",node="b"' in body or 'node="b",model="m1"' in body
     assert "m1@b" not in body
+
+
+def test_overview_et_prometheus_offload_tri_latence_hors_event_loop(
+    client, admin_headers, monkeypatch
+):
+    import asyncio
+    import database as db
+
+    offloaded: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, /, *args, **kwargs):
+        offloaded.append(func.__name__)
+        return await real_to_thread(func, *args, **kwargs)
+
+    async def fake_samples(period_hours: int = 24, limit=None):
+        return [500, 100, 300, 200, 400]
+
+    async def fake_overview():
+        return {"requests_today": 5}
+
+    monkeypatch.setattr(metrics_mod, "_SORT_OFFLOAD_THRESHOLD", 4)
+    monkeypatch.setattr(metrics_mod.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(db, "get_latency_samples", fake_samples)
+    monkeypatch.setattr(db, "get_overview_stats", fake_overview)
+
+    overview = client.get("/admin/metrics/overview", headers=admin_headers)
+    assert overview.status_code == 200
+    body = overview.json()
+    assert body["latency_p50_ms"] == 300
+    assert "_compute_overview_percentiles" in offloaded
+
+    prom = client.get("/admin/metrics/prometheus", headers=admin_headers)
+    assert prom.status_code == 200
+    assert 'eva_request_latency_seconds{quantile="0.5"} 0.2' in prom.text
+    assert "_compute_prometheus_percentiles" in offloaded

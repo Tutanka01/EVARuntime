@@ -13,7 +13,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatDurationSeconds, formatGb } from "../lib/format";
+import { formatDecimal, formatSeconds, formatGb } from "../lib/format";
 import { incidentBadgeText } from "../lib/events";
 import type { GatewayStatus, LlamaMetricsMap, ModelStatus } from "../types/api";
 import {
@@ -31,15 +31,23 @@ import { ModelTuningDrawer } from "../components/ModelTuningDrawer";
 import { BenchmarkPanel } from "../components/BenchmarkPanel";
 import { HubPullDialog } from "../components/HubPullDialog";
 import { ModelWorkspace } from "./ModelWorkspace";
+import { ModelComparison } from "./models/ModelComparison";
 
 /** Modèle ouvert dans l'espace de travail : « #/models/<id> ». */
 function focusedModelId(): string | null {
   const match = window.location.hash.match(/^#\/models\/([^?]+)/);
-  return match?.[1] ? decodeURIComponent(match[1]) : null;
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }
 
+/** La période choisie suit de la liste à la fiche, et retour. */
 function openModel(id: string | null) {
-  window.location.hash = id ? `#/models/${encodeURIComponent(id)}` : "#/models";
+  const query = window.location.hash.match(/\?.*$/)?.[0] ?? "";
+  window.location.hash = `${id ? `#/models/${encodeURIComponent(id)}` : "#/models"}${query}`;
 }
 
 interface ModelsViewProps {
@@ -240,6 +248,7 @@ export function ModelsView({
   const enabledCount = models.filter((m) => m.enabled).length;
   const disabledCount = models.length - enabledCount;
 
+  const knownIds = useMemo(() => new Set(models.map((m) => m.id)), [models]);
   const focusModel = focusId ? models.find((m) => m.id === focusId) ?? null : null;
 
   return (
@@ -334,15 +343,15 @@ export function ModelsView({
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
               <span className="font-medium text-[var(--text-primary)]">
-                {formatGb(usedGb)} / {formatGb(netBudget)} ({vramPct.toFixed(0)}%)
+                {formatGb(usedGb)} / {formatGb(netBudget)} ({formatDecimal(vramPct, 0)} %)
               </span>
               <span className="text-[var(--text-muted)]">
                 Total {formatGb(budget.total_gb)}
                 {budget.overhead_gb ? ` · overhead ${formatGb(budget.overhead_gb)}` : ""}
                 {budget.safety_margin
-                  ? ` · marge ${Math.round(budget.safety_margin * 100)}%`
+                  ? ` · marge ${Math.round(budget.safety_margin * 100)} %`
                   : ""}
-                {measuredGb !== null ? ` · GPU ${measuredGb.toFixed(1)} Go` : ""}
+                {measuredGb !== null ? ` · GPU ${formatDecimal(measuredGb, 1, 1)} Go` : ""}
                 {driftMb !== null
                   ? ` (Δ ${driftMb > 0 ? "+" : ""}${Math.round(driftMb)} Mo)`
                   : ""}
@@ -355,12 +364,12 @@ export function ModelsView({
           <table className="w-full text-xs">
             <thead>
               <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]">
-                <th className="text-left px-4 py-2.5">Modèle</th>
-                <th className="text-left px-4 py-2.5">État</th>
-                <th className="text-right px-4 py-2.5">VRAM</th>
-                <th className="text-left px-4 py-2.5">Télémétrie</th>
-                <th className="text-center px-4 py-2.5">Actif</th>
-                <th className="text-right px-4 py-2.5">Actions</th>
+                <th className="text-left px-3 py-2.5">Modèle</th>
+                <th className="text-left px-3 py-2.5">État</th>
+                <th className="text-right px-3 py-2.5">VRAM</th>
+                <th className="text-left px-3 py-2.5">Télémétrie</th>
+                <th className="text-center px-3 py-2.5">Actif</th>
+                <th className="text-right px-3 py-2.5">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -368,7 +377,7 @@ export function ModelsView({
                 <tr>
                   <td
                     colSpan={6}
-                    className="px-4 py-12 text-center text-[var(--text-muted)]"
+                    className="px-3 py-12 text-center text-[var(--text-muted)]"
                   >
                     {models.length === 0 ? (
                       <div className="space-y-2.5">
@@ -402,11 +411,10 @@ export function ModelsView({
                 filtered.map((m) => {
                   const lm = llamaMetrics[m.id];
                   const tps =
-                    lm?.predicted_tokens_seconds ?? lm?.tokens_per_second ?? null;
-                  // llama-server b13079 ne publie plus l'occupation du cache KV :
-                  // l'occupation des slots par passe de décodage la remplace.
+                    lm?.decode_tokens_per_second ?? lm?.predicted_tokens_seconds ?? null;
+                  // llama-server ne publie plus l'occupation du cache KV : celle des slots la remplace.
                   const slots = m.llama_params?.parallel ?? 1;
-                  const busySlots = lm?.busy_slots_per_decode ?? null;
+                  const busySlots = lm?.slots_busy ?? lm?.busy_slots_per_decode ?? null;
                   const slotPct = busySlots !== null && slots > 0 ? (busySlots / slots) * 100 : null;
                   const deferred = lm?.requests_deferred ?? 0;
                   const isBusy = busyIds.has(m.id);
@@ -420,7 +428,7 @@ export function ModelsView({
                       }`}
                     >
                       {/* Model identity & specs */}
-                      <td className="px-4 py-3 max-w-md">
+                      <td className="px-3 py-3 max-w-md">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <button
                             type="button"
@@ -456,7 +464,7 @@ export function ModelsView({
                       </td>
 
                       {/* State */}
-                      <td className="px-4 py-3 whitespace-nowrap">
+                      <td className="px-3 py-3 whitespace-nowrap">
                         <div className="space-y-1">
                           <ModelStateBadge state={m.state} />
                           {/* Incident non acquitté : reste visible jusqu'à acquittement dans le journal du modèle. */}
@@ -473,7 +481,7 @@ export function ModelsView({
                           )}
                           {m.state === "ready" && (
                             <div className="text-[10px] font-mono text-[var(--text-muted)] tabular-nums">
-                              up {formatDurationSeconds(m.uptime_seconds)}
+                              depuis {formatSeconds(m.uptime_seconds)}
                               {m.active_requests ? ` · ${m.active_requests} req` : ""}
                             </div>
                           )}
@@ -481,25 +489,25 @@ export function ModelsView({
                       </td>
 
                       {/* VRAM */}
-                      <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+                      <td className="px-3 py-3 text-right font-mono tabular-nums whitespace-nowrap">
                         <div className="font-medium text-[var(--text-primary)]">
                           {formatGb(m.vram_gb)}
                         </div>
                         {m.last_load_seconds !== null &&
                           m.last_load_seconds !== undefined && (
                             <div className="text-[10px] text-[var(--text-muted)]">
-                              boot {m.last_load_seconds.toFixed(1)}s
+                              chargé en {formatSeconds(m.last_load_seconds)}
                             </div>
                           )}
                       </td>
 
                       {/* Live Telemetry */}
-                      <td className="px-4 py-3 min-w-[150px]">
+                      <td className="px-3 py-3 whitespace-nowrap">
                         {m.state === "ready" && (tps !== null || slotPct !== null) ? (
-                          <div className="space-y-1.5 max-w-[165px]">
-                            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-3 text-[11px] font-mono tabular-nums">
                               <span className="font-medium text-[var(--text-primary)]">
-                                {tps !== null ? `${tps.toFixed(1)} t/s` : "—"}
+                                {tps !== null ? `${formatDecimal(tps, tps >= 100 ? 0 : 1)} tok/s` : "—"}
                               </span>
                               <span
                                 className={
@@ -507,9 +515,9 @@ export function ModelsView({
                                     ? "text-[var(--signal-warn-text)]"
                                     : "text-[var(--text-muted)]"
                                 }
-                                title="Slots occupés par passe de décodage ; + requêtes en attente d'un slot"
+                                title="Slots occupés ; + requêtes en attente d'un slot"
                               >
-                                {busySlots !== null ? `${busySlots.toFixed(1)}/${slots} slots` : "—"}
+                                {busySlots !== null ? `${formatDecimal(busySlots, 1)}/${slots} slots` : "—"}
                                 {deferred > 0 ? ` +${deferred}` : ""}
                               </span>
                             </div>
@@ -530,7 +538,7 @@ export function ModelsView({
                       </td>
 
                       {/* Inline Enable Switch */}
-                      <td className="px-4 py-3 text-center">
+                      <td className="px-3 py-3 text-center">
                         <div className="inline-flex justify-center">
                           <Switch
                             size="sm"
@@ -543,7 +551,7 @@ export function ModelsView({
                       </td>
 
                       {/* Restrained Neutral Actions */}
-                      <td className="px-4 py-3 whitespace-nowrap">
+                      <td className="px-3 py-3 whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1">
                           {isLoaded ? (
                             <Button
@@ -632,6 +640,7 @@ export function ModelsView({
           </table>
         </div>
       </section>
+      {models.length > 0 && <ModelComparison refreshTick={refreshTick} known={knownIds} />}
       </>
       )}
 

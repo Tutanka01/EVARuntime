@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   api,
   ApiError,
@@ -11,7 +11,9 @@ import { Button } from "./components/Button";
 import { hasOpenLayer } from "./components/Modal";
 import type { GatewayStatus } from "./types/api";
 import { AuthGate } from "./components/AuthGate";
-import { Layout, type RouteId } from "./components/Layout";
+import { Layout } from "./components/Layout";
+import { registerModels } from "./components/charts/palette";
+import { parseRoute, routeHref, useHash, type RouteId } from "./lib/urlState";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/Toast";
 import { CommandPalette } from "./components/CommandPalette";
 import { OverviewView } from "./views/OverviewView";
@@ -19,25 +21,13 @@ import { ModelsView } from "./views/ModelsView";
 import { UsersView } from "./views/UsersView";
 import { UsageView } from "./views/UsageView";
 import { SystemView } from "./views/SystemView";
+import { LiveView } from "./views/LiveView";
+import { PerformanceView } from "./views/PerformanceView";
+import { CapacityView } from "./views/CapacityView";
+import { ReliabilityView } from "./views/ReliabilityView";
+import type { ViewProps } from "./views/viewProps";
 
 const THEME_STORAGE_KEY = "eva_theme";
-
-const VALID_ROUTES: readonly RouteId[] = [
-  "overview",
-  "models",
-  "users",
-  "usage",
-  "system",
-] as const;
-
-function parseHashRoute(): RouteId {
-  // « #/models/<id> » : la route est le premier segment, la suite appartient à la vue.
-  const raw = window.location.hash.replace(/^#\/?/, "").split("?")[0]?.split("/")[0] ?? "";
-  if ((VALID_ROUTES as readonly string[]).includes(raw)) {
-    return raw as RouteId;
-  }
-  return "overview";
-}
 
 function loadInitialTheme(): "dark" | "light" {
   try {
@@ -54,7 +44,7 @@ function loadInitialTheme(): "dark" | "light" {
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(loadInitialTheme);
-  const [route, setRoute] = useState<RouteId>(parseHashRoute);
+  const route = parseRoute(useHash());
   const [authed, setAuthed] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -70,8 +60,8 @@ export function App() {
   const [commandOpen, setCommandOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Apply theme class on <html>
-  useEffect(() => {
+  // Avant l'affichage : les graphes lisent les couleurs du thème dans la foulée.
+  useLayoutEffect(() => {
     const root = document.documentElement;
     if (theme === "dark") {
       root.classList.add("dark");
@@ -90,10 +80,13 @@ export function App() {
     if (!window.location.hash) {
       window.location.hash = "#/overview";
     }
-    const onHashChange = () => setRoute(parseHashRoute());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  // Un modèle garde sa couleur partout : attribuée dans l'ordre du registre.
+  const modelIds = status?.models.map((m) => m.id).join("\n");
+  useMemo(() => {
+    if (modelIds) registerModels(modelIds.split("\n"));
+  }, [modelIds]);
 
   // Global Cmd+K / Ctrl+K command palette shortcut
   useEffect(() => {
@@ -110,8 +103,7 @@ export function App() {
   }, [authed]);
 
   const navigate = useCallback((next: RouteId) => {
-    window.location.hash = `#/${next}`;
-    setRoute(next);
+    window.location.hash = routeHref(next);
   }, []);
 
   const notify = useCallback((kind: ToastKind, message: string) => {
@@ -270,11 +262,12 @@ export function App() {
     );
   }
 
+  const viewProps: ViewProps = { theme, refreshTick, onNotify: notify, status };
+
   return (
     <>
       <Layout
         route={route}
-        onNavigate={navigate}
         theme={theme}
         onToggleTheme={toggleTheme}
         onLock={handleLock}
@@ -287,11 +280,15 @@ export function App() {
         {route === "overview" && (
           <OverviewView
             status={status}
-            theme={theme}
             refreshTick={refreshTick + pollTick}
-            onNavigateModels={() => navigate("models")}
+            onRefreshStatus={refreshStatus}
+            onNotify={notify}
           />
         )}
+        {route === "live" && <LiveView {...viewProps} />}
+        {route === "performance" && <PerformanceView {...viewProps} />}
+        {route === "capacity" && <CapacityView {...viewProps} />}
+        {route === "reliability" && <ReliabilityView {...viewProps} />}
         {route === "models" && (
           <ModelsView
             status={status}

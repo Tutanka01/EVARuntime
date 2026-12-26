@@ -26,6 +26,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 from bootstrap.gguf_meta import GgufHeader
+from model_registry import DRAFT_CAPABLE_SPEC_TYPES
 
 from . import compat
 from .drafts import MAX_USEFUL_RATIO, AdvancedOption, DraftCandidate, families_for
@@ -63,7 +64,7 @@ _MIN_DRAFTS = 50
 _GAIN_BREAK_EVEN = 1.0
 _GAIN_CLEAR = 1.05
 # Types dont draft_max règle le nombre de tokens proposés par passe.
-_DRAFTING_TYPES = ("draft", "mtp", "eagle3", "dflash")
+_DRAFTING_TYPES = ("draft", "mtp", "eagle3", "dflash", "dflash2")
 
 # Point de départ pour un draft séparé : assez pour profiter d'une bonne
 # acceptation, borné pour ne pas gaspiller la cible quand elle chute.
@@ -782,8 +783,9 @@ def rule_parallel(ctx: Context) -> list[Finding]:
         "throughput.slots", "throughput", severity,
         title,
         f"{head} Avec {max(target, parallel)} slots et un cache KV partagé (kv_unified), elles "
-        "avancent ensemble ; la mémoire du cache ne change pas, seuls les buffers de calcul "
-        "grossissent un peu.",
+        "démarrent sans attendre, mais se partagent le calcul : chacune avance moins vite, et le "
+        "débit total peut n'augmenter que de peu. La mémoire du cache ne change pas, seuls les "
+        "buffers de calcul grossissent un peu.",
         confidence,
         patch=_llama(**change),
         action=dict(_AB_TEST),
@@ -859,10 +861,19 @@ def rule_prompt_heavy(ctx: Context) -> list[Finding]:
 
 # ── Speculative decoding ──────────────────────────────────────────────────────
 
+_LOCAL_HEAD_LABELS = {
+    "mtp": "Tête MTP compagnon",
+    "eagle3": "Tête EAGLE-3",
+    "dflash": "Tête DFlash",
+    "dflash2": "Tête DFlash 2",
+}
+
+
 def rule_draft_configured(ctx: Context) -> list[Finding]:
-    if ctx.spec_type != "draft":
-        return []
     spec = ctx.speculative or {}
+    has_external_draft = bool(spec.get("draft_path")) and ctx.spec_type in DRAFT_CAPABLE_SPEC_TYPES
+    if not has_external_draft:
+        return []
     target, draft = ctx.header, ctx.draft_header
     if target is None:
         return []
@@ -875,44 +886,56 @@ def rule_draft_configured(ctx: Context) -> list[Finding]:
             "computed",
         )]
     out: list[Finding] = []
-    verdict = compat.check(target.tokenizer, draft.tokenizer)
-    if verdict.status == "incompatible":
-        out.append(Finding(
-            "acceleration.draft_incompatible", "acceleration", "blocker",
-            "Le draft n'a pas le vocabulaire de la cible",
-            "llama-server refusera de démarrer avec ce draft : " + " ; ".join(verdict.reasons),
-            "computed",
-            patch={"speculative": None},
-            evidence=verdict.to_dict(),
-            docs=DOCS_SPECULATIVE,
-        ))
-        return out
-    if verdict.status == "unknown":
-        out.append(Finding(
-            "acceleration.draft_unverified", "acceleration", "warning",
-            "Compatibilité du draft non vérifiable",
-            " ; ".join(verdict.reasons) or "Vocabulaire absent d'un des en-têtes.",
-            "computed",
-            evidence=verdict.to_dict(),
-        ))
-    ratio = draft.file_size / target.file_size if target.file_size else 0.0
-    if ratio > MAX_USEFUL_RATIO:
-        out.append(Finding(
-            "acceleration.draft_too_big", "acceleration", "warning",
-            f"Draft trop gros ({_pct(ratio)} de la cible)",
-            "Chaque token proposé coûte une passe du draft : au-delà d'environ un quart de la "
-            "taille de la cible, le gain disparaît. Un draft 10 à 20 fois plus petit est la règle.",
-            "computed",
-            evidence={"size_ratio": round(ratio, 3)},
-        ))
-    if spec.get("draft_cache_type_k") is None and spec.get("draft_cache_type_v") is None:
+    if ctx.spec_type == "draft":
+        verdict = compat.check(target.tokenizer, draft.tokenizer)
+        if verdict.status == "incompatible":
+            out.append(Finding(
+                "acceleration.draft_incompatible", "acceleration", "blocker",
+                "Le draft n'a pas le vocabulaire de la cible",
+                "llama-server refusera de démarrer avec ce draft : " + " ; ".join(verdict.reasons),
+                "computed",
+                patch={"speculative": None},
+                evidence=verdict.to_dict(),
+                docs=DOCS_SPECULATIVE,
+            ))
+            return out
+        if verdict.status == "unknown":
+            out.append(Finding(
+                "acceleration.draft_unverified", "acceleration", "warning",
+                "Compatibilité du draft non vérifiable",
+                " ; ".join(verdict.reasons) or "Vocabulaire absent d'un des en-têtes.",
+                "computed",
+                evidence=verdict.to_dict(),
+            ))
+        ratio = draft.file_size / target.file_size if target.file_size else 0.0
+        if ratio > MAX_USEFUL_RATIO:
+            out.append(Finding(
+                "acceleration.draft_too_big", "acceleration", "warning",
+                f"Draft trop gros ({_pct(ratio)} de la cible)",
+                "Chaque token proposé coûte une passe du draft : au-delà d'environ un quart de la "
+                "taille de la cible, le gain disparaît. Un draft 10 à 20 fois plus petit est la règle.",
+                "computed",
+                evidence={"size_ratio": round(ratio, 3)},
+            ))
+    dk_cur, dv_cur = spec.get("draft_cache_type_k"), spec.get("draft_cache_type_v")
+    if (
+        (dk_cur is None or dk_cur in _FULL_PRECISION)
+        and (dv_cur is None or dv_cur in _FULL_PRECISION)
+        and (ctx.plan is None or ctx.plan.draft_kv is not None)
+    ):
         dk, dv = _draft_cache(ctx)
         patch = {"speculative": {**spec, "draft_cache_type_k": dk, "draft_cache_type_v": dv}}
+        cur_label = f"{dk_cur or 'f16'}/{dv_cur or 'f16'}"
+        title = (
+            "Le cache KV du draft est en f16"
+            if cur_label == "f16/f16"
+            else f"Le cache KV du draft est en {cur_label}"
+        )
         out.append(Finding(
             "acceleration.draft_kv_f16", "acceleration", "opportunity",
-            "Le cache KV du draft est en f16",
+            title,
             f"llama.cpp donne au draft autant de contexte que la cible ({_tokens(int(ctx.p('ctx_size', 0)))} "
-            "tokens) mais garde son cache en f16, quel que soit celui de la cible. En "
+            f"tokens) mais garde son cache en {cur_label}, quel que soit celui de la cible. En "
             f"{dk}/{dv}, il occupe deux fois moins ; la cible vérifiant chaque token proposé, "
             "la sortie ne change pas.",
             "computed",
@@ -1070,21 +1093,33 @@ def rule_speculative_options(ctx: Context) -> list[Finding]:
     header = ctx.header
     out: list[Finding] = []
     dk, dv = _draft_cache(ctx)
-    if header.has_mtp:
-        out.append(_mtp_finding(header))
     useful = [d for d in ctx.local_drafts if d.useful]
+    # Si la cible déclare `nextn_predict_layers` sans embarquer de tenseurs MTP et
+    # qu'un fichier MTP compagnon est déjà sur disque (ex. NemoChonk), proposer le
+    # compagnon plutôt qu'un bloc `mtp` sans `draft_path`.
+    has_embedded_mtp = bool(header.tensors and header.tensors.mtp_tensor_count > 0)
+    has_companion_mtp = any(d.spec_type == "mtp" for d in useful)
+    if header.has_mtp and (has_embedded_mtp or not has_companion_mtp):
+        out.append(_mtp_finding(header))
     if useful:
         best = useful[0]
         checked = "vérifié" if best.compat.confidence == "verified" else "vérifié en partie"
+        head_label = _LOCAL_HEAD_LABELS.get(best.spec_type)
+        title = (
+            f"{head_label} déjà sur disque : {best.label}"
+            if head_label
+            else f"Draft compatible déjà sur disque : {best.label}"
+        )
+        draft_max = MTP_DRAFT_MAX if best.spec_type == "mtp" else _DRAFT_MAX_START
         out.append(Finding(
             "acceleration.local_draft", "acceleration", "opportunity",
-            f"Draft compatible déjà sur disque : {best.label}",
+            title,
             f"{_gb(best.size_bytes / GIB)}, {_pct(best.size_ratio)} de la cible ; vocabulaire "
             f"{checked}. Le draft propose plusieurs tokens que la cible valide en une passe : "
             "le gain dépend du taux d'acceptation, mesuré ensuite.",
             "computed",
             patch={"speculative": {
-                "type": "draft", "draft_path": best.path, "draft_max": _DRAFT_MAX_START,
+                "type": best.spec_type, "draft_path": best.path, "draft_max": draft_max,
                 "draft_cache_type_k": dk, "draft_cache_type_v": dv,
             }},
             evidence={"candidates": [d.to_dict() for d in useful[:3]]},

@@ -76,7 +76,7 @@ vers `evaruntime`.
 | | `eva runtime rollback` | revient à la release `previous` après vérification de `LLAMA_SERVER_MIN_BUILD` et des flags de tous les modèles enregistrés, puis redémarre et vérifie `/health` |
 | Modèles | `eva models list` | catalogue approuvé et modèles installés hors catalogue : taille, estimation mémoire, licence, adéquation à l'hôte, état |
 | | `eva models pull ID [--yes] [--vision\|--no-vision]` | licence, téléchargement vérifié, premier token, activation. `ID` : identifiant du catalogue, ou dépôt Hugging Face `org/nom[:quantisation]` ([garanties et limites](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; projecteur vision (mmproj) du dépôt proposé, installé d'office sans terminal |
-| Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` |
+| Service | `eva start`, `eva stop`, `eva restart` | pilote systemd ou launchd ; `start` et `restart` attendent `/health` ; `stop` et `restart` laissent jusqu'à 5 min aux réponses en cours |
 | | `eva status` | service, `/health`, `/ready`, runtime, budget VRAM, registre ([§4](#registre-des-modèles-cli)) |
 | | `eva logs [-f] [-n N]` | journal du service (100 lignes par défaut) |
 | Utilisateurs et clés | `eva add-user`, `list-users`, `disable-user`, `enable-user`, `anonymize-user`, `merge-smoke-users` | [§2](#2-gestion-des-utilisateurs) |
@@ -442,23 +442,42 @@ aucune dépendance réseau externe) accessible depuis le réseau privé autoris�
 Connexion avec l'`ADMIN_SECRET`. Le token est conservé dans `sessionStorage` uniquement
 et détruit à la fermeture de l'onglet ou au clic sur **Verrouiller**.
 
-**Vues et fonctionnalités principales :**
-- **Overview** : requêtes et tokens 24 h, latences P50/P95/P99, budget VRAM (déclaré vs mesuré `nvidia-smi` + drift), débit live agrégé (`tok/s`), graphiques trafic/tokens et statuts HTTP.
-- **Models & Tuning Studio** :
-  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), `tok/s` en direct, occupation des slots (`busy_slots_per_decode` / `parallel`) et requêtes en attente, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
+**Vues :**
+
+| Groupe | Vue | Question à laquelle elle répond |
+|--------|-----|---------------------------------|
+| Pilotage | Vue d'ensemble | Tout va-t-il bien ? Indicateurs 24 h face à la veille, points d'attention avec leur action |
+| Pilotage | Direct | Que fait la machine maintenant ? Débit réel, slots un par un, file, GPU, mémoire, historique de 15 min à 30 j |
+| Analyse | Performance | Où passe le temps ? Premier token et durée (p50/p95/p99), vitesse, phases, cache, effet d'un changement de réglage |
+| Analyse | Capacité | Faut-il plus de slots ? Simultanéité, attente, vitesse selon la charge, heures chargées, taille face au contexte |
+| Analyse | Fiabilité | Qu'est-ce qui échoue ? Codes HTTP, refus par raison, abandons, présence en mémoire, journal des incidents |
+| Analyse | Trafic & requêtes | Qui utilise quoi ? Volumes, consommateurs, routes, tailles, et le journal de chaque requête |
+| Gestion | Modèles | Registre, comparaison mesurée, diagnostic et réglage |
+| Gestion | Utilisateurs & clés | Comptes, quotas, clés, et la fiche de chacun |
+| Infrastructure | Système | Installation, machine, base, disques, runtime, cluster |
+
+- **Ce qui appartient à un utilisateur est dans sa fiche** (`#/users/<nom>`) : synthèse, expérience comparée à tous les comptes, refus et erreurs, usage, projection du quota, santé des clés, requêtes. Les autres vues sont globales.
+- **Détail d'une requête** : ouvrir une ligne du journal montre sa chronologie (file, slot, prompt, génération), les requêtes simultanées (sans identité) et l'écart aux médianes du modèle. Aucun contenu de prompt n'est enregistré.
+- **Filtres dans l'URL** (`#/performance?period=7d&model=<id>`) : un lien copié rouvre la même vue. Période et modèle suivent d'une vue d'analyse à l'autre.
+- **Chaque graphique** a sa définition (icône *i*), son tableau équivalent et son export CSV. Cliquer un intervalle ouvre les requêtes correspondantes.
+- Une mesure absente s'affiche « — », jamais zéro. Les requêtes antérieures à la mise à jour n'ont pas toutes les mesures.
+
+**Gestion des modèles, des comptes et du système :**
+- **Modèles** :
+  - État live de chaque modèle (`READY`, `LOADING`, `UNLOADED`), débit total en direct (`tok/s`), slots occupés et requêtes en attente, badge Speculative Decoding (`MTP`, `Draft`, `N-gram`).
   - **Diagnostic par modèle** (bouton *Diagnostic*, ou `#/models/<id>`, [détails](#diagnostic-et-conseils-par-modèle)) : ce qui bloque, ce qui est à corriger et ce qui peut être gagné, chaque conseil avec son diff de configuration, son effet mémoire et un bouton *Appliquer* ; empreinte mémoire poste par poste contre le budget ; recherche de drafts compatibles sur disque et sur Hugging Face, vérifiés avant tout téléchargement.
-  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, défauts de sampling) et du **Speculative Decoding** (`mtp`, `draft` avec `draft_path`/`draft_sha256`, `ngram-*`), plus aperçu en direct de la commande `llama-server`. Le réglage `cache_ram_mib` et les types `eagle3`/`dflash` se déclarent dans `models.yaml` ou par l'API ; la console ne les propose pas encore.
+  - **Ajout et édition complète** (`POST /admin/models` et `PATCH /admin/models/{id}`) : inspection GGUF en 1 clic (`POST /admin/models/inspect`), sélecteur de fichiers dans `ALLOWED_MODEL_DIRS` (`GET /admin/models/files`), **3 profils matériels** (*Équilibré*, *Vitesse Max & Agents*, *Qualité & Long Contexte*), réglage complet de `llama_params` (`kv_unified`, `jinja`, `reasoning_format`, `slot_prompt_similarity`, `n_cpu_moe`, `cache_ram_mib`, défauts de sampling) et du **Speculative Decoding** (`mtp` intégré ou avec `draft_path` compagnon, `draft`, `eagle3`, `dflash`, `dflash2`, `ngram-*`), plus aperçu en direct de la commande `llama-server`.
   - **Hugging Face** ([détails](#télécharger-un-modèle-depuis-hugging-face)) : un dépôt `org/nom`, et chaque quantisation est estimée avant tout téléchargement (mémoire au contexte choisi, contexte max dans le budget, ★ conseillée), puis téléchargée en tâche de fond (avancement, annulation, reprise) et enregistrée désactivée.
   - **Performance** (carte de l'espace de travail du modèle, [détails](#mesure-de-performance-et-labo)) : *Mesurer* exécute une charge déterministe sur la configuration servie, sans couper le service ; *Optimiser* compare des réglages llama.cpp en exclusivité et recommande le plus rapide, avec son gain mesuré et un bouton *Appliquer*. Les mesures survivent aux redémarrages. L'historique détaillé garde la **calibration VRAM** (pic mesuré + 10 %, appliqué en 1 clic). Si le modèle ne démarre pas, le job (comme `POST /admin/models/{id}/load`) donne la cause relevée dans la sortie de llama-server, chemins et URL masqués ; les clients `/v1` ne reçoivent que le message générique.
-- **Users & API Keys** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
-- **Usage & Analytics** : journal filtrable, résumé par utilisateur et export CSV local.
-- **System, Hardware & Cluster** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), carte **Runtime llama.cpp** (mode local uniquement : release servie `current`, précédente `previous`, build annoncé, dernière release officielle via `GET /admin/runtime/latest`, suivi en direct des étapes et actions *Mettre à jour* / *Revenir à la précédente* si l'unité `evaruntime-runtime-update.path` est active — sinon la commande CLI équivalente est affichée), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
+- **Utilisateurs & clés** : création/édition d'utilisateurs, suivi des quotas, génération de clés API (révélation unique), révocation immédiate et anonymisation RGPD.
+- **Trafic & requêtes** : volet *Décompte par dates et exports* pour le journal quotidien, le résumé par utilisateur et leurs CSV.
+- **Système** : inventaire matériel (`GET /admin/system/hardware`), readiness détaillée (`/ready`), carte **Runtime llama.cpp** (mode local uniquement : release servie `current`, précédente `previous`, build annoncé, dernière release officielle via `GET /admin/runtime/latest`, suivi en direct des étapes et actions *Mettre à jour* / *Revenir à la précédente* si l'unité `evaruntime-runtime-update.path` est active — sinon la commande CLI équivalente est affichée), nœuds cluster (`/admin/cluster` : requêtes en vol, version d'agent, état *En drain* puis *Vidé*, actions *Drainer* / *Reprendre* [détails](#cluster--nœuds-drain-et-maintenance)), file d'attente de capacité (locale ou cluster) et déchargement global. En cluster, l'espace de travail d'un modèle règle aussi `pin_to_node` (carte *Placement* : un nœud ou *Automatique*).
 
-La console se rafraîchit automatiquement toutes les **30 secondes** (et dispose d'un thème clair/sombre).
+La console se rafraîchit toutes les **15 secondes** quand son onglet est visible, la vue Direct toutes les **5 secondes** (avec pause). Thème clair ou sombre.
 
 ### Télécharger un modèle depuis Hugging Face
 
-Depuis la console (**Modèles & Tuning → Hugging Face**) ou par l'API. Les
+Depuis la console (**Modèles → Hugging Face**) ou par l'API. Les
 garanties et les limites sont celles de `eva models pull`
 ([détails](deployment.md#un-modèle-hors-catalogue-dépôt-hugging-face)) ; les
 différences propres à la console sont décrites
@@ -575,8 +594,11 @@ tokenizer, mêmes BOS/EOS, au plus 128 tokens d'écart, texte identique à parti
 token 5. Le conseiller applique cette règle sur les en-têtes GGUF : les fichiers
 de `ALLOWED_MODEL_DIRS` (sans les projecteurs ni les shards suivants), et, pour
 Hugging Face, l'en-tête lu à distance par plages, avant tout téléchargement. Un
-draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Les
-dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
+draft utile pèse moins de 25 % de la cible ; l'idéal est autour de 1/15. Chaque
+candidat local porte aussi son `spec_type` (`draft`, `mtp` compagnon, `eagle3`,
+`dflash` ou `dflash2`) déduit de l'en-tête et du nom de fichier, pour que
+l'application et la console sélectionnent le bon `--spec-type` côté llama-server.
+Les dépôts proposés par défaut sont ceux des éditeurs (Qwen, Google, Mistral) ;
 aucune conversion de tiers n'est retenue d'office.
 
 **Au-delà des familles connues.** La recherche sur Hugging Face part de trois
@@ -1259,10 +1281,11 @@ curl -s "$GW/admin/usage?username=alice&from_date=2025-03-01&to_date=2025-03-31"
 `GET /admin/usage/daily` accepte les mêmes filtres que le journal (`username`,
 `from_date`, `to_date`) et renvoie une ligne par jour UTC et par modèle :
 `day`, `model`, `request_count`, `prompt_tokens`, `completion_tokens`,
-`total_tokens`, `error_count` (statut HTTP renseigné et différent de 200, comme
-au dashboard). Il n'a pas de limite de lignes, contrairement au journal : c'est
-lui qui alimente les graphiques de la vue *Usage & Exports* de la console. Les
-jours sans requête sont absents de la réponse.
+`total_tokens`, `error_count` (statut HTTP renseigné, ni `200` ni `499` — les
+abandons clients sont exclus, comme dans les autres rapports). Il n'a pas de
+limite de lignes, contrairement au journal : c'est lui qui alimente le décompte
+par jour et modèle de la vue *Trafic & requêtes* de la console. Les jours sans
+requête sont absents de la réponse.
 
 ```bash
 curl -s "$GW/admin/usage/daily?from_date=2025-03-01&to_date=2025-03-31" \
@@ -1271,8 +1294,8 @@ curl -s "$GW/admin/usage/daily?from_date=2025-03-01&to_date=2025-03-31" \
 
 ### Statistiques d'un utilisateur
 
-Dans la console, un clic sur un utilisateur (vue *Utilisateurs & Clés*, tableaux
-de *Usage & Exports*, ou palette `⌘K`) ouvre sa page `#/users/<nom>` : quota et
+Dans la console, un clic sur un utilisateur (vue *Utilisateurs & clés*, tableaux
+de *Trafic & requêtes*, ou palette `⌘K`) ouvre sa page `#/users/<nom>` : quota et
 débit du moment, puis, pour la période choisie, tokens, requêtes, taux d'erreur,
 pic de débit, latence et vitesse, courbe, modèles, clés, codes HTTP, rythme
 hebdomadaire et journal. Un clic sur une barre ouvre la journée heure par heure.
@@ -1294,17 +1317,23 @@ l'historique conservé, jusqu'à aujourd'hui). À savoir pour lire la réponse :
 |-------|------------|
 | `series` | Une ligne par heure jusqu'à deux jours, par jour au-delà (`bucket`). Les tranches sans requête sont absentes |
 | `previous` | Mêmes compteurs sur la période précédente, **à durée écoulée égale** : la journée en cours est comparée à la veille à la même heure. `null` sans `from_date`, ou si `USAGE_RETENTION_DAYS` a pu purger une partie de cette période |
-| `error_count` | Statut HTTP renseigné et différent de 200, comme les autres rapports |
+| `error_count` | Statut HTTP renseigné, ni `200` ni `499` (client parti avant la fin), comme les autres rapports |
 | `duration_ms`, `ttft_ms` | Percentiles exacts (p50, p95, p99) des seules requêtes réussies. `ttft_ms` (premier token) n'existe qu'en streaming |
 | `tokens_per_second`, `cache_hit_ratio` | Calculés sur les seules requêtes où llama.cpp a rapporté la mesure, sinon `null` |
 | `rate.peak_rpm` | Plus grand nombre de requêtes arrivées sur 60 secondes glissantes, la fenêtre du limiteur, comparé à la limite **actuelle** |
 | `rate.current_rpm` | Fenêtre du limiteur à l'instant de l'appel (mémoire de la gateway, remise à zéro au redémarrage) |
 | `quota` | Toujours sur 30 jours glissants, quelle que soit la période. `in_flight_tokens` : réservations des requêtes en cours |
 | `heatmap` | `weekday` de 0 (lundi) à 6 (dimanche), `hour` en UTC |
+| `insights` | Expérience vécue : attente, vitesse et premier token dans le temps, décomposition des phases, refus par raison, raisons de fin, routes, tailles ; `fleet` donne les médianes de tous les utilisateurs pour comparer |
 
-> Une requête refusée par la limite de débit, ou par un quota déjà épuisé à son
-> arrivée, reçoit un `429` **sans ligne dans `usage_log`** : ces refus ne figurent
-> dans aucun rapport d'usage. Un pic de débit égal à la limite en est l'indice.
+> Une requête refusée avant le modèle (limite de débit, quota déjà épuisé à son
+> arrivée, file pleine…) reçoit un `429` ou `503` **sans ligne dans `usage_log`** :
+> elle n'apparaît donc pas dans `/admin/usage`, `/admin/usage/summary`,
+> `/admin/usage/daily` ni `status_codes`. Ces refus sont en revanche enregistrés
+> par minute dans la table `refusals` et exposés dans
+> `GET /admin/users/{username}/usage` (via `insights.refusals` et
+> `insights.series[].refused`) ainsi que dans `GET /admin/insights/reliability`
+> (vue *Fiabilité*).
 
 ### Exporter pour un tableur
 
@@ -1324,21 +1353,26 @@ w.writerows(data)
 
 ### Rétention / purge du journal d'usage
 
-**Rétention automatique (défaut) :** les entrées `usage_log` plus anciennes que
-`USAGE_RETENTION_DAYS` (365 par défaut, `0` = désactivé) sont supprimées au
-démarrage de la gateway puis toutes les 24 h — suppression seule, sans `VACUUM`,
-sans interruption de service. C'est la borne qui empêche une copie pseudonymisée
-de survivre indéfiniment ; elle complète la politique DEC-001 (l'anonymisation
-conserve l'usage agrégé, la rétention en borne la durée).
+**Rétention automatique (défaut) :** au démarrage de la gateway puis toutes les
+24 h, une passe de rétention supprime sans `VACUUM` et sans interruption de
+service :
+
+- les entrées `usage_log` et les refus agrégés (`refusals`) plus anciens que
+  `USAGE_RETENTION_DAYS` (365 par défaut, `0` = désactivé) ;
+- les relevés par minute de `telemetry_samples` plus anciens que
+  `TELEMETRY_RETENTION_DAYS` (30 par défaut, `0` = désactivé).
+
+C'est la borne qui empêche une copie pseudonymisée de survivre indéfiniment ;
+elle complète la politique DEC-001 (l'anonymisation conserve l'usage agrégé, la
+rétention en borne la durée).
 
 **Rendu d'espace disque (manuel, hors ligne) :** la suppression ne restitue pas
-l'espace disque. Utilisez la commande CLI `purge-usage` pour une passe avec
-`VACUUM` complet :
+l'espace disque. Utilisez la commande CLI `purge-usage` pour supprimer les
+entrées anciennes de `usage_log` et `refusals` puis exécuter un `VACUUM` complet :
 
 ```bash
-# Supprimer les entrées usage_log de plus de 365 jours + VACUUM
+# Supprimer les entrées usage_log et refusals de plus de 365 jours + VACUUM
 eva purge-usage --older-than-days 365
-# → « Purge terminée : N entrée(s) usage_log supprimée(s) (> 365 jours). »
 ```
 
 > **Attention :** le `VACUUM` verrouille la base pendant son exécution. Exécutez
@@ -1497,7 +1531,7 @@ Réglages associés (`gateway/.env`) :
 | Variable | Défaut | Rôle |
 |----------|--------|------|
 | `ADMIN_UNLOAD_DRAIN_TIMEOUT_SECONDS` | `5` | Attente max des requêtes actives sur une opération admin. `0` = refus immédiat si occupé. |
-| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25` | Attente max au SIGTERM. Le shutdown, lui, **force** après ce délai (la VRAM et les ports doivent être libérés avant que systemd ne tue le processus). |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECONDS` | `25` | Attente max à l'arrêt, après les 300 s laissées aux requêtes par uvicorn. Le shutdown, lui, **force** après ce délai (la VRAM et les ports doivent être libérés avant que systemd ne tue le processus). |
 | `SHUTDOWN_DRAIN_POLL_SECONDS` | `0.2` | Granularité de poll des deux drains. |
 
 ### Décharger tous les modèles
@@ -1644,10 +1678,11 @@ l'API admin (champ `speculative` de `POST /admin/models` et `PATCH /admin/models
 
 | `type` | Principe | VRAM en plus |
 |--------|----------|--------------|
-| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM…) | aucune |
+| `mtp` | Tête Multi-Token Prediction intégrée au GGUF (DeepSeek-V3, GLM, Qwen…) **ou** fichier compagnon optionnel (`draft_path`, ex. NemoChonk) | aucune (intégrée) ou celle du compagnon |
 | `draft` | Petit modèle GGUF séparé de la même famille (`draft_path`) | celle du draft |
 | `eagle3` | Tête EAGLE-3 convertie contre la cible (`draft_path`) ; `--spec-type draft-eagle3` | celle de la tête |
 | `dflash` | Tête DFlash convertie contre la cible (`draft_path`) ; `--spec-type draft-dflash` | celle de la tête |
+| `dflash2` | Tête DFlash 2 convertie contre la cible (`draft_path`) ; `--spec-type draft-dflash2` | celle de la tête |
 | `ngram-mod` | N-grammes du contexte ; config de référence de llama.cpp, idéale code et agents | aucune |
 | `ngram-simple` | N-grammes du contexte, version simple | aucune |
 | `ngram-cache` | Cache de n-grammes, **aucun réglage** (8 tokens draftés par étape) | aucune |
@@ -1663,16 +1698,18 @@ en 422 au lieu d'être ignoré en silence :
 | `draft_p_min` | 0.0 | `--spec-draft-p-min` | — | — |
 | `ngram_n` | null | — | `--spec-ngram-mod-n-match` (≤ 1024) | `--spec-ngram-simple-size-n` (≤ 1024) |
 | `ngram_m` | null | — | — | `--spec-ngram-simple-size-m` (≤ 1024) |
-| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft` seulement) | — | — |
+| `draft_cache_type_k` / `draft_cache_type_v` | null (f16) | `--spec-draft-type-k` / `-v` (`draft`, ou `mtp` avec `draft_path`) | — | — |
 
-Spécifiques à `draft`, `eagle3` et `dflash` : `draft_path` (obligatoire, dans
-`ALLOWED_MODEL_DIRS`), `draft_sha256` (attestation fail-closed, recommandée) et
-`draft_gpu_layers` (`--spec-draft-ngl`, défaut 999). La gateway émet
-`--spec-type draft-simple` pour `draft`, `draft-eagle3` pour `eagle3` et
-`draft-dflash` pour `dflash` : sans lui, llama-server charge le fichier **mais ne
+Spécifiques à `draft`, `eagle3`, `dflash` et `dflash2` (et optionnels sur `mtp`
+quand la tête est un fichier GGUF séparé) : `draft_path` (obligatoire hors `mtp`,
+dans `ALLOWED_MODEL_DIRS`), `draft_sha256` (attestation fail-closed, recommandée)
+et `draft_gpu_layers` (`--spec-draft-ngl`, défaut 999). La gateway émet
+`--spec-type draft-simple` pour `draft`, `draft-eagle3` pour `eagle3`,
+`draft-dflash` pour `dflash`, `draft-dflash2` pour `dflash2` et `draft-mtp` pour
+`mtp` : sans lui, llama-server charge le fichier **mais ne
 drafte jamais**.
 
-**Têtes EAGLE-3 et DFlash.** Elles se lancent comme dans
+**Têtes EAGLE-3, DFlash et DFlash 2.** Elles se lancent comme dans
 `docs/speculative.md` de llama.cpp au tag épinglé : le GGUF de la tête se passe par
 `--spec-draft-model` (`-md`), après conversion avec
 `convert_hf_to_gguf.py … --target-model-dir <cible HF>`, qui lui fait hériter du
@@ -1694,8 +1731,8 @@ propose pas avec un patch : il décrit la conversion, la déclaration reste manu
       draft_max: 64           # --spec-ngram-mod-n-max
 ```
 
-> **VRAM** : `mtp` et `ngram-*` n'ajoutent rien. Avec `draft`, `eagle3` ou
-> `dflash`, inclure l'empreinte du fichier chargé à part dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
+> **VRAM** : `mtp` intégré et `ngram-*` n'ajoutent rien. Avec `draft`, `eagle3`,
+> `dflash`, `dflash2` ou `mtp` avec `draft_path` externe, inclure l'empreinte du fichier chargé à part dans `vram_gb` : ses poids **et son cache KV**, dimensionné au
 > contexte de la cible (`ctx_size`), en f16 sauf `draft_cache_type_k/v` (pour une
 > tête, ce KV est estimé d'après son propre en-tête, sans mesure). Le
 > [diagnostic](#diagnostic-et-conseils-par-modèle) chiffre les deux.
@@ -1881,6 +1918,8 @@ suppression partielle. Voir
 ### Redémarrer le service
 
 ```bash
+# Les réponses en cours ont jusqu'à 5 min pour se terminer ; les nouvelles
+# requêtes sont refusées d'ici là (docs/deployment.md §11).
 # En local : arrêt propre et déchargement des modèles.
 # En cluster : arrêt de l'orchestrateur, modèles distants conservés chauds.
 sudo systemctl restart llm-gateway
@@ -2033,11 +2072,26 @@ curl -s "$GW/admin/status" \
 
 | Méthode | Route | Paramètres | Description |
 |---------|-------|------------|-------------|
-| `GET` | `/admin/metrics/overview` | — | KPIs globaux, latence (P50/P95/P99), état multi-modèles |
+| `GET` | `/admin/metrics/overview` | — | KPIs globaux, latence des réussites sur 24 h (P50/P95/P99), état multi-modèles |
 | `GET` | `/admin/metrics/timeseries` | `period=24h\|7d\|30d` | Série temporelle (requêtes, tokens, erreurs, latence) |
 | `GET` | `/admin/metrics/users` | `period=7d\|30d\|90d` | Statistiques par utilisateur avec quota |
 | `GET` | `/admin/metrics/status-codes` | `period=24h\|7d\|30d` | Distribution des codes HTTP |
 | `GET` | `/admin/metrics/llama` | — | Métriques llama-server en direct par model_id — retourne `{}` si aucun chargé |
+| `GET` | `/admin/telemetry/live` | — | Dernier relevé : débit réel, slots, file, GPU, machine, gateway |
+| `GET` | `/admin/telemetry/history` | `window=15m\|1h\|6h\|24h\|7d\|30d` | Courbes alignées (360 points au plus) et événements |
+| `GET` | `/admin/insights/overview` | — | Indicateurs 24 h face à la veille, points d'attention |
+| `GET` | `/admin/insights/performance` | `period=24h\|7d\|30d`, `model` | Premier token, vitesse, attente, phases, distributions |
+| `GET` | `/admin/insights/capacity` | `period`, `model`, `tz` | Simultanéité, vitesse selon la charge, heures chargées |
+| `GET` | `/admin/insights/reliability` | `period`, `model` | Issues, refus par raison, présence en mémoire, incidents |
+| `GET` | `/admin/insights/traffic` | `period`, `model`, `tz` | Volumes, routes, tailles, principaux consommateurs |
+| `GET` | `/admin/insights/models` | `period` | Comparaison des modèles |
+| `GET` | `/admin/insights/requests` | `period`, `from`, `to`, `model`, `username`, `endpoint`, `finish`, `status`, `min_duration_ms`, `q`, `sort`, `limit` (≤ 200), `offset` | Journal des requêtes chronométrées |
+| `GET` | `/admin/insights/requests/{request_id}` | — | Détail d'une requête et requêtes simultanées, sans identité |
+| `GET` | `/admin/insights/events` | `limit`, `kind`, `model`, `before` | Événements de tous les modèles |
+| `GET` | `/admin/insights/posture` | — | Stockage, clés à traiter, quotas proches, empreintes manquantes |
+
+`tz` est le nombre de minutes à ajouter à UTC pour obtenir l'heure locale (Paris
+en hiver : `60`). Définitions : [observability.md](observability.md#7-télémétrie-et-analyses-de-la-console).
 
 **Exemple — vue d'ensemble KPI :**
 

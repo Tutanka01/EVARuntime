@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Download, Loader2, Search, X } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { formatGb } from "../lib/format";
+import { formatDecimal, formatExactInt, formatGb } from "../lib/format";
 import type {
   AdviceFinding,
   AdvicePatch,
@@ -10,9 +10,11 @@ import type {
   HubPullJob,
   KvCacheType,
   ModelAdvice,
+  SpeculativeParams,
+  SpeculativeType,
 } from "../types/api";
 import { Badge, TechTag } from "./Badge";
-import { isDraftFileType } from "../lib/llamaCmd";
+import { isDraftCapableType, SPEC_TUNABLES } from "../lib/llamaCmd";
 import { Button } from "./Button";
 import { Modal } from "./Modal";
 import { ProgressBar } from "./ProgressBar";
@@ -21,6 +23,29 @@ import { ProgressBar } from "./ProgressBar";
 // hérite du contexte de la cible au chargement.
 const DRAFT_PULL_CTX = 4096;
 const DRAFT_MAX_START = 8;
+const MTP_DRAFT_MAX_START = 3;
+
+const SPEC_TYPE_LABELS: Record<SpeculativeType, string> = {
+  mtp: "MTP",
+  draft: "Modèle draft",
+  eagle3: "EAGLE-3",
+  dflash: "DFlash",
+  dflash2: "DFlash 2",
+  "ngram-mod": "N-gram Mod",
+  "ngram-simple": "N-gram Simple",
+  "ngram-cache": "N-gram Cache",
+};
+
+const CANDIDATE_TYPE_TAG: Partial<Record<NonNullable<DraftCandidate["spec_type"]>, string>> = {
+  mtp: "MTP",
+  eagle3: "EAGLE-3",
+  dflash: "DFlash",
+  dflash2: "DFlash 2",
+};
+
+function fileBasename(path: string): string {
+  return path.split("/").pop() || path;
+}
 
 type Notify = (kind: "success" | "error" | "warning" | "info", msg: string) => void;
 
@@ -60,29 +85,128 @@ function draftCache(type: KvCacheType): KvCacheType {
   return FULL_PRECISION.has(type) ? "q8_0" : type;
 }
 
-function draftPatch(path: string, advice: ModelAdvice): AdvicePatch {
-  return {
-    speculative: {
-      type: "draft",
-      draft_path: path,
-      draft_max: DRAFT_MAX_START,
-      draft_cache_type_k: draftCache(advice.config.llama_params.cache_type_k),
-      draft_cache_type_v: draftCache(advice.config.llama_params.cache_type_v),
-    },
+function draftPatch(
+  path: string,
+  advice: ModelAdvice,
+  specType: NonNullable<DraftCandidate["spec_type"]> = "draft"
+): AdvicePatch {
+  const current = advice.config.speculative;
+  const sameType = current?.type === specType;
+  const tunables = SPEC_TUNABLES[specType];
+  const next: Partial<SpeculativeParams> = {
+    type: specType,
+    draft_path: path,
+    draft_max:
+      sameType && current?.draft_max != null
+        ? current.draft_max
+        : specType === "mtp"
+          ? MTP_DRAFT_MAX_START
+          : DRAFT_MAX_START,
+    draft_cache_type_k:
+      sameType && current?.draft_cache_type_k
+        ? current.draft_cache_type_k
+        : draftCache(advice.config.llama_params.cache_type_k),
+    draft_cache_type_v:
+      sameType && current?.draft_cache_type_v
+        ? current.draft_cache_type_v
+        : draftCache(advice.config.llama_params.cache_type_v),
   };
+  // Changement de fichier au sein du même mode : on conserve les réglages
+  // compatibles mais jamais draft_sha256 (qui attestait l'ancien fichier).
+  if (sameType && current) {
+    if (tunables.draft_min && current.draft_min) next.draft_min = current.draft_min;
+    if (tunables.draft_p_min && current.draft_p_min) next.draft_p_min = current.draft_p_min;
+    if (current.draft_gpu_layers != null) next.draft_gpu_layers = current.draft_gpu_layers;
+  }
+  return { speculative: next };
+}
+
+function ActiveSpecBanner({
+  spec,
+  advice,
+  busy,
+  onDisable,
+}: {
+  spec: Partial<SpeculativeParams>;
+  advice: ModelAdvice;
+  busy: boolean;
+  onDisable: () => void;
+}) {
+  if (!spec.type) return null;
+  const type = spec.type;
+  const tunables = SPEC_TUNABLES[type];
+  const modeLabel =
+    type === "mtp"
+      ? spec.draft_path
+        ? "MTP (fichier compagnon)"
+        : "MTP (tête intégrée)"
+      : SPEC_TYPE_LABELS[type];
+  const details: string[] = [];
+  if (tunables.draft_max) details.push(`n-max ${spec.draft_max ?? 16}`);
+  if (tunables.draft_min && spec.draft_min) details.push(`n-min ${spec.draft_min}`);
+  if (tunables.draft_p_min && spec.draft_p_min) details.push(`p-min ${spec.draft_p_min}`);
+  if (tunables.ngram_n && spec.ngram_n != null) details.push(`n ${spec.ngram_n}`);
+  if (tunables.ngram_m && spec.ngram_m != null) details.push(`m ${spec.ngram_m}`);
+  if (spec.draft_path) {
+    details.push(`cache KV ${spec.draft_cache_type_k ?? "f16"}/${spec.draft_cache_type_v ?? "f16"}`);
+  }
+  if (advice.draft_gguf?.file_size_gb) {
+    details.push(formatGb(advice.draft_gguf.file_size_gb, 2));
+  }
+  if (advice.live?.speculative_mean_accepted != null) {
+    details.push(`${formatDecimal(advice.live.speculative_mean_accepted, 1, 1)} tok/passe`);
+  }
+  if (advice.live?.speculative_drafts_total != null && advice.live.speculative_drafts_total > 0) {
+    details.push(`${formatExactInt(advice.live.speculative_drafts_total)} prop.`);
+  }
+  return (
+    <div className="rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone="accent" dot>En service</Badge>
+            <span className="text-xs font-medium text-[var(--text-primary)]">{modeLabel}</span>
+          </div>
+          {spec.draft_path && (
+            <div
+              className="font-mono text-[11.5px] text-[var(--text-primary)] break-all"
+              title={spec.draft_path}
+            >
+              {fileBasename(spec.draft_path)}
+            </div>
+          )}
+          {details.length > 0 && (
+            <div className="text-[11px] font-mono text-[var(--text-secondary)]">
+              {details.join(" · ")}
+            </div>
+          )}
+        </div>
+        <Button variant="secondary" size="xs" disabled={busy} onClick={onDisable}>
+          <X className="w-3 h-3" />
+          <span>Désactiver</span>
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function CandidateRow({
   c,
+  active = false,
   action,
 }: {
   c: DraftCandidate;
+  active?: boolean;
   action: React.ReactNode;
 }) {
+  const typeTag = c.spec_type ? CANDIDATE_TYPE_TAG[c.spec_type] : undefined;
   return (
-    <tr className="align-top">
-      <td className="py-2 pr-3">
-        <div className="font-mono text-[11.5px] text-[var(--text-primary)] break-all">{c.label}</div>
+    <tr className={`align-top ${active ? "bg-[var(--accent-soft)]" : ""}`}>
+      <td className="py-2 pr-3 pl-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-[11.5px] text-[var(--text-primary)] break-all">{c.label}</span>
+          {typeTag && <TechTag highlight>{typeTag}</TechTag>}
+        </div>
         {c.provenance && (
           <div className="mt-0.5" title={PROVENANCE[c.provenance].title}>
             <Badge tone={c.provenance === "discovered" ? "info" : "neutral"}>
@@ -100,7 +224,7 @@ function CandidateRow({
         {formatGb(c.size_gb, 2)}
       </td>
       <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
-        {(c.size_ratio * 100).toFixed(c.size_ratio < 0.1 ? 1 : 0)} %
+        {formatDecimal(c.size_ratio * 100, c.size_ratio < 0.1 ? 1 : 0, c.size_ratio < 0.1 ? 1 : 0)} %
       </td>
       <td className="py-2 px-2 whitespace-nowrap">
         <CompatBadge c={c} />
@@ -110,7 +234,7 @@ function CandidateRow({
           </div>
         )}
       </td>
-      <td className="py-2 pl-2 text-right whitespace-nowrap">{action}</td>
+      <td className="py-2 pl-2 pr-1 text-right whitespace-nowrap">{action}</td>
     </tr>
   );
 }
@@ -180,6 +304,7 @@ function Alternatives({
 
 function CandidateTable({ children }: { children: React.ReactNode }) {
   return (
+    <div className="overflow-x-auto">
     <table className="w-full text-xs">
       <thead>
         <tr className="text-[10.5px] text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
@@ -194,6 +319,7 @@ function CandidateTable({ children }: { children: React.ReactNode }) {
       </thead>
       <tbody className="divide-y divide-[var(--border-subtle)]">{children}</tbody>
     </table>
+    </div>
   );
 }
 
@@ -214,7 +340,7 @@ export function DraftFinder({
   const lastRequest = useRef(0);
 
   const spec = advice.config.speculative;
-  const currentDraft = spec?.type && isDraftFileType(spec.type) ? spec.draft_path : null;
+  const currentDraft = spec?.type && isDraftCapableType(spec.type) ? (spec.draft_path ?? null) : null;
   const families = advice.drafts.hub_families;
 
   async function search() {
@@ -288,6 +414,15 @@ export function DraftFinder({
 
   return (
     <div className="space-y-4">
+      {spec?.type && (
+        <ActiveSpecBanner
+          spec={spec}
+          advice={advice}
+          busy={busy}
+          onDisable={() => onUseDraft({ speculative: null }, "désactiver")}
+        />
+      )}
+
       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
         Un draft propose plusieurs tokens que la cible vérifie en une seule passe. Il doit avoir
         exactement le vocabulaire de la cible (sinon llama-server refuse de démarrer) et être
@@ -306,27 +441,33 @@ export function DraftFinder({
           </p>
         ) : (
           <CandidateTable>
-            {local.map((c) => (
-              <CandidateRow
-                key={c.label}
-                c={c}
-                action={
-                  sameDraft(c.path, currentDraft) ? (
-                    <Badge tone="accent">en service</Badge>
-                  ) : (
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      disabled={busy || !c.useful || !c.path}
-                      onClick={() => c.path && onUseDraft(draftPatch(c.path, advice), c.label)}
-                    >
-                      <Check className="w-3 h-3" />
-                      <span>Utiliser</span>
-                    </Button>
-                  )
-                }
-              />
-            ))}
+            {local.map((c) => {
+              const isActive = sameDraft(c.path, currentDraft);
+              return (
+                <CandidateRow
+                  key={c.label}
+                  c={c}
+                  active={isActive}
+                  action={
+                    isActive ? (
+                      <Badge tone="accent" dot>en service</Badge>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        disabled={busy || !c.useful || !c.path}
+                        onClick={() =>
+                          c.path && onUseDraft(draftPatch(c.path, advice, c.spec_type ?? "draft"), c.label)
+                        }
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>Utiliser</span>
+                      </Button>
+                    )
+                  }
+                />
+              );
+            })}
           </CandidateTable>
         )}
       </div>
@@ -370,7 +511,7 @@ export function DraftFinder({
                     ? "échec"
                     : job.status === "cancelled"
                       ? "annulé"
-                      : `${pct.toFixed(0)} %`}
+                      : `${formatDecimal(pct, 0)} %`}
               </span>
             </div>
             {running && <ProgressBar value={pct} size="xs" label="Téléchargement du draft" />}

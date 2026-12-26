@@ -1220,6 +1220,7 @@ def _switch_step(env: _Env, target: Path) -> None:
                 " — consultez « evaruntime logs -n 100 »"
             )
 
+        console.print(f"[dim]{ops.STOP_NOTICE}[/dim]", soft_wrap=True)
         qs.switch_keeping_previous(root, target)
         try:
             env_changed = qs.publish_runtime_env(env_file, env.layout.binary, min_build=floor)

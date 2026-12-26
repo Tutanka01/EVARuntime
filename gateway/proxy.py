@@ -49,8 +49,10 @@ import anyio  # backend asyncio de starlette/httpcore — dépendance déjà ver
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 import database as db
+import live_stats
 import model_events
 from background import fire_and_forget
 from cluster.scheduler import NoPlacementError
@@ -58,6 +60,7 @@ from config import settings
 from model_manager import (
     CapacityQueueFull,
     CapacityQueueTimeout,
+    ModelDrainingError,
     ModelManager,
     ModelReservedError,
 )
@@ -233,6 +236,66 @@ async def _report_if_unreachable(manager: ServerManager, exc: BaseException) -> 
         await _report_backend_failure(manager)
 
 
+# ── Trace d'une requête ──────────────────────────────────────────────────────
+
+@dataclass(slots=True)
+class _RequestTrace:
+    """
+    Ce que le proxy apprend d'UNE requête au fil de son traitement.
+
+    Une requête laisse exactement une trace durable : une ligne `usage_log` si
+    le modèle a été atteint, sinon un refus agrégé (`live_stats`). `accounted`
+    passe à True avec la première des deux et interdit l'autre ; c'est ce qui
+    évite de compter en refus une requête déjà journalisée (échec de la
+    nouvelle tentative en mode cluster, par exemple).
+
+    Des étiquettes à vocabulaire fermé et des nombres : ni prompt, ni réponse.
+    """
+
+    in_flight: live_stats.InFlight
+    user_id: int
+    endpoint: str
+    # Identifiant du registre, ou '' : jamais un nom inventé par le client.
+    model: str = ""
+    stream: bool | None = None
+    has_tools: bool | None = None
+    has_images: bool | None = None
+    admission_ms: int | None = None
+    node: str | None = None
+    accounted: bool = False
+    # Le générateur SSE (ou son garde) clôt la requête, plus `proxy_request`.
+    handed_off: bool = False
+
+    def refuse(self, reason: str, response: JSONResponse) -> JSONResponse:
+        """Compte le refus et rend `response` inchangée."""
+        self.refuse_status(reason, response.status_code)
+        return response
+
+    def refuse_status(self, reason: str, status: int) -> None:
+        if self.accounted:
+            return
+        self.accounted = True
+        live_stats.record_refusal(
+            reason, status,
+            model=self.model, endpoint=self.endpoint, user_id=self.user_id,
+        )
+
+    def served_by(self, manager: ServerManager) -> None:
+        node = getattr(manager, "telemetry_node", "local")
+        self.node = node if isinstance(node, str) else None
+
+    def usage_columns(self) -> dict[str, object]:
+        """Colonnes de contexte de `usage_log`."""
+        return {
+            "endpoint": self.endpoint or None,
+            "stream": self.stream,
+            "admission_ms": self.admission_ms,
+            "has_tools": self.has_tools,
+            "has_images": self.has_images,
+            "node": self.node,
+        }
+
+
 # ── Stream upstream ouvert en pré-flight ─────────────────────────────────────
 
 @dataclass
@@ -328,6 +391,7 @@ class _StreamGuard:
         self._timer: asyncio.TimerHandle | None = None
         self.opened: _OpenedStream | None = None
         self._quota_lease: QuotaLease | None = None
+        self._on_unclaimed: Callable[[], None] | None = None
         manager.pin()
 
     def arm(
@@ -335,10 +399,17 @@ class _StreamGuard:
         opened: _OpenedStream,
         *,
         quota_lease: QuotaLease | None = None,
+        on_unclaimed: Callable[[], None] | None = None,
     ) -> None:
-        """Pré-flight réussi : le générateur a `_STREAM_GUARD_SECONDS` pour démarrer."""
+        """
+        Pré-flight réussi : le générateur a `_STREAM_GUARD_SECONDS` pour démarrer.
+
+        `on_unclaimed` est appelé s'il ne démarre pas, et devient alors
+        responsable de `quota_lease`.
+        """
         self.opened = opened
         self._quota_lease = quota_lease
+        self._on_unclaimed = on_unclaimed
         self._timer = asyncio.get_running_loop().call_later(
             _STREAM_GUARD_SECONDS, self._close_unclaimed
         )
@@ -349,6 +420,7 @@ class _StreamGuard:
             return
         self._released = True
         self._quota_lease = None
+        self._on_unclaimed = None
         if self._timer is not None:
             self._timer.cancel()
         self._manager.unpin()
@@ -368,10 +440,19 @@ class _StreamGuard:
         if self.opened is not None:
             orphan, self.opened = self.opened, None
             fire_and_forget(_discard_opened(orphan), name="discard_stream")
-        if self._quota_lease is not None:
-            lease, self._quota_lease = self._quota_lease, None
-            lease.release()
+        lease, self._quota_lease = self._quota_lease, None
+        on_unclaimed, self._on_unclaimed = self._on_unclaimed, None
+        # Le pin d'abord : rien de ce qui suit ne doit pouvoir le retenir.
         self.release()
+        if on_unclaimed is not None:
+            try:
+                on_unclaimed()
+            except Exception:
+                log.exception("Nettoyage d'un stream non réclamé impossible.")
+                if lease is not None:
+                    lease.release()
+        elif lease is not None:
+            lease.release()
 
 
 # Borne des nombres de « forme de requête » (tokens, millisecondes) : au-delà,
@@ -392,15 +473,51 @@ def _request_shape(timings: object) -> dict[str, int | None]:
     """
     Nombres rapportés par llama-server pour UNE requête (objet `timings` de la
     réponse déjà décodée) : tokens du prompt servis par le cache (`cache_n`),
-    durée de traitement du prompt et durée de génération, en millisecondes.
-    Rien d'autre n'est conservé : ni texte, ni contenu.
+    durée de traitement du prompt et durée de génération en millisecondes,
+    tokens proposés et acceptés en décodage spéculatif (absents quand aucun
+    token n'a été proposé). Rien d'autre n'est conservé : ni texte, ni contenu.
     """
     data = timings if isinstance(timings, dict) else {}
     return {
         "cached_tokens": _bounded_int(data.get("cache_n")),
         "prompt_ms": _bounded_int(data.get("prompt_ms")),
         "predicted_ms": _bounded_int(data.get("predicted_ms")),
+        "draft_tokens": _bounded_int(data.get("draft_n")),
+        "draft_accepted": _bounded_int(data.get("draft_n_accepted")),
     }
+
+
+# Raisons de fin conservées, par valeur reçue. `function_call` est l'ancien nom
+# OpenAI de `tool_calls` ; eos/word/limit sont les `stop_type` de la route
+# native llama.cpp (`none` : génération non terminée, donc pas de raison).
+_FINISH_REASONS = {
+    "stop": "stop",
+    "length": "length",
+    "tool_calls": "tool_calls",
+    "function_call": "tool_calls",
+    "content_filter": "content_filter",
+}
+_NATIVE_STOP_TYPES = {"eos": "stop", "word": "stop", "limit": "length", "none": None}
+
+
+def _finish_reason(data: dict) -> str | None:
+    """
+    Raison de fin d'une réponse ou d'un chunk décodé, en vocabulaire fermé.
+
+    None si la génération n'est pas finie ou si la route n'en a pas. Avec
+    plusieurs choix (`n` > 1), la première raison rencontrée est retenue.
+    """
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if isinstance(choice, dict) and choice.get("finish_reason") is not None:
+                raw = choice["finish_reason"]
+                return _FINISH_REASONS.get(raw, "other") if isinstance(raw, str) else "other"
+        return None
+    native = data.get("stop_type")
+    if native is None:
+        return None
+    return _NATIVE_STOP_TYPES.get(native, "other") if isinstance(native, str) else "other"
 
 
 async def _log_usage_with_lease(
@@ -426,6 +543,8 @@ def _schedule_usage_log(
     shape: dict[str, int | None] | None = None,
     quota_lease: QuotaLease | None = None,
     task_name: str = "log_usage_stream",
+    trace: _RequestTrace | None = None,
+    finish_reason: str | None = None,
 ) -> asyncio.Task:
     """
     Planifie la ligne d'usage terminale d'une requête, en fire-and-forget.
@@ -446,8 +565,12 @@ def _schedule_usage_log(
         duration_ms=int((time.monotonic() - start_time) * 1000),
         status_code=status_code,
         request_id=request_id,
+        finish_reason=finish_reason,
         **(shape or {}),
     )
+    if trace is not None:
+        trace.accounted = True
+        kwargs.update(trace.usage_columns())
     if quota_lease is not None:
         quota_lease.set_tokens(prompt_n + completion_n)
         return fire_and_forget(_log_usage_with_lease(quota_lease, **kwargs), name=task_name)
@@ -466,6 +589,7 @@ _GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions", "/com
 _QUOTA_CONSUMING_ROUTES = _GENERATION_ROUTES | frozenset({"/v1/embeddings"})
 # Estimation forfaitaire d'une image multimodale (éviter de compter la chaîne base64).
 _IMAGE_ESTIMATED_TOKENS = 256
+_IMAGE_PART_TYPES = ("image_url", "input_image", "image")
 
 
 def _is_int_list(value: object) -> bool:
@@ -505,7 +629,7 @@ def _estimate_prompt_tokens(body: dict, path: str) -> int:
                     text = part.get("text")
                     if isinstance(text, str):
                         chars += len(text)
-                    elif part.get("type") in ("image_url", "input_image", "image"):
+                    elif part.get("type") in _IMAGE_PART_TYPES:
                         exact_tokens += _IMAGE_ESTIMATED_TOKENS
             tool_calls = msg.get("tool_calls")
             if tool_calls:
@@ -535,6 +659,38 @@ def _estimate_prompt_tokens(body: dict, path: str) -> int:
                     exact_tokens += len(item)
 
     return exact_tokens + ((chars + 3) // 4)
+
+
+# Parties de message examinées au plus : au-delà, la présence d'une image est
+# déclarée inconnue plutôt que d'allonger le chemin de requête.
+_IMAGE_SCAN_MAX_ITEMS = 5_000
+
+
+def _has_images(body: dict) -> bool | None:
+    """
+    Vrai si un message porte un contenu image. Seuls les types des parties sont
+    lus, jamais leur contenu. None si la conversation est trop longue à examiner.
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    budget = _IMAGE_SCAN_MAX_ITEMS
+    # Du plus récent au plus ancien : l'image est le plus souvent dans le
+    # dernier message.
+    for message in reversed(messages):
+        budget -= 1
+        if budget < 0:
+            return None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            budget -= 1
+            if budget < 0:
+                return None
+            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES:
+                return True
+    return False
 
 
 def _requested_output_bound(body: dict) -> int | None:
@@ -690,6 +846,15 @@ def _resolve_model_id(body: dict, model_manager: ModelManager) -> str:
     return ""
 
 
+def _registered_model(model_manager: ModelManager, requested: object) -> str:
+    """`requested` s'il désigne un modèle du registre, sinon '' (étiquette de refus)."""
+    if not isinstance(requested, str):
+        return ""
+    registry = getattr(model_manager, "registry", None)
+    model_id = requested.strip()
+    return model_id if registry is not None and registry.get(model_id) is not None else ""
+
+
 # ── Chargement du modèle et mapping de ses erreurs ───────────────────────────
 
 # Message client d'un 503 de chargement en mode cluster (SEC-022).
@@ -731,9 +896,22 @@ def _capacity_unavailable(model_id: str, exc: Exception) -> JSONResponse:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _LoadRefusal:
+    """
+    Chargement refusé : réponse client et raison (`live_stats.REFUSAL_REASONS`).
+
+    C'est l'appelant qui compte : au chargement initial c'est un refus, à la
+    nouvelle tentative la requête finit dans `usage_log`.
+    """
+
+    reason: str
+    response: JSONResponse
+
+
 async def _load_model(
     model_manager: ModelManager, model_id: str
-) -> ServerManager | JSONResponse:
+) -> ServerManager | _LoadRefusal:
     """
     `ensure_model_loaded`, ou la réponse d'erreur OpenAI qui correspond à son
     échec. Partagé par le chargement initial et la nouvelle tentative.
@@ -741,30 +919,44 @@ async def _load_model(
     try:
         return await model_manager.ensure_model_loaded(model_id)
     except LookupError as exc:
-        return _openai_error(404, str(exc), "model_not_found")
+        return _LoadRefusal("model_unknown", _openai_error(404, str(exc), "model_not_found"))
     except PermissionError as exc:
-        return _openai_error(403, str(exc), "model_disabled")
+        return _LoadRefusal("model_disabled", _openai_error(403, str(exc), "model_disabled"))
     except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
         # Modèle réservé par le labo de performance : indisponibilité brève et
         # voulue, même contrat qu'une capacité pleine (le client réessaie).
-        return _capacity_unavailable(model_id, exc)
+        if isinstance(exc, CapacityQueueFull):
+            reason = "queue_full"
+        elif isinstance(exc, CapacityQueueTimeout):
+            reason = "queue_timeout"
+        else:
+            reason = "model_reserved"
+        return _LoadRefusal(reason, _capacity_unavailable(model_id, exc))
     except TimeoutError as exc:
         # Le message local est sûr par construction (server_manager.
         # _wait_for_health) : ni stderr, ni chemin, ni URL interne. On le
         # journalise côté serveur pour corrélation avec le détail technique
         # (OPS-004).
         log.error("Chargement de '%s' impossible (timeout) : %s", model_id, exc)
-        return _openai_error(503, _client_load_message(exc), "server_error")
+        return _LoadRefusal(
+            "load_failed", _openai_error(503, _client_load_message(exc), "server_error")
+        )
     except RuntimeError as exc:
         if _is_no_placement(exc):
             # COR-019 : aucun placement possible, temporaire comme la queue
             # d'admission locale — même Retry-After.
-            return _capacity_unavailable(model_id, exc)
+            return _LoadRefusal("no_capacity", _capacity_unavailable(model_id, exc))
         log.error("Chargement de '%s' impossible : %s", model_id, exc)
-        return _openai_error(503, _client_load_message(exc), "server_error")
+        # Modèle fermé par une opération d'administration : rien n'a échoué.
+        reason = "model_reserved" if isinstance(exc, ModelDrainingError) else "load_failed"
+        return _LoadRefusal(
+            reason, _openai_error(503, _client_load_message(exc), "server_error")
+        )
     except Exception:
         log.exception("Erreur inattendue lors du chargement du modèle '%s'", model_id)
-        return _openai_error(500, "Erreur interne du serveur.", "server_error")
+        return _LoadRefusal(
+            "internal", _openai_error(500, "Erreur interne du serveur.", "server_error")
+        )
 
 
 # ── Nouvelle tentative avant le premier octet (mode cluster) ─────────────────
@@ -789,7 +981,7 @@ async def _reload_for_retry(
     model_id: str,
     request_id: str,
     exc: BaseException,
-) -> ServerManager | JSONResponse:
+) -> ServerManager | _LoadRefusal:
     """Nouveau handle pour l'unique nouvelle tentative, ou l'erreur mappée de son chargement."""
     log.warning(
         "Backend de '%s' injoignable avant le premier octet (%s) : nouvelle "
@@ -806,6 +998,7 @@ def _stream_preflight_failure(
     request_id: str,
     start_time: float,
     quota_lease: QuotaLease | None = None,
+    trace: _RequestTrace | None = None,
 ) -> JSONResponse:
     """
     Réponse d'un pré-flight de stream en échec, sans nouvelle tentative, et sa
@@ -837,6 +1030,7 @@ def _stream_preflight_failure(
         status_code=response.status_code,
         start_time=start_time,
         quota_lease=quota_lease,
+        trace=trace,
     )
     return response
 
@@ -869,44 +1063,96 @@ async def proxy_request(
     (embeddings). Le champ `stream` du corps est alors ignoré ET retiré avant
     le forward, pour que le client ne puisse pas pousser la requête sur un
     chemin SSE que le backend ne sait pas servir.
+
+    Chaque issue laisse une trace et une seule (`_RequestTrace`) : une ligne
+    `usage_log` ou un refus agrégé. Seule exception : un client parti pendant
+    l'envoi de son corps, ou une requête annulée par l'arrêt du serveur.
     """
+    trace = _RequestTrace(
+        in_flight=live_stats.track(user.get("user_id", 0)),
+        user_id=user.get("user_id", 0),
+        endpoint=live_stats.endpoint_for(path),
+    )
+    try:
+        return await _handle_request(
+            request, path, user, model_manager, trace,
+            required_capability=required_capability,
+            allow_streaming=allow_streaming,
+        )
+    except ClientDisconnect:
+        raise
+    except Exception:
+        # Converti en 500 par le gestionnaire global de main.py. Sans effet si
+        # la requête a déjà sa ligne d'usage.
+        trace.refuse_status("internal", 500)
+        raise
+    finally:
+        if not trace.handed_off:
+            trace.in_flight.close()
+
+
+async def _handle_request(
+    request: Request,
+    path: str,
+    user: dict,
+    model_manager: ModelManager,
+    trace: _RequestTrace,
+    *,
+    required_capability: str | None,
+    allow_streaming: bool,
+) -> Response:
+    """Corps de `proxy_request` ; `trace` y est complétée au fil des étapes."""
     request_start_time = time.monotonic()
 
     # ── Lire le body ──────────────────────────────────────────────────────────
     try:
         body_bytes = await request.body()
         body = json.loads(body_bytes) if body_bytes else {}
-    except json.JSONDecodeError:
-        return _openai_error(400, "Corps JSON invalide.", "invalid_request_error")
+    except (ValueError, RecursionError):
+        # ValueError couvre JSONDecodeError et UnicodeDecodeError (corps qui
+        # n'est pas de l'UTF-8) ; RecursionError, une imbrication démesurée.
+        # Trois fautes du client, qui ne doivent pas ressortir en 500.
+        return trace.refuse(
+            "bad_request",
+            _openai_error(400, "Corps JSON invalide.", "invalid_request_error"),
+        )
 
     if not isinstance(body, dict):
-        return _openai_error(400, "Le corps JSON doit être un objet.", "invalid_request_error")
+        return trace.refuse(
+            "bad_request",
+            _openai_error(400, "Le corps JSON doit être un objet.", "invalid_request_error"),
+        )
     if "model" in body and body["model"] is not None and not isinstance(body["model"], str):
-        return _openai_error(400, "Le champ 'model' doit être une chaîne.", "invalid_request_error")
+        return trace.refuse(
+            "bad_request",
+            _openai_error(400, "Le champ 'model' doit être une chaîne.", "invalid_request_error"),
+        )
 
     # ── Bornes de génération (avant tout travail de VRAM) ─────────────────────
     # Placé ici pour que le refus ne coûte ni chargement ni éviction : un client
     # mal formé ne doit pas pouvoir forcer un cold start.
     bounds_refusal = _validate_generation_bounds(body)
     if bounds_refusal is not None:
-        return bounds_refusal
+        trace.model = _registered_model(model_manager, body.get("model"))
+        return trace.refuse("bad_request", bounds_refusal)
     body = _apply_generation_cap(body, path)
 
     # ── Résoudre le modèle ────────────────────────────────────────────────────
     model_id = _resolve_model_id(body, model_manager)
     if not model_id:
-        return _openai_error(
+        return trace.refuse("bad_request", _openai_error(
             400,
             "Aucun modèle spécifié et aucun modèle activé dans le registre. "
             "Précisez le champ 'model' dans votre requête.",
             "invalid_request_error",
-        )
+        ))
+    trace.model = _registered_model(model_manager, model_id)
 
     # ── Capability exigée par la route ────────────────────────────────────────
     if required_capability is not None:
         refusal = _capability_refusal(model_manager, model_id, required_capability)
         if refusal is not None:
-            return refusal
+            return trace.refuse("capability", refusal)
 
     if allow_streaming:
         is_streaming = bool(body.get("stream", False))
@@ -919,6 +1165,10 @@ async def proxy_request(
             for key, value in body.items()
             if key not in ("stream", "stream_options")
         }
+
+    trace.stream = is_streaming
+    trace.has_tools = bool(body.get("tools") or body.get("functions"))
+    trace.has_images = _has_images(body)
 
     # ── Quota mensuel strict (avant chargement du modèle) ─────────────────────
     # Réserve les tokens en vol et plafonne `max_tokens`/`n_predict` au budget
@@ -941,13 +1191,13 @@ async def proxy_request(
             require_output_room=is_gen,
         )
         if quota_lease is None:
-            return _openai_error(
+            return trace.refuse("quota", _openai_error(
                 429,
                 f"Quota mensuel de tokens atteint ou insuffisant pour cette requête "
                 f"({used_snapshot:,}/{monthly_limit:,} sur 30 jours glissants).",
                 "rate_limit_error",
                 headers={"Retry-After": "86400"},
-            )
+            ))
         if is_gen:
             body = _cap_body_to_budget(body, path, output_budget)
 
@@ -956,9 +1206,10 @@ async def proxy_request(
         # ── Charger le modèle ─────────────────────────────────────────────────
         model_events.set_load_source("v1")
         loaded = await _load_model(model_manager, model_id)
-        if isinstance(loaded, Response):
-            return loaded
+        if isinstance(loaded, _LoadRefusal):
+            return trace.refuse(loaded.reason, loaded.response)
         manager = loaded
+        trace.served_by(manager)
 
         # Identifiant posé par le middleware HTTP (OPS-004) : c'est celui que le
         # client a reçu dans `X-Request-Id` et celui que le journal d'accès a
@@ -966,6 +1217,9 @@ async def proxy_request(
         # pour une seule requête. Le repli couvre les appels directs en test.
         request_id = current_or_new_request_id()
         start_time = time.monotonic()
+        # File de capacité et chargement compris ; `duration_ms` prend la suite
+        # à partir de `start_time`, sur toutes les lignes de cette requête.
+        trace.admission_ms = _bounded_int((start_time - request_start_time) * 1000)
 
         if is_streaming:
             # Pré-flight : la connexion upstream est ouverte ICI, avant de renvoyer
@@ -997,8 +1251,9 @@ async def proxy_request(
                             manager,
                             user,
                             request_id,
-                            request_start_time,
+                            start_time,
                             quota_lease=quota_lease,
+                            trace=trace,
                         )
                     failure = exc
                 else:
@@ -1007,19 +1262,21 @@ async def proxy_request(
                 # placement que retient le gestionnaire après le signalement.
                 retry_allowed = False
                 loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
-                if isinstance(loaded, Response):
+                if isinstance(loaded, _LoadRefusal):
                     # Issue finale de la requête : sa ligne d'usage, une seule.
                     lease_handed_off = True
                     _schedule_usage_log(
                         user=user,
                         model_id=manager.model.id,
                         request_id=request_id,
-                        status_code=loaded.status_code,
-                        start_time=request_start_time,
+                        status_code=loaded.response.status_code,
+                        start_time=start_time,
                         quota_lease=quota_lease,
+                        trace=trace,
                     )
-                    return loaded
+                    return loaded.response
                 manager = loaded
+                trace.served_by(manager)
 
             upstream_status = opened.response.status_code
             if upstream_status >= 400:
@@ -1063,8 +1320,9 @@ async def proxy_request(
                         model_id=manager.model.id,
                         request_id=request_id,
                         status_code=upstream_status,
-                        start_time=request_start_time,
+                        start_time=start_time,
                         quota_lease=quota_lease,
+                        trace=trace,
                     )
                     return JSONResponse(content=data, status_code=upstream_status)
                 log.error(
@@ -1077,14 +1335,31 @@ async def proxy_request(
                     model_id=manager.model.id,
                     request_id=request_id,
                     status_code=502,
-                    start_time=request_start_time,
+                    start_time=start_time,
                     quota_lease=quota_lease,
+                    trace=trace,
                 )
                 return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
             # Aucun await d'ici au return : le timer ne court qu'à partir du
             # moment où seul le démarrage du générateur reste attendu.
-            guard.arm(opened, quota_lease=quota_lease)
+            def _never_started() -> None:
+                # Client parti avant que Starlette n'itère la réponse : le
+                # modèle a travaillé, la requête a droit à sa ligne (499).
+                trace.in_flight.close()
+                _schedule_usage_log(
+                    user=user,
+                    model_id=manager.model.id,
+                    request_id=request_id,
+                    status_code=_CLIENT_CLOSED_STATUS,
+                    start_time=start_time,
+                    quota_lease=quota_lease,
+                    trace=trace,
+                )
+
+            trace.in_flight.mark_streaming()
+            guard.arm(opened, quota_lease=quota_lease, on_unclaimed=_never_started)
+            trace.handed_off = True
             lease_handed_off = True
             return StreamingResponse(
                 _stream_proxy(
@@ -1096,6 +1371,7 @@ async def proxy_request(
                     on_start=guard.release,
                     telemetry_start_time=request_start_time,
                     quota_lease=quota_lease,
+                    trace=trace,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -1112,7 +1388,7 @@ async def proxy_request(
                     response = await _non_stream_proxy(
                         path, body, user, request_id, start_time, manager,
                         request=request, raise_unreachable=retry_allowed,
-                        quota_lease=quota_lease,
+                        quota_lease=quota_lease, trace=trace,
                     )
                     lease_handed_off = True
                     return response
@@ -1126,7 +1402,7 @@ async def proxy_request(
                 # évinçable pendant le rechargement.
                 retry_allowed = False
                 loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
-                if isinstance(loaded, Response):
+                if isinstance(loaded, _LoadRefusal):
                     # Issue finale de la requête : sa ligne d'usage, une seule,
                     # comme pour un échec de transport sans nouvelle tentative.
                     lease_handed_off = True
@@ -1134,12 +1410,14 @@ async def proxy_request(
                         user=user,
                         model_id=manager.model.id,
                         request_id=request_id,
-                        status_code=loaded.status_code,
+                        status_code=loaded.response.status_code,
                         start_time=start_time,
                         quota_lease=quota_lease,
+                        trace=trace,
                     )
-                    return loaded
+                    return loaded.response
                 manager = loaded
+                trace.served_by(manager)
     finally:
         if quota_lease is not None and not lease_handed_off:
             quota_lease.release()
@@ -1205,6 +1483,7 @@ async def _non_stream_proxy(
     request: Request | None = None,
     raise_unreachable: bool = False,
     quota_lease: QuotaLease | None = None,
+    trace: _RequestTrace | None = None,
 ) -> Response:
     """
     Relaie une requête non streamante.
@@ -1244,6 +1523,7 @@ async def _non_stream_proxy(
             start_time=start_time,
             quota_lease=quota_lease,
             task_name="log_usage",
+            trace=trace,
         )
 
     try:
@@ -1305,6 +1585,7 @@ async def _non_stream_proxy(
 
     usage: dict = {}
     shape: dict[str, int | None] = {}
+    finish_reason: str | None = None
     # Le backend répond déjà sous l'identifiant public (`--alias`) : ses octets
     # repartent tels quels, sans second encodage (la moitié du coût d'une
     # grosse réponse d'embeddings, PERF-009). `NaN`/`Infinity`, que le décodeur
@@ -1323,6 +1604,7 @@ async def _non_stream_proxy(
         data["model"] = manager.model.id
         # Forme de la requête, lue dans le corps déjà décodé (aucun second parse).
         shape = _request_shape(data.get("timings"))
+        finish_reason = _finish_reason(data)
 
         # Supporte le format OpenAI {"usage": {...}} ET le format natif llama.cpp
         # /completion qui retourne {"tokens_predicted": N, "tokens_evaluated": M}.
@@ -1342,6 +1624,8 @@ async def _non_stream_proxy(
         shape=shape,
         quota_lease=quota_lease,
         task_name="log_usage",
+        trace=trace,
+        finish_reason=finish_reason,
     )
 
     if relay_raw:
@@ -1594,6 +1878,7 @@ async def _stream_proxy(
     on_start: Callable[[], None] | None = None,
     telemetry_start_time: float | None = None,
     quota_lease: QuotaLease | None = None,
+    trace: _RequestTrace | None = None,
 ) -> AsyncGenerator[bytes, None]:
     """
     Générateur async qui pipe les chunks SSE de llama-server vers le client.
@@ -1627,7 +1912,8 @@ async def _stream_proxy(
     usage_reported = False
     quota_exceeded = False
     status_code = 200
-    terminal_logged = False
+    # Déjà vrai si le garde a clos la requête avant ce démarrage tardif.
+    terminal_logged = trace is not None and trace.accounted
     ttft_recorded = False
     ttft_start = start_time if telemetry_start_time is None else telemetry_start_time
     # Forme de la requête pour `usage_log` : `timings` du dernier chunk qui en
@@ -1635,6 +1921,7 @@ async def _stream_proxy(
     # token depuis `start_time` (comme `duration_ms`, chargement du modèle exclu).
     timings: object = None
     ttft_ms: int | None = None
+    finish_reason: str | None = None
 
     def _record_ttft(chunk: dict) -> None:
         nonlocal ttft_recorded, ttft_ms
@@ -1669,7 +1956,9 @@ async def _stream_proxy(
         Un guillemet non échappé n'existe dans un JSON qu'autour d'une clé ou
         d'une valeur chaîne : `"usage"` ou `"timings"` absents, la ligne ne
         porte ni usage ni timings ; `"model"` absent, ou présent une seule fois
-        et déjà sous l'identifiant public, il n'y a rien à réécrire. Un doute
+        et déjà sous l'identifiant public, il n'y a rien à réécrire.
+        `"finish_reason":null` accompagne CHAQUE token : la clé ne mène au
+        décodage que si l'une de ses occurrences n'est pas ce `null`. Un doute
         (le mot dans le texte généré, un autre format) mène au décodage : le
         chemin lent reste le seul juge, jamais l'inverse.
         """
@@ -1678,6 +1967,10 @@ async def _stream_proxy(
             or not ttft_recorded
             or '"usage"' in line
             or '"timings"' in line
+            or (
+                finish_reason is None
+                and line.count('"finish_reason"') != line.count('"finish_reason":null')
+            )
         ):
             return False
         if '"model"' not in line:
@@ -1686,6 +1979,7 @@ async def _stream_proxy(
 
     def _rewrite_line(line: str) -> str:
         nonlocal prompt_tokens, completion_tokens, timings, usage_reported, quota_exceeded
+        nonlocal finish_reason
         if not line.startswith("data: ") or line == "data: [DONE]":
             return line
         if _relay_unparsed(line):
@@ -1721,6 +2015,8 @@ async def _stream_proxy(
                 usage_reported = True
         if chunk.get("timings") is not None:
             timings = chunk["timings"]
+        if finish_reason is None:
+            finish_reason = _finish_reason(chunk)
         _record_ttft(chunk)
         if not rewritten:
             # Rien de modifié : les octets du backend, sans réencodage.
@@ -1802,6 +2098,8 @@ async def _stream_proxy(
         # sautait unpin + la ligne 499 — fuite de _active_requests, modèle
         # plus jamais idle-évictable. La scope bouclier réparente la tâche
         # hors de portée de la re-livraison : le nettoyage est ininterruptible.
+        if trace is not None:
+            trace.in_flight.close()
         with anyio.CancelScope(shield=True):
             try:
                 await opened.ctx.__aexit__(None, None, None)
@@ -1827,6 +2125,8 @@ async def _stream_proxy(
                     start_time=start_time,
                     shape={**_request_shape(timings), "ttft_ms": ttft_ms},
                     quota_lease=quota_lease,
+                    trace=trace,
+                    finish_reason=finish_reason,
                 )
                 # Sous annulation, la tâche fire-and-forget risque de ne jamais
                 # tourner (loop en cours d'arrêt, task group en teardown) : on

@@ -2,20 +2,24 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
+  Blocks,
   CornerDownLeft,
+  Gauge,
   Layers,
+  LayoutDashboard,
   Lock,
   Moon,
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
   Sun,
   Users,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { userHref } from "../lib/userUsage";
 import type { GatewayStatus, UserRecord } from "../types/api";
-import type { RouteId } from "./Layout";
+import type { RouteId } from "../lib/urlState";
 import { ModelStateBadge } from "./Badge";
 import { formatGb } from "../lib/format";
 import { useEscapeLayer } from "./Modal";
@@ -25,10 +29,26 @@ interface CommandItem {
   group: "Navigation" | "Modèles" | "Utilisateurs" | "Actions";
   label: string;
   hint?: string;
+  /** Mots cherchés mais non affichés. */
+  keywords?: string;
   badge?: string;
   icon: typeof Activity;
   onSelect: () => void;
 }
+
+type NavigationItem = Pick<CommandItem, "label" | "hint" | "keywords" | "icon"> & { route: RouteId };
+
+const NAVIGATION: NavigationItem[] = [
+  { route: "overview", label: "Vue d'ensemble", hint: "Ce qui va, ce qui demande attention", keywords: "accueil kpi alerte", icon: LayoutDashboard },
+  { route: "live", label: "Direct", hint: "Slots, débit, GPU et mémoire à l'instant", keywords: "live temps réel télémétrie température puissance", icon: Activity },
+  { route: "performance", label: "Performance", hint: "Premier token, vitesse, cache, attente", keywords: "latence ttft lenteur tokens seconde p95", icon: Gauge },
+  { route: "capacity", label: "Capacité", hint: "Simultanéité, saturation des slots, contexte", keywords: "concurrence charge file chargement", icon: Blocks },
+  { route: "reliability", label: "Fiabilité", hint: "Erreurs, refus, abandons, crashs", keywords: "disponibilité 429 500 panne éviction", icon: ShieldCheck },
+  { route: "usage", label: "Trafic & requêtes", hint: "Volumes, journal des requêtes, export CSV", keywords: "usage tokens logs", icon: BarChart3 },
+  { route: "models", label: "Modèles", hint: "Registre, réglages, benchmark", keywords: "gguf tuning vram", icon: Layers },
+  { route: "users", label: "Utilisateurs & clés", hint: "Comptes, quotas, clés API", keywords: "rgpd accès", icon: Users },
+  { route: "system", label: "Système", hint: "GPU, santé, runtime, nœuds", keywords: "cluster ready llama.cpp stockage", icon: Server },
+];
 
 interface CommandPaletteProps {
   open: boolean;
@@ -68,48 +88,12 @@ export function CommandPalette({
   }, [open]);
 
   const items = useMemo<CommandItem[]>(() => {
-    const nav: CommandItem[] = [
-      {
-        id: "nav-overview",
-        group: "Navigation",
-        label: "Vue d'ensemble",
-        hint: "Télémétrie, trafic, latence et flotte",
-        icon: Activity,
-        onSelect: () => onNavigate("overview"),
-      },
-      {
-        id: "nav-models",
-        group: "Navigation",
-        label: "Modèles & Tuning",
-        hint: "Catalogue GGUF, presets, benchmark",
-        icon: Layers,
-        onSelect: () => onNavigate("models"),
-      },
-      {
-        id: "nav-users",
-        group: "Navigation",
-        label: "Utilisateurs & Clés API",
-        hint: "Comptes, quotas, clés SHA-256, RGPD",
-        icon: Users,
-        onSelect: () => onNavigate("users"),
-      },
-      {
-        id: "nav-usage",
-        group: "Navigation",
-        label: "Usage & Exports",
-        hint: "Journal des requêtes et export CSV",
-        icon: BarChart3,
-        onSelect: () => onNavigate("usage"),
-      },
-      {
-        id: "nav-system",
-        group: "Navigation",
-        label: "Système & Cluster",
-        hint: "GPU, /ready, file VRAM et nœuds",
-        icon: Server,
-        onSelect: () => onNavigate("system"),
-      },
-    ];
+    const nav = NAVIGATION.map<CommandItem>(({ route, ...item }) => ({
+      ...item,
+      id: `nav-${route}`,
+      group: "Navigation",
+      onSelect: () => onNavigate(route),
+    }));
 
     const modelItems: CommandItem[] = (status?.models ?? []).map((m) => ({
       id: `model-${m.id}`,
@@ -166,11 +150,12 @@ export function CommandPalette({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return items.slice(0, 14);
+    if (!q) return items.slice(0, 18);
     return items.filter(
       (it) =>
         it.label.toLowerCase().includes(q) ||
         (it.hint ?? "").toLowerCase().includes(q) ||
+        (it.keywords ?? "").includes(q) ||
         it.group.toLowerCase().includes(q)
     );
   }, [items, query]);

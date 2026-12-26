@@ -25,6 +25,7 @@ ExecStart=/opt/llm-gateway/venv/bin/uvicorn \
     --loop uvloop \
     --log-level info \
     --timeout-keep-alive 75 \
+    --timeout-graceful-shutdown 300 \
     --access-log \
     --no-use-colors
 
@@ -191,8 +192,22 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=llm-gateway
 
-# Timeout d'arrêt — laisser le temps de tuer llama-server proprement
-TimeoutStopSec=30s
+# ── Arrêt propre : ne pas couper une génération en cours ──────────────────────
+# KillMode=mixed : SIGTERM au SEUL uvicorn. Le défaut (control-group) l'envoie
+# aussi aux llama-server, qui s'arrêtent aussitôt : chaque stream est coupé
+# avant que la gateway ait pu attendre quoi que ce soit (start_new_session ne
+# les sort pas du cgroup). Le SIGKILL final vise toujours tout le cgroup : aucun
+# llama-server ne survit à l'unité.
+KillMode=mixed
+# À l'arrêt, uvicorn ferme son port, puis attend la fin des requêtes en cours au
+# plus --timeout-graceful-shutdown (300 s, ExecStart) avant de les annuler et de
+# lancer l'arrêt applicatif (drain, déchargement des modèles, flush des usages).
+# Sans cette option il attendrait sans limite, et systemd tuerait tout avant
+# l'arrêt applicatif. TimeoutStopSec doit donc couvrir la somme :
+#   300 (requêtes) + 25 (drain) + 5 modèles x 25 (SIGTERM + reap) + 5 (flush).
+# C'est un plafond : sans requête en cours, l'arrêt prend quelques secondes.
+# Couper court : `systemctl kill -s SIGKILL llm-gateway` pendant l'arrêt.
+TimeoutStopSec=480s
 
 [Install]
 WantedBy=multi-user.target

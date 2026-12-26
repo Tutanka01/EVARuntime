@@ -44,9 +44,16 @@ from . import compat
 log = logging.getLogger(__name__)
 
 Origin = Literal["local", "hub"]
+# Type de speculative decoding qu'un fichier candidat appelle côté llama-server.
+DraftSpecType = Literal["draft", "mtp", "eagle3", "dflash", "dflash2"]
 # D'où vient un candidat Hugging Face : la table revue ci-dessous, la saisie de
 # l'opérateur, ou la recherche par éditeur et famille (`advisor/discovery.py`).
 Provenance = Literal["curated", "operator", "discovered"]
+
+_DFLASH2_MARKER_RE = re.compile(r"(?<![a-z0-9])dflash[-_]?2(?![a-z0-9])", re.IGNORECASE)
+_DFLASH_MARKER_RE = re.compile(r"(?<![a-z0-9])dflash(?![a-z0-9])", re.IGNORECASE)
+_EAGLE3_MARKER_RE = re.compile(r"(?<![a-z0-9])eagle[-_]?3(?![a-z0-9])", re.IGNORECASE)
+_MTP_MARKER_RE = re.compile(r"(?<![a-z0-9])mtp(?![a-z0-9])", re.IGNORECASE)
 
 # Rapport de taille draft/cible : au-delà, le draft coûte presque autant que
 # la cible et le speculative decoding ne rapporte plus rien.
@@ -178,6 +185,7 @@ class DraftCandidate:
     license: str | None = None
     family: str | None = None
     provenance: Provenance | None = None
+    spec_type: DraftSpecType = "draft"
 
     @property
     def useful(self) -> bool:
@@ -206,6 +214,7 @@ class DraftCandidate:
             "license": self.license,
             "family": self.family,
             "provenance": self.provenance,
+            "spec_type": self.spec_type,
         }
 
 
@@ -243,6 +252,62 @@ def _is_candidate_file(path: Path) -> bool:
         return False
     shard = _SHARD_RE.search(name)
     return shard is None or shard.group(1) == "00001"
+
+
+def _candidate_spec_type(
+    target: gguf_meta.GgufHeader,
+    header: gguf_meta.GgufHeader,
+    path: Path,
+) -> DraftSpecType:
+    """
+    Type de speculative decoding appelé par un GGUF candidat sur disque.
+
+    Une tête compagnon (MTP, EAGLE-3, DFlash, DFlash 2) exige le `--spec-type`
+    correspondant ; la lancer en `draft` (`draft-simple`) échoue au chargement.
+    """
+    arch = (header.architecture or "").lower()
+    if arch in ("eagle", "eagle3"):
+        return "eagle3"
+    if arch == "dflash2":
+        return "dflash2"
+    if arch == "dflash":
+        return "dflash"
+    if path.parent.name.lower() == "mtp":
+        return "mtp"
+    hints = " ".join(
+        part for part in (path.name, header.model_name, header.basename) if part
+    )
+    if _DFLASH2_MARKER_RE.search(hints):
+        return "dflash2"
+    if _DFLASH_MARKER_RE.search(hints):
+        return "dflash"
+    if _EAGLE3_MARKER_RE.search(hints):
+        return "eagle3"
+    if _MTP_MARKER_RE.search(hints):
+        return "mtp"
+    # Compagnon MTP sans marqueur dans le nom : même architecture et dimension que
+    # la cible, mais uniquement les couches MTP (ex. NemoChonk : 41 blocs déclarés
+    # pour 29 tenseurs, ou fichier composé presque uniquement de tenseurs `.mtp.`).
+    if (
+        header.architecture
+        and header.architecture == target.architecture
+        and header.embedding_length
+        and header.embedding_length == target.embedding_length
+    ):
+        if (
+            header.block_count
+            and target.block_count
+            and header.block_count > target.block_count
+            and 0 < header.tensor_count < header.block_count
+        ):
+            return "mtp"
+        if (
+            header.tensors is not None
+            and header.tensors.mtp_tensor_count > 0
+            and header.tensors.count <= header.tensors.mtp_tensor_count + 10
+        ):
+            return "mtp"
+    return "draft"
 
 
 def local_candidates(
@@ -285,6 +350,7 @@ def local_candidates(
             size_ratio=ratio,
             compat=verdict,
             path=str(path),
+            spec_type=_candidate_spec_type(target, header, path),
         ))
     found.sort(key=DraftCandidate.rank_key)
     return found[:limit]

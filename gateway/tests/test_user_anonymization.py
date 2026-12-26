@@ -877,3 +877,39 @@ async def test_fresh_and_migrated_schemas_are_identical(tmp_path, monkeypatch) -
     finally:
         conn_fresh.close()
         conn_migrated.close()
+
+
+@pytest.mark.anyio
+async def test_merge_smoke_residue_merges_and_cleans_refusals(temp_db) -> None:
+    """`merge_smoke_residue` fusionne les refus des comptes jetables sans laisser d'orphelins."""
+    await db.init_db()
+    smoke = await db.create_user(db.SMOKE_USERNAME)
+    s1 = await db.create_user("evaruntime-smoke-a")
+    s2 = await db.create_user("evaruntime-smoke-b")
+    for u in (s1, s2):
+        await db.create_api_key(u["id"], name="k")
+        await db.anonymize_user(u["id"])
+
+    async with db.get_db() as conn:
+        await conn.executemany(
+            "INSERT INTO refusals (minute, reason, status, model, endpoint, user_id, count) "
+            "VALUES (?, 'rate_limit', 429, 'm1', 'chat', ?, ?)",
+            [
+                ("2026-03-11 09:00", smoke["id"], 1),
+                ("2026-03-11 09:00", s1["id"], 2),
+                ("2026-03-11 09:00", s2["id"], 3),
+                ("2026-03-11 09:05", s2["id"], 4),
+            ],
+        )
+        await conn.commit()
+
+    assert await db.merge_smoke_residue([s1["id"], s2["id"]]) == 2
+
+    async with db.get_db() as conn:
+        rows = await (await conn.execute(
+            "SELECT minute, user_id, count FROM refusals ORDER BY minute, user_id"
+        )).fetchall()
+    assert [(r["minute"], r["user_id"], r["count"]) for r in rows] == [
+        ("2026-03-11 09:00", smoke["id"], 6),
+        ("2026-03-11 09:05", smoke["id"], 4),
+    ]

@@ -220,7 +220,7 @@ def build(
     if spec_raw:
         fields = ConfigCardSpeculative.model_fields
         speculative = ConfigCardSpeculative(**{k: v for k, v in spec_raw.items() if k in fields})
-        requires_draft = speculative.type in DRAFT_MODEL_SPEC_TYPES
+        requires_draft = speculative.type in DRAFT_MODEL_SPEC_TYPES or bool(spec_raw.get("draft_path"))
         if requires_draft and draft_header is not None:
             draft = ConfigCardDraft(**_identity(draft_header))
     gpu_name = str(hardware.get("gpu_name") or "")

@@ -1,12 +1,14 @@
 """Modèle mémoire du conseiller : estimation, puis mesure poste par poste."""
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import pytest
 
 from advisor import memory
-from tests.gguf_factory import Spec, tensor
+from bootstrap import gguf_meta
+from tests.gguf_factory import Spec, kv_str, kv_u32, tensor
 
 GIB = memory.GIB
 _PARAMS = {
@@ -207,3 +209,158 @@ def test_plafond_du_prompt_cache_par_defaut_puis_configure(tmp_path: Path) -> No
     assert unset.prompt_cache_configured is False
     exported = default.to_dict()
     assert exported["prompt_cache_mib"] == 8192 and exported["prompt_cache_configured"] is False
+
+
+def _kv_u32_array(key: str, values: list[int]) -> bytes:
+    raw_k = key.encode("utf-8")
+    body = b"".join(struct.pack("<I", v) for v in values)
+    return (
+        struct.pack("<Q", len(raw_k)) + raw_k
+        + struct.pack("<I", gguf_meta._T_ARRAY)
+        + struct.pack("<I", gguf_meta._T_UINT32)
+        + struct.pack("<Q", len(values))
+        + body
+    )
+
+
+def _write_gguf(path: Path, kvs: list[bytes], tensors: list[bytes]) -> gguf_meta.GgufHeader:
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    path.write_bytes(head + b"".join(kvs) + b"".join(tensors))
+    return gguf_meta.inspect_gguf(path)
+
+
+def test_nemochonk_tableau_head_count_kv_prime_sur_tenseurs_et_indexeur_exact(tmp_path: Path) -> None:
+    """
+    NemoChonk (40 couches = 32 SSM + 8 MQA, key/value=256, indexeur=128) :
+    38 tenseurs `attn_k.weight` présents sur les couches SSM ne doivent pas
+    masquer `kv_layer_count_meta=8` ; résultat exact 1280 Mio (f16) et 680 Mio (q8_0).
+    """
+    kvs = [
+        kv_str("general.architecture", "nemochonk"),
+        kv_str("general.name", "NemoChonk-Nano-95B-A7B"),
+        kv_u32("nemochonk.block_count", 40),
+        kv_u32("nemochonk.embedding_length", 4096),
+        kv_u32("nemochonk.context_length", 131072),
+        kv_u32("nemochonk.attention.head_count", 16),
+        _kv_u32_array("nemochonk.attention.head_count_kv", [0, 0, 0, 0, 1] * 8),
+        kv_u32("nemochonk.attention.key_length", 256),
+        kv_u32("nemochonk.attention.value_length", 256),
+        kv_u32("nemochonk.attention.indexer.key_length", 128),
+    ]
+    tensors = [tensor(f"blk.{i}.attn_k.weight", [256, 256]) for i in range(38)]
+    header = _write_gguf(tmp_path / "nemochonk.gguf", kvs, tensors)
+
+    assert header.tensors is not None and header.tensors.kv_layer_count == 38
+    assert memory.kv_layers(header) == (8, "computed")
+
+    kv_f16 = memory.estimate_kv(header, cache_type_k="f16", cache_type_v="f16", ctx_size=131072)
+    assert kv_f16 is not None
+    assert kv_f16.source == "computed"
+    assert kv_f16.per_token_bytes == 10240.0
+    assert kv_f16.total_bytes(131072) == 1280 * memory.MIB
+
+    kv_q8 = memory.estimate_kv(header, cache_type_k="q8_0", cache_type_v="q8_0", ctx_size=131072)
+    assert kv_q8 is not None
+    assert kv_q8.per_token_bytes == 5440.0
+    assert kv_q8.total_bytes(131072) == 680 * memory.MIB
+
+
+def test_nemochonk_part_hybride_si_metadonnees_tronquees() -> None:
+    """Sans tableau ni table des tenseurs, l'heuristique hybride retombe à 20 % (8/40)."""
+    header = gguf_meta.GgufHeader(
+        path="/m/nemochonk.gguf",
+        file_size=50 * GIB,
+        version=3,
+        tensor_count=500,
+        kv_count=20,
+        architecture="nemochonk",
+        block_count=40,
+        embedding_length=4096,
+        head_count=16,
+        head_count_kv=1,
+        key_length=256,
+        value_length=256,
+    )
+    assert memory.kv_layers(header) == (8, "estimated")
+
+
+def test_gqa_variable_et_swa_utilisent_kv_heads_total(tmp_path: Path) -> None:
+    kvs = [
+        kv_str("general.architecture", "var_gqa"),
+        kv_u32("var_gqa.block_count", 4),
+        kv_u32("var_gqa.embedding_length", 4096),
+        kv_u32("var_gqa.attention.head_count", 32),
+        _kv_u32_array("var_gqa.attention.head_count_kv", [8, 8, 4, 4]),
+        kv_u32("var_gqa.attention.key_length", 128),
+        kv_u32("var_gqa.attention.value_length", 128),
+    ]
+    header = _write_gguf(tmp_path / "var.gguf", kvs, [])
+    kv = memory.estimate_kv(header, cache_type_k="f16", cache_type_v="f16")
+    assert kv is not None
+    # Somme exacte : 24 têtes × 128 × (2 + 2) = 12 288 o/token (et non 4 × 8 × 512 = 16 384).
+    assert kv.per_token_bytes == 24 * 128 * 4
+    assert kv.fixed_bytes == 0.0
+
+    # Avec SWA (1 couche globale sur 2) + indexeur K=64 : réparti au prorata moyen (6 têtes/couche).
+    kvs_swa = kvs + [
+        kv_u32("var_gqa.attention.sliding_window", 1024),
+        kv_u32("var_gqa.attention.sliding_window_pattern", 2),
+        kv_u32("var_gqa.attention.indexer.key_length", 64),
+    ]
+    header_swa = _write_gguf(tmp_path / "var_swa.gguf", kvs_swa, [])
+    kv_swa = memory.estimate_kv(header_swa, cache_type_k="f16", cache_type_v="f16", ctx_size=65536)
+    assert kv_swa is not None
+    per_layer = (24 / 4) * (128 * 4) + 64 * 2
+    assert kv_swa.per_token_bytes == pytest.approx(2 * per_layer)
+    assert kv_swa.fixed_bytes == pytest.approx(2 * per_layer * 1536)
+
+
+def test_mtp_externe_compte_poids_et_kv_du_fichier_compagnon() -> None:
+    target = gguf_meta.GgufHeader(
+        path="/m/nemochonk.gguf",
+        file_size=50 * GIB,
+        version=3,
+        tensor_count=1048,
+        kv_count=67,
+        architecture="nemochonk",
+        block_count=40,
+        embedding_length=3072,
+        head_count=16,
+        head_count_kv=1,
+        kv_layer_count_meta=8,
+        kv_heads_total=8,
+        key_length=256,
+        value_length=256,
+        indexer_key_length=128,
+        nextn_predict_layers=1,
+    )
+    draft = gguf_meta.GgufHeader(
+        path="/m/mtp.gguf",
+        file_size=3 * GIB,
+        version=3,
+        tensor_count=29,
+        kv_count=65,
+        architecture="nemochonk",
+        block_count=41,
+        embedding_length=3072,
+        head_count=16,
+        head_count_kv=1,
+        kv_layer_count_meta=1,
+        kv_heads_total=1,
+        key_length=256,
+        value_length=256,
+        indexer_key_length=128,
+    )
+    res = memory.plan(
+        target,
+        {"ctx_size": 131072, "parallel": 4, "cache_type_k": "f16", "cache_type_v": "f16", "kv_unified": True},
+        budget_gb=88.9,
+        unified=True,
+        speculative={"type": "mtp", "draft_path": "/m/mtp.gguf", "draft_max": 2, "draft_p_min": 0.4},
+        draft_header=draft,
+    )
+    keys = {c.key: c for c in res.components}
+    assert "mtp_kv" not in keys
+    assert keys["draft_weights"].device_gb == pytest.approx(3.0, abs=0.05)
+    assert keys["draft_kv"].device_gb == pytest.approx(160 * memory.MIB / GIB, abs=0.02)
+    assert res.fits is True

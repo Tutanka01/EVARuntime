@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from advisor import drafts
-from tests.gguf_factory import Spec, vocab
+from tests.gguf_factory import Spec, tensor, vocab
 
 _MIB = 1024 * 1024
 
@@ -143,3 +143,59 @@ def test_architecture_sans_famille_connue(tmp_path: Path, arch: str) -> None:
 
     found, problems = asyncio.run(drafts.hub_candidates(header, resolve=never, probe=never))
     assert found == [] and "indiquez un dépôt" in problems[0]
+
+
+def test_spec_type_candidats_locaux(tmp_path: Path) -> None:
+    target_spec = Spec(
+        arch="nemochonk", name="NemoChonk 95B", blocks=40, embd=3072,
+        tokens=vocab(400), pad_to=64 * _MIB,
+    )
+    target_path = target_spec.write(tmp_path, "nemochonk.gguf")
+    target = target_spec.header(tmp_path, "nemochonk.gguf")
+
+    mtp_named = Spec(
+        arch="nemochonk", name="NemoChonk MTP", blocks=41, embd=3072,
+        tokens=vocab(400), tensors=[tensor("blk.40.attn_k.weight", [3072, 256])],
+        pad_to=4 * _MIB,
+    ).write(tmp_path / "m", "unsloth-nemochonk-nano-95b-a7b-preview-gguf-mtp-Q8_0.gguf")
+    mtp_dir = Spec(
+        arch="nemochonk", name="Head Q4", blocks=1, embd=3072,
+        tokens=vocab(400), pad_to=3 * _MIB,
+    ).write(tmp_path / "m" / "MTP", "Q4_K.gguf")
+    mtp_renamed = Spec(
+        arch="nemochonk", name="Companion", blocks=41, embd=3072,
+        tokens=vocab(400), tensors=[tensor("blk.40.attn_k.weight", [3072, 256])],
+        pad_to=3 * _MIB,
+    ).write(tmp_path / "m", "companion-head.gguf")
+    eagle = Spec(
+        arch="eagle3", name="EAGLE3 Head", blocks=1, embd=3072,
+        tokens=vocab(400), pad_to=2 * _MIB,
+    ).write(tmp_path / "m", "head-e3.gguf")
+    dflash = Spec(
+        arch="dflash", name="DFlash Head", blocks=1, embd=3072,
+        tokens=vocab(400), pad_to=2 * _MIB,
+    ).write(tmp_path / "m", "head-df.gguf")
+    dflash2 = Spec(
+        arch="qwen3", name="DFlash2 Head", blocks=1, embd=3072,
+        tokens=vocab(400), pad_to=2 * _MIB,
+    ).write(tmp_path / "m", "model-dflash2-BF16.gguf")
+    # Contrôle positif : un petit modèle autonome (même doté de sa propre tête MTP)
+    # reste un draft standard (`draft-simple`), jamais classé comme compagnon MTP.
+    standalone = Spec(
+        arch="nemochonk", name="Small 2B", blocks=24, embd=1536, nextn=1,
+        tokens=vocab(400), pad_to=4 * _MIB,
+    ).write(tmp_path / "m", "nemochonk-2b-Q8_0.gguf")
+
+    found = drafts.local_candidates(
+        target, target_path,
+        [mtp_named, mtp_dir, mtp_renamed, eagle, dflash, dflash2, standalone],
+    )
+    by_label = {c.label: c.spec_type for c in found}
+    assert by_label["unsloth-nemochonk-nano-95b-a7b-preview-gguf-mtp-Q8_0.gguf"] == "mtp"
+    assert by_label["Q4_K.gguf"] == "mtp"
+    assert by_label["companion-head.gguf"] == "mtp"
+    assert by_label["head-e3.gguf"] == "eagle3"
+    assert by_label["head-df.gguf"] == "dflash"
+    assert by_label["model-dflash2-BF16.gguf"] == "dflash2"
+    assert by_label["nemochonk-2b-Q8_0.gguf"] == "draft"
+    assert found[0].to_dict()["spec_type"] == found[0].spec_type

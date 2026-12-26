@@ -173,10 +173,17 @@ fi
 # ── 1. Service launchd ────────────────────────────────────────────────────────
 
 if [[ -f "$PLIST_PATH" ]]; then
-    info "Arrêt du service (sudo)…"
+    info "Arrêt du service (sudo) : les réponses en cours se terminent d'abord…"
     if sudo launchctl print "system/$LABEL" &>/dev/null; then
         sudo launchctl bootout "system/$LABEL" 2>/dev/null || \
             warn "launchctl bootout a échoué : le service tourne peut-être encore (sudo launchctl print system/$LABEL)."
+        # bootout rend la main avant la fin du processus : attendre (ExitTimeOut
+        # + marge) avant de supprimer le code qu'il exécute. Boucle en propre :
+        # launchd-lib.sh n'est pas livrée à côté de la copie installée.
+        stop_deadline=$(( SECONDS + 500 ))
+        while sudo launchctl print "system/$LABEL" &>/dev/null && (( SECONDS < stop_deadline )); do
+            sleep 1
+        done
     fi
     sudo rm -f "$PLIST_PATH"
     info "Service launchd arrêté et plist retiré."
