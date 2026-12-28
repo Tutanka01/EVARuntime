@@ -110,6 +110,13 @@ HEALTH_POLL_BACKOFF = 1.5
 # Attente entre deux sondes. Indirection pour les tests, qui vérifient les
 # intervalles DEMANDÉS plutôt que du temps écoulé (instable sur une CI chargée).
 _health_poll_sleep = asyncio.sleep
+# Budget propre à l'attestation d'intégrité (hachage SHA-256 à froid d'un gros
+# GGUF sur disque lent), indépendant du budget de démarrage de llama-server :
+# sur cache froid, le hachage peut dépasser le timeout de démarrage alors que
+# le processus lui-même n'a pas encore été lancé. Appliqué dans la tâche de
+# chargement elle-même (_load_and_signal) pour qu'un hachage bloqué soit borné
+# même sans aucune requête en attente.
+ATTESTATION_WAIT_TIMEOUT_SECONDS = 3600.0
 
 
 async def _wait_signal(signal: asyncio.Event, timeout: float) -> None:
@@ -339,6 +346,11 @@ class ServerManager:
 
         self._state_lock = asyncio.Lock()
         self._ready_event: asyncio.Event | None = None
+        # Event de phase posé dès que l'attestation d'intégrité est terminée
+        # (succès, échec ou annulation), AVANT le démarrage du sous-processus.
+        # Permet à ensure_loaded d'attendre le hachage avec un budget propre,
+        # puis de ne compter le budget de démarrage que pour llama-server.
+        self._attestation_done: asyncio.Event | None = None
         self._load_error: Exception | None = None
         self._idle_task: asyncio.Task | None = None
         # Task de chargement conservée pour pouvoir l'annuler si un unload()
@@ -495,17 +507,39 @@ class ServerManager:
 
             if self._state == ModelState.LOADING:
                 event = self._ready_event
+                attestation_done = self._attestation_done
             elif self._state == ModelState.UNLOADED:
                 event = asyncio.Event()
+                attestation_done = asyncio.Event()
                 self._ready_event = event
+                self._attestation_done = attestation_done
                 self._load_error = None
                 self._state = ModelState.LOADING
-                self._load_task = asyncio.create_task(self._load_and_signal(event))
+                self._load_task = asyncio.create_task(
+                    self._load_and_signal(event, attestation_done)
+                )
             else:
                 raise RuntimeError(
                     f"Le modèle '{self._model.id}' est en cours de déchargement, "
                     f"réessayez dans quelques secondes."
                 )
+
+        # Budget séparé en deux phases : l'attestation d'intégrité (hachage à
+        # froid, hors event loop) a son propre budget — un gros GGUF sur disque
+        # lent ne doit pas consommer celui du démarrage de llama-server. Le
+        # timeout est porté par _load_and_signal ; la marge de 10 s n'est qu'un
+        # filet si la tâche de chargement ne signalait jamais sa phase.
+        try:
+            await wait_for(
+                attestation_done.wait(),
+                timeout=ATTESTATION_WAIT_TIMEOUT_SECONDS + 10.0,
+            )
+        except asyncio.TimeoutError as exc:
+            await self.unload(reason="timeout d'attestation d'intégrité")
+            raise TimeoutError(
+                f"L'attestation d'intégrité du modèle '{self._model.id}' n'a pas "
+                f"abouti dans les {ATTESTATION_WAIT_TIMEOUT_SECONDS:g}s imparties."
+            ) from exc
 
         effective_timeout = (self._model.load_timeout_seconds or settings.model_load_timeout_seconds) + 10
         try:
@@ -582,13 +616,44 @@ class ServerManager:
                 "d'intégrité — chargement annulé."
             ) from exc
 
-    async def _load_and_signal(self, event: asyncio.Event) -> None:
-        """Lance llama-server et signale l'event quand prêt (ou en cas d'erreur)."""
+    async def _load_and_signal(
+        self, event: asyncio.Event, attestation_done: asyncio.Event
+    ) -> None:
+        """Lance llama-server et signale les events de phase (attestation puis prêt/erreur)."""
         started_at = time.monotonic()
         outcome = "success"
         try:
             # SEC-ART-001 : fail-closed avant tout lancement de sous-processus.
-            await self._verify_artifact_integrity()
+            # `attestation_done` est posé même en cas d'échec, de timeout ou
+            # d'annulation : les waiters d'ensure_loaded ne restent pas bloqués
+            # sur cette phase. Le timeout est appliqué ici (et pas seulement
+            # chez les waiters) pour borner un hachage bloqué même si toutes
+            # les requêtes en attente ont été annulées.
+            try:
+                try:
+                    await wait_for(
+                        self._verify_artifact_integrity(),
+                        timeout=ATTESTATION_WAIT_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"L'attestation d'intégrité du modèle '{self._model.id}' "
+                        f"n'a pas abouti dans les "
+                        f"{ATTESTATION_WAIT_TIMEOUT_SECONDS:g}s imparties."
+                    ) from exc
+            finally:
+                attestation_done.set()
+            # Un unload() concurrent pendant l'attestation a pu changer l'état
+            # (UNLOADING/UNLOADED) sans que l'annulation atteigne cette task à
+            # temps : ne jamais lancer llama-server hors de LOADING.
+            if self._state != ModelState.LOADING:
+                outcome = "cancelled"
+                log.info(
+                    "Chargement de '%s' abandonné après attestation (état=%s) — "
+                    "unload concurrent.",
+                    self._model.id, self._state.value,
+                )
+                return
             await self._start_process()
             await self._wait_for_health()
 
@@ -646,6 +711,7 @@ class ServerManager:
                 node="local",
                 outcome=outcome,
             )
+            attestation_done.set()
             event.set()
             if self._on_capacity_change:
                 self._on_capacity_change()
@@ -882,6 +948,11 @@ class ServerManager:
             # la requête repassera par ensure_loaded → rechargement).
             if self._ready_event is not None:
                 self._ready_event.set()
+            # Même garantie pour la phase d'attestation : un waiter bloqué sur
+            # attestation_done ne doit pas attendre le budget complet si la task
+            # a été annulée avant même de s'exécuter (finally jamais atteint).
+            if self._attestation_done is not None:
+                self._attestation_done.set()
 
         # Annuler le moniteur d'inactivité, SAUF si on EST dans cette tâche
         # (unload déclenché par _idle_monitor lui-même) : s'auto-cancel+await

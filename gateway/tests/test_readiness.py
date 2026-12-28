@@ -287,6 +287,7 @@ def test_ready_503_when_no_enabled_model(client, monkeypatch, tmp_path):
     assert body["checks"]["enabled_models"] == "fail"
     # Les contrôles dépendants sont ignorés, pas mis en échec en cascade.
     assert body["checks"]["model_files"] == "skip"
+    assert body["checks"]["model_attestation"] == "skip"
 
 
 def test_ready_503_when_registry_empty(client, monkeypatch, tmp_path):
@@ -828,3 +829,73 @@ def test_public_body_never_contains_messages(tmp_path):
     assert body["checks"] == {"model_files": "fail"}
     assert body["reason"] == "model_file_missing"
     assert body["level"] == "none"
+
+
+# ── Attestation déclarée (`model_attestation`) ────────────────────────────────
+
+def test_ready_stays_200_when_enabled_model_lacks_sha256(
+    client, monkeypatch, tmp_path
+):
+    cfg = _healthy_settings(tmp_path)
+    manager = _FakeManager([_model(_gguf(tmp_path))], _local_status())
+    _wire(monkeypatch, manager, cfg)
+
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert resp.json()["checks"]["model_attestation"] == "warn"
+
+    privileged = client.get(
+        "/ready", headers={"Authorization": f"Bearer {cfg.admin_secret}"}
+    ).json()
+    details = {d["name"]: d for d in privileged["details"]}
+    attestation = details["model_attestation"]
+    assert attestation["code"] == "model_sha256_missing"
+    assert attestation["critical"] is False
+    assert "m1" in attestation["message"]
+    assert "renseignez" in attestation["message"].lower()
+    assert attestation["message"].strip().endswith(".")
+
+
+def test_model_attestation_passes_when_sha256_declared(
+    client, monkeypatch, tmp_path
+):
+    cfg = _healthy_settings(tmp_path)
+    manager = _FakeManager(
+        [_model(_gguf(tmp_path), sha256="a" * 64)], _local_status()
+    )
+    _wire(monkeypatch, manager, cfg)
+
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert resp.json()["checks"]["model_attestation"] == "pass"
+
+
+def test_cluster_mode_warns_on_missing_sha256_without_file_access(
+    client, monkeypatch, tmp_path
+):
+    cfg = _cluster_settings(tmp_path)
+    manager = _FakeManager(
+        [_model(tmp_path / "gguf-sur-le-noeud.gguf")], _cluster_status()
+    )
+    _wire(monkeypatch, manager, cfg)
+
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert resp.json()["checks"]["model_attestation"] == "warn"
+    assert resp.json()["checks"]["model_files"] == "skip"
+
+
+def test_model_attestation_ignores_disabled_model_without_sha256(
+    client, monkeypatch, tmp_path
+):
+    cfg = _healthy_settings(tmp_path)
+    gguf = _gguf(tmp_path)
+    models = [
+        _model(gguf, model_id="m1", sha256="a" * 64),
+        _model(gguf, model_id="m2", enabled=False),
+    ]
+    _wire(monkeypatch, _FakeManager(models, _local_status()), cfg)
+
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert resp.json()["checks"]["model_attestation"] == "pass"

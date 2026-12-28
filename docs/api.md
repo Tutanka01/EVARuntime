@@ -1298,6 +1298,8 @@ print("Requêtes en attente :", capacity["waiters"])
 | `400` | `invalid_request_error` | Modèle sans la capability exigée par la route (`/v1/embeddings`) | Choisir un modèle qui déclare `embeddings` dans `models.yaml` |
 | `401` | `authentication_error` | Clé absente, invalide ou révoquée | Vérifier la clé ; contacter l'admin si révoquée |
 | `404` | `model_not_found` | Identifiant de modèle inconnu **ou désactivé** | Vérifier l'ID du modèle via `GET /v1/models` |
+| `404` | `invalid_request_error` | Route inconnue sous `/v1` | Vérifier l'URL |
+| `405` | `invalid_request_error` | Méthode HTTP non autorisée sur une route `/v1` | Utiliser la méthode documentée (en-tête `Allow`) |
 | `429` | `rate_limit_error` | Limite de débit RPM dépassée (`Retry-After: 60`) ou quota de tokens sur 30 jours épuisé (sans `Retry-After`) | Consulter `Retry-After` si présent, sinon attendre |
 | `503` | `server_error` | Queue VRAM pleine/expirée, aucun nœud avec la capacité (mode cluster), modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
 | `504` | `server_error` | Timeout de génération | Réduire `max_tokens` ou simplifier le prompt |
@@ -1324,6 +1326,17 @@ Toutes les erreurs suivent le format OpenAI standard :
 > message générique identifiant le modèle ; le détail technique complet reste
 > dans les journaux serveur (corrélation avec l'`request_id` du journal
 > d'usage).
+>
+> Pour toute réponse d'erreur JSON (`>= 400`) du moteur d'inférence, le client
+> reçoit une enveloppe OpenAI sanitisée : le statut HTTP amont est conservé,
+> `error.type` et `error.code` ne sont repris du backend que s'ils sont sûrs
+> (`[a-z0-9_]{1,64}`, sinon valeurs génériques), et `error.message` est toujours
+> un message générique français. Un corps d'erreur non-JSON reste converti en
+> `502` générique. Le corps amont n'est jamais renvoyé au client : un extrait
+> borné (2 048 octets, échappé sur une ligne) reste dans les journaux serveur,
+> corrélé par l'en-tête `X-Request-Id` / `request_id`. Une réponse `2xx` dont le
+> JSON est invalide ou tronqué n'est jamais journalisée dans son corps (statut,
+> taille et identifiant seulement).
 >
 > En mode cluster, tout `503` d'un échec de chargement porte le même message
 > générique, « Le modèle est momentanément indisponible ; réessayez plus

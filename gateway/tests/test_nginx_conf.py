@@ -503,7 +503,11 @@ def test_aucune_location_n_oublie_les_headers_de_securite(conf):
         args[0].lower() for name, args in parse_statements(text)
         if name == "add_header" and args
     }
-    assert {"x-content-type-options", "x-frame-options"} <= server_headers
+    required = {"x-content-type-options", "x-frame-options"}
+    if conf == SHIPPED_NGINX_CONF:
+        # HSTS n'a de sens que sur le bloc TLS Linux livré ; macOS le commente.
+        required.add("strict-transport-security")
+    assert required <= server_headers
     assert find_security_header_losses(text) == []
 
 

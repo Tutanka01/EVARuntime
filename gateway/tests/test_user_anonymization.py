@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -289,7 +290,8 @@ async def test_anonymization_erases_markers_from_db_and_wal(temp_db) -> None:
     username = "rgpd-marker-username-7f3a"
     email = "rgpd-marker-email-8b2c@example.invalid"
     notes = "rgpd-marker-notes-9d1e"
-    markers = (username, email, notes)
+    key_name = "rgpd-marker-keyname-6f0d"
+    markers = (username, email, notes, key_name)
     # Un instantané de lecture garde les trames du WAL avant l'anonymisation,
     # comme les connexions partagées de production qui empêchent son vidage.
     holder = sqlite3.connect(temp_db)
@@ -297,6 +299,7 @@ async def test_anonymization_erases_markers_from_db_and_wal(temp_db) -> None:
         holder.execute("BEGIN")
         holder.execute("SELECT id FROM users LIMIT 1").fetchall()
         user = await db.create_user(username=username, email=email, notes=notes)
+        await db.create_api_key(user["id"], name=key_name)
         wal_path = Path(str(temp_db) + "-wal")
         assert wal_path.exists()
         wal_before = wal_path.read_bytes()
@@ -343,7 +346,11 @@ async def test_incomplete_wal_checkpoint_is_logged_without_pii(
         assert wal_path.exists() and wal_path.stat().st_size > 0
 
         with caplog.at_level(logging.WARNING, logger="database"):
+            started = time.monotonic()
             result = await db.anonymize_user(user["id"])
+            elapsed = time.monotonic() - started
+        # Le checkpoint borné à 200 ms ne bloque pas la route admin ~5 s.
+        assert elapsed < 2.0
 
         # L'anonymisation elle-même a bien été validée et effacée.
         assert result is not None

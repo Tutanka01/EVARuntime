@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import socket
 import time
@@ -722,3 +723,176 @@ async def test_non_stream_failures_log_one_usage_row(
     assert row["user_id"] == 1 and row["key_id"] == 2
     assert row["request_id"]
     assert manager.pin_calls == manager.unpin_calls == 1
+
+# ── Erreurs upstream JSON : enveloppe sanitisée, journal complet ─────────────
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "expected_message"),
+    [
+        (400, "Requête invalide refusée par le backend d'inférence."),
+        (500, "Erreur du backend d'inférence."),
+    ],
+)
+async def test_non_stream_upstream_error_is_sanitized_and_logged(
+    restore_http_client, usage_rows, caplog, status, expected_message,
+):
+    """
+    Le corps amont (chemin secret, message libre) n'est jamais renvoyé ; seuls
+    `type`/`code` sûrs sont préservés. Le corps complet reste dans les logs.
+    """
+    upstream = {
+        "error": {
+            "message": "impossible de charger /models/secret.gguf",
+            "type": "invalid_request_error",
+            "code": "model_load_failed",
+        },
+        "model": "/srv/models/secret.gguf",
+        "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+    }
+    _inject(lambda request: httpx.Response(status, json=upstream))
+    manager = FakeManager()
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy._non_stream_proxy(
+            "/v1/chat/completions", {}, USER, "req-err", time.monotonic(), manager,
+        )
+    await _settle()
+
+    assert response.status_code == status
+    assert b"/models" not in response.body and b"secret.gguf" not in response.body
+    # `type`/`code` sûrs sont préservés tels quels, même sur un 500.
+    assert json.loads(response.body) == {
+        "error": {
+            "message": expected_message,
+            "type": "invalid_request_error",
+            "code": "model_load_failed",
+        }
+    }
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "secret.gguf" in logged and "req-err" in logged
+    [row] = usage_rows
+    assert row["status_code"] == status
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (7, 2)
+    assert row["usage_estimated"] == 0
+
+
+@pytest.mark.anyio
+async def test_non_stream_upstream_error_unsafe_fields_and_missing_counters(
+    restore_http_client, usage_rows,
+):
+    """Champs non sûrs → fallback ; compteurs absents → prior_prompt_charge gardé."""
+    upstream = {
+        "error": {
+            "message": "boom",
+            "type": "/srv/models/secret.gguf",
+            "code": "code avec espace",
+        },
+    }
+    _inject(lambda request: httpx.Response(500, json=upstream))
+    manager = FakeManager()
+    response = await proxy._non_stream_proxy(
+        "/v1/chat/completions", {}, USER, "req-err2", time.monotonic(), manager,
+        prompt_estimate=9, prior_prompt_charge=True,
+    )
+    await _settle()
+
+    assert response.status_code == 500
+    assert b"secret.gguf" not in response.body
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Erreur du backend d'inférence.",
+            "type": "server_error",
+            "code": "500",
+        }
+    }
+    [row] = usage_rows
+    assert row["status_code"] == 500
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (9, 0)
+    assert row["usage_estimated"] == 1
+
+
+@pytest.mark.anyio
+async def test_non_stream_success_is_still_relayed_verbatim(
+    restore_http_client, usage_rows,
+):
+    """Contrôle positif : un 2xx avec `relay_raw` reste relayé à l'identique."""
+    raw = (
+        b'{"model":"public-model","error":{"message":"/models/secret.gguf"},'
+        b'"usage":{"prompt_tokens":5,"completion_tokens":2}}'
+    )
+    _inject(lambda request: httpx.Response(
+        200, content=raw, headers={"content-type": "application/json"},
+    ))
+    response = await proxy._non_stream_proxy(
+        "/v1/chat/completions", {}, USER, "req-ok", time.monotonic(), FakeManager(),
+    )
+    await _settle()
+
+    assert response.status_code == 200
+    assert response.body == raw
+    assert usage_rows[0]["status_code"] == 200
+
+
+@pytest.mark.anyio
+async def test_non_stream_error_log_is_truncated(restore_http_client, caplog):
+    """Un corps d'erreur volumineux est tronqué dans le journal."""
+    tail = b"TAIL_MARKER"
+    body = b"x" * 3000 + tail
+    _inject(lambda request: httpx.Response(
+        500, content=body, headers={"content-type": "text/plain"},
+    ))
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy._non_stream_proxy(
+            "/v1/chat/completions", {}, USER, "req-big", time.monotonic(), FakeManager(),
+        )
+    await _settle()
+
+    assert response.status_code == 502
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "tronqué" in logged and f"{len(body)} octets" in logged
+    assert "TAIL_MARKER" not in logged
+    assert "req-big" in logged
+
+
+@pytest.mark.anyio
+async def test_non_stream_invalid_json_200_does_not_log_body(
+    restore_http_client, usage_rows, caplog,
+):
+    """HTTP 200 tronqué : le corps peut contenir une complétion, jamais loggué."""
+    body = b'{"choices":[{"message":{"content":"SECRET_COMPLETION'
+    _inject(lambda request: httpx.Response(
+        200, content=body, headers={"content-type": "application/json"},
+    ))
+    with caplog.at_level(logging.ERROR, logger="proxy"):
+        response = await proxy._non_stream_proxy(
+            "/v1/chat/completions", {}, USER, "req-trunc", time.monotonic(), FakeManager(),
+        )
+    await _settle()
+
+    assert response.status_code == 502
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "HTTP 200" in logged and "req-trunc" in logged
+    assert f"{len(body)} octets" in logged
+    assert "SECRET_COMPLETION" not in logged
+    assert usage_rows[0]["status_code"] == 502
+
+
+@pytest.mark.anyio
+async def test_non_stream_non_json_error_logs_body_and_rid(
+    restore_http_client, usage_rows, caplog,
+):
+    """Corps non-JSON : toujours 502, log enrichi du corps brut et du rid."""
+    _inject(lambda request: httpx.Response(
+        400, content=b"<html>/srv/models/secret.gguf</html>",
+        headers={"content-type": "text/html"},
+    ))
+    with caplog.at_level(logging.ERROR, logger="proxy"):
+        response = await proxy._non_stream_proxy(
+            "/v1/chat/completions", {}, USER, "req-html", time.monotonic(), FakeManager(),
+        )
+    await _settle()
+
+    assert response.status_code == 502
+    assert b"secret.gguf" not in response.body
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "secret.gguf" in logged and "req-html" in logged

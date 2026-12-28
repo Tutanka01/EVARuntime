@@ -1175,7 +1175,11 @@ def license_recorded(catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEnt
         return True
     if not models_dir.is_dir():
         return False
-    config = downloader.DownloadConfig(catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir)
+    config = downloader.DownloadConfig(
+        catalog=_single_entry_catalog(catalog, entry),
+        models_dir=models_dir,
+        token_provider=_no_token,
+    )
     result = _execute(schema.ACTION_ACCEPT_LICENSE, entry.id, config)
     return result.status == execution.STEP_ALREADY_SATISFIED
 
@@ -1196,7 +1200,8 @@ def record_license(
         accepted=True,
     )
     config = downloader.DownloadConfig(
-        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir, acceptances=(acceptance,),
+        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir,
+        acceptances=(acceptance,), token_provider=_no_token,
     )
     result = _execute(schema.ACTION_ACCEPT_LICENSE, entry.id, config)
     if result.status not in (execution.STEP_DONE, execution.STEP_ALREADY_SATISFIED):

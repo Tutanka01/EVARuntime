@@ -2238,6 +2238,7 @@ Contrôles structurels, partagés avec `GET /ready` (module `readiness.py`) :
 | `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` comme `INTERNAL_API_KEY` (mode local) d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
 | `llama_server_binary` | binaire présent et exécutable | `skip` (vit sur les nœuds) |
 | `model_files` | GGUF et projecteurs présents et lisibles | `skip` (vivent sur les nœuds) |
+| `model_attestation` | chaque modèle activé déclare un `sha256` dans `models.yaml` (métadonnées seulement, aucun hash) ; absence → `warn` non bloquant `model_sha256_missing`, `eva setup` et `eva models pull` l'écrivent automatiquement | contrôlé |
 | `database` | répertoire et fichier SQLite inscriptibles | contrôlé |
 | `log_dir` | répertoire de logs inscriptible (avertissement) | contrôlé |
 | `vram_budget_fit` | au moins un modèle activé tient dans le budget VRAM | `skip` (budget des nœuds) |
@@ -2271,7 +2272,10 @@ Points de conception à connaître :
 - **Aucune empreinte SHA-256 n'est calculée par défaut.** Un catalogue de
   production pèse plusieurs centaines de gigaoctets : hacher à chaque diagnostic
   saturerait le stockage. `doctor` se limite à des `stat` ; l'intégrité est
-  réservée à `--verify-hashes`.
+  réservée à `--verify-hashes`, et l'absence de calcul reste une note
+  informative dans `model_artifacts` (`pass`, code de sortie `0` possible).
+  `model_attestation` ne lit ni ne hache aucun fichier : il vérifie seulement
+  que chaque modèle activé déclare un `sha256`.
 - **Politique fail-closed de version.** Si `LLAMA_SERVER_MIN_BUILD > 0` mais que
   la version du binaire est illisible, le contrôle **échoue** : on ne peut pas
   prouver que le binaire est patché. Avec `LLAMA_SERVER_MIN_BUILD=0`, `doctor`
@@ -2342,7 +2346,10 @@ EVARuntime doctor — mode local
                                   budget net 39.8 Go.
   [ OK ] vram_budget_fit          Au moins un modèle activé tient dans le budget VRAM net (39.8 GB).
   [ OK ] model_files              Artefacts présents et lisibles pour les 3 modèle(s) activé(s).
-  [ OK ] model_artifacts          4 artefact(s) mesuré(s) pour 3 modèle(s) activé(s), 77.5 Go au total, tailles plausibles.
+  [ OK ] model_attestation        Les 3 modèle(s) activé(s) déclarent un sha256.
+  [ OK ] model_artifacts          4 artefact(s) mesuré(s) pour 3 modèle(s) activé(s), 77.5 Go au total, tailles plausibles
+                                  (empreintes SHA-256 non calculées pour 3 modèle(s) : relancez avec --verify-hashes pour le
+                                  contrôle d'intégrité complet).
   [ OK ] port_pool                Pool de ports 8081–8085 entièrement libre sur 127.0.0.1 (5 modèle(s) simultané(s)).
   [WARN] nginx_timeouts           Timeout nginx trop court pour chargement admin : proxy_read_timeout 30s sur
                                   « /admin/ », alors que la gateway peut légitimement attendre 310s
@@ -2360,7 +2367,7 @@ EVARuntime doctor — mode local
   [SKIP] serving_capacity         Capacité de service non évaluable hors process vivant : doctor n'interroge aucun
                                   service. Utilisez GET /ready (COR-005) ou le smoke test (COR-006).
 
-  Résumé  : 17 conforme(s), 2 avertissement(s), 0 échec(s) dont 0 bloquant(s), 5 ignoré(s)
+  Résumé  : 18 conforme(s), 2 avertissement(s), 0 échec(s) dont 0 bloquant(s), 5 ignoré(s)
   Verdict : AVERTISSEMENTS SEULEMENT
   Exit code : 3
 ```

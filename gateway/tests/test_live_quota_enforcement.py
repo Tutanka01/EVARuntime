@@ -1070,6 +1070,81 @@ async def test_non_stream_reserves_ctx_size_not_whole_remaining_budget(quota_env
 
 
 @pytest.mark.anyio
+async def test_requested_max_tokens_reserve_is_capped_to_ctx_size(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx-max")
+    mm = _ModelManagerStub()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    captured: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    task = asyncio.create_task(proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 50_000,
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    ))
+    await entered.wait()
+    # Prompt "hi" (1) + ctx_size (4096), pas max_tokens (50 000).
+    assert captured[0]["max_tokens"] == 4096
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 1 + 4096
+
+    release.set()
+    resp = await task
+    assert resp.status_code == 200
+    await drain_pending(2.0)
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+
+
+@pytest.mark.anyio
+async def test_non_stream_failure_retains_output_capped_to_ctx_size(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx-fail")
+    mm = _ModelManagerStub()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("lent", request=request)
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 50_000,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 504
+    assert await db.tokens_used_for_quota(user["user_id"]) == 10 + 4096
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (
+        504, 10, 4096,
+    )
+    assert row["usage_estimated"] == 1
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+
+
+@pytest.mark.anyio
 async def test_disabled_model_reserves_like_unknown_not_ctx_size(quota_env) -> None:
     user = await _make_user(limit=100_000, username="u-disabled-ctx")
 

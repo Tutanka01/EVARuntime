@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -396,20 +397,40 @@ def test_embeddings_ignore_stream_et_ne_le_forwarde_pas(
 
 
 def test_embeddings_relaie_une_erreur_backend_en_enveloppe_openai(
-    authenticated_client, restore_http_client, usage_rows,
+    authenticated_client, restore_http_client, usage_rows, caplog,
 ):
     manager = FakeModelManager([FakeModel("embed-model", ("embeddings",))])
-    _capture_backend({"error": {"message": "pooling non configuré"}}, status_code=500)
+    _capture_backend(
+        {
+            "error": {
+                "message": "pooling non configuré /srv/models/secret.gguf",
+                "type": "invalid_request_error",
+                "code": "embedding_failed",
+            }
+        },
+        status_code=500,
+    )
     client = authenticated_client(manager)
 
-    response = client.post(
-        "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
-    )
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = client.post(
+            "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
+        )
 
     assert response.status_code == 500
-    assert response.json()["error"]["message"] == "pooling non configuré"
+    assert "secret.gguf" not in response.text
+    assert response.json() == {
+        "error": {
+            "message": "Erreur du backend d'inférence.",
+            "type": "invalid_request_error",
+            "code": "embedding_failed",
+        }
+    }
     assert len(usage_rows) == 1
     assert usage_rows[0]["status_code"] == 500
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "pooling non configuré" in logged
+    assert usage_rows[0]["request_id"] in logged
 
 
 def test_embeddings_modele_desactive_meme_404_que_inconnu(

@@ -1285,7 +1285,14 @@ async def anonymize_user(user_id: int) -> dict | None:
         # jusqu'au prochain checkpoint automatique : on le tronque tout de suite
         # sur la même connexion. Un lecteur concurrent peut empêcher la
         # troncature sans invalider l'anonymisation déjà validée : on le signale.
-        ckpt = await (await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")).fetchone()
+        # On borne l'attente du checkpoint à 200 ms (au lieu du busy_timeout de
+        # session de 5 s) pour ne jamais bloquer la route admin derrière une
+        # sauvegarde ou une requête analytique, puis on restaure le réglage.
+        await db.execute("PRAGMA busy_timeout = 200")
+        try:
+            ckpt = await (await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")).fetchone()
+        finally:
+            await db.execute("PRAGMA busy_timeout = 5000")
         if ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
             logger.warning(
                 "Checkpoint WAL incomplet après anonymisation : busy=%s, log=%s, checkpointed=%s",

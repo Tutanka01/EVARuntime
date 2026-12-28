@@ -487,6 +487,37 @@ def _check_enabled_models(enabled_models: Sequence[Any]) -> CheckResult:
     )
 
 
+def _check_model_attestation(enabled_models: Sequence[Any]) -> CheckResult:
+    """
+    Déclaration d'un `sha256` pour chaque modèle activé — métadonnées seules.
+
+    Aucun fichier n'est lu ni haché : l'attestation fail-closed s'applique au
+    chargement quand `sha256` est déclaré. Un modèle activé sans empreinte reste
+    servi, mais l'absence est signalée sans bloquer (`eva setup` et
+    `eva models pull` l'écrivent automatiquement).
+    """
+    if not enabled_models:
+        return CheckResult(
+            "model_attestation", "skip", "no_enabled_model",
+            "Aucun modèle activé à contrôler (cf. contrôle enabled_models).",
+            critical=False,
+        )
+    missing = [str(model.id) for model in enabled_models if not getattr(model, "sha256", None)]
+    if missing:
+        return CheckResult(
+            "model_attestation", "warn", "model_sha256_missing",
+            f"Modèle(s) activé(s) sans sha256 déclaré : {', '.join(missing)}. "
+            "Renseignez le champ sha256 dans models.yaml (ou téléchargez le "
+            "modèle via eva models pull).",
+            critical=False,
+        )
+    return CheckResult(
+        "model_attestation", "pass", "ok",
+        f"Les {len(enabled_models)} modèle(s) activé(s) déclarent un sha256.",
+        critical=False,
+    )
+
+
 def _check_secrets(config: Any) -> CheckResult:
     """
     Secrets laissés à leur valeur d'exemple — signalé, JAMAIS bloquant.
@@ -643,6 +674,7 @@ _CHECK_ORDER = (
     "secrets",
     "llama_server_binary",
     "model_files",
+    "model_attestation",
     "database",
     "log_dir",
     "vram_budget_fit",
@@ -736,6 +768,7 @@ async def evaluate_readiness(
     fs_checks = await _filesystem_checks(cfg, enabled_models, use_cache)
 
     by_name: dict[str, CheckResult] = dict(fs_checks)
+    by_name["model_attestation"] = _check_model_attestation(enabled_models)
     by_name["enabled_models"] = _check_enabled_models(enabled_models)
     by_name["secrets"] = _check_secrets(cfg)
     by_name["vram_budget_fit"] = _check_vram_budget_fit(cfg, enabled_models)

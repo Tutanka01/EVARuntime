@@ -112,7 +112,7 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 | Coalesced loads & bounded admission queue | — | Queue | — | **✅ VRAM + port budgets** |
 | Per-user API keys (hashed), RPM limits & 30-day sliding quotas | — | — | — | **✅ Built-in** |
 | Usage ledger & GDPR user anonymization | — | — | — | **✅ Built-in** |
-| Fail-closed SHA-256 GGUF attestation before load | — | — | — | **✅ Built-in** |
+| Fail-closed SHA-256 GGUF attestation when declared | — | — | — | **✅ Built-in (auto-filled)** |
 | Admin dashboard + Prometheus + `doctor` preflight | Basic | CLI | Metrics | **✅ All included** |
 | Native bare-metal deploy (no Docker / no Kubernetes) | Manual | ✅ | Manual | **✅ 1-command systemd / launchd** |
 | High-throughput batched Safetensors serving | — | — | **✅** | 🗺️ Roadmap (`vLLM` backend) |
@@ -136,7 +136,7 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 - **Privacy-preserving logs:** prompt contents are never logged, and sensitive request paths are redacted automatically.
 
 ### 3. Verifiable Supply Chain & Boring Infrastructure
-- **Fail-closed artifact integrity:** validated model directories (`ALLOWED_MODEL_DIRS`) and mandatory SHA-256 verification before loading GGUF models and multimodal projectors.
+- **Fail-closed artifact integrity:** validated model directories (`ALLOWED_MODEL_DIRS`) and fail-closed SHA-256 verification before every load whenever a model declares `sha256` (`eva setup` and `eva models pull` write it automatically; `mmproj_sha256` stays mandatory for `vision`). An enabled model without a declared `sha256` is still served, but `/ready` and `eva doctor` report a non-blocking warning.
 - **Production observability without a monitoring circus:** built-in admin web dashboard, structural `/ready` vs `/health` probes, `eva doctor` host preflight, first-token smoke test gating upgrades, and zero-dependency Prometheus metrics.
 - **Tiny, auditable stack:** **FastAPI + SQLite WAL** (with versioned migrations and automatic pre-migration backups) **+ `llama.cpp` + `systemd` / `launchd`**. No Kubernetes, no Redis, no heavy platform runtime.
 

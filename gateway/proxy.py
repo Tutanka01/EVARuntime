@@ -40,6 +40,7 @@ import json
 import json.decoder
 import json.scanner
 import logging
+import re
 import socket
 import time
 from contextlib import AbstractAsyncContextManager
@@ -1383,15 +1384,14 @@ async def _handle_request(
                     data = json.loads(raw_body) if raw_body is not None else None
                 except ValueError:
                     data = None
-                log.warning(
-                    "Stream refusé par llama-server '%s' (HTTP %d)",
-                    manager.model.id, upstream_status,
-                )
+                body_text = _upstream_error_body_for_log(raw_body or b"")
                 if isinstance(data, dict):
-                    # Cohérence avec _non_stream_proxy : l'ID public remplace
-                    # l'identifiant interne du backend, sans l'ajouter si absent.
-                    if "model" in data:
-                        data["model"] = manager.model.id
+                    # Le corps amont complet reste dans les journaux serveur
+                    # (jamais renvoyé au client) pour corrélation par rid.
+                    log.warning(
+                        "Réponse d'erreur de llama-server '%s' (HTTP %d, rid=%s) : %s",
+                        manager.model.id, upstream_status, request_id, body_text,
+                    )
                     lease_handed_off = True
                     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
                     if not usage:
@@ -1422,10 +1422,14 @@ async def _handle_request(
                         quota_lease=quota_lease,
                         trace=trace,
                     )
-                    return JSONResponse(content=data, status_code=upstream_status)
+                    return JSONResponse(
+                        content=_sanitized_upstream_error(upstream_status, data),
+                        status_code=upstream_status,
+                    )
                 log.error(
-                    "Réponse non-JSON de llama-server '%s' (HTTP %d) sur un stream",
-                    manager.model.id, upstream_status,
+                    "Réponse non-JSON de llama-server '%s' (HTTP %d, rid=%s) "
+                    "sur un stream : %s",
+                    manager.model.id, upstream_status, request_id, body_text,
                 )
                 lease_handed_off = True
                 _schedule_usage_log(
@@ -1546,6 +1550,14 @@ async def _handle_request(
 # Statut journalisé quand le client raccroche avant la réponse (convention
 # nginx « client closed request »), comme le chemin streaming.
 _CLIENT_CLOSED_STATUS = 499
+
+# Détection légère des tokens dans un chunk SSE déjà au format public : tolère
+# les espaces JSON et compte chaque choix porteur de contenu.
+_CONTENT_TOKEN_RE = re.compile(
+    r'"(?:content|reasoning_content|text)"\s*:\s*"(?!")'
+)
+_TOOL_CALLS_RE = re.compile(r'"tool_calls"\s*:\s*\[')
+_TOOL_NONEMPTY_RE = re.compile(r'"(?:name|arguments)"\s*:\s*"(?!")')
 
 
 async def _wait_for_disconnect(request: Request) -> bool:
@@ -1720,10 +1732,21 @@ async def _non_stream_proxy(
         else:
             data = response.json()
     except ValueError:
-        log.error(
-            "Réponse non-JSON de llama-server '%s' (HTTP %d)",
-            manager.model.id, response.status_code,
-        )
+        if response.status_code >= 400:
+            log.error(
+                "Réponse non-JSON de llama-server '%s' (HTTP %d, rid=%s) : %s",
+                manager.model.id, response.status_code, request_id,
+                _upstream_error_body_for_log(response.content),
+            )
+        else:
+            # HTTP 2xx dont le JSON est tronqué/invalide : le corps peut porter
+            # une complétion ou un extrait de prompt — jamais dans les journaux.
+            log.error(
+                "Réponse non-JSON de llama-server '%s' (HTTP %d, rid=%s, "
+                "%d octets) : corps non journalisé.",
+                manager.model.id, response.status_code, request_id,
+                len(response.content),
+            )
         _log_failure(
             502,
             prompt_estimate,
@@ -1743,14 +1766,24 @@ async def _non_stream_proxy(
     # Une seule clé `"model"` exigée : le décodeur ne garde que la dernière
     # d'une clé en double, l'autre partirait telle quelle chez le client.
     relay_raw = (
-        isinstance(data, dict)
+        response.status_code < 400
+        and isinstance(data, dict)
         and data.get("model") == manager.model.id
         and response.content.count(b'"model"') == 1
         and b"NaN" not in response.content
         and b"Infinity" not in response.content
     )
+    if response.status_code >= 400:
+        # Corps amont complet seulement dans les journaux serveur ; le client
+        # reçoit une enveloppe sanitisée (jamais de chemin ni de détail brut).
+        log.warning(
+            "Réponse d'erreur de llama-server '%s' (HTTP %d, rid=%s) : %s",
+            manager.model.id, response.status_code, request_id,
+            _upstream_error_body_for_log(response.content),
+        )
     if isinstance(data, dict):
-        data["model"] = manager.model.id
+        if response.status_code < 400:
+            data["model"] = manager.model.id
         # Forme de la requête, lue dans le corps déjà décodé (aucun second parse).
         shape = _request_shape(data.get("timings"))
         finish_reason = _finish_reason(data)
@@ -1792,6 +1825,9 @@ async def _non_stream_proxy(
         finish_reason=finish_reason,
     )
 
+    if response.status_code >= 400:
+        # État extrait/usage déjà journalisé : on ne renvoie que l'enveloppe sure.
+        data = _sanitized_upstream_error(response.status_code, data)
     if relay_raw:
         return Response(
             content=response.content,
@@ -2122,7 +2158,9 @@ async def _stream_proxy(
         Un guillemet non échappé n'existe dans un JSON qu'autour d'une clé ou
         d'une valeur chaîne : `"usage"` ou `"timings"` absents, la ligne ne
         porte ni usage ni timings ; `"model"` absent, ou présent une seule fois
-        et déjà sous l'identifiant public, il n'y a rien à réécrire.
+        et déjà sous l'identifiant public, il n'y a rien à réécrire. Les
+        marqueurs de contenu tolèrent les espaces JSON ; un champ `model`
+        sérialisé avec espaces retombe simplement sur le décodage lent.
         `"finish_reason":null` accompagne CHAQUE token : la clé ne mène au
         décodage que si l'une de ses occurrences n'est pas ce `null`. Un doute
         (le mot dans le texte généré, un autre format) mène au décodage : le
@@ -2149,29 +2187,18 @@ async def _stream_proxy(
         if not line.startswith("data: ") or line == "data: [DONE]":
             return line
         if _relay_unparsed(line):
-            # Chemin rapide : un delta de contenu non vide (ou un fragment
+            # Chemin rapide : chaque delta de contenu non vide (ou fragment
             # tool_calls avec name/arguments non vide) vaut 1 token, même
             # heuristique que _count_stream_chunk_tokens ; deltas vides,
             # choices vides et tool_calls vides/null ne comptent pas.
-            has_content = any(
-                line.count(marker) > line.count(marker + '"')
-                for marker in ('"content":"', '"reasoning_content":"', '"text":"')
-            )
+            content_tokens = len(_CONTENT_TOKEN_RE.findall(line))
             has_tool_call = False
-            tool_marker = '"tool_calls":'
-            search = 0
-            while not has_tool_call and (tool_start := line.find(tool_marker, search)) >= 0:
-                search = tool_start + len(tool_marker)
-                tail = line[search:].lstrip()
-                if not tail.startswith("["):
-                    continue
-                tail = tail[1:].lstrip()
-                has_tool_call = tail.startswith("{") and (
-                    tail.count('"name":"') > tail.count('"name":""')
-                    or tail.count('"arguments":"') > tail.count('"arguments":""')
-                )
-            if has_content or has_tool_call:
-                completion_tokens += 1
+            for match in _TOOL_CALLS_RE.finditer(line):
+                tail = line[match.end():].lstrip()
+                if tail.startswith("{") and _TOOL_NONEMPTY_RE.search(tail):
+                    has_tool_call = True
+                    break
+            completion_tokens += content_tokens + int(has_tool_call)
             return line
         try:
             chunk = json.loads(line[6:])
@@ -2425,6 +2452,103 @@ def _model_not_found(model_id: str) -> JSONResponse:
         f"Modèle '{model_id}' introuvable ou désactivé.",
         "model_not_found",
     )
+
+
+# Taille maximale du corps d'erreur amont versée au journal serveur : un
+# backend défaillant ne doit ni saturer les journaux ni bloquer l'event loop.
+_UPSTREAM_ERROR_LOG_MAX_BYTES = 2048
+
+# Champs `type`/`code` d'erreur amont jugés sûrs : identifiant court
+# snake_case minuscule (pas de chemin, d'espace, de point ni de tiret). Tout
+# le reste est remplacé par les valeurs génériques.
+_SAFE_ERROR_FIELD_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def _upstream_error_body_for_log(raw: bytes) -> str:
+    """
+    Extrait borné du corps amont pour le journal serveur, échappé sur une ligne.
+
+    `repr` neutralise retours à la ligne et caractères de contrôle ; la
+    troncature à 2048 octets garde les journaux bornés. Jamais renvoyé au client.
+    """
+    truncated = len(raw) > _UPSTREAM_ERROR_LOG_MAX_BYTES
+    excerpt = raw[:_UPSTREAM_ERROR_LOG_MAX_BYTES].decode("utf-8", errors="replace")
+    if truncated:
+        return f"{excerpt!r} ... [tronqué, {len(raw)} octets]"
+    return repr(excerpt)
+
+
+_UPSTREAM_ERROR_MESSAGES = {
+    400: "Requête invalide refusée par le backend d'inférence.",
+    401: "Authentification refusée par le backend d'inférence.",
+    403: "Accès refusé par le backend d'inférence.",
+    404: "Ressource introuvable sur le backend d'inférence.",
+    413: "Requête trop volumineuse refusée par le backend d'inférence.",
+    429: "Le backend d'inférence est temporairement surchargé.",
+    503: "Le backend d'inférence est temporairement indisponible.",
+}
+
+
+def _upstream_error_message(status_code: int) -> str:
+    """Message générique français, sans aucun détail du backend."""
+    message = _UPSTREAM_ERROR_MESSAGES.get(status_code)
+    if message is not None:
+        return message
+    if 500 <= status_code < 600:
+        return "Erreur du backend d'inférence."
+    return "Le backend d'inférence a rejeté la requête."
+
+
+def _upstream_error_type(status_code: int) -> str:
+    if status_code == 401:
+        return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
+    if status_code == 404:
+        return "not_found_error"
+    if status_code == 429:
+        return "rate_limit_error"
+    if 500 <= status_code < 600:
+        return "server_error"
+    return "invalid_request_error"
+
+
+def _safe_upstream_error_field(value: object) -> str | None:
+    """Retourne un `type`/`code` amont s'il est sûr, sinon None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    if _SAFE_ERROR_FIELD_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _sanitized_upstream_error(status_code: int, data: object) -> dict:
+    """
+    Enveloppe OpenAI sanitisée pour une erreur HTTP du backend.
+
+    Ne recopie jamais `message` ni aucun champ brut : seuls `type` et `code`
+    sûrs sont préservés, sinon remplacés par les valeurs génériques.
+    """
+    upstream = data.get("error") if isinstance(data, dict) else None
+    error_type = None
+    code = None
+    if isinstance(upstream, dict):
+        error_type = _safe_upstream_error_field(upstream.get("type"))
+        code = _safe_upstream_error_field(upstream.get("code"))
+    message = _upstream_error_message(status_code)
+    if error_type == "exceed_context_size_error":
+        message = "Le contexte de la requête dépasse la taille maximale du modèle."
+    return {
+        "error": {
+            "message": message,
+            "type": error_type or _upstream_error_type(status_code),
+            "code": code or str(status_code),
+        }
+    }
 
 
 def _openai_error(

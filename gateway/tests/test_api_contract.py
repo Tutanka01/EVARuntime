@@ -133,6 +133,24 @@ def test_429_quota_has_error_envelope_without_retry_after(monkeypatch, _clean_ap
     assert "Retry-After" not in response.headers
 
 
+def test_404_unknown_v1_route_uses_error_envelope(_clean_app):
+    response = TestClient(main.app).get("/v1/inexistant")
+    assert response.status_code == 404
+    assert set(response.json().keys()) == {"error"}
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert response.json()["error"]["code"] == "404"
+    assert "detail" not in response.json()
+
+
+def test_405_v1_route_uses_error_envelope_and_keeps_allow(_clean_app):
+    response = TestClient(main.app).get(CHAT)
+    assert response.status_code == 405
+    assert set(response.json().keys()) == {"error"}
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert response.json()["error"]["code"] == "405"
+    assert "POST" in response.headers["allow"]
+
+
 def test_500_uses_error_envelope(monkeypatch, _clean_app):
     async def explode(*args, **kwargs):
         raise RuntimeError("boom")

@@ -957,13 +957,33 @@ async def embeddings(
 async def http_exception_envelope_handler(request: Request, exc: StarletteHTTPException):
     """
     Enveloppe OpenAI `{"error": ...}` pour les HTTPException qui portent déjà
-    ce détail (auth, rate limit). Les autres (`/admin`, 404 de route) gardent
-    le contrat FastAPI par défaut `{"detail": ...}`.
+    ce détail (auth, rate limit) et pour les 404/405 de route sous `/v1`. Les
+    autres (`/admin`, 404 de route hors `/v1`) gardent le contrat FastAPI par
+    défaut `{"detail": ...}`.
     """
     if isinstance(exc.detail, dict) and "error" in exc.detail:
         return JSONResponse(
             status_code=exc.status_code,
             content=exc.detail,
+            headers=exc.headers,
+        )
+    if exc.status_code in (404, 405) and (
+        request.url.path == "/v1" or request.url.path.startswith("/v1/")
+    ):
+        message = (
+            "Route inconnue."
+            if exc.status_code == 404
+            else "Méthode HTTP non autorisée pour cette route."
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "code": str(exc.status_code),
+                }
+            },
             headers=exc.headers,
         )
     return await http_exception_handler(request, exc)
