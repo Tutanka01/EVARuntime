@@ -1267,7 +1267,7 @@ def _compter_les_lectures(monkeypatch) -> list[str]:
 
 
 def _download_puis_verify(tmp_path, config):
-    """Un run : UNE paire d'exécuteurs, comme `applier.build_registry`."""
+    """Un run : UNE paire d'exécuteurs."""
     executeurs = downloader.make_executors(config)
     contexte = make_context(tmp_path)
     telechargement = run(executeurs[schema.ACTION_DOWNLOAD_MODEL], download_step(1), contexte)

@@ -7,7 +7,7 @@ sans corruption, politique de sauvegarde préalable, et recréation de table
 (motif attendu par COR-002).
 
 Base temporaire (tmp_path) + monkeypatch de settings.db_path, comme
-`test_database_hardening.py`.
+`test_db_hot_path.py`.
 """
 from __future__ import annotations
 

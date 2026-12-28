@@ -70,7 +70,6 @@ _DEPLOY_OPERATIONAL_FILES=(
     nginx-lib.sh
     cli-shim-lib.sh
     uninstall-lib.sh
-    runtime-variants.yaml.example
 )
 
 

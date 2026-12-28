@@ -58,9 +58,9 @@ Quatre raisons, dans l'ordre de leur poids opérationnel.
    sans lui. Déléguer le renommage à une bibliothèque rendrait cet invariant
    invérifiable depuis nos tests.
 
-3. **La disposition sur disque n'est pas la nôtre.** Le planificateur attend
-   les fichiers à plat dans `models_dir` (`planner._model_steps`,
-   `inventory`), pas dans un cache à liens symboliques dont le format a changé
+3. **La disposition sur disque n'est pas la nôtre.** Les fichiers sont attendus
+   à plat dans `models_dir` (cf. `inventory`), pas dans un cache à liens
+   symboliques dont le format a changé
    plusieurs fois. `local_dir=` existe mais sa sémantique a bougé d'une version
    à l'autre : notre épinglage fail-closed dépendrait alors de la version
    installée du client.
@@ -530,7 +530,7 @@ def resolve_entry(step: schema.PlanStep, catalog: catalog_mod.Catalog) -> catalo
     """
     Retrouve l'entrée que cette étape désigne, ou refuse. Jamais « au mieux ».
 
-    La grammaire de `target` est celle que `planner._model_steps` écrit, et elle
+    La grammaire de `target` est celle des étapes `schema.PlanStep`, et elle
     diffère par action (`repo_id@revision`, `entry_id`, `entry_id — licence`).
     Ce couplage est une fragilité réelle et assumée : le plan est un document
     JSON, pas une API. Il est ici concentré en un seul endroit, contrôlé, et il

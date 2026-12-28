@@ -26,11 +26,6 @@ from config import settings
 
 
 @pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-@pytest.fixture
 async def quota_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_path", tmp_path / "live-quota.db")
     monkeypatch.setattr(settings, "max_new_tokens_per_request", 0)

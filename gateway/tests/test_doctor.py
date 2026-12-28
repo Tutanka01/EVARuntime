@@ -15,7 +15,7 @@ Ce que ces tests verrouillent
 - le mode cluster : les contrôles délégués aux nœuds sont `skip`, pas `fail`.
 
 Style repris de `test_readiness.py` (fabrication d'un environnement
-structurellement sain dans `tmp_path`) et de `test_deploy_memory_profiles.py`
+structurellement sain dans `tmp_path`) et de `test_deploy_ops.py`
 (lecture des artefacts de déploiement réels).
 
 Déterminisme

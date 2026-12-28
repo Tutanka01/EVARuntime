@@ -28,7 +28,6 @@ from __future__ import annotations
 import logging
 
 import pytest
-from fastapi.testclient import TestClient
 
 import database as db
 import main
@@ -36,16 +35,6 @@ from config import settings
 
 # Nom improbable dans un log par accident : toute occurrence est une fuite.
 CANARY = "prenom.nom-canari-42"
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
 
 
 @pytest.fixture

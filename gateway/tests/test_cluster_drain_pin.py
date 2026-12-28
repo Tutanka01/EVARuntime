@@ -55,25 +55,6 @@ class NeverIdleModelDef(FakeModelDef):
         self.idle_timeout_seconds = 0
 
 
-@pytest.fixture
-def events():
-    """Capture le journal `model_events` (le puits d'origine est restauré)."""
-    captured: list = []
-    previous = model_events._sink
-    model_events.set_sink(captured.append)
-    try:
-        yield captured
-    finally:
-        model_events.set_sink(previous)
-
-
-@pytest.fixture
-def queue_settings(monkeypatch):
-    monkeypatch.setattr(settings, "capacity_queue_enabled", True)
-    monkeypatch.setattr(settings, "capacity_queue_timeout_seconds", 5)
-    monkeypatch.setattr(settings, "capacity_queue_max_waiters", 10)
-
-
 async def _online(mgr) -> None:
     """Nœuds en ligne SANS boucles de fond : aucun réveil parasite de la queue."""
     await mgr._check_all_nodes()
@@ -339,11 +320,6 @@ def _http() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app), base_url="http://gateway"
     )
-
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
 
 
 class TestDrainRoutes:

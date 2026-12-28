@@ -151,8 +151,8 @@ EVIDENCE_SPEC = schema.EVIDENCE_SPEC
 # aucune page de release. À confirmer contre la matrice amont avant de s'en
 # servir en production.
 EVIDENCE_ASSUMPTION = schema.EVIDENCE_ASSUMPTION
-# Relevé par l'opérateur — ou par une CI — puis fourni via `ResolverPolicy`
-# (AUT-018, chargeur `runtime_variants`). Ce n'est ni une affirmation de §6, qui
+# Relevé par l'opérateur — ou par une CI — puis fourni via `ResolverPolicy`.
+# Ce n'est ni une affirmation de §6, qui
 # ne connaît aucune empreinte, ni une hypothèse de ce module : c'est un constat
 # EXTERNE, dont le niveau de preuve appartient à celui qui l'a relevé. Le
 # chargeur impose ce niveau et interdit à un fichier de se réclamer de §6 : une
@@ -202,18 +202,13 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
 # complétude le recalcule depuis les sources et échoue si un frère nouvellement
 # doté de réseau ou de sous-processus n'y figure pas.
 FORBIDDEN_SIBLING_IMPORTS: frozenset[str] = frozenset({
-    f"{PACKAGE}.applier",
     f"{PACKAGE}.downloader",
     f"{PACKAGE}.hub",
     f"{PACKAGE}.inventory",
-    f"{PACKAGE}.llmfit",
-    f"{PACKAGE}.planner",
-    f"{PACKAGE}.production",
     f"{PACKAGE}.public_https",
     f"{PACKAGE}.quickstart",
     f"{PACKAGE}.runtime_installer",
     f"{PACKAGE}.runtime_update",
-    f"{PACKAGE}.runtime_variants",
 })
 
 
@@ -1863,17 +1858,17 @@ def to_plan_steps(
     décrivant le contrôle d'empreinte de l'archive. Elle ne pouvait rien
     vérifier : **à ce numéro d'étape l'archive n'est pas encore téléchargée**.
     C'est `install_runtime` qui la récupère ET confronte son empreinte avant
-    d'extraire quoi que ce soit (AUT-016). `applier._verify_dispatcher` le
-    constatait déjà et rendait `STEP_SKIPPED` avec cette raison exacte — refuser
-    d'affirmer un contrôle qui n'a pas eu lieu était le bon geste.
+    d'extraire quoi que ce soit (AUT-016). L'applicateur le constatait déjà et
+    rendait `STEP_SKIPPED` avec cette raison exacte — refuser d'affirmer un
+    contrôle qui n'a pas eu lieu était le bon geste.
 
-    Le coût de cette étape vide n'était pas cosmétique. `install_report`
+    Le coût de cette étape vide n'était pas cosmétique. Le rapport d'installation
     considère — à juste titre — qu'une étape sautée ne prouve rien, donc la
     **condition n°1 du jalon M2** (« runtime installé et vérifié ») ressortait
     `unsatisfied` alors que l'installation avait réellement réussi : archive
     récupérée, empreinte confrontée, build relu sur le binaire posé, manifeste §6
     écrit. Le jalon ne pouvait pas être prononcé, et — conséquence plus large que
-    le seul rapport — `bootstrap-apply` sortait en `partial`, **code 3**, sur
+    le seul rapport — l'application sortait en `partial`, **code 3**, sur
     chaque succès. Tout script d'exploitation testant le code 0 lisait un
     demi-échec.
 
@@ -1987,8 +1982,8 @@ def module_toplevel_imports(source_path: Path | None = None) -> frozenset[str]:
     Elle filtrait sur `node.level == 0`, donc `from . import public_https` lui
     était **invisible**. Le garde-fou ne pouvait pas attraper l'ajout qu'il existe
     précisément pour empêcher : importer un frère qui, lui, parle au réseau.
-    `from bootstrap import public_https` — la forme employée par `planner` et
-    `applier` — passait tout aussi bien, puisqu'elle ne rendait que « bootstrap ».
+    `from bootstrap import public_https` — la forme employée par les modules du
+    paquet — passait tout aussi bien, puisqu'elle ne rendait que « bootstrap ».
 
     Les trois écritures sont désormais ramenées à une forme canonique unique,
     `bootstrap.<frère>`, quelle que soit la syntaxe employée :

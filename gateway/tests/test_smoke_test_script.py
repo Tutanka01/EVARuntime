@@ -711,10 +711,8 @@ def test_la_cle_ephemere_expire_d_elle_meme(gateway, env_file):
 
 def test_le_nom_du_compte_technique_est_le_meme_partout():
     import database  # noqa: PLC0415
-    from bootstrap import first_token  # noqa: PLC0415
 
     assert f'SMOKE_USER="{database.SMOKE_USERNAME}"\n' in SMOKE_SCRIPT.read_text(encoding="utf-8")
-    assert first_token.IDENTITY_USERNAME == database.SMOKE_USERNAME
 
 
 def test_cleanup_survit_a_un_echec_de_generation(gateway, env_file):

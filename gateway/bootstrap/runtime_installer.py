@@ -182,7 +182,7 @@ LICENSE_CANDIDATES: tuple[str, ...] = (
 
 # Agent identifiable dans les journaux du serveur amont. Aucune information
 # d'hôte : l'inventaire n'a pas à fuiter vers un CDN.
-USER_AGENT = "eva-bootstrap-apply/1"
+USER_AGENT = "eva-bootstrap/1"
 
 _CHUNK = 1024 * 1024
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})

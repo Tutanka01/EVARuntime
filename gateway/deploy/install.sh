@@ -129,7 +129,7 @@ systemctl_enable_now() {
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
 # Source de vérité UNIQUE et déclarative des dépendances de commandes de ce
 # script. `docs/deployment.md` §1 doit les lister toutes, et
-# `gateway/tests/test_deploy_required_commands.py` DÉRIVE la liste attendue de
+# `gateway/tests/test_deploy_scripts.py` DÉRIVE la liste attendue de
 # ces tableaux au lieu de la recopier : ajouter une commande ici suffit pour que
 # le test exige sa documentation. Corollaire, vérifié par le même test : aucun
 # `command -v <nom littéral>` ne doit exister ailleurs dans ce script, sinon la
@@ -274,7 +274,7 @@ if [[ "$EFFECTIVE_MODE" != "cluster" ]]; then
         # Attendu sur une machine neuve : ce script pose le socle, pas le runtime.
         info "Runtime llama-server pas encore installé ($LLAMA_BIN) : c'est l'étape suivante."
         info "→ « evaruntime setup » l'installe : binaire officiel vérifié pour ce matériel, sinon compilation locale proposée."
-        info "→ D'ici là /ready reste rouge (jusqu'à « evaruntime setup » ou bootstrap-apply) ; /health et l'administration répondent."
+        info "→ D'ici là /ready reste rouge (jusqu'à « evaruntime setup ») ; /health et l'administration répondent."
     fi
 fi
 
@@ -645,8 +645,7 @@ chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
 chmod 640 "$INSTALL_DIR/deploy/deploy-mode-lib.sh" \
           "$INSTALL_DIR/deploy/nginx-lib.sh" \
           "$INSTALL_DIR/deploy/cli-shim-lib.sh" \
-          "$INSTALL_DIR/deploy/uninstall-lib.sh" \
-          "$INSTALL_DIR/deploy/runtime-variants.yaml.example"
+          "$INSTALL_DIR/deploy/uninstall-lib.sh"
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.service" /etc/systemd/system/
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.timer"   /etc/systemd/system/
 systemctl daemon-reload

@@ -39,11 +39,6 @@ import proxy
 import telemetry
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 # ── Doubles de test ───────────────────────────────────────────────────────────
 
 class FakeModel:
@@ -162,15 +157,6 @@ def usage_recorder(monkeypatch, _no_db_logging) -> UsageRecorder:
     monkeypatch.setattr(proxy.db, "log_usage", _capture_log_usage)
     monkeypatch.setattr(proxy, "fire_and_forget", _plan)
     return recorder
-
-
-@pytest.fixture
-def restore_http_client():
-    """Restaure l'état du client partagé après injection d'un MockTransport."""
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
 
 
 def _inject_client(transport: httpx.MockTransport) -> httpx.AsyncClient:

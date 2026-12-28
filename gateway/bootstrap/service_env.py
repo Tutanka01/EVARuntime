@@ -181,7 +181,7 @@ def harden_runtime_environment(
             "LLAMA_SERVER_BIN": str(published),
             "LLAMA_SERVER_MIN_BUILD": str(min_build),
         },
-        "Runtime attesté par bootstrap-apply",
+        "Runtime attesté par evaruntime setup",
     )
     changed = _replace_if_changed(target, original_bytes, original_info, rendered)
     return RuntimeEnvironmentUpdate(target, published, min_build, changed=changed)

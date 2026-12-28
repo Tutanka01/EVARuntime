@@ -20,8 +20,10 @@ l'autre. On réutilise donc le pattern `file_db` de test_security_hardening.py :
 """
 from __future__ import annotations
 
-import re
+import asyncio
 import hashlib
+import re
+from pathlib import Path
 
 import pytest
 import yaml
@@ -38,17 +40,6 @@ from model_registry import ModelRegistry
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture
-def admin_headers() -> dict[str, str]:
-    """En-tête Authorization avec le vrai secret admin de test (conftest.py)."""
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
-
-@pytest.fixture
 def temp_registry(tmp_path, monkeypatch):
     """
     Remplace le registre du singleton `model_manager` par un registre
@@ -60,17 +51,6 @@ def temp_registry(tmp_path, monkeypatch):
     registry = ModelRegistry(config_path=cfg)
     monkeypatch.setattr(admin.model_manager, "_registry", registry)
     return registry
-
-
-@pytest.fixture
-def temp_db(tmp_path, monkeypatch):
-    """
-    Redirige settings.db_path vers un fichier SQLite temporaire (au lieu du
-    ':memory:' par défaut des tests, qui ne persiste pas entre connexions) et
-    initialise le schéma. Utilisé par toutes les routes users/keys.
-    """
-    monkeypatch.setattr(settings, "db_path", tmp_path / "test.db")
-    return tmp_path / "test.db"
 
 
 def _gguf_entry(tmp_path, **overrides) -> dict:
@@ -710,3 +690,160 @@ def test_patch_user_clears_email_and_notes(client, admin_headers, temp_db):
     # is_active=null n'efface rien (colonne non nullable) : requête vide → 422.
     response = client.patch("/admin/users/alice", json={"is_active": None}, headers=admin_headers)
     assert response.status_code == 422
+
+
+# ── Console d'administration : autocontenance, CSP et anti-path-traversal ────
+
+# La console d'administration doit fonctionner sans sortie Internet (SEC-001),
+# avec une CSP stricte (sans 'unsafe-inline') et une protection anti-path-traversal.
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ADMIN_DIST = Path(__file__).resolve().parents[1] / "static" / "admin"
+FRONTEND_SRC = REPO_ROOT / "frontend" / "src"
+
+# Constantes statiques non réseau présentes dans React/DOM (espaces de noms XML
+# W3C pour createElementNS et chaîne d'aide d'erreur de production React — jamais
+# chargées par le navigateur).
+_ALLOWED_STATIC_URIS = (
+    "http://www.w3.org/2000/svg",
+    "http://www.w3.org/1998/Math/MathML",
+    "http://www.w3.org/1999/xlink",
+    "http://www.w3.org/XML/1998/namespace",
+    "https://react.dev/errors/",
+)
+
+_URL_RE = re.compile(r"(?:https?://|//cdn\.)[^\s\"'`<>\\)]+", re.IGNORECASE)
+
+
+def _find_forbidden_urls(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _URL_RE.findall(text):
+        if any(match.startswith(allowed) for allowed in _ALLOWED_STATIC_URIS):
+            continue
+        found.append(match)
+    return found
+
+
+def test_dashboard_is_self_contained_and_has_a_strict_csp():
+    client = TestClient(main.app)
+    response = client.get("/admin/dashboard")
+
+    assert response.status_code == 200
+    assert "/admin/ui/assets/" in response.text
+    assert "cdn.jsdelivr.net" not in response.text
+    assert "fonts.googleapis.com" not in response.text
+    assert "fonts.gstatic.com" not in response.text
+    # Aucun script inline ni attribut style inline dans le HTML servi
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", response.text, re.IGNORECASE)
+    assert 'style="' not in response.text
+
+    csp = response.headers["content-security-policy"]
+    assert "default-src 'none'" in csp
+    assert "connect-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "script-src 'self'" in csp
+    assert "style-src 'self'" in csp
+    assert "'unsafe-inline'" not in csp
+    assert "'unsafe-eval'" not in csp
+    assert "https:" not in csp
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_dashboard_compiled_assets_are_served_and_traversal_blocked():
+    client = TestClient(main.app)
+    html = client.get("/admin/dashboard").text
+
+    refs = re.findall(r'(?:src|href)="(/admin/ui/[^"]+)"', html)
+    # Contrôle positif : le HTML référence bien des bundles JS et CSS
+    assert any(r.endswith(".js") for r in refs), f"aucun JS référencé dans {refs!r}"
+    assert any(r.endswith(".css") for r in refs), f"aucun CSS référencé dans {refs!r}"
+
+    for ref in refs:
+        resp = client.get(ref)
+        assert resp.status_code == 200, f"asset introuvable : {ref}"
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        if "/assets/" in ref:
+            assert "immutable" in resp.headers["cache-control"]
+
+    # Traversée de répertoire strictement refusée
+    for bad in (
+        "/admin/ui/../main.py",
+        "/admin/ui/%2e%2e/main.py",
+        "/admin/ui/assets/../../main.py",
+        "/admin/ui/nonexistent.js",
+    ):
+        assert client.get(bad).status_code == 404
+
+
+def test_dashboard_bundle_and_sources_contain_no_remote_resource_reference():
+    # Contrôle positif prouvant que le scanner détecte réellement une URL externe
+    assert _find_forbidden_urls('fetch("https://cdn.example.com/app.js")') == [
+        "https://cdn.example.com/app.js"
+    ]
+
+    # 1. HTML + CSS + JS compilés dans gateway/static/admin/
+    dist_files = [p for p in ADMIN_DIST.rglob("*") if p.is_file()]
+    assert dist_files, "bundle gateway/static/admin/ introuvable"
+    for fpath in dist_files:
+        text = fpath.read_text(encoding="utf-8", errors="ignore")
+        bad = _find_forbidden_urls(text)
+        assert not bad, f"URL distante trouvée dans {fpath.name} : {bad}"
+
+    # 2. Code source frontend/src/ : zéro URL distante, zéro style inline JSX, zéro dangerouslySetInnerHTML
+    src_files = [p for p in FRONTEND_SRC.rglob("*") if p.is_file() and p.suffix in {".ts", ".tsx", ".css"}]
+    assert src_files, "sources frontend/src/ introuvables"
+    for fpath in src_files:
+        text = fpath.read_text(encoding="utf-8")
+        bad = _find_forbidden_urls(text)
+        assert not bad, f"URL distante trouvée dans {fpath} : {bad}"
+        assert "dangerouslySetInnerHTML" not in text, f"dangerouslySetInnerHTML interdit dans {fpath}"
+        assert "style={" not in text, f"style inline JSX interdit (CSP style-src 'self') dans {fpath}"
+
+
+# ── POST /admin/models/{id}/load : oublier le cache négatif du cluster ───────
+
+# Le cache négatif vit dans `ClusterManager` (`forget_load_failures`) ; le mode
+# local n'en a pas. La route doit donc l'oublier quand le gestionnaire l'expose,
+# AVANT de demander le chargement, et rester inchangée quand il ne l'expose pas.
+
+class _ManagerWithFailureCache:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def forget_load_failures(self, model_id: str) -> None:
+        self.calls.append(("forget", model_id))
+
+    async def ensure_model_loaded(self, model_id: str) -> None:
+        self.calls.append(("ensure", model_id))
+
+
+class _ManagerWithoutFailureCache:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def ensure_model_loaded(self, model_id: str) -> None:
+        self.calls.append(("ensure", model_id))
+
+
+def test_admin_load_forgets_recent_failures_before_loading(monkeypatch):
+    manager = _ManagerWithFailureCache()
+    monkeypatch.setattr(admin, "model_manager", manager)
+
+    result = asyncio.run(admin.load_model("m1", None))
+
+    assert manager.calls == [("forget", "m1"), ("ensure", "m1")]
+    assert "m1" in result["message"]
+
+
+def test_admin_load_works_without_failure_cache(monkeypatch):
+    """Mode local : le gestionnaire n'a pas de cache d'échec, rien ne change."""
+    manager = _ManagerWithoutFailureCache()
+    monkeypatch.setattr(admin, "model_manager", manager)
+
+    result = asyncio.run(admin.load_model("m1", None))
+
+    assert manager.calls == [("ensure", "m1")]
+    assert "m1" in result["message"]
+

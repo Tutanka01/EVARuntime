@@ -101,14 +101,6 @@ def usage_rows(monkeypatch) -> list[dict]:
     return rows
 
 
-@pytest.fixture
-def restore_http_client():
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
-
-
 class SlowBackend:
     """Backend qui génère « longtemps » et note s'il a été annulé."""
 

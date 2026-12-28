@@ -29,10 +29,8 @@ import time
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 import admin
-import main
 import model_manager as model_manager_module
 from config import settings
 from model_manager import LocalModelManager, ModelBusyError, ModelDrainingError
@@ -139,16 +137,6 @@ class FakeServerManager:
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
 
 @pytest.fixture
 def drain_settings(monkeypatch):

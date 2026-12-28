@@ -11,7 +11,7 @@ local et cluster, la non-fuite d'information dans le corps public, et le fait qu
 les contrôles restent des `stat` (un GGUF factice vide suffit — aucun hash).
 
 Style repris de `test_metrics_prometheus.py` (TestClient + monkeypatch) et de
-`test_model_integrity.py` (`_bare_registry` pour fabriquer des ModelDefinition
+`test_integrity.py` (`_bare_registry` pour fabriquer des ModelDefinition
 sans toucher au YAML de production).
 """
 from __future__ import annotations
@@ -21,7 +21,6 @@ import stat
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 import main
 import readiness
@@ -37,16 +36,6 @@ def _clean_readiness_cache():
     readiness.clear_cache()
     yield
     readiness.clear_cache()
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 def _bare_registry() -> ModelRegistry:

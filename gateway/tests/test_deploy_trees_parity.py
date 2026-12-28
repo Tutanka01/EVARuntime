@@ -152,7 +152,7 @@ FONCTIONS_PARTAGEES: dict[str, tuple[str, ...]] = {
 DIVERGENCES_PAR_NATURE: dict[str, str] = {
     "code-layout-lib.sh": (
         "Les listes _DEPLOY_OPERATIONAL_FILES diffèrent par nature : l'installation "
-        "Linux livre aussi nginx-lib.sh et l'exemple de variantes runtime, tandis "
+        "Linux livre aussi nginx-lib.sh et uninstall.sh, tandis "
         "que macOS ne livre que les scripts à source unique, la lib qu'ils sourcent "
         "et les libs de son désinstalleur (cli-shim-lib.sh, uninstall-lib.sh) ; les "
         "libs macOS restent sourcées depuis le repo. Les deux listes "
@@ -203,7 +203,7 @@ DIVERGENCES_PAR_NATURE: dict[str, str] = {
         "chemins de l'installation réelle, modèles, runtime llama.cpp et checkout "
         "source JAMAIS supprimés, shim retiré seulement s'il est à nous via "
         "deploy/cli-shim-lib.sh (source unique) — est testé des deux côtés par "
-        "tests/test_deploy_uninstall.py ; les garde-fous de suppression vivent "
+        "tests/test_deploy_scripts.py ; les garde-fous de suppression vivent "
         "dans deploy/uninstall-lib.sh (source unique, sourcée des deux côtés)."
     ),
     "update.sh": (

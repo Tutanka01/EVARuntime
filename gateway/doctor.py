@@ -157,7 +157,7 @@ _LOAD_TIMEOUT_GRACE_SECONDS = 10
 
 # RAM hôte consommée hors poids de modèle (processus gateway, RSS des
 # llama-server, buffers). Même ordre de grandeur que la baseline de
-# `docs/deployment.md` §15 et de `tests/test_deploy_memory_profiles.py`.
+# `docs/deployment.md` §15 et de `tests/test_deploy_ops.py`.
 _BASELINE_HOST_RAM_GB = 2.0
 
 # Tâches attendues par llama-server (threads de calcul, threads HTTP, threads
@@ -1896,7 +1896,7 @@ def parse_systemd_unit(path: Path) -> dict[str, list[str]]:
     Parse minimaliste d'une unité systemd : clé → valeurs déclarées, dans l'ordre.
 
     Gère les commentaires (`#`, `;`) et les continuations (`\\`). Même logique que
-    `tests/test_deploy_memory_profiles.py::parse_unit` (COR-007) ; la duplication
+    `tests/test_deploy_ops.py::parse_unit` (COR-007) ; la duplication
     est assumée : doctor ne peut pas importer un module de tests, et l'unité de
     production n'est pas forcément celle du dépôt.
     """

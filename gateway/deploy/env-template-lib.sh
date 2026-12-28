@@ -16,7 +16,7 @@
 # Le rendu est isolé ici, et non écrit en ligne dans `install.sh`, pour une seule
 # raison : `install.sh` vit derrière un contrôle root et n'est pas exerçable en
 # test. Sourcée, cette fonction produit le VRAI fichier, que
-# `gateway/tests/test_deploy_env_hardening.py` charge ensuite avec la VRAIE
+# `gateway/tests/test_deploy_install.py` charge ensuite avec la VRAIE
 # classe `Settings` — pas avec un `grep`. Un durcissement qui empêcherait le
 # service de démarrer se verrait donc immédiatement.
 
@@ -120,9 +120,9 @@ deploy_render_env_file() {
 
 # ── Chemins ───────────────────────────────────────────────────────────────────
 MODELS_CONFIG_PATH=${data_dir}/models.yaml
-# Chemin stable publié atomiquement par bootstrap-apply. Le lien peut être
+# Chemin stable publié atomiquement par « evaruntime setup ». Le lien peut être
 # absent au premier démarrage ; /health reste disponible et /ready explique
-# alors que le runtime doit encore être appliqué.
+# alors que le runtime doit encore être installé.
 LLAMA_SERVER_BIN=${LLAMA_BIN:-/opt/llama.cpp/current/llama-server}
 DB_PATH=${data_dir}/gateway.db
 LOG_DIR=${log_dir}

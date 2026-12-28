@@ -218,7 +218,7 @@ NGINX_LINK="/etc/nginx/sites-enabled/llm-gateway"
 # Répertoires
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
 # Même convention déclarative que `install.sh` : source unique, dérivée par
-# `gateway/tests/test_deploy_required_commands.py` et documentée en
+# `gateway/tests/test_deploy_scripts.py` et documentée en
 # `docs/deployment.md` §1. Aucun `command -v <nom littéral>` ailleurs.
 UPDATE_REQUIRED_COMMANDS=(awk chmod chown cp curl find git mkdir mktemp mv systemctl timeout)
 # Mode local uniquement : l'orchestrateur cluster n'a pas de GPU.
@@ -821,8 +821,8 @@ section "4d. Timer de sauvegarde + rotation journald"
 # État AVANT copie : distingue « jamais installé » de « désactivé volontairement ».
 BACKUP_TIMER_STATE="$(systemctl is-enabled llm-gateway-backup.timer 2>/dev/null || true)"
 
-# Même jeu que sur une installation neuve : recette du premier token,
-# bibliothèques qu'elle source et modèle de matrice runtime compris.
+# Même jeu que sur une installation neuve : recette du premier token
+# et bibliothèques qu'elle source.
 deploy_sync_gateway_operational_files "$SCRIPT_DIR" "$INSTALL_DIR"
 chown -R root:"$SERVICE_USER" "$INSTALL_DIR/deploy"
 chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
@@ -830,8 +830,7 @@ chmod 750 "$INSTALL_DIR/deploy" "$INSTALL_DIR/deploy/llm-gateway-backup.sh" \
 chmod 640 "$INSTALL_DIR/deploy/deploy-mode-lib.sh" \
           "$INSTALL_DIR/deploy/nginx-lib.sh" \
           "$INSTALL_DIR/deploy/cli-shim-lib.sh" \
-          "$INSTALL_DIR/deploy/uninstall-lib.sh" \
-          "$INSTALL_DIR/deploy/runtime-variants.yaml.example"
+          "$INSTALL_DIR/deploy/uninstall-lib.sh"
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.service" /etc/systemd/system/
 cp "$SCRIPT_DIR/deploy/llm-gateway-backup.timer"   /etc/systemd/system/
 systemctl daemon-reload

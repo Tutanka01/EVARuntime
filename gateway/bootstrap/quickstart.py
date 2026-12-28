@@ -1,8 +1,8 @@
 """
 Parcours « premier token » d'`evaruntime setup` : runtime, modèle, utilisateur.
 
-Ce module assemble les briques éprouvées du paquet au lieu de piloter
-`bootstrap-apply` : extraction défensive et transport de `runtime_installer`,
+Ce module assemble les briques éprouvées du paquet : extraction défensive et
+transport de `runtime_installer`,
 téléchargement vérifié de `downloader`, entrée de registre de `registry_writer`,
 réécriture atomique de l'EnvironmentFile de `service_env`. Pas de plan, pas de
 calibration : la seule preuve exigée est la recette du premier token

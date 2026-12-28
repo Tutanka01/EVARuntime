@@ -161,15 +161,6 @@ def usage_rows(monkeypatch) -> list[dict]:
 
 
 @pytest.fixture
-def restore_http_client():
-    """Restaure le client partagé après injection d'un MockTransport."""
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
-
-
-@pytest.fixture
 def authenticated_client(monkeypatch):
     """
     TestClient avec l'authentification court-circuitée.

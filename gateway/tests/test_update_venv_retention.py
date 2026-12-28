@@ -22,7 +22,7 @@ deux comptent autant :
     manuel documenté dans docs/deployment.md.
 
 Le node-agent applique la même politique sur ses propres releases; sa
-non-régression vit dans `node_agent/tests/test_update_agent_venv.py`.
+non-régression vit dans `node_agent/tests/test_update_agent.py`.
 
 Aucun de ces tests ne touche l'hôte : ni systemd, ni GPU, ni root. Tout se passe
 dans un répertoire temporaire.

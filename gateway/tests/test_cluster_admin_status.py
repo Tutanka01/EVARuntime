@@ -36,11 +36,6 @@ from tests.test_cluster_manager import FakeModelDef, FakeNodeBackend, make_manag
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
 def client() -> TestClient:
     # raise_server_exceptions=False : on veut observer le 500 tel que le voit le
     # dashboard, pas une exception remontée dans le test.

@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import os
-import inspect
 from pathlib import Path
 
 import pytest
 
 from bootstrap import service_env
-import cli
 from doctor import load_settings_from_env_file
 
 
@@ -157,7 +155,7 @@ def test_hardening_appends_missing_runtime_keys_under_its_own_header(tmp_path: P
 
     assert target.read_text(encoding="utf-8") == (
         "ADMIN_SECRET=secret-qui-ne-doit-pas-bouger\n"
-        "\n# Runtime attesté par bootstrap-apply\n"
+        "\n# Runtime attesté par evaruntime setup\n"
         "LLAMA_SERVER_BIN=/opt/llama.cpp/current/llama-server\n"
         "LLAMA_SERVER_MIN_BUILD=6120\n"
     )
@@ -232,11 +230,3 @@ def test_download_proxy_refuses_an_unsafe_value(tmp_path: Path, unsafe: str) -> 
     with pytest.raises(service_env.ServiceEnvError, match="non sûr"):
         service_env.record_download_proxy(target, unsafe)
     assert target.read_bytes() == before
-
-
-def test_bootstrap_apply_really_publishes_the_runtime_environment() -> None:
-    """Contrôle de raccord : le module testé ci-dessus est appelé par la CLI."""
-    source = inspect.getsource(cli.bootstrap_apply)
-    assert "_service_env.harden_runtime_environment(" in source
-    assert "outcome.exit_code() == _schema.EXIT_OK" in source
-    assert "config.runtime.published_binary" in source

@@ -39,16 +39,6 @@ from server_manager import DRAIN_MAX_LINE_BYTES, build_child_env
 # ── Fixtures (mêmes formes que test_admin_routes.py) ──────────────────────────
 
 @pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
-
-@pytest.fixture
 def temp_db(tmp_path, monkeypatch):
     """Base SQLite jetable sur fichier : `:memory:` ne persiste pas d'un appel à l'autre."""
     db_file = tmp_path / "audit_securite.db"

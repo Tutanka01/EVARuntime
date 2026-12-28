@@ -96,9 +96,9 @@ elle vit dans `model_registry._entry_bounds`, et `registry_writer` s'y adosse au
 lieu d'entretenir un second localisateur. Le premier ancrait sur une ligne
 `- id: <model_id>`, donc sur les seules entrées dont `id` est la première clé ;
 `yaml.safe_dump` trie les clés et met `capabilities` en tête, si bien que sur
-tout hôte dont le `models.yaml` était déjà passé par une mutation admin, l'étape
-`enable_model` de l'amorçage refusait un fichier pourtant valide. Le refus reste
-la bonne issue quand l'entrée est réellement introuvable ou ambiguë : le
+tout hôte dont le `models.yaml` était déjà passé par une mutation admin,
+l'écriture de l'entrée dans le registre refusait un fichier pourtant valide. Le
+refus reste la bonne issue quand l'entrée est réellement introuvable ou ambiguë : le
 localisateur voit plus large, il ne refuse pas moins.
 
 S'y ajoutent une sauvegarde horodatée et bornée
@@ -115,10 +115,10 @@ Ce garde ne remplace pas un verrou inter-processus entre deux gateways écrivant
 le même fichier. Détails opérationnels et liste des refus : `docs/admin.md`.
 
 La seule superposition à cette vérité est l'activation provisoire de
-`bootstrap-apply` : un snapshot validé peut être publié **en mémoire** dans le
-worker unique, sous un bail borné, pendant la recette du premier token. Le YAML
-reste désactivé jusqu'à la confirmation ; un redémarrage ou l'expiration du bail
-revient donc à l'état persistant sûr.
+`evaruntime setup` et `models pull` : un snapshot validé peut être publié
+**en mémoire** dans le worker unique, sous un bail borné, pendant la recette du
+premier token. Le YAML reste désactivé jusqu'à la confirmation ; un
+redémarrage ou l'expiration du bail revient donc à l'état persistant sûr.
 
 ```yaml
 models:
@@ -239,44 +239,52 @@ la règle violée. Seule la seconde sort d'un node-agent (SEC-020, ci-dessous).
 
 ---
 
-## Planificateur d'amorçage (`bootstrap`)
+## Amorçage et installation (`bootstrap`)
 
 Le registre décrit ce que **cette** installation sert. Le paquet
-`gateway/bootstrap/` répond à la question d'avant : sur un hôte encore nu, que
-faudrait-il installer pour atteindre le premier token, et pourquoi ? Il produit
-un **plan** — un document — et n'applique rien.
+`gateway/bootstrap/` porte l'installation d'une machine neuve jusqu'au premier
+token : `evaruntime setup`, `evaruntime models pull` et le bouton Hugging Face
+de la console. Ces parcours posent le runtime épinglé, téléchargent un modèle
+approuvé, prouvent le premier token puis l'activent.
 
-### Trois étapes, et pourquoi elles sont séparées
+### Installation du socle et parcours court
 
-| Couche | Artefact | Privilèges | Écrit sur l'hôte |
-|---|---|---|---|
-| Installation du socle | `gateway/deploy/install.sh` | `root` | oui — utilisateur système, venv, systemd, secrets, commande `evaruntime` (nginx avec `--nginx`) |
-| Planification | `evaruntime bootstrap-plan` | lecture seule | **non** |
-| Application relue | `evaruntime bootstrap-apply … --apply` | selon les chemins du plan | oui — runtime, modèles, registre et preuves |
-
-`install.sh` reste la voie supportée pour poser le **service** : utilisateur,
-venv, systemd, secrets et commande `evaruntime`. Il ne remplace ni `env` ni
-`models.yaml` (cf. [guide de déploiement](deployment.md#4-installation-du-gateway)).
+`gateway/deploy/install.sh` reste la voie supportée pour poser le **service** :
+utilisateur, venv, systemd, secrets et commande `evaruntime`. Il ne remplace ni
+`env` ni `models.yaml` (cf. [guide de déploiement](deployment.md#4-installation-du-gateway)).
 Une installation locale neuve pointe déjà `LLAMA_SERVER_BIN` sur le lien
 canonique `/opt/llama.cpp/current/llama-server`, mais tolère que ce lien
 n'existe pas encore : `/health` et l'administration restent disponibles, tandis
-que `/ready` reste rouge. Le registre livré est vide (`models: []`). Une fois
-cette gateway mono-worker joignable sur loopback, `bootstrap-apply` exécute le
-plan relu pour poser le runtime et les modèles puis prouver le premier token.
-
-### Parcours court : `evaruntime setup`
+que `/ready` reste rouge. Le registre livré est vide (`models: []`).
 
 `evaruntime setup` (`gateway/quickstart_cli.py`, logique dans
-`gateway/bootstrap/quickstart.py`) atteint le même état sans plan à relire. Il
-ne fait aucun choix que le plan laisserait ouvert : le runtime est le
-`llama-server` officiel épinglé dans `gateway/bootstrap/runtime_pins.py` (tag,
-commit, taille et SHA-256 de chaque archive), le modèle vient du même catalogue
-approuvé, et son `vram_gb` est l'estimation du catalogue — pas de calibration.
-L'activation reprend le protocole de `bootstrap-apply` : `POST /admin/models`
-en `enabled: false`, activation provisoire en mémoire par `bootstrap-sync`,
-recette du premier token, retour de l'activation provisoire, puis
+`gateway/bootstrap/quickstart.py`) atteint directement le premier token. Le
+runtime est le `llama-server` officiel épinglé dans
+`gateway/bootstrap/runtime_pins.py` (tag, commit, taille et SHA-256 de chaque
+archive) ; `bootstrap/runtime_resolver.py` juge un binaire déjà en place et
+`bootstrap/runtime_installer.py` télécharge, vérifie et publie l'archive. Le
+modèle vient du même catalogue approuvé, et son `vram_gb` est l'estimation du
+catalogue — pas de calibration. L'activation passe par `POST /admin/models` en
+`enabled: false`, une activation provisoire en mémoire par `bootstrap-sync`, la
+recette du premier token, le retour de l'activation provisoire, puis
 `PATCH enabled: true` seulement si la recette a réussi. Un arrêt brutal laisse
 donc le modèle désactivé sur disque.
+
+### Activation provisoire et `bootstrap-sync`
+
+Pendant la recette, la gateway mono-worker voit temporairement le modèle en
+mémoire sous un bail borné ; le YAML reste `enabled: false`. Le raccord passe
+par `POST /admin/models/{id}/bootstrap-sync`, uniquement sur l'origin admin
+loopback et sous `ADMIN_SECRET`. Les trois transitions `activate`, `confirm` et
+`rollback` portent l'empreinte SHA-256 exacte du YAML ; `activate` porte aussi
+la VRAM retenue et la durée du bail. Une mutation concurrente du fichier, d'un
+autre modèle ou de l'état mémoire est refusée. Les mutations admin ordinaires du
+registre sont également refusées tant que la transition est ouverte. Les
+mutations disque déportées par `asyncio.to_thread` sont attendues jusqu'à leur
+terminaison même sous annulation : la compensation ne peut donc pas être doublée
+par un thread qui republierait `enabled: true` après le rollback. Un bail expiré
+ferme l'admission et décharge le modèle ; `GET /admin/status` expose les
+transitions en cours dans `bootstrap_transitions`.
 
 `setup` et `models pull` acceptent aussi un dépôt Hugging Face
 (`org/nom[:quantisation]`). `gateway/bootstrap/hub.py` le résout en une
@@ -345,88 +353,6 @@ provisoire, son verrou et son bail vivent dans la mémoire du processus. L'unit�
 systemd officielle respecte cet invariant (`--workers 1`) ; un lancement manuel
 avec plusieurs workers n'est pas supporté.
 
-`bootstrap-plan` est la couche non privilégiée. Elle inventorie, calcule, explique
-— et s'arrête là. Aucun téléchargement, aucune compilation, aucune écriture de
-registre, aucun `systemctl`. Le seul sous-processus que la chaîne puisse lancer
-est `llama-server --version`, et seulement si l'opérateur fournit `--llama-bin`.
-
-La séparation existe parce que ces trois étapes n'ont ni le même risque ni le
-même public. Un plan se lit, se discute, se colle dans un ticket et se rejoue à
-l'identique sans conséquence ; l'installation du socle et l'application relue
-modifient l'hôte, mais pas les mêmes artefacts. Les confondre reviendrait à
-demander `root` pour obtenir un avis, et à faire d'une lecture de diagnostic une
-modification du système.
-
-L'application de production reçoit explicitement l'`EnvironmentFile` systemd.
-Elle refuse un registre différent de `MODELS_CONFIG_PATH`, un binaire publié
-différent de `LLAMA_SERVER_BIN` et un plancher de sécurité nul. Après — et
-seulement après — un parcours runtime entièrement réussi, elle remplace
-atomiquement `LLAMA_SERVER_BIN` et `LLAMA_SERVER_MIN_BUILD` dans ce fichier sans
-réécrire les secrets ni les autres réglages. Le service redémarré charge donc
-exactement le runtime dont l'installation vient d'être prouvée.
-
-### Pipeline
-
-```text
-inventaire matériel  (bootstrap/inventory.py, AUT-002)
-      ↓
-résolution runtime   (bootstrap/runtime_resolver.py, AUT-003)
-      ↓
-recommandation       (bootstrap/llmfit.py, AUT-004 — optionnelle)
-      ↓
-catalogue approuvé   (bootstrap/catalog.py + catalog.yaml, AUT-005)
-      ↓
-sélection + budget   (bootstrap/planner.py, AUT-001)
-      ↓
-séquence d'étapes    → schema.BootstrapPlan (bootstrap/schema.py)
-```
-
-Les producteurs ne se connaissent pas : ils se projettent vers `schema`, jamais
-l'inverse. C'est ce qui permet à l'un d'échouer sans entraîner les autres — un
-`nvidia-smi` cassé dégrade la section `hardware` sans empêcher le catalogue
-d'être lu, ni le plan d'exister pour dire où est le trou. `planner.py` est le
-seul module qui importe tous les autres, et le seul à connaître l'ordre global.
-
-Un GGUF déjà présent dans le volume des modèles est inspecté par
-`bootstrap/gguf_meta.py` (AUT-013) : lecture bornée de l'en-tête, sans
-matérialiser les tenseurs ni le vocabulaire, pour affiner l'estimation à partir
-du fichier réel plutôt que de la valeur déclarée.
-
-### Contrat du plan
-
-`schema.BootstrapPlan` tient quatre promesses, chacune vérifiable dans le module :
-
-| Promesse | Mécanisme |
-|---|---|
-| versionné | `schema_version` (entier stable), comme le `SCHEMA_VERSION` de `doctor` |
-| validé | `validate_plan_dict()` — un plan mal formé n'est jamais « appliqué au mieux » |
-| sans secret | `find_secret_leaks()` sur le document rendu, noms de champs **et** valeurs |
-| lisible | `render_human()` produit la même information que le JSON, en français |
-
-Chaque section porte un statut (`ok`, `warn`, `fail`, `skip`) et des constats.
-Un constat de niveau `fail` bloque **quel que soit le statut de sa section** :
-la première écriture ne collectait les bloqueurs que dans les sections déjà en
-`fail`, et un producteur émettant un `fail` dans une section `warn` aurait vu son
-bloqueur disparaître en silence.
-
-### Non-divulgation
-
-Le plan est conçu pour être copié dans un ticket. `render_json()` comme
-`render_human()` passent par `assert_no_secrets()` : si le document contient une
-valeur ressemblant à un secret, **rien n'est rendu** — la commande échoue.
-
-Deux filets indépendants, parce qu'aucun ne suffit seul :
-
-- **par nom de champ** — `token`, `secret`, `api_key`, `password`… Un tel champ
-  n'a le droit de porter qu'un booléen ou `null` ; un booléen de présence
-  (`"token_present": true`) est la façon recommandée de signaler un secret sans
-  le dire ;
-- **par forme de valeur** — un `hf_…`, un `sk-…`, une clé `llmgw-…`, un en-tête
-  `Bearer`, un bloc PEM ou une URL `user:password@` rangés sous un nom anodin.
-
-Le message de refus cite le **chemin** et le motif, jamais la valeur : un rapport
-de fuite qui recopie le secret est lui-même une fuite.
-
 ### Téléchargements sortants
 
 Les artefacts runtime et modèles partagent `bootstrap/public_https.py`. Cette
@@ -442,196 +368,6 @@ Ce contrôle ne remplace pas la preuve supply-chain : l'archive runtime et chaqu
 fichier du catalogue sont toujours confrontés à leur SHA-256 avant promotion.
 Inversement, le SHA ne suffirait pas à fermer un SSRF, car une requête vers le
 réseau privé a déjà produit son effet même si son corps est ensuite rejeté.
-
-### Ordre des étapes
-
-```text
-accept_license → download_model → verify_artifact → write_registry (désactivé)
-  → calibrate_model → enable_model (provisoire) → smoke_test → warmup_model
-```
-
-Trois inversions seraient des défauts, pas des goûts :
-
-- **vérifier après avoir posé l'artefact** ne protège de rien — le contrôle
-  SHA-256 précède la mise en service, jamais l'inverse ;
-- **activer avant d'avoir calibré** publie une capacité supposée : `write_registry`
-  écrit délibérément `enabled: false`, et `enable_model` est la seule étape qui
-  rend le modèle servable — provisoirement dans la mémoire de la gateway, pas
-  encore dans le fichier ;
-- **séparer l'activation provisoire de sa recette** rend le plan non compensable :
-  le pré-vol exige le triplet adjacent `calibrate_model → enable_model → smoke_test`
-  pour le même modèle ;
-- **préchauffer avant la recette** conserverait en mémoire un modèle dont aucun
-  token n'a encore été prouvé.
-
-`verify_artifact` est une action à **deux domaines**, et un seul l'emploie. Pour
-les GGUF du catalogue, elle suit `download_model` et relit réellement les octets.
-Pour l'archive de `llama-server`, elle **n'existe pas** : le plan ne l'émet pas
-(COR-030). La raison est qu'à ce numéro d'étape l'archive n'est pas encore
-téléchargée — c'est `install_runtime` qui la récupère puis confronte son empreinte
-avant d'extraire quoi que ce soit. Une étape qui ne peut rien vérifier était
-sautée par l'applicateur, et une étape sautée ne prouve rien : la condition n°1 du
-jalon M2 retombait `unsatisfied` sur une installation pourtant réussie, et
-`bootstrap-apply` sortait en code 3. L'empreinte attendue est donc inscrite dans le
-détail de l'étape `install_runtime`, qui est celle qui la contrôle.
-
-`smoke_test` est exécutée **pour chaque modèle**, immédiatement après son
-activation provisoire. Elle traverse le chemin public réel (nginx → gateway →
-`llama-server`) et ferme la transition DEC-010 : succès, la preuve complète
-persiste `enabled: true` ; échec, preuve illisible, exception ou annulation,
-l'applicateur ferme l'admission live puis décharge sans forcer les requêtes déjà
-actives. Pendant toute cette fenêtre, le fichier reste `enabled: false` : un
-redémarrage revient donc à l'état sûr. L'état live porte en plus un bail borné :
-si l'applicateur est tué sans pouvoir compenser, la gateway expire elle-même
-l'activation provisoire, ferme l'admission et tente le déchargement. Une entrée qui
-était déjà active avant l'exécution n'est jamais qualifiée de provisoire et ne
-peut donc pas être désactivée par cette compensation. La recette reprend le
-parcours du premier token déjà outillé par
-[`smoke_test.sh`](deployment.md#recette-du-premier-token-smoke_testsh) : TTFT
-mesuré, rapport sans secret.
-
-Le bail n'est pas `MODEL_LOAD_TIMEOUT + constante` : il additionne le pire
-chemin séquentiel autorisé par les timeouts de readiness, d'identité, de load,
-de stream, de log d'usage, de nettoyage et de confirmation, puis une marge. Une
-configuration qui demanderait plus que le maximum contractuel de 3600 s est
-refusée ; elle n'est jamais tronquée silencieusement.
-
-Le raccord passe par `POST /admin/models/{id}/bootstrap-sync`, uniquement sur
-l'origin admin loopback et sous `ADMIN_SECRET`. Les trois transitions
-`activate`, `confirm` et `rollback` portent l'empreinte SHA-256 exacte du YAML ;
-`activate` porte aussi la VRAM calibrée et la durée du bail. Une mutation
-concurrente du fichier, d'un autre modèle ou de l'état mémoire est refusée. Les
-mutations admin ordinaires du registre sont également refusées tant que la
-transition est ouverte. Les mutations disque déportées par `asyncio.to_thread`
-sont attendues jusqu'à leur terminaison même sous annulation : la compensation
-ne peut donc pas être doublée par un thread qui republierait `enabled: true`
-après le rollback.
-
-### Estimé contre mesuré
-
-Les ressources du catalogue et l'estimation tirée de l'en-tête GGUF sont des
-**estimations conservatrices**, jamais des mesures. La hiérarchie est explicite :
-
-```text
-en-tête GGUF + paramètres  →  ESTIMATION conservatrice
-                           →  chargement réel (étape calibrate_model)
-                           →  mesure des pics
-                           →  valeur de capacité approuvée
-```
-
-Aucune valeur estimée ne doit être recopiée telle quelle dans le `vram_gb` du
-registre. `calibrate_model` est l'étape qui remplace l'estimation par des pics
-observés et **propose** un `vram_gb` sans l'appliquer silencieusement ; tant
-qu'elle n'a pas eu lieu, l'entrée reste `enabled: false`.
-
-Les « paramètres » de cette chaîne sont ceux du modèle inspecté, et de lui seul :
-`ctx_size`, `parallel` et les types de cache KV viennent des `runtime.defaults` de
-**son** entrée de catalogue (COR-027). Le poste dominant de l'estimation est le
-cache KV, proportionnel au produit `ctx_size × parallel` : appliquer à un modèle
-les réglages d'un autre — ce que faisait le planificateur au-delà du premier
-modèle retenu — produit un chiffre faux de plusieurs ordres de grandeur, et faux
-dans le sens de la sous-estimation quand le premier modèle est le plus modeste.
-
-### LLMfit : conseiller, jamais autorité
-
-La règle d'activation, littéralement :
-
-```text
-recommandation LLMfit                        ← simple ordonnancement
-  + modèle approuvé par le catalogue         ← filtre dur
-  + estimation conservatrice                 ← filtre dur
-  + chargement réel de calibration           ← étape du plan, pas une évaluation
-  = modèle activable
-```
-
-Absent, LLMfit fait sortir la section `recommendation` en `skip` et le plan reste
-valide : c'est le cas par défaut sur une machine nue comme en CI. Présent, il ne
-peut qu'**ordonner** des candidats déjà approuvés par le catalogue et déjà
-retenus par le budget de l'hôte. Il ne peut ni ajouter un modèle absent du
-catalogue, ni ressusciter une entrée non épinglée, ni relever un budget.
-
-La subordination est structurelle et pas seulement déclarative :
-
-- `llmfit.py` ne construit ni n'importe `schema.PlanStep` et ne nomme aucune
-  constante `ACTION_*` : il lui est impossible d'émettre `enable_model` ;
-- les identifiants qui en sortent sont publiés sous la clé `candidate`, jamais
-  `model` ou `model_id` : rien de ce qu'il écrit n'a la forme d'une entrée de
-  registre ;
-- chaque entrée porte `catalog_approved: null` — « non statué ici » ;
-- le rapprochement avec le catalogue exige une correspondance exacte
-  (identifiant d'entrée ou `repo_id`) : un rapprochement flou ferait entrer par
-  la petite porte le pouvoir refusé par la grande.
-
-Deux asymétries volontaires dans les statuts émis. **Absence n'est pas échec** :
-un conseiller optionnel manquant ne doit jamais empêcher un plan d'exister. Mais
-**ce que l'opérateur a déclaré doit tenir** : une empreinte épinglée qui ne
-correspond plus, ou un profil manuel désigné et illisible, sont des `fail` — non
-parce que le conseil manque, mais parce que la machine n'est pas dans l'état
-déclaré.
-
-### Limites connues, écrites noir sur blanc
-
-Trois zones où le code est en avance sur la preuve. Elles sont énoncées ici
-plutôt que découvertes en production :
-
-- **Les fixtures de test LLMfit sont synthétiques.** Le dépôt amont ne publie ni
-  les noms de champs ni un exemple de sortie de `recommend --json` ; la forme
-  validée par l'adaptateur est dérivée de la spécification. Tous les fichiers de
-  `gateway/tests/fixtures/llmfit/` sont préfixés `synthetic-`, et un test échoue
-  si ce préfixe disparaît. À remplacer par de vraies captures avant de s'appuyer
-  sur LLMfit en production.
-- **La matrice d'artefacts `llama-server` mélange constats et hypothèses.**
-  Chaque variante de `DEFAULT_VARIANTS` porte un champ `evidence` :
-  `constat-§6` pour ce que la spécification affirme, `hypothèse-à-confirmer` pour
-  ce qui est plausible mais non vérifié (le résolveur n'a pas d'accès réseau et
-  ne consulte aucune page de release). Sont des **constats** : les images GHCR
-  officielles `server-cuda` et `server-cuda13` sur `linux-x86_64`, les builds
-  locaux CUDA 12/13 sur `linux-x86_64`, et le build local CPU `linux-x86_64`
-  (réellement exercé lors du déploiement du 2026-07-30). Tout le reste — archives
-  natives de release, image CPU GHCR, builds ROCm, Vulkan, arm64 et Metal — est
-  une hypothèse. Une variante retenue sur hypothèse déclenche un `warn` : le plan
-  ne présente jamais une supposition comme un fait.
-- **Aucun test n'a été exécuté contre un GPU réel.** Les chemins GPU sont
-  couverts par des sondes injectées ; la VRAM reste déclarative tant qu'une
-  calibration n'a pas eu lieu sur la machine cible.
-
-Par ailleurs, `DEFAULT_VARIANTS` ne porte **aucun digest** : rien n'est épinglé
-dans ce dépôt à ce jour, et inventer une empreinte serait pire que de ne pas en
-avoir. Avec la politique par défaut, seules les variantes `local-build` sont donc
-éligibles ; les autres apparaissent dans les motifs de rejet avec la mention
-« non épinglé », qui est l'information utile.
-
-Ses `reference` d'archive ne valent pas davantage : elles désignent la **page de
-releases** du projet, pas un artefact. Même munie d'une empreinte, la matrice
-livrée ne donnerait à `runtime_installer` aucune URL téléchargeable. L'opérateur
-fournit donc la sienne — `bootstrap-plan --runtime-variants`, chargée par
-`gateway/bootstrap/runtime_variants.py`, modèle dans
-`gateway/deploy/runtime-variants.yaml.example`. Trois propriétés structurent ce
-chargeur :
-
-- il **remplace** la matrice livrée au lieu de s'y ajouter. En union, une faute
-  de frappe dans `platform` rendrait l'entrée épinglée invisible et un
-  `local-build` livré l'emporterait en silence : l'opérateur lirait un plan
-  réussi qui ignore son épinglage ;
-- il est **fail-closed** : un fichier malformé refuse en bloc et ne se replie
-  jamais sur `DEFAULT_VARIANTS` ni sur ses seules entrées valides ;
-- il impose le niveau de preuve `constat-opérateur` — troisième valeur d'`evidence`.
-  Un fichier ne peut pas se réclamer de `constat-§6` : §6 ne connaît aucune
-  empreinte, et lui laisser l'autorité de la spécification annulerait la
-  distinction constat/hypothèse dont vit le rapport d'installation. Le plan porte
-  un constat `info` nommant l'origine des variantes employées.
-
-La politique d'URL vit dans ce chargeur et non dans le résolveur : elle réutilise
-`bootstrap/public_https.py`, donc `socket` et `http.client`, que le garde-fou
-d'isolation de `runtime_resolver` interdit précisément d'y faire entrer. Elle
-ajoute à la politique publique HTTPS trois contraintes — le chemin doit désigner
-une archive extractible, sans chaîne de requête ni fragment — et
-`production.runtime_installer_from_plan` l'applique désormais aussi, pour refuser
-une URL inexploitable **avant** le téléchargement plutôt qu'après, au contrôle
-d'empreinte.
-
-Usage opérationnel de la commande : [guide administrateur](admin.md#9-planificateur-damorçage--bootstrap-plan).
-Catalogue de modèles approuvés : [guide de déploiement](deployment.md#catalogue-de-modèles-approuvés-amorçage).
 
 ---
 
@@ -1366,7 +1102,7 @@ DB stocke uniquement : key_hash, key_prefix (14 chars) ◄───────�
 
 | Mesure | Mise en œuvre |
 |--------|---------------|
-| Environnement minimal | `child_env.CHILD_ENV_ALLOWLIST`, plus `CUDA_VISIBLE_DEVICES` et `LLAMA_API_KEY`. Aucun secret de la gateway n'est transmis, y compris pendant la calibration du bootstrap. |
+| Environnement minimal | `child_env.CHILD_ENV_ALLOWLIST`, plus `CUDA_VISIBLE_DEVICES` et `LLAMA_API_KEY`. Aucun secret de la gateway n'est transmis, y compris pendant la recette du bootstrap. |
 | Clé interne jamais prévisible | En mode local, un `INTERNAL_API_KEY` vide, `CHANGE_ME_*` ou de moins de 32 caractères (`SECRET_MIN_LENGTH`, SEC-019) est remplacé au démarrage par une clé aléatoire, valable pour ce processus ; le journal donne la raison et, pour une clé courte, sa longueur, jamais sa valeur. Le contrôle `secrets` de `/ready` et `doctor` applique le même seuil ; dans la gateway en marche, la clé remplacée reste signalée (`warn`) grâce au marqueur posé par le démarrage, la valeur en mémoire étant alors forte. |
 | Appels internes hors proxy | `trust_env=False` sur les clients d'inférence, de sonde, de métriques et de plan de contrôle : un `HTTP_PROXY` ne voit passer ni prompt ni secret. |
 | Sortie toujours drainée | `_drain_stream` lit par blocs et tronque les lignes démesurées : un pipe plein gèlerait le backend. |
@@ -1422,11 +1158,9 @@ on ne peut pas le faire, on ne l'invente pas. Les autres restent.
 ##### D'où vient le manifeste confronté (SEC-017)
 
 Ces six confrontations n'ont de valeur que si un manifeste leur est réellement
-fourni. Elles ne l'étaient pas : `planner._resolve_runtime` ne passait au
-résolveur que le chemin du binaire, jamais son manifeste, et le recoupement
-n'avait donc lieu que dans les tests. Le planificateur relit désormais le
-`provenance.yaml` que `runtime_installer` pose **à côté du binaire**, et en tire
-trois issues dégradées, chacune portant son constat dans le plan :
+fourni. `bootstrap/runtime_resolver.read_existing_attestation` relit le
+`provenance.yaml` que `runtime_installer` pose **à côté du binaire** et rend
+l'un des trois constats dégradés suivants :
 
 | Constat | Cause | Conséquence |
 |---|---|---|
@@ -1448,7 +1182,7 @@ transforme en `AttributeError` opaque quelques lignes plus loin.
 
 Le code de production des deux composants n'en contient donc aucun : un invariant
 dont la violation doit produire une erreur lève une exception nommée
-(`ProvenanceError`, `LLMfitError`) ou retourne un refus explicite. Un test balaie
+(`ProvenanceError`) ou retourne un refus explicite. Un test balaie
 l'AST de tous les modules de `gateway/` et `node_agent/` — tests exclus — et
 échoue à la première occurrence. Il porte deux contrôles positifs : le scanner
 sait voir un `assert` imbriqué, et son périmètre couvre bien les deux composants.
@@ -2161,7 +1895,7 @@ option, l'attente serait illimitée et le gestionnaire de service tuerait le
 processus avant tout déchargement. `KillMode=mixed` réserve SIGTERM à uvicorn ;
 les `llama-server`, dans le même cgroup, restent vivants tant que des requêtes
 les utilisent. `TimeoutStopSec` (`ExitTimeOut` sous launchd) couvre la somme des
-étapes ; `tests/test_deploy_graceful_stop.py` vérifie cette cohérence.
+étapes ; `tests/test_deploy_ops.py` vérifie cette cohérence.
 
 **L'application ensuite**, en filet de sécurité : `shutdown()` appelle `_drain_pinned(timeout)` avant de décharger les modèles :
 il attend (borné) que les modèles **pinnés** (requêtes actives, y compris

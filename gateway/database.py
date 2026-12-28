@@ -1000,7 +1000,7 @@ ANONYMIZED_USERNAME_PREFIX = "anonymized-user:"
 
 
 # Compte technique permanent des recettes de premier token : même nom dans
-# `deploy/smoke_test.sh` et `bootstrap/first_token.py`.
+# `deploy/smoke_test.sh`.
 SMOKE_USERNAME = "evaruntime-smoke"
 
 # Les recettes utilisaient auparavant un compte jetable, anonymisé en fin
