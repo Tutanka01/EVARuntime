@@ -450,10 +450,12 @@ def _parse_nginx_blocks(tokens: list[str], i: int = 0):
 
 def find_security_header_losses(text: str) -> list[str]:
     """
-    Locations dont un `add_header` coupe l'héritage des headers du parent.
+    Blocs dont un `add_header` coupe l'héritage des headers du parent.
 
-    Dès qu'une `location` déclare UN `add_header`, nginx cesse de reprendre les
-    `add_header` du bloc parent (`server`) : elle doit tous les redéclarer.
+    Dès qu'un bloc (`location`, `if (...)`, etc.) déclare UN `add_header`,
+    nginx cesse de reprendre les `add_header` du bloc parent : il doit tous
+    les redéclarer. Les blocs racine ou `server` n'héritent de rien tant
+    qu'aucun niveau supérieur n'en déclare, ils ne sont donc pas signalés.
     """
     tokens = [
         token for token in re.findall(r'#[^\n]*|"[^"]*"|[{};]|[^\s{};]+', text)
@@ -472,11 +474,11 @@ def find_security_header_losses(text: str) -> list[str]:
     def walk(block_list, inherited: set[str]) -> None:
         for header, directives, sub_blocks in block_list:
             own = header_names(directives)
-            if header and header[0] == "location" and own:
+            if own:
                 missing = sorted(inherited - own)
                 if missing:
-                    label = " ".join(header[1:]) or "<sans motif>"
-                    problems.append(f"location {label}: {', '.join(missing)}")
+                    label = " ".join(header) or "<sans motif>"
+                    problems.append(f"{label}: {', '.join(missing)}")
             walk(sub_blocks, own or inherited)
 
     walk(blocks, set())
@@ -541,3 +543,41 @@ def test_le_detecteur_de_perte_d_headers_voit_le_defaut_dorigine():
     assert "x-frame-options" in problems[0]
     assert problems[1].startswith("location /v1/partiel:")
     assert problems[1].endswith("x-frame-options")
+
+
+def test_le_detecteur_de_perte_d_headers_voit_aussi_dans_un_if_imbrique():
+    """
+    Contrôle positif : un `add_header` dans un bloc `if (...)` imbriqué coupe
+    lui aussi l'héritage des headers du parent. Un `if` qui les redéclare tous
+    reste conforme, et les blocs `http`/`server` sans parent porteur ne sont
+    pas signalés à tort.
+    """
+    broken = r"""
+    http {
+        server {
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header X-Frame-Options DENY always;
+            location /v1/ {
+                proxy_pass http://llm_gateway;
+                if ($http_x_custom) {
+                    add_header X-Accel-Buffering no always;
+                    proxy_pass http://llm_gateway;
+                }
+                if ($http_x_ok) {
+                    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                    add_header X-Content-Type-Options nosniff always;
+                    add_header X-Frame-Options DENY always;
+                    add_header X-Accel-Buffering no always;
+                    proxy_pass http://llm_gateway;
+                }
+            }
+        }
+    }
+    """
+    problems = find_security_header_losses(broken)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("if ($http_x_custom):")
+    assert "strict-transport-security" in problems[0]
+    assert "x-content-type-options" in problems[0]
+    assert "x-frame-options" in problems[0]

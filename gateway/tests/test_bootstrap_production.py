@@ -1003,6 +1003,10 @@ def test_cablage_production_enregistre_les_neuf_actions(monkeypatch, tmp_path):
         ttft_gate=False,
     )
     config = cli_module._build_applier_config(**common, dry_run=False)
+    # bootstrap-apply ne doit jamais hériter d'un jeton Hugging Face ambiant.
+    monkeypatch.setenv("HF_TOKEN", "hf_dummy_secret")
+    assert config.download is not None
+    assert config.download.token_provider() is None
     registry = ap.build_registry(config, ap.ProofLedger())
     assert set(registry.registered_actions()) == set(sc.PLAN_ACTIONS)
     # L'écrivain valide avec l'allowlist DU SERVICE, pas avec `(--models-dir,)`.

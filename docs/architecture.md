@@ -1583,7 +1583,12 @@ modèle, la gateway estime le prompt, rejette en 429 si le budget restant ne
 suffit plus, plafonne `max_tokens`/`n_predict` au solde restant, réserve le
 plafond en non-streaming (libéré à la consommation réelle) et compte les tokens
 SSE au fil de l'eau avant envoi afin de couper le flux et fermer la connexion
-upstream dès que la limite est atteinte. La
+upstream dès que la limite est atteinte. Si une requête transmise au backend
+échoue ensuite (502/504/499, timeout ou erreur de lecture en streaming), le
+prompt estimé reste imputé au quota et marqué `usage_estimated = 1` dans
+`usage_log` ; en non-streaming, la réservation de sortie plafonnée est
+également conservée comme complétion estimée. Seuls les échecs prouvés avant
+transmission (`ConnectError`, `ConnectTimeout`, `PoolTimeout`) comptent zéro. La
 rétention vide ces totaux après une suppression. La fermeture attend
 les opérations en cours sur chaque connexion (bornée, avec un avertissement
 au-delà) ; une tâche qui survit au flush passe ensuite par une connexion
@@ -1614,6 +1619,7 @@ usage_log
   cached_tokens, prompt_ms, predicted_ms, ttft_ms   (migration 6, NULL si non rapportés)
   endpoint, stream, finish_reason, admission_ms, draft_tokens, draft_accepted,
   has_tools, has_images, node                       (migration 7, NULL si non mesurés)
+  usage_estimated                                    (migration 9, 1 = estimé, 0 = non estimé, NULL si inconnu)
 
 refusals                                            (migration 8)
   minute, reason, status, model, endpoint, user_id, count
@@ -1658,6 +1664,26 @@ l'arrivée au modèle prêt (file de capacité et chargement) ; `duration_ms` et
 laisse une trace et une seule : une ligne `usage_log` si elle a atteint le modèle,
 sinon un refus agrégé (`gateway/live_stats.py`).
 
+**Estimation des compteurs (migration 9).** `usage_log.usage_estimated` est un
+entier nullable : `1` signale qu'au moins un compteur vient du repli
+heuristique de la gateway, `0` qu'aucun repli n'a été appliqué (compteurs
+exacts rapportés par llama-server, zéro d'un échec avant envoi ou d'une réponse
+d'erreur sans compteurs), et `NULL` reste la marque des lignes antérieures à la
+migration. Une requête transmise au backend puis interrompue (échec 499/504/502,
+y compris un corps non JSON ; timeout de lecture ou autre erreur de préflight en
+streaming, échec de rechargement après une telle erreur, flux jamais démarré
+499) conserve au moins les tokens de prompt estimés dans le quota et
+`usage_log`, avec `usage_estimated = 1`, au lieu de zéro. En non-streaming, la
+réservation de sortie plafonnée est aussi imputée comme complétion estimée
+(estimation haute, faute de compteur amont partiel). Les échecs prouvés avant
+toute transmission (`ConnectError`, `ConnectTimeout`, `PoolTimeout`)
+enregistrent zéro avec `usage_estimated = 0`. Un compte illimité
+(`monthly_token_limit == 0`) dont le flux est interrompu journalise de même le
+prompt estimé et les chunks de complétion observés (`usage_estimated = 1`) ; un
+chunk final `usage` exact rétablit les compteurs exacts et
+`usage_estimated = 0`. Le comptage en streaming rapide ne décode pas chaque
+chunk et ignore les deltas vides.
+
 **Refus et télémétrie (migration 8).** `refusals` compte par minute (indexée
 sur `(user_id, minute)`), purgée avec `USAGE_RETENTION_DAYS` ; elle ne porte
 qu'un `user_id`, jamais un nom. `telemetry_samples` garde la moyenne et le
@@ -1668,7 +1694,7 @@ d'analyse filtrées par modèle. Définitions et détails : `docs/observability.
 section 7.
 
 L'index `idx_usage_user_time_tokens` (migration 3) **couvre** le contrôle de
-quota mensuel, exécuté à chaque requête d'un compte limité : la somme des
+quota de tokens, exécuté à chaque requête d'un compte limité : la somme des
 `total_tokens` sur 30 jours est lue dans l'index, sans accès à la table
 (21 ms → 3,6 ms pour 200 000 lignes sur la fenêtre). Il remplace
 `idx_usage_user_time`, son préfixe strict. La vue d'ensemble de la console
@@ -2630,8 +2656,12 @@ libérée ».
   `model@node` (le label Prometheus `model` reste le modèle) ; un échantillon
   non fini renvoyé par un agent est ignoré avec un avertissement au lieu de
   faire échouer `/admin/metrics/prometheus`.
-- **Usage.** Une requête non streamée en échec 502/504 écrit une ligne
-  `usage_log` (zéro token), comme le chemin streaming.
+- **Usage.** Une requête non streamée en échec 502/504/499 après émission
+  (corps non JSON compris) écrit une ligne `usage_log` conservant au moins le
+  prompt estimé (`usage_estimated = 1`), comme le chemin streaming (erreur de
+  préflight, flux jamais démarré). Un échec prouvé avant transmission
+  (`ConnectError`, `ConnectTimeout`, `PoolTimeout`) reste à zéro
+  (`usage_estimated = 0`).
 - **`nodes.yaml` strict.** Le démarrage échoue sur une clé inconnue dans une
   entrée de nœud (autorisées : `id`, `base_url`, `description`), sur un
   `base_url` portant identifiants, query ou fragment, sur un port invalide ou

@@ -581,6 +581,14 @@ async def _ensure_usage_context_columns(db: aiosqlite.Connection) -> None:
             await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} {sql_type}")
 
 
+async def _ensure_usage_estimated_column(db: aiosqlite.Connection) -> None:
+    """`usage_log.usage_estimated` : 1 = estimé, 0 = non estimé, NULL = legacy."""
+    rows = await (await db.execute("PRAGMA table_info(usage_log)")).fetchall()
+    if any(row["name"] == "usage_estimated" for row in rows):
+        return
+    await db.execute("ALTER TABLE usage_log ADD COLUMN usage_estimated INTEGER")
+
+
 # Liste ordonnée des migrations. Ajouter une entrée en fin de tuple, jamais
 # réécrire une entrée déjà livrée (une base en production l'a déjà appliquée).
 MIGRATIONS: tuple[Migration, ...] = (
@@ -714,6 +722,15 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX IF NOT EXISTS idx_usage_model_time "
             "ON usage_log(model, timestamp)",
         ),
+    ),
+    Migration(
+        version=9,
+        description="Colonne usage_log.usage_estimated (compteurs estimés ou non)",
+        # 1 quand au moins un compteur vient du repli heuristique (échec après
+        # envoi, stream interrompu sans chunk d'usage), 0 sinon (compteurs exacts
+        # rapportés par llama-server, échec avant envoi ou réponse d'erreur sans
+        # compteurs), NULL pour les lignes antérieures.
+        apply=_ensure_usage_estimated_column,
     ),
 )
 
@@ -1489,6 +1506,7 @@ async def log_usage(
     has_tools: bool | None = None,
     has_images: bool | None = None,
     node: str | None = None,
+    usage_estimated: bool | None = None,
 ) -> None:
     """
     Une ligne d'usage, sur la connexion partagée d'écriture (autocommit).
@@ -1507,8 +1525,9 @@ async def log_usage(
                  duration_ms, status_code, request_id,
                  cached_tokens, prompt_ms, predicted_ms, ttft_ms,
                  endpoint, stream, finish_reason, admission_ms,
-                 draft_tokens, draft_accepted, has_tools, has_images, node)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 draft_tokens, draft_accepted, has_tools, has_images, node,
+                 usage_estimated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, key_id, model,
@@ -1517,6 +1536,7 @@ async def log_usage(
                 cached_tokens, prompt_ms, predicted_ms, ttft_ms,
                 endpoint, stream, finish_reason, admission_ms,
                 draft_tokens, draft_accepted, has_tools, has_images, node,
+                None if usage_estimated is None else int(usage_estimated),
             ),
         )
     _record_quota_usage(user_id, prompt_tokens + completion_tokens)

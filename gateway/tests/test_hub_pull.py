@@ -380,8 +380,18 @@ def test_pull_downloads_verifies_and_registers_the_model_disabled(gateway):
     assert [j["job_id"] for j in listed] == [job["job_id"]]
 
 
-def test_pull_never_sends_a_token_even_when_hf_token_is_set(gateway, monkeypatch):
-    monkeypatch.setenv("HF_TOKEN", "hf_dummy_secret")
+@pytest.mark.parametrize("source", ["EVA_HF_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "token_file"])
+def test_pull_never_sends_a_token_even_when_hf_token_is_set(gateway, monkeypatch, tmp_path, source):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("EVA_HF_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    if source == "token_file":
+        token_file = home / ".cache" / "huggingface" / "token"
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("hf_dummy_secret", encoding="utf-8")
+    else:
+        monkeypatch.setenv(source, "hf_dummy_secret")
 
     async def scenario(client):
         started = await client.post("/admin/hub/pulls", json=pull_body())

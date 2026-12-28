@@ -327,6 +327,60 @@ async def test_anonymization_erases_markers_from_db_and_wal(temp_db) -> None:
 
 
 @pytest.mark.anyio
+async def test_incomplete_wal_checkpoint_is_logged_without_pii(
+    temp_db, caplog,
+) -> None:
+    """
+    Un lecteur concurrent empêche la troncature du WAL : l'anonymisation reste
+    valide, et un avertissement technique (sans PII) signale le checkpoint incomplet.
+    """
+    await db.init_db()
+    username = "busy-marker-user-3e7a"
+    email = "busy-marker-mail-4f8b@example.invalid"
+    notes = "busy-marker-notes-5a9c"
+    markers = (username, email, notes)
+
+    # Un instantané de lecture maintenu ouvert pendant l'anonymisation empêche
+    # `wal_checkpoint(TRUNCATE)` de passer au-delà de sa position.
+    holder = sqlite3.connect(temp_db)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT id FROM users LIMIT 1").fetchall()
+
+        user = await db.create_user(username=username, email=email, notes=notes)
+        wal_path = Path(str(temp_db) + "-wal")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+
+        with caplog.at_level(logging.WARNING, logger="database"):
+            result = await db.anonymize_user(user["id"])
+
+        # L'anonymisation elle-même a bien été validée et effacée.
+        assert result is not None
+        assert result["anonymized_at"]
+        row = await _read_user_row(user["id"])
+        assert row["username"] == f"{db.ANONYMIZED_USERNAME_PREFIX}{user['id']}"
+        assert row["email"] is None
+        assert row["notes"] is None
+        assert row["is_active"] == 0
+
+        warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING and rec.name == "database"
+        ]
+        matching = [m for m in warnings if "Checkpoint WAL incomplet" in m]
+        assert len(matching) == 1, f"avertissement attendu, obtenu : {warnings}"
+        message = matching[0]
+        assert "busy=" in message
+        assert "log=" in message
+        assert "checkpointed=" in message
+        for marker in markers:
+            assert marker not in message, f"PII dans l'avertissement : {marker}"
+    finally:
+        holder.close()
+
+
+@pytest.mark.anyio
 async def test_api_key_free_text_name_is_erased(temp_db) -> None:
     """`api_keys.name` est un champ libre : il peut porter un nom de personne."""
     await db.init_db()

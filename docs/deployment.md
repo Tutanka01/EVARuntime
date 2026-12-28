@@ -2837,7 +2837,7 @@ et la comptabilisation.
   la clé expire de toute façon après 24 h si le `trap` n'a pas pu s'exécuter.
 - Le compte `evaruntime-smoke` est réservé aux recettes et n'a aucune clé active
   entre deux exécutions. Chaque recette le réactive et remet ses limites
-  (60 req/min, sans quota mensuel) : ne l'utilisez pas pour un usage réel.
+  (60 req/min, sans quota de tokens) : ne l'utilisez pas pour un usage réel.
 - Le rapport ne contient ni clé, ni préfixe de clé, ni contenu généré :
   seulement des compteurs et des durées.
 
@@ -4494,7 +4494,7 @@ le runtime de la gateway locale.
 | `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés ; c'est aussi la précision des délais d'inactivité, y compris `idle_timeout_seconds` par modèle (surcharge de `IDLE_TIMEOUT_SECONDS`, `0` = jamais ; voir `docs/architecture.md`). |
 | `PRELOAD_MODELS` | vide | Modèles chargés en tâche de fond au démarrage (CSV ou tableau JSON, mode local) : le premier appel après un redémarrage ou une mise à jour ne paie plus le chargement à froid. Sans éviction : un modèle qui ne tient pas dans le budget est sauté. Combiner avec `idle_timeout_seconds: 0` pour le garder chaud. |
 | `DEFAULT_RPM_LIMIT` | `20` | Requêtes par minute d'un nouvel utilisateur (de `1` à `1000`). |
-| `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota mensuel d'un nouvel utilisateur (`0` = illimité). |
+| `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota de tokens d'un nouvel utilisateur sur 30 jours glissants (`0` = illimité). |
 
 ### Bornes de génération
 

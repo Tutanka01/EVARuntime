@@ -1499,6 +1499,8 @@ for i, prompt in enumerate(prompts):
 
 > Les slots parallèles sont propres à chaque modèle. Des requêtes simultanées vers le 70B
 > et vers le 8B ne se bloquent pas mutuellement.
+>
+> Une requête transmise au backend puis en échec (502/504/499, timeout ou erreur de lecture en streaming) conserve au moins le prompt estimé dans le quota — et, en non-streaming, la réservation de sortie plafonnée comme complétion estimée — marqué `usage_estimated = 1` dans `usage_log` ; un échec prouvé avant envoi (`ConnectError`, `ConnectTimeout`, `PoolTimeout`) compte zéro (`usage_estimated = 0`).
 
 Si vous avez besoin de limites plus élevées pour un projet spécifique (annotation de corpus,
 pipeline d'inférence à grande échelle, etc.), contactez l'admin en précisant le volume attendu.

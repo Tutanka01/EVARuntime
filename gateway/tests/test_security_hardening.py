@@ -117,7 +117,7 @@ async def test_monthly_quota_blocks_when_exhausted(monkeypatch):
         await check_rate_limit(user=_user(monthly_limit=100_000))
 
     assert exc_info.value.status_code == 429
-    assert "Quota mensuel" in exc_info.value.detail["error"]["message"]
+    assert "Quota de tokens" in exc_info.value.detail["error"]["message"]
     assert "Retry-After" not in (exc_info.value.headers or {})
 
 

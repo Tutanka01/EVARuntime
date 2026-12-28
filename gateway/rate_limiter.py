@@ -138,6 +138,11 @@ class QuotaLease:
         persisted = db.quota_used_live(self.user_id, self._base_used, self._base_logged)
         return persisted + in_flight_tokens(self.user_id)
 
+    @property
+    def reserved_tokens(self) -> int:
+        """Réservation encore tenue en vol (prompt + sortie non encore imputée)."""
+        return self._reserved
+
     def consume_stream_tokens(self, count: int = 1) -> bool:
         """
         Débite `count` tokens générés en streaming AVANT de les relayer au client.
@@ -300,7 +305,7 @@ async def check_rate_limit(
                 detail={
                     "error": {
                         "message": (
-                            f"Quota mensuel de tokens atteint "
+                            f"Quota de tokens atteint "
                             f"({used:,}/{monthly_limit:,} sur 30 jours glissants)."
                         ),
                         "type": "rate_limit_error",

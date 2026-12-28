@@ -28,8 +28,9 @@ Proxy transparent — paramètres llama.cpp natifs :
   xtc_probability, xtc_threshold, ignore_eos, n_predict, seed, etc.
 
 Point critique SSE :
-  nginx doit avoir proxy_buffering off et X-Accel-Buffering: no
-  pour que les chunks arrivent en temps réel chez le client.
+  Pour que les chunks arrivent en temps réel, la gateway émet
+  `X-Accel-Buffering: no` sur les réponses streaming et nginx doit avoir
+  `proxy_buffering off`.
 """
 from __future__ import annotations
 
@@ -234,6 +235,40 @@ async def _report_if_unreachable(manager: ServerManager, exc: BaseException) -> 
     """Signale l'échec au gestionnaire seulement s'il prouve un backend injoignable."""
     if isinstance(exc, _BACKEND_UNREACHABLE_ERRORS):
         await _report_backend_failure(manager)
+
+
+# Erreurs qui prouvent que la requête n'est pas partie : la connexion n'a
+# jamais été établie, ou aucune connexion du pool n'a été obtenue. Une fois la
+# connexion ouverte, le backend a pu traiter le prompt (prefill GPU) même si la
+# réponse est un timeout ou une coupure.
+_PRE_DISPATCH_ERRORS: tuple[type[httpx.HTTPError], ...] = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+)
+
+
+def _failure_accounting(exc: BaseException, prompt_estimate: int) -> tuple[int, bool]:
+    """(tokens du prompt à conserver, estimés ?) après un échec de transport."""
+    if isinstance(exc, httpx.RequestError) and not isinstance(exc, _PRE_DISPATCH_ERRORS):
+        return max(0, int(prompt_estimate)), True
+    return 0, False
+
+
+def _retained_completion_tokens(
+    quota_lease: QuotaLease | None, prompt_estimate: int
+) -> int:
+    """
+    Part de la réservation non-streaming imputée à la sortie après un échec.
+
+    En non-streaming le bail réserve le plafond de sortie avant génération : si
+    la requête a atteint le backend, on conserve cette réservation comme
+    estimation haute plutôt que de la rembourser sans savoir ce qui a été généré.
+    En streaming la réservation initiale ne couvre que le prompt (0 ici).
+    """
+    if quota_lease is None:
+        return 0
+    return max(0, quota_lease.reserved_tokens - prompt_estimate)
 
 
 # ── Trace d'une requête ──────────────────────────────────────────────────────
@@ -545,6 +580,7 @@ def _schedule_usage_log(
     task_name: str = "log_usage_stream",
     trace: _RequestTrace | None = None,
     finish_reason: str | None = None,
+    usage_estimated: bool = False,
 ) -> asyncio.Task:
     """
     Planifie la ligne d'usage terminale d'une requête, en fire-and-forget.
@@ -566,6 +602,7 @@ def _schedule_usage_log(
         status_code=status_code,
         request_id=request_id,
         finish_reason=finish_reason,
+        usage_estimated=usage_estimated,
         **(shape or {}),
     )
     if trace is not None:
@@ -703,23 +740,31 @@ def _requested_output_bound(body: dict) -> int | None:
     return max(bounds) if bounds else None
 
 
-def _cap_body_to_budget(body: dict, path: str, output_budget: int) -> dict:
+def _cap_body_to_budget(
+    body: dict,
+    path: str,
+    output_budget: int,
+    ctx_size: int | None = None,
+) -> dict:
     """
-    Plafonne les bornes de génération au budget restant de l'utilisateur pour
-    que llama-server s'arrête proprement au bon token (streaming et non-streaming).
+    Plafonne les bornes de génération au budget restant de l'utilisateur et au
+    contexte du modèle (`ctx_size` quand il est connu), pour que llama-server
+    s'arrête proprement au bon token (streaming et non-streaming) et que le
+    corps transmis ne demande pas plus que la réservation.
     """
     if path not in _GENERATION_ROUTES:
         return body
+    cap = output_budget
+    if isinstance(ctx_size, int) and not isinstance(ctx_size, bool) and ctx_size > 0:
+        cap = min(cap, ctx_size)
     updated = dict(body)
     for field in _GENERATION_BOUND_FIELDS:
         val = updated.get(field)
-        if isinstance(val, int) and not isinstance(val, bool) and val > output_budget:
-            updated[field] = output_budget
+        if isinstance(val, int) and not isinstance(val, bool) and val > cap:
+            updated[field] = cap
     if updated.get("max_tokens") is None and updated.get("n_predict") is None:
         requested = updated.get("max_completion_tokens")
-        updated["max_tokens"] = (
-            output_budget if requested is None else min(requested, output_budget)
-        )
+        updated["max_tokens"] = cap if requested is None else min(requested, cap)
     return updated
 
 
@@ -1001,6 +1046,8 @@ def _stream_preflight_failure(
     start_time: float,
     quota_lease: QuotaLease | None = None,
     trace: _RequestTrace | None = None,
+    prompt_estimate: int = 0,
+    prior_prompt_charge: bool = False,
 ) -> JSONResponse:
     """
     Réponse d'un pré-flight de stream en échec, sans nouvelle tentative, et sa
@@ -1025,12 +1072,17 @@ def _stream_preflight_failure(
             "Ouverture du stream impossible pour '%s'", manager.model.id, exc_info=exc
         )
         response = _openai_error(500, "Erreur interne du serveur.", "server_error")
+    prompt_tokens, usage_estimated = _failure_accounting(exc, prompt_estimate)
+    if prior_prompt_charge and not usage_estimated:
+        prompt_tokens, usage_estimated = prompt_estimate, True
     _schedule_usage_log(
         user=user,
         model_id=manager.model.id,
         request_id=request_id,
         status_code=response.status_code,
         start_time=start_time,
+        prompt_tokens=prompt_tokens,
+        usage_estimated=usage_estimated,
         quota_lease=quota_lease,
         trace=trace,
     )
@@ -1177,16 +1229,25 @@ async def _handle_request(
     # restant avant toute opération VRAM.
     quota_lease: QuotaLease | None = None
     monthly_limit = int(user.get("monthly_token_limit") or 0)
+    # Toujours calculée sur les routes qui consomment des tokens : un échec
+    # après envoi ou un stream interrompu (comptes illimités compris) garde au
+    # moins l'estimation du prompt dans `usage_log`.
+    prompt_estimate = (
+        _estimate_prompt_tokens(body, path) if path in _QUOTA_CONSUMING_ROUTES else 0
+    )
     if monthly_limit > 0 and path in _QUOTA_CONSUMING_ROUTES:
         is_gen = path in _GENERATION_ROUTES
-        prompt_est = _estimate_prompt_tokens(body, path)
         registry = getattr(model_manager, "registry", None)
         model_cfg = registry.get(model_id) if registry is not None else None
+        if model_cfg is not None and not getattr(model_cfg, "enabled", True):
+            # Même réservation qu'un modèle inconnu : un modèle désactivé ne
+            # doit pas se distinguer par la taille de contexte réservée.
+            model_cfg = None
         ctx_fallback = getattr(getattr(model_cfg, "llama_params", None), "ctx_size", None)
         quota_lease, output_budget, used_snapshot = await acquire_quota_lease(
             user_id=user["user_id"],
             monthly_limit=monthly_limit,
-            prompt_estimate=prompt_est,
+            prompt_estimate=prompt_estimate,
             is_streaming=is_streaming,
             requested_output=_requested_output_bound(body) if is_gen else None,
             max_output_fallback=ctx_fallback if is_gen else None,
@@ -1195,12 +1256,12 @@ async def _handle_request(
         if quota_lease is None:
             return trace.refuse("quota", _openai_error(
                 429,
-                f"Quota mensuel de tokens atteint ou insuffisant pour cette requête "
+                f"Quota de tokens atteint ou insuffisant pour cette requête "
                 f"({used_snapshot:,}/{monthly_limit:,} sur 30 jours glissants).",
                 "rate_limit_error",
             ))
         if is_gen:
-            body = _cap_body_to_budget(body, path, output_budget)
+            body = _cap_body_to_budget(body, path, output_budget, ctx_fallback)
 
     lease_handed_off = False
     try:
@@ -1231,6 +1292,7 @@ async def _handle_request(
             # Chaque tentative pose son propre pin de garde (`_StreamGuard`).
             body_with_usage = {**body, "stream_options": {"include_usage": True}}
             retry_allowed = _retry_before_first_byte_enabled()
+            prior_prompt_charge = False
 
             while True:
                 guard = _StreamGuard(manager)
@@ -1255,6 +1317,8 @@ async def _handle_request(
                             start_time,
                             quota_lease=quota_lease,
                             trace=trace,
+                            prompt_estimate=prompt_estimate,
+                            prior_prompt_charge=prior_prompt_charge,
                         )
                     failure = exc
                 else:
@@ -1262,16 +1326,29 @@ async def _handle_request(
                 # Aucun octet n'est parti : unique nouvelle tentative sur le
                 # placement que retient le gestionnaire après le signalement.
                 retry_allowed = False
+                prior_prompt_charge = prior_prompt_charge or _failure_accounting(
+                    failure, prompt_estimate
+                )[1]
                 loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
                 if isinstance(loaded, _LoadRefusal):
                     # Issue finale de la requête : sa ligne d'usage, une seule.
+                    # La tentative précédente peut avoir atteint le backend avant
+                    # d'échouer : elle conserve l'estimation du prompt.
                     lease_handed_off = True
+                    charged, estimated = _failure_accounting(failure, prompt_estimate)
                     _schedule_usage_log(
                         user=user,
                         model_id=manager.model.id,
                         request_id=request_id,
                         status_code=loaded.response.status_code,
                         start_time=start_time,
+                        prompt_tokens=charged,
+                        completion_tokens=(
+                            _retained_completion_tokens(quota_lease, prompt_estimate)
+                            if estimated
+                            else 0
+                        ),
+                        usage_estimated=estimated,
                         quota_lease=quota_lease,
                         trace=trace,
                     )
@@ -1316,12 +1393,32 @@ async def _handle_request(
                     if "model" in data:
                         data["model"] = manager.model.id
                     lease_handed_off = True
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    if not usage:
+                        usage = {
+                            "prompt_tokens": data.get("tokens_evaluated", 0),
+                            "completion_tokens": data.get("tokens_predicted", 0),
+                        }
+                    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    completion_tokens = int(usage.get("completion_tokens") or 0)
+                    usage_estimated = False
+                    if prior_prompt_charge and not (prompt_tokens or completion_tokens):
+                        # Une erreur JSON sans compteurs ne doit pas effacer la
+                        # charge d'une tentative précédente partie avant l'échec.
+                        prompt_tokens = prompt_estimate
+                        completion_tokens = _retained_completion_tokens(
+                            quota_lease, prompt_estimate
+                        )
+                        usage_estimated = True
                     _schedule_usage_log(
                         user=user,
                         model_id=manager.model.id,
                         request_id=request_id,
                         status_code=upstream_status,
                         start_time=start_time,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        usage_estimated=usage_estimated,
                         quota_lease=quota_lease,
                         trace=trace,
                     )
@@ -1337,6 +1434,8 @@ async def _handle_request(
                     request_id=request_id,
                     status_code=502,
                     start_time=start_time,
+                    prompt_tokens=prompt_estimate,
+                    usage_estimated=True,
                     quota_lease=quota_lease,
                     trace=trace,
                 )
@@ -1346,7 +1445,8 @@ async def _handle_request(
             # moment où seul le démarrage du générateur reste attendu.
             def _never_started() -> None:
                 # Client parti avant que Starlette n'itère la réponse : le
-                # modèle a travaillé, la requête a droit à sa ligne (499).
+                # modèle a travaillé, la requête garde au moins l'estimation du
+                # prompt (499).
                 trace.in_flight.close()
                 _schedule_usage_log(
                     user=user,
@@ -1354,6 +1454,8 @@ async def _handle_request(
                     request_id=request_id,
                     status_code=_CLIENT_CLOSED_STATUS,
                     start_time=start_time,
+                    prompt_tokens=prompt_estimate,
+                    usage_estimated=True,
                     quota_lease=quota_lease,
                     trace=trace,
                 )
@@ -1373,6 +1475,7 @@ async def _handle_request(
                     telemetry_start_time=request_start_time,
                     quota_lease=quota_lease,
                     trace=trace,
+                    prompt_estimate=prompt_estimate,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -1383,6 +1486,7 @@ async def _handle_request(
             )
         else:
             retry_allowed = _retry_before_first_byte_enabled()
+            prior_prompt_charge = False
             while True:
                 manager.pin()
                 try:
@@ -1390,6 +1494,8 @@ async def _handle_request(
                         path, body, user, request_id, start_time, manager,
                         request=request, raise_unreachable=retry_allowed,
                         quota_lease=quota_lease, trace=trace,
+                        prompt_estimate=prompt_estimate,
+                        prior_prompt_charge=prior_prompt_charge,
                     )
                     lease_handed_off = True
                     return response
@@ -1402,17 +1508,28 @@ async def _handle_request(
                 # Pin de cette tentative relâché : le placement fautif reste
                 # évinçable pendant le rechargement.
                 retry_allowed = False
+                prior_prompt_charge = prior_prompt_charge or _failure_accounting(
+                    failure, prompt_estimate
+                )[1]
                 loaded = await _reload_for_retry(model_manager, model_id, request_id, failure)
                 if isinstance(loaded, _LoadRefusal):
                     # Issue finale de la requête : sa ligne d'usage, une seule,
                     # comme pour un échec de transport sans nouvelle tentative.
                     lease_handed_off = True
+                    charged, estimated = _failure_accounting(failure, prompt_estimate)
                     _schedule_usage_log(
                         user=user,
                         model_id=manager.model.id,
                         request_id=request_id,
                         status_code=loaded.response.status_code,
                         start_time=start_time,
+                        prompt_tokens=charged,
+                        completion_tokens=(
+                            _retained_completion_tokens(quota_lease, prompt_estimate)
+                            if estimated
+                            else 0
+                        ),
+                        usage_estimated=estimated,
                         quota_lease=quota_lease,
                         trace=trace,
                     )
@@ -1485,6 +1602,8 @@ async def _non_stream_proxy(
     raise_unreachable: bool = False,
     quota_lease: QuotaLease | None = None,
     trace: _RequestTrace | None = None,
+    prompt_estimate: int = 0,
+    prior_prompt_charge: bool = False,
 ) -> Response:
     """
     Relaie une requête non streamante.
@@ -1514,14 +1633,25 @@ async def _non_stream_proxy(
     if request is not None and getattr(request, "receive", None) is not None:
         watcher = asyncio.ensure_future(_wait_for_disconnect(request))
 
-    def _log_failure(status_code: int) -> None:
-        # Échec sans réponse exploitable : une ligne d'usage, zéro token.
+    def _log_failure(
+        status_code: int,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        *,
+        usage_estimated: bool = False,
+    ) -> None:
+        # Échec après envoi : au minimum l'estimation du prompt (et, en
+        # non-streaming, la réservation de sortie conservée) ; un échec prouvé
+        # avant envoi garde 0.
         _schedule_usage_log(
             user=user,
             model_id=manager.model.id,
             request_id=request_id,
             status_code=status_code,
             start_time=start_time,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            usage_estimated=usage_estimated,
             quota_lease=quota_lease,
             task_name="log_usage",
             trace=trace,
@@ -1541,7 +1671,12 @@ async def _non_stream_proxy(
                     "upstream annulée (rid=%s).",
                     manager.model.id, request_id,
                 )
-                _log_failure(_CLIENT_CLOSED_STATUS)
+                _log_failure(
+                    _CLIENT_CLOSED_STATUS,
+                    prompt_estimate,
+                    _retained_completion_tokens(quota_lease, prompt_estimate),
+                    usage_estimated=True,
+                )
                 # Personne ne lira cette réponse ; elle ne sert qu'au journal
                 # d'accès du middleware.
                 return _openai_error(
@@ -1556,11 +1691,19 @@ async def _non_stream_proxy(
             # Aucune ligne d'usage ici : la nouvelle tentative écrira celle de
             # l'issue finale de la requête.
             raise
+        charged, estimated = _failure_accounting(exc, prompt_estimate)
+        if prior_prompt_charge and not estimated:
+            charged, estimated = prompt_estimate, True
+        completion = (
+            _retained_completion_tokens(quota_lease, prompt_estimate)
+            if estimated
+            else 0
+        )
         if isinstance(exc, httpx.TimeoutException):
-            _log_failure(504)
+            _log_failure(504, charged, completion, usage_estimated=estimated)
             return _openai_error(504, "Timeout : le modèle n'a pas répondu à temps.", "server_error")
         log.error("Erreur de connexion à llama-server '%s' : %s", manager.model.id, exc)
-        _log_failure(502)
+        _log_failure(502, charged, completion, usage_estimated=estimated)
         return _openai_error(502, "Impossible de joindre le backend d'inférence.", "server_error")
     finally:
         if watcher is not None and not watcher.done():
@@ -1581,7 +1724,12 @@ async def _non_stream_proxy(
             "Réponse non-JSON de llama-server '%s' (HTTP %d)",
             manager.model.id, response.status_code,
         )
-        _log_failure(502)
+        _log_failure(
+            502,
+            prompt_estimate,
+            _retained_completion_tokens(quota_lease, prompt_estimate),
+            usage_estimated=True,
+        )
         return _openai_error(502, "Réponse invalide du backend d'inférence.", "server_error")
 
     usage: dict = {}
@@ -1614,14 +1762,29 @@ async def _non_stream_proxy(
             "completion_tokens": data.get("tokens_predicted", 0),
         }
 
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    usage_estimated = False
+    if (
+        prior_prompt_charge
+        and response.status_code >= 400
+        and not (prompt_tokens or completion_tokens)
+    ):
+        # La 2e tentative a répondu une erreur JSON sans compteurs : la charge
+        # de la 1re tentative, partie avant l'échec de transport, reste due.
+        prompt_tokens = prompt_estimate
+        completion_tokens = _retained_completion_tokens(quota_lease, prompt_estimate)
+        usage_estimated = True
+
     _schedule_usage_log(
         user=user,
         model_id=manager.model.id,
         request_id=request_id,
         status_code=response.status_code,
         start_time=start_time,
-        prompt_tokens=int(usage.get("prompt_tokens") or 0),
-        completion_tokens=int(usage.get("completion_tokens") or 0),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        usage_estimated=usage_estimated,
         shape=shape,
         quota_lease=quota_lease,
         task_name="log_usage",
@@ -1880,6 +2043,7 @@ async def _stream_proxy(
     telemetry_start_time: float | None = None,
     quota_lease: QuotaLease | None = None,
     trace: _RequestTrace | None = None,
+    prompt_estimate: int = 0,
 ) -> AsyncGenerator[bytes, None]:
     """
     Générateur async qui pipe les chunks SSE de llama-server vers le client.
@@ -1911,6 +2075,7 @@ async def _stream_proxy(
     prompt_tokens = 0
     completion_tokens = 0
     usage_reported = False
+    usage_estimated = False
     quota_exceeded = False
     status_code = 200
     # Déjà vrai si le garde a clos la requête avant ce démarrage tardif.
@@ -1984,6 +2149,29 @@ async def _stream_proxy(
         if not line.startswith("data: ") or line == "data: [DONE]":
             return line
         if _relay_unparsed(line):
+            # Chemin rapide : un delta de contenu non vide (ou un fragment
+            # tool_calls avec name/arguments non vide) vaut 1 token, même
+            # heuristique que _count_stream_chunk_tokens ; deltas vides,
+            # choices vides et tool_calls vides/null ne comptent pas.
+            has_content = any(
+                line.count(marker) > line.count(marker + '"')
+                for marker in ('"content":"', '"reasoning_content":"', '"text":"')
+            )
+            has_tool_call = False
+            tool_marker = '"tool_calls":'
+            search = 0
+            while not has_tool_call and (tool_start := line.find(tool_marker, search)) >= 0:
+                search = tool_start + len(tool_marker)
+                tail = line[search:].lstrip()
+                if not tail.startswith("["):
+                    continue
+                tail = tail[1:].lstrip()
+                has_tool_call = tail.startswith("{") and (
+                    tail.count('"name":"') > tail.count('"name":""')
+                    or tail.count('"arguments":"') > tail.count('"arguments":""')
+                )
+            if has_content or has_tool_call:
+                completion_tokens += 1
             return line
         try:
             chunk = json.loads(line[6:])
@@ -1991,11 +2179,12 @@ async def _stream_proxy(
             return line
         if not isinstance(chunk, dict):
             return line
-        if quota_lease is not None:
-            chunk_tokens = _count_stream_chunk_tokens(chunk)
-            if chunk_tokens > 0 and not quota_lease.consume_stream_tokens(chunk_tokens):
+        chunk_tokens = _count_stream_chunk_tokens(chunk)
+        if quota_lease is not None and chunk_tokens > 0:
+            if not quota_lease.consume_stream_tokens(chunk_tokens):
                 quota_exceeded = True
                 return ""
+        completion_tokens += chunk_tokens
         rewritten = False
         if "model" in chunk and chunk["model"] != manager.model.id:
             chunk["model"] = manager.model.id
@@ -2051,7 +2240,7 @@ async def _stream_proxy(
         if quota_exceeded:
             status_code = 429
             yield _sse_error(
-                "Quota mensuel de tokens atteint.",
+                "Quota de tokens atteint.",
                 error_type="rate_limit_error",
                 code="429",
             ).encode()
@@ -2109,13 +2298,16 @@ async def _stream_proxy(
             manager.unpin()
             if not terminal_logged:
                 terminal_logged = True
-                if (
-                    quota_lease is not None
-                    and not usage_reported
-                    and (quota_exceeded or quota_lease.streamed_tokens > 0)
-                ):
-                    prompt_tokens = quota_lease.prompt_estimate
-                    completion_tokens = quota_lease.streamed_tokens
+                if not usage_reported:
+                    # Pas de chunk `usage` (interruption, échec ou runtime qui
+                    # ne le rapporte pas) : estimation du prompt et des chunks
+                    # de contenu observés, marquée dans `usage_log`.
+                    prompt_tokens = (
+                        quota_lease.prompt_estimate
+                        if quota_lease is not None
+                        else prompt_estimate
+                    )
+                    usage_estimated = True
                 usage_task = _schedule_usage_log(
                     user=user,
                     model_id=manager.model.id,
@@ -2124,6 +2316,7 @@ async def _stream_proxy(
                     completion_tokens=completion_tokens,
                     status_code=status_code,
                     start_time=start_time,
+                    usage_estimated=usage_estimated,
                     shape={**_request_shape(timings), "ttft_ms": ttft_ms},
                     quota_lease=quota_lease,
                     trace=trace,

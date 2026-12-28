@@ -190,7 +190,7 @@ curl -s -X PATCH "$GW/admin/users/alice" \
   -H "Content-Type: application/json" \
   -d '{"rpm_limit": 50}'
 
-# Modifier le quota mensuel de tokens
+# Modifier le quota de tokens (30 jours glissants)
 curl -s -X PATCH "$GW/admin/users/alice" \
   -H "Authorization: Bearer $ADMIN_SECRET" \
   -H "Content-Type: application/json" \

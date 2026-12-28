@@ -1574,6 +1574,11 @@ def _service_allowed_model_dirs(effective_settings, models_dir, production_modul
     return declared
 
 
+def _no_hub_token() -> str | None:
+    """Les téléchargements du Hub portent sur des dépôts publics : jamais de jeton."""
+    return None
+
+
 def _build_applier_config(
     *,
     applier_module,
@@ -1668,7 +1673,8 @@ def _build_applier_config(
             operator_reference=license_reference or "",
         ) if accepted_license_ids else ()
         download = downloader_module.DownloadConfig(
-            catalog=catalogue, models_dir=models_dir, acceptances=acceptances
+            catalog=catalogue, models_dir=models_dir, acceptances=acceptances,
+            token_provider=_no_hub_token,
         )
 
     runtime_resolution = None

@@ -164,7 +164,9 @@ async def test_disconnect_cancels_upstream_and_logs_499(restore_http_client, usa
     assert response.status_code == 499
     assert manager.pin_calls == manager.unpin_calls == 1
     assert [row["status_code"] for row in usage_rows] == [499]
-    assert usage_rows[0]["prompt_tokens"] == usage_rows[0]["completion_tokens"] == 0
+    row = usage_rows[0]
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 0)
+    assert row["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
@@ -689,16 +691,26 @@ def _raising(exc: Exception):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "handler, expected",
+    "handler, expected, tokens, estimated",
     [
-        (_raising(httpx.ReadTimeout("timeout")), 504),
-        (_raising(httpx.ConnectError("refused")), 502),
-        (lambda request: httpx.Response(200, content=b"<html>not json"), 502),
+        (_raising(httpx.ReadTimeout("timeout")), 504, 1, 1),
+        (_raising(httpx.ReadError("reset")), 502, 1, 1),
+        (_raising(httpx.ConnectError("refused")), 502, 0, 0),
+        (_raising(httpx.ConnectTimeout("slow connect")), 504, 0, 0),
+        (_raising(httpx.PoolTimeout("pool full")), 504, 0, 0),
+        (lambda request: httpx.Response(200, content=b"<html>not json"), 502, 1, 1),
     ],
-    ids=["timeout-504", "request-error-502", "non-json-502"],
+    ids=[
+        "read-timeout-504",
+        "read-error-502",
+        "connect-error-502",
+        "connect-timeout-504",
+        "pool-timeout-504",
+        "non-json-502",
+    ],
 )
 async def test_non_stream_failures_log_one_usage_row(
-    restore_http_client, usage_rows, handler, expected
+    restore_http_client, usage_rows, handler, expected, tokens, estimated
 ):
     _inject(handler)
     manager = FakeManager()
@@ -712,7 +724,8 @@ async def test_non_stream_failures_log_one_usage_row(
     assert len(usage_rows) == 1
     row = usage_rows[0]
     assert row["status_code"] == expected
-    assert row["prompt_tokens"] == row["completion_tokens"] == 0
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (tokens, 0)
+    assert row["usage_estimated"] == estimated
     assert row["model"] == "public-model"
     assert row["user_id"] == 1 and row["key_id"] == 2
     assert row["request_id"]

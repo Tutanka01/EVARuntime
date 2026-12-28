@@ -460,6 +460,7 @@ async def test_stream_client_disconnect_unpins(restore_http_client, usage_record
         start_time=0.0,
         manager=manager,
         opened=opened,
+        prompt_estimate=7,
     )
 
     # Consomme un premier chunk puis ferme prématurément le générateur.
@@ -471,12 +472,76 @@ async def test_stream_client_disconnect_unpins(restore_http_client, usage_record
     assert manager.pin_calls == 1
     assert manager.unpin_calls == 1, "pin/unpin doivent rester équilibrés à la déconnexion"
     assert len(usage_recorder.rows) == 1, "exactement UNE ligne d'usage terminale"
-    assert usage_recorder.rows[0]["status_code"] == 499
-    assert usage_recorder.rows[0]["request_id"] == "req-1"
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 499
+    assert row["request_id"] == "req-1"
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (7, 1)
+    assert row["usage_estimated"] == 1
     # Déconnecté avant le chunk final : aucun chronométrage, jamais un zéro.
     assert usage_recorder.rows[0]["cached_tokens"] is None
     assert usage_recorder.rows[0]["prompt_ms"] is None
     assert usage_recorder.rows[0]["predicted_ms"] is None
+
+
+# ── 1 bis. Stream illimité interrompu : fast-path compté sans décodage ────────
+
+@pytest.mark.anyio
+async def test_interrupted_unlimited_stream_counts_fast_path_chunks(
+    restore_http_client, usage_recorder, monkeypatch,
+):
+    """
+    Un compte illimité (sans bail de quota) coupé après plusieurs chunks garde
+    une ligne non nulle : seul le premier chunk (TTFT) est décodé, les suivants
+    sont comptés sur le chemin rapide sans json.loads.
+    """
+    content = _sse_stream(
+        'data: {"choices":[{"delta":{"content":"a"}}]}',
+        'data: {"choices":[{"delta":{}}]}',
+        'data: {"choices":[{"delta":{"content":""}},{"delta":{"content":"b"}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":null}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[]}},'
+        '{"delta":{"tool_calls":[{"function":{"name":"lookup","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"lookup","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"content":""}}]}',
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content)
+
+    decoded: list[str] = []
+    real_loads = proxy.json.loads
+
+    def _counting_loads(text, *args, **kwargs):
+        if '"choices"' in text:
+            decoded.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(proxy.json, "loads", _counting_loads)
+    manager = FakeManager()
+    opened = await _open_upstream(httpx.MockTransport(handler), manager)
+    gen = proxy._stream_proxy(
+        user=USER,
+        request_id="req-fast-count",
+        start_time=0.0,
+        manager=manager,
+        opened=opened,
+        prompt_estimate=5,
+    )
+    for _ in range(9):
+        await anext(gen)
+    await gen.aclose()
+    await usage_recorder.flush()
+    monkeypatch.setattr(proxy.json, "loads", real_loads)
+
+    [row] = usage_recorder.rows
+    # Premier chunk décodé (+1), choix multiples non vide (+1), tool_calls avec
+    # nom non vide (+1, y compris après un tool_calls vide dans un autre choix) ;
+    # tool_calls [], null ou vides et content vide = 0.
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (499, 5, 4)
+    assert row["usage_estimated"] == 1
+    assert len(decoded) == 1, "seul le premier chunk doit être décodé"
 
 
 # ── 2. Erreur upstream en plein stream → chunk SSE d'erreur + unpin ───────────
@@ -508,6 +573,7 @@ async def test_stream_upstream_error_yields_sse_error_and_unpins(
         start_time=0.0,
         manager=manager,
         opened=opened,
+        prompt_estimate=7,
     )
 
     collected = b"".join([chunk async for chunk in gen])
@@ -520,7 +586,10 @@ async def test_stream_upstream_error_yields_sse_error_and_unpins(
     assert manager.unpin_calls == 1, "unpin doit être appelé malgré l'exception upstream"
     assert manager.backend_failure_calls == 0
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 504
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 504
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (7, 1)
+    assert row["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
@@ -704,6 +773,8 @@ async def test_preflight_upstream_400_non_json_becomes_502(
     assert error["code"] == "502"
     assert len(usage_recorder.rows) == 1
     assert usage_recorder.rows[0]["status_code"] == 502
+    assert usage_recorder.rows[0]["prompt_tokens"] == 2
+    assert usage_recorder.rows[0]["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
@@ -760,7 +831,10 @@ async def test_preflight_connect_error_returns_502_and_logs_usage(
     assert manager.backend_failure_calls == 1
     assert manager.pin_calls == manager.unpin_calls == 1
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 502
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 502
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (0, 0)
+    assert row["usage_estimated"] == 0
 
 
 # ── 6. ACC-001 : exactement UNE ligne d'usage terminale par requête ───────────
@@ -800,6 +874,7 @@ async def test_stream_normal_completion_logs_exactly_one_usage_row(
     assert row["status_code"] == 200
     assert row["prompt_tokens"] == 3
     assert row["completion_tokens"] == 7
+    assert row["usage_estimated"] == 0
     assert row["request_id"] == "req-usage-ok"
     assert row["user_id"] == "u1"
     assert row["key_id"] == "k1"
@@ -915,7 +990,10 @@ async def test_preflight_connect_timeout_returns_504(
     assert manager.backend_failure_calls == 1
     assert manager.pin_calls == manager.unpin_calls == 1
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 504
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 504
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (0, 0)
+    assert row["usage_estimated"] == 0
 
 
 # ── 8. Cadrage SSE : un événement upstream = un chunk ─────────────────────────
@@ -1048,6 +1126,7 @@ async def test_public_model_stream_is_relayed_byte_for_byte(
     assert '"usage"' in decoded[-1]
     assert usage_recorder.rows[0]["prompt_tokens"] == 7
     assert usage_recorder.rows[0]["completion_tokens"] == 50
+    assert usage_recorder.rows[0]["usage_estimated"] == 0
     assert isinstance(usage_recorder.rows[0]["ttft_ms"], int)
 
 
@@ -1217,7 +1296,10 @@ async def test_mid_stream_failure_reports_only_unreachable_backend(
     text = b"".join(chunks).decode()
     assert text.startswith("data: ") and '"error"' in text and "data: [DONE]" in text
     assert manager.backend_failure_calls == reported
-    assert usage_recorder.rows[0]["status_code"] == status
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == status
+    assert row["completion_tokens"] == 1
+    assert row["usage_estimated"] == 1
 
 
 async def _relay_with(handler, manager: FakeManager) -> list[bytes]:
@@ -1233,19 +1315,19 @@ async def _relay_with(handler, manager: FakeManager) -> list[bytes]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("exc_type", "status", "reported"),
+    ("exc_type", "status", "reported", "charged"),
     [
-        (httpx.ConnectError, 502, 1),
-        (httpx.ConnectTimeout, 504, 1),
-        (httpx.ReadTimeout, 504, 0),
-        (httpx.PoolTimeout, 504, 0),
-        (httpx.ReadError, 502, 1),
-        (httpx.WriteError, 502, 1),
-        (httpx.RemoteProtocolError, 502, 1),
+        (httpx.ConnectError, 502, 1, False),
+        (httpx.ConnectTimeout, 504, 1, False),
+        (httpx.ReadTimeout, 504, 0, True),
+        (httpx.PoolTimeout, 504, 0, False),
+        (httpx.ReadError, 502, 1, True),
+        (httpx.WriteError, 502, 1, True),
+        (httpx.RemoteProtocolError, 502, 1, True),
     ],
 )
 async def test_preflight_failure_reports_only_unreachable_backend(
-    restore_http_client, usage_recorder, exc_type, status, reported,
+    restore_http_client, usage_recorder, exc_type, status, reported, charged,
 ):
     """
     Pré-flight du stream : statut client inchangé (504 timeout, 502 sinon),
@@ -1268,6 +1350,15 @@ async def test_preflight_failure_reports_only_unreachable_backend(
     assert response.status_code == status
     assert manager.backend_failure_calls == reported
     assert manager.pin_calls == manager.unpin_calls == 1
+    prompt = proxy._estimate_prompt_tokens(
+        json.loads(_stream_request_body()), "/v1/chat/completions"
+    )
+    row = usage_recorder.rows[0]
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (
+        prompt if charged else 0,
+        0,
+    )
+    assert row["usage_estimated"] == int(charged)
 
 
 @pytest.mark.anyio
