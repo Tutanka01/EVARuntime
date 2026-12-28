@@ -1146,6 +1146,11 @@ def _single_entry_catalog(catalog: catalog_mod.Catalog, entry: catalog_mod.Catal
     )
 
 
+def _no_token() -> str | None:
+    """Les téléchargements du Hub passent par des dépôts publics : jamais de jeton."""
+    return None
+
+
 def _execute(action: str, target: str, config: downloader.DownloadConfig) -> execution.StepResult:
     step = schema.PlanStep(order=1, action=action, target=target, detail="evaruntime")
     context = execution.ExecutionContext(
@@ -1209,7 +1214,8 @@ def download_model(
     _make_dir(models_dir)
     options: dict[str, Any] = {} if transport is None else {"transport": transport}
     config = downloader.DownloadConfig(
-        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir, **options,
+        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir,
+        token_provider=_no_token, **options,
     )
     result = _execute(schema.ACTION_DOWNLOAD_MODEL, f"{entry.repo_id}@{entry.revision}", config)
     if result.status == execution.STEP_FAILED:

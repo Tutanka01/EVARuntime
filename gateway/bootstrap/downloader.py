@@ -707,17 +707,20 @@ async def _hash_file_async(path: Path, chunk_bytes: int) -> str:
     return await asyncio.to_thread(_hash_file, path, chunk_bytes)
 
 
-_FileKey = tuple[str, int, int, int, int]
+_FileKey = tuple[str, int, int, int, int, int]
 
 
 def _file_key(path: Path) -> _FileKey | None:
-    """Identité matérielle (chemin résolu, dev, inode, taille, mtime_ns), ou `None`."""
+    """Identité matérielle (chemin résolu, dev, inode, taille, mtime_ns, ctime_ns), ou `None`."""
     try:
         resolved = path.resolve(strict=True)
         etat = resolved.stat()
     except OSError:
         return None
-    return (str(resolved), etat.st_dev, etat.st_ino, etat.st_size, etat.st_mtime_ns)
+    return (
+        str(resolved), etat.st_dev, etat.st_ino, etat.st_size,
+        etat.st_mtime_ns, etat.st_ctime_ns,
+    )
 
 
 def _hash_with_key(path: Path, chunk_bytes: int) -> tuple[str, _FileKey | None]:
@@ -736,8 +739,8 @@ class _DigestMemo:
     flux au téléchargement, puis `verify_artifact`) et deux fois à la reprise
     (`download_model` recontrôle l'existant, `verify_artifact` recommence). La
     clé suit `integrity.py` : un fichier remplacé, tronqué ou réécrit change
-    d'inode, de taille ou de mtime_ns, la clé ne correspond plus et l'empreinte
-    est recalculée — la vérification reste fail-closed. Une instance par
+    d'inode, de taille, de mtime_ns ou de ctime_ns, la clé ne correspond plus et
+    l'empreinte est recalculée — la vérification reste fail-closed. Une instance par
     `make_executors()`, donc par run : rien ne survit d'une exécution à l'autre.
     """
 

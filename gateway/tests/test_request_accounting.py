@@ -289,7 +289,7 @@ def _no_placement() -> RuntimeError:
     ("exc", "reason", "status"),
     [
         (LookupError("inconnu"), "model_unknown", 404),
-        (PermissionError("désactivé"), "model_disabled", 403),
+        (PermissionError("désactivé"), "model_disabled", 404),
         (CapacityQueueFull("pleine"), "queue_full", 503),
         (CapacityQueueTimeout("trop long"), "queue_timeout", 503),
         (ModelReservedError("mesure"), "model_reserved", 503),
@@ -306,6 +306,43 @@ async def test_load_refusals(env, exc, reason, status, stream):
         response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
     assert response.status_code == status
     assert await env.refusals() == [(reason, status, MODEL, "chat", env.user_id, 1)]
+    assert await env.usage() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (CHAT, {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/embeddings", {"model": MODEL, "input": "x"}),
+    ],
+)
+async def test_unknown_and_disabled_models_share_generic_404(env, path, payload):
+    """
+    Oracle L0-08 : inconnu et désactivé renvoient des octets identiques, sans
+    révéler la route admin ni l'existence du modèle désactivé.
+    """
+    unknown_manager = Manager(LookupError("introuvable (/admin/models/x)"))
+    unknown_manager.registry.models.clear()
+    async with env.serve(unknown_manager) as client:
+        unknown = await client.post(path, json=payload, headers=env.headers)
+
+    disabled_manager = Manager(PermissionError("désactivé (/admin/models/x)"))
+    disabled_manager.registry.models[MODEL].enabled = False
+    disabled_manager.registry.models[MODEL].capabilities = ("chat",)
+    async with env.serve(disabled_manager) as client:
+        disabled = await client.post(path, json=payload, headers=env.headers)
+
+    assert unknown.status_code == disabled.status_code == 404
+    assert unknown.content == disabled.content
+    assert unknown.json() == {
+        "error": {
+            "message": f"Modèle '{MODEL}' introuvable ou désactivé.",
+            "type": "model_not_found",
+            "code": "404",
+        }
+    }
+    assert "/admin" not in unknown.text
     assert await env.usage() == [] and _idle()
 
 

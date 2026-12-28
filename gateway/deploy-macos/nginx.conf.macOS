@@ -23,7 +23,8 @@
 #
 # Points critiques SSE (streaming) :
 #   proxy_buffering off       — désactive le buffer nginx côté réponse
-#   X-Accel-Buffering: no     — désactive le buffer nginx côté upstream
+#   X-Accel-Buffering: no     — émis par gateway/proxy.py (pas d'add_header ici :
+#                               il masquerait les headers de sécurité du server)
 #   chunked_transfer_encoding — nécessaire pour le streaming HTTP/1.1
 #   proxy_read_timeout 900 s  — voir « Dimensionnement des timeouts » ci-dessous
 #
@@ -224,9 +225,6 @@ server {
         proxy_cache            off;
         chunked_transfer_encoding on;
 
-        # Signaler à nginx de ne pas bufferiser la réponse upstream
-        add_header X-Accel-Buffering no always;
-
         # Timeouts longs (NE PAS réduire) : une première requête sur un modèle
         # froid attend son chargement AVANT le 1er token. Dimensionnement en
         # tête de fichier — dérivé du registre, comme le conf Linux.
@@ -259,7 +257,6 @@ server {
         proxy_buffering        off;
         proxy_cache            off;
         chunked_transfer_encoding on;
-        add_header X-Accel-Buffering no always;
 
         # Même dimensionnement que le bloc d'inférence : /v1/tokenize et
         # /v1/detokenize peuvent aussi déclencher un chargement de modèle.

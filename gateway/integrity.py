@@ -16,17 +16,21 @@ Propriétés :
   heartbeat du node agent restent réactifs pendant le hash d'un GGUF de
   plusieurs Go ;
 - cache attesté clé sur ``(chemin résolu, empreinte déclarée)`` confronté à
-  l'identité fichier ``(st_dev, st_ino, st_size, st_mtime_ns)`` : un fichier
-  inchangé n'est pas re-haché tant que son entrée reste dans le cache borné,
-  un fichier modifié — ou une empreinte déclarée différente (édition YAML +
-  reload) — est toujours re-vérifié ;
+  l'identité fichier ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` :
+  un fichier inchangé n'est pas re-haché tant que son entrée reste dans le
+  cache borné, un fichier modifié — ou une empreinte déclarée différente
+  (édition YAML + reload) — est toujours re-vérifié. ``st_ctime_ns`` est mis à
+  jour par le noyau à chaque écriture ou ``utime`` et n'est pas forgeable sans
+  privilèges root : une réécriture à taille constante suivie d'une
+  restauration de ``mtime_ns`` est donc détectée. Les opérateurs root ou
+  privilégiés restent hors du modèle de menace ;
 - single-flight : un seul hachage en vol par clé et par event loop, porté par une tâche
   indépendante des appelants ; les annulations des appelants n'abandonnent
   donc pas un hachage en cours et les appelants concurrents partagent le même
   résultat ;
 - re-stat après hachage : un fichier substitué pendant le hachage est refusé.
-  Fenêtre TOCTOU résiduelle documentée : réécriture avec même taille, même
-  inode et même ``mtime_ns`` (hors modèle de menace actuel).
+  Seule une falsification par un attaquant privilégié (root) reste hors modèle
+  de menace.
 
 Les messages d'erreur mentionnent le chemin : ils sont destinés aux journaux
 et à l'orchestrateur (client de confiance de l'agent). Côté gateway, le point
@@ -62,10 +66,17 @@ class _FileIdentity:
     ino: int
     size: int
     mtime_ns: int
+    ctime_ns: int
 
 
 def _identity(st: object) -> _FileIdentity:
-    return _FileIdentity(dev=st.st_dev, ino=st.st_ino, size=st.st_size, mtime_ns=st.st_mtime_ns)
+    return _FileIdentity(
+        dev=st.st_dev,
+        ino=st.st_ino,
+        size=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+        ctime_ns=st.st_ctime_ns,
+    )
 
 
 def _hash_file(path: Path) -> str:

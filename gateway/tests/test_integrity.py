@@ -3,7 +3,7 @@ Tests du module d'attestation d'intégrité GGUF (SEC-ART-001 / CLU-002) :
 
 - no-op sans empreinte déclarée (avec contrôle positif) ;
 - cache attesté : fichier inchangé non re-haché, invalidation sur mutation
-  de contenu, d'identité (mtime) ou d'empreinte déclarée ;
+  de contenu, d'identité (mtime/ctime) ou d'empreinte déclarée ;
 - échecs fail-closed : fichier absent, empreinte divergente, mutation pendant
   le hachage (TOCTOU) ;
 - single-flight : un seul hachage partagé entre appelants concurrents ;
@@ -164,6 +164,34 @@ async def test_mtime_touch_forces_rehash(tmp_path):
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
         await attest_gguf(model)
         assert counter.calls == 2, "un mtime modifié doit invalider l'attestation"
+    finally:
+        integrity._hash_file = original
+
+
+async def test_rewrite_same_size_with_restored_mtime_is_refused(tmp_path):
+    path, model, _digest = _make_model(tmp_path)  # b"fake gguf bytes" (15 octets)
+
+    counter = _HashCounter()
+    original = integrity._hash_file
+    integrity._hash_file = counter
+    try:
+        await attest_gguf(model)
+        old = path.stat()
+        # Horloge de fichier grossière (ext4 ~1-4 ms) : réécrire dans le même
+        # tick ne change pas ctime_ns ; on attend un tick avant d'attester.
+        deadline = time.monotonic() + 2.0
+        while True:
+            path.write_bytes(b"evil gguf bytes")  # même taille, même inode
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            now = path.stat()
+            if now.st_ctime_ns != old.st_ctime_ns:
+                break
+            assert time.monotonic() < deadline, "st_ctime_ns n'a pas avancé"
+            time.sleep(0.01)
+        assert now.st_mtime_ns == old.st_mtime_ns
+        with pytest.raises(IntegrityError, match="non conforme"):
+            await attest_gguf(model)
+        assert counter.calls == 2, "ctime_ns modifié : le cache ne doit pas servir"
     finally:
         integrity._hash_file = original
 

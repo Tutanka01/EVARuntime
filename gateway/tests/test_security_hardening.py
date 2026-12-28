@@ -118,6 +118,7 @@ async def test_monthly_quota_blocks_when_exhausted(monkeypatch):
 
     assert exc_info.value.status_code == 429
     assert "Quota mensuel" in exc_info.value.detail["error"]["message"]
+    assert "Retry-After" not in (exc_info.value.headers or {})
 
 
 @pytest.mark.anyio

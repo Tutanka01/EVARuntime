@@ -1034,7 +1034,7 @@ Modèle dans le registre ? ──non──► LookupError → 404
         │
        oui
         ▼
-Modèle enabled ? ──non──► PermissionError → 403
+Modèle enabled ? ──non──► PermissionError → 404 (model_not_found)
         │
        oui
         ▼
@@ -1387,7 +1387,7 @@ et overflows de parsing GGUF menant au RCE. Trois garde-fous :
 |--------|---------------|
 | `--context-shift` désactivé | `build_llama_cmd` n'émet **jamais** ce flag — c'est le vecteur de la CVE `n_discard`. |
 | Épinglage de version | `LLAMA_SERVER_MIN_BUILD` : au démarrage, `llama-server --version` est sondé ; **fail-closed** dès que le plancher est `> 0` — un build inférieur **ou une version illisible** refuse le démarrage (0 = désactivé, la sonde se contente alors d'un avertissement). Même verdict que `doctor`, quel que soit le chemin de démarrage (SEC-009). |
-| Intégrité des artefacts | Champ `sha256` optionnel pour le GGUF principal ; `mmproj_sha256` obligatoire avec `vision`. Chaque artefact déclaré est attesté **à chaque transition vers LOADING**, juste avant le lancement du sous-processus — hors event loop (`asyncio.to_thread`), cache attesté clé sur l'identité fichier (taille, mtime, inode + empreinte déclarée), re-stat après hachage et single-flight par clé dans la boucle courante. Le détail reste en journal ; le message client est sanitisé. Le node agent applique les mêmes contrôles avant réservation de port (CLU-002, REG-002). |
+| Intégrité des artefacts | Champ `sha256` optionnel pour le GGUF principal ; `mmproj_sha256` obligatoire avec `vision`. Chaque artefact déclaré est attesté **à chaque transition vers LOADING**, juste avant le lancement du sous-processus — hors event loop (`asyncio.to_thread`), cache attesté clé sur l'identité fichier (dev, ino, taille, mtime_ns, ctime_ns + empreinte déclarée), re-stat après hachage et single-flight par clé dans la boucle courante. Le détail reste en journal ; le message client est sanitisé. Le node agent applique les mêmes contrôles avant réservation de port (CLU-002, REG-002). |
 | Manifeste recoupé | Un manifeste de provenance §6 posé à côté du binaire ne vaut attestation qu'après confrontation **au binaire lui-même** : version et commit rendus par `--version`, puis empreinte SHA-256 du binaire face à celle consignée dans `install.binary_sha256`. Voir ci-dessous. |
 
 #### Un manifeste non recoupé n'est pas une attestation (SEC-009)
@@ -1545,6 +1545,11 @@ PRAGMA foreign_keys = ON;        -- intégrité référentielle
 PRAGMA busy_timeout = 5000;      -- attend le verrou au lieu d'échouer
 PRAGMA secure_delete = ON;       -- effacement réel (anonymisation, rétention)
 ```
+
+`anonymize_user` exécute `PRAGMA wal_checkpoint(TRUNCATE)` après le commit pour
+tronquer le WAL et ne pas y laisser les anciennes trames contenant les données
+personnelles effacées ; si un lecteur bloque le checkpoint, l'échec est
+journalisé sans faire échouer l'anonymisation.
 
 `synchronous`, `cache_size` et `temp_store` sont des réglages de connexion :
 jusqu'à 2026-11 ils n'étaient posés que sur la connexion de migration, et tout
@@ -1981,10 +1986,12 @@ inchangés.
 **Points critiques nginx :**
 ```nginx
 proxy_buffering        off;
-add_header X-Accel-Buffering no always;
 chunked_transfer_encoding on;
 proxy_read_timeout     900s;   # dérivé du load_timeout_seconds max du registre
 ```
+`gateway/proxy.py` émet lui-même `X-Accel-Buffering: no` sur les réponses
+streamantes ; aucun `add_header` dans les blocs `location` n'est nécessaire (il
+annulerait l'héritage des en-têtes de sécurité du bloc `server`).
 
 ---
 

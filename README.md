@@ -20,7 +20,7 @@
 
 Stop leaving 40 GB of GPU memory hostage to an idle model — and stop deploying a Kubernetes circus just to share a handful of GPUs with your team.
 
-**EVARuntime** is a self-hosted inference control plane for `llama.cpp`. Your apps talk to a standard OpenAI API; EVARuntime handles everything around the engine: **on-demand GGUF loading**, **stream-safe VRAM scheduling**, **idle memory release**, **per-user API keys & monthly token quotas**, **SHA-256 artifact attestation**, and a **live admin dashboard**. Prompts, weights, keys, and audit logs never leave infrastructure you control.
+**EVARuntime** is a self-hosted inference control plane for `llama.cpp`. Your apps talk to a standard OpenAI API; EVARuntime handles everything around the engine: **on-demand GGUF loading**, **stream-safe VRAM scheduling**, **idle memory release**, **per-user API keys & 30-day sliding token quotas**, **SHA-256 artifact attestation**, and a **live admin dashboard**. Prompts, weights, keys, and audit logs never leave infrastructure you control.
 
 Built for **research labs, sovereign organizations, and pragmatic platform teams** who share GPUs between inference and other workloads — and want boring, rock-solid operations on bare metal.
 
@@ -110,7 +110,7 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 | --- | :---: | :---: | :---: | :---: |
 | On-demand load & idle VRAM release | Router | ✅ | Sleep mode | **✅ Pinned streams + LRU** |
 | Coalesced loads & bounded admission queue | — | Queue | — | **✅ VRAM + port budgets** |
-| Per-user API keys (hashed), RPM limits & monthly quotas | — | — | — | **✅ Built-in** |
+| Per-user API keys (hashed), RPM limits & 30-day sliding quotas | — | — | — | **✅ Built-in** |
 | Usage ledger & GDPR user anonymization | — | — | — | **✅ Built-in** |
 | Fail-closed SHA-256 GGUF attestation before load | — | — | — | **✅ Built-in** |
 | Admin dashboard + Prometheus + `doctor` preflight | Basic | CLI | Metrics | **✅ All included** |
@@ -132,7 +132,7 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 ### 2. Sovereign by Default. Ready for Teams & Compliance.
 - **100% local-first:** prompts, GGUF weights, keys, and telemetry stay strictly on your own infrastructure.
 - **Zero-trust API keys:** user keys are stored exclusively as SHA-256 hashes — never persisted in plaintext, never logged, never echoable after creation.
-- **Built-in governance:** per-user sliding-window rate limits, monthly token quotas, full usage history, and **one-call GDPR anonymization** (`DELETE /admin/users/{username}` erases PII and revokes all keys while keeping pseudonymized usage history intact for billing and audit).
+- **Built-in governance:** per-user sliding-window rate limits, 30-day sliding token quotas, full usage history, and **one-call GDPR anonymization** (`DELETE /admin/users/{username}` erases PII and revokes all keys while keeping pseudonymized usage history intact for billing and audit).
 - **Privacy-preserving logs:** prompt contents are never logged, and sensitive request paths are redacted automatically.
 
 ### 3. Verifiable Supply Chain & Boring Infrastructure

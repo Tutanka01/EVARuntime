@@ -16,6 +16,7 @@ huggingface.co, sert l'API publique ET les fichiers. Ce qui est tenu ici :
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from model_registry import ModelRegistry
 from tests.test_bootstrap_hub import (
     BASE,
     GGML,
+    Q4,
     REVISION,
     FakeHub,
     FakeResponse,
@@ -376,6 +378,22 @@ def test_pull_downloads_verifies_and_registers_the_model_disabled(gateway):
     # Le même modèle une seconde fois : refusé, rien à télécharger.
     assert again.status_code == 409 and "déjà enregistré" in again.json()["detail"]
     assert [j["job_id"] for j in listed] == [job["job_id"]]
+
+
+def test_pull_never_sends_a_token_even_when_hf_token_is_set(gateway, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_dummy_secret")
+
+    async def scenario(client):
+        started = await client.post("/admin/hub/pulls", json=pull_body())
+        assert started.status_code == 202, started.text
+        return await wait_for(client, started.json()["job_id"])
+    job = run(scenario)
+
+    assert job["status"] == "completed", job
+    weights = gateway.hub_dir / "Tiny-1B-Q4_0.gguf"
+    assert hashlib.sha256(weights.read_bytes()).hexdigest() == Q4["lfs"]["sha256"]
+    assert gateway.hub.requests, "contrôle positif : le téléchargement a bien émis de requêtes"
+    assert all("authorization" not in {k.lower() for k in headers} for _, headers in gateway.hub.requests)
 
 
 def test_pull_as_draft_keeps_the_file_out_of_the_registry(gateway):

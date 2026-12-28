@@ -307,7 +307,6 @@ async def check_rate_limit(
                         "code": "429",
                     }
                 },
-                headers={"Retry-After": "86400"},
             )
 
     return user

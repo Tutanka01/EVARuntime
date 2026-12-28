@@ -2116,11 +2116,11 @@ Comportement :
 
 > **Coût :** hacher un GGUF de plusieurs Go prend plusieurs secondes. Le hachage
 > est exécuté hors event loop et un **cache attesté** (identité fichier :
-> taille, mtime, inode + empreinte déclarée) évite de re-hacher un fichier
+> taille, mtime, inode, ctime + empreinte déclarée) évite de re-hacher un fichier
 > inchangé : un GGUF non modifié n'est normalement haché qu'une fois par
 > processus, tant que son entrée reste dans le cache borné, même après
 > plusieurs cycles chargement/déchargement. Toute mutation du fichier (taille,
-> mtime, inode) force une re-vérification. Le hachage est hors event loop, mais
+> mtime, ctime, inode) force une re-vérification. Le hachage est hors event loop, mais
 > la première requête qui déclenche un chargement à froid peut attendre cette
 > attestation ; elle n'est pas recalculée pour les requêtes d'un modèle déjà
 > READY. À réserver aux modèles critiques.
@@ -4307,8 +4307,10 @@ La `location /v1/` est scindée :
 
 > **Réglages SSE préservés à l'identique** sur les routes streamantes :
 > `proxy_buffering off`, `proxy_cache off`, `chunked_transfer_encoding on`,
-> `add_header X-Accel-Buffering no`, `proxy_read_timeout 900s`,
-> `proxy_send_timeout 900s`. Ne pas réduire ces timeouts : cela casserait les
+> `proxy_read_timeout 900s`, `proxy_send_timeout 900s`. `X-Accel-Buffering: no`
+> est émis par `gateway/proxy.py` sur les réponses streaming, pas par un
+> `add_header` nginx de location (qui annulerait l'héritage des en-têtes de
+> sécurité du bloc `server`). Ne pas réduire ces timeouts : cela casserait les
 > générations longues et les premiers appels à froid (COR-009 — la valeur est
 > dérivée du `load_timeout_seconds` maximal du registre, voir l'en-tête de
 > `gateway/deploy/nginx.conf`).

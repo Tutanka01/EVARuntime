@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -62,7 +63,8 @@ async def _make_user(limit: int, username: str = "u-quota") -> dict:
 class _FakeModel:
     def __init__(self, mid: str = "test-model", ctx_size: int = 4096) -> None:
         self.id = mid
-        self.ctx_size = ctx_size
+        # Miroir de ModelDefinition : ctx_size vit dans llama_params.
+        self.llama_params = SimpleNamespace(ctx_size=ctx_size)
         self.capabilities = ("chat", "embeddings")
 
 
@@ -308,7 +310,7 @@ async def test_oversized_prompt_rejected_before_model_load(quota_env) -> None:
         mm,
     )
     assert resp.status_code == 429
-    assert resp.headers.get("Retry-After") == "86400"
+    assert "Retry-After" not in resp.headers
     assert mm.load_calls == 0, "le modèle ne doit jamais être chargé si le prompt dépasse le quota"
     assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
 
@@ -677,3 +679,87 @@ async def test_end_to_end_fastapi_app_auth_quota_stream_cutoff_then_429(
         )
         assert r2.status_code == 429
         assert mm.load_calls == 1
+
+
+# ── 11. Retry-After : RPM 429 le porte, quota 429 non ─────────────────────────
+
+@pytest.mark.anyio
+async def test_rpm_429_has_retry_after_quota_429_does_not(quota_env) -> None:
+    rpm_user = await _make_user(limit=100, username="u-rpm-retry")
+    rpm_user["rpm_limit"] = 1
+    await rate_limiter.check_rate_limit(user=rpm_user)
+    with pytest.raises(HTTPException) as rpm_exc:
+        await rate_limiter.check_rate_limit(user=rpm_user)
+    assert rpm_exc.value.status_code == 429
+    assert rpm_exc.value.headers["Retry-After"] == "60"
+    assert rpm_exc.value.headers["X-RateLimit-Limit"] == "1"
+
+    quota_user = await _make_user(limit=5, username="u-quota-retry")
+    await db.log_usage(
+        quota_user["user_id"], quota_user["key_id"], "test-model", 10, 0, 1, 200, "r0"
+    )
+    with pytest.raises(HTTPException) as quota_exc:
+        await rate_limiter.check_rate_limit(user=quota_user)
+    assert quota_exc.value.status_code == 429
+    assert "Retry-After" not in (quota_exc.value.headers or {})
+
+
+# ── 12. Sans max_tokens, la réservation non-streaming est bornée au ctx_size ──
+
+@pytest.mark.anyio
+async def test_non_stream_reserves_ctx_size_not_whole_remaining_budget(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx")
+    mm = _ModelManagerStub()
+    r1_entered = asyncio.Event()
+    release_r1 = asyncio.Event()
+    captured: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        captured.append(payload)
+        if len(captured) == 1:
+            r1_entered.set()
+            await release_r1.wait()
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    first = asyncio.create_task(proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    ))
+    await r1_entered.wait()
+    # Prompt "hi" (1) + ctx_size (4096) : pas les 99 999 tokens restants.
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 1 + 4096
+
+    second_resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    assert second_resp.status_code == 200
+    assert captured[1]["max_tokens"] == 10
+
+    release_r1.set()
+    first_resp = await first
+    assert first_resp.status_code == 200
+    await drain_pending(2.0)
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 6

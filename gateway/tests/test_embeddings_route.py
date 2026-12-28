@@ -120,6 +120,8 @@ class FakeModelManager:
         model = self.registry.get(model_id)
         if model is None:
             raise LookupError(f"Modèle '{model_id}' introuvable.")
+        if not model.enabled:
+            raise PermissionError(f"Modèle '{model_id}' désactivé (/admin/models/{model_id}).")
         return self.managers.setdefault(model_id, FakeServerManager(model))
 
 
@@ -417,6 +419,32 @@ def test_embeddings_relaie_une_erreur_backend_en_enveloppe_openai(
     assert response.json()["error"]["message"] == "pooling non configuré"
     assert len(usage_rows) == 1
     assert usage_rows[0]["status_code"] == 500
+
+
+def test_embeddings_modele_desactive_meme_404_que_inconnu(
+    authenticated_client, restore_http_client, usage_rows,
+):
+    """
+    Oracle L0-08 : un modèle désactivé sans capability `embeddings` ne doit
+    pas produire 400 (qui révélerait son existence) mais le même 404 que
+    l'inconnu, sans mention des routes admin.
+    """
+    _capture_backend(_embedding_payload())
+    disabled_client = authenticated_client(FakeModelManager([
+        FakeModel("embed-model", ("chat",), enabled=False),
+    ]))
+    disabled = disabled_client.post(
+        "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
+    )
+    unknown_client = authenticated_client(FakeModelManager([]))
+    unknown = unknown_client.post(
+        "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
+    )
+
+    assert disabled.status_code == unknown.status_code == 404
+    assert disabled.content == unknown.content
+    assert disabled.json()["error"]["type"] == "model_not_found"
+    assert "/admin" not in disabled.text
 
 
 def test_embeddings_modele_inconnu_reste_un_404_model_not_found(

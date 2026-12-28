@@ -457,9 +457,7 @@ def query_with_retry(
             elif e.status_code == 401:
                 raise ValueError("Clé API invalide ou révoquée.") from e
             elif e.status_code == 404:
-                raise ValueError(f"Modèle '{model}' inconnu — vérifier GET /v1/models.") from e
-            elif e.status_code == 403:
-                raise ValueError(f"Modèle '{model}' désactivé par l'administrateur.") from e
+                raise ValueError(f"Modèle '{model}' inconnu ou désactivé — vérifier GET /v1/models.") from e
             else:
                 raise
 
@@ -1299,9 +1297,8 @@ print("Requêtes en attente :", capacity["waiters"])
 | `400` | `invalid_request_error` | `max_tokens`, `max_completion_tokens` ou `n_predict` négatif, booléen, non entier ou au-delà de `MAX_NEW_TOKENS_PER_REQUEST` | Omettre le champ ou envoyer un entier positif dans la borne du déploiement |
 | `400` | `invalid_request_error` | Modèle sans la capability exigée par la route (`/v1/embeddings`) | Choisir un modèle qui déclare `embeddings` dans `models.yaml` |
 | `401` | `authentication_error` | Clé absente, invalide ou révoquée | Vérifier la clé ; contacter l'admin si révoquée |
-| `403` | `model_disabled` | Modèle désactivé par l'administrateur | Utiliser un modèle disponible via `GET /v1/models` |
-| `404` | `model_not_found` | Identifiant de modèle inconnu | Vérifier l'ID du modèle via `GET /v1/models` |
-| `429` | `rate_limit_error` | Limite de débit dépassée | Attendre 60 s ; consulter l'en-tête `Retry-After` |
+| `404` | `model_not_found` | Identifiant de modèle inconnu **ou désactivé** | Vérifier l'ID du modèle via `GET /v1/models` |
+| `429` | `rate_limit_error` | Limite de débit RPM dépassée (`Retry-After: 60`) ou quota de tokens sur 30 jours épuisé (sans `Retry-After`) | Consulter `Retry-After` si présent, sinon attendre |
 | `503` | `server_error` | Queue VRAM pleine/expirée, aucun nœud avec la capacité (mode cluster), modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
 | `504` | `server_error` | Timeout de génération | Réduire `max_tokens` ou simplifier le prompt |
 | `502` | `server_error` | Moteur d'inférence injoignable | Transitoire — réessayer dans 30 s |
@@ -1314,7 +1311,7 @@ Toutes les erreurs suivent le format OpenAI standard :
 ```json
 {
   "error": {
-    "message": "Modèle 'modele-inconnu' non trouvé dans le registre.",
+    "message": "Modèle 'modele-inconnu' introuvable ou désactivé.",
     "type": "model_not_found",
     "code": "404"
   }
@@ -1388,8 +1385,7 @@ qu'un identifiant franchement différent.
 from openai import (
     OpenAI,
     AuthenticationError,    # 401
-    PermissionDeniedError,  # 403 — modèle désactivé
-    NotFoundError,          # 404 — modèle inconnu
+    NotFoundError,          # 404 — modèle inconnu ou désactivé
     RateLimitError,         # 429
     APIStatusError,         # 4xx / 5xx génériques
     APITimeoutError,        # timeout réseau
@@ -1415,17 +1411,17 @@ except AuthenticationError:
     print("Contactez l'admin si vous pensez qu'elle a été révoquée.")
 
 except NotFoundError:
-    print("Erreur 404 : identifiant de modèle inconnu.")
+    print("Erreur 404 : identifiant de modèle inconnu ou désactivé.")
     print("Listez les modèles disponibles via GET /v1/models.")
 
-except PermissionDeniedError:
-    print("Erreur 403 : ce modèle est temporairement désactivé.")
-    print("Essayez un autre modèle ou contactez l'admin.")
-
 except RateLimitError as e:
-    retry_after = int(e.response.headers.get("Retry-After", 60))
-    print(f"Limite de débit atteinte — réessayer dans {retry_after} s.")
-    time.sleep(retry_after)
+    retry_after = e.response.headers.get("Retry-After")
+    if retry_after:
+        wait = int(retry_after)
+        print(f"Limite de débit atteinte — réessayer dans {wait} s.")
+        time.sleep(wait)
+    else:
+        print("Quota de tokens sur 30 jours épuisé — demander une augmentation ou attendre.")
 
 except APIStatusError as e:
     if e.status_code == 503:
@@ -1499,7 +1495,7 @@ for i, prompt in enumerate(prompts):
 | Tokens de contexte max | 32 768 par requête | Prompt + réponse combinés (dépend du modèle) |
 | Slots parallèles — modèle 70B | 4 | Partagés entre tous les utilisateurs du même modèle |
 | Slots parallèles — modèle 8B | 8 | Indépendants de ceux du 70B |
-| Quota mensuel de tokens | Illimité | Configurable par l'admin ; appliqué en temps réel sur une fenêtre glissante de 30 jours (budget en vol réservé avant chargement du modèle, `max_tokens` plafonné au solde restant, coupure SSE avec erreur `429` dès épuisement en streaming) — dépassement → 429 avec `Retry-After` |
+| Quota de tokens sur 30 jours glissants | Illimité | Configurable par l'admin ; appliqué en temps réel sur une fenêtre glissante de 30 jours (budget en vol réservé avant chargement du modèle, `max_tokens` plafonné au solde restant, coupure SSE avec erreur `429` dès épuisement en streaming) — dépassement → 429 sans `Retry-After` |
 
 > Les slots parallèles sont propres à chaque modèle. Des requêtes simultanées vers le 70B
 > et vers le 8B ne se bloquent pas mutuellement.

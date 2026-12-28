@@ -551,7 +551,7 @@ class ServerManager:
 
         Coût O(stat) quand le fichier est inchangé : le cache attesté
         d'integrity.py est clé sur (chemin résolu, empreinte déclarée)
-        confrontée à l'identité fichier (dev/ino/size/mtime_ns). Le
+        confrontée à l'identité fichier (dev/ino/size/mtime_ns/ctime_ns). Le
         single-flight des hachages est de toute façon garanti par _load_task :
         _load_and_signal ne tourne que dans une task unique par ServerManager.
 

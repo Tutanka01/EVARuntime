@@ -1264,6 +1264,17 @@ async def anonymize_user(user_id: int) -> dict | None:
         )
         await db.commit()
 
+        # Le WAL peut encore contenir les anciennes pages (nom, e-mail, notes)
+        # jusqu'au prochain checkpoint automatique : on le tronque tout de suite
+        # sur la même connexion. Un lecteur concurrent peut empêcher la
+        # troncature sans invalider l'anonymisation déjà validée : on le signale.
+        ckpt = await (await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")).fetchone()
+        if ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
+            logger.warning(
+                "Checkpoint WAL incomplet après anonymisation : busy=%s, log=%s, checkpointed=%s",
+                ckpt[0], ckpt[1], ckpt[2],
+            )
+
         final = await (await db.execute(
             "SELECT username, anonymized_at FROM users WHERE id = ?", (user_id,)
         )).fetchone()
@@ -1333,6 +1344,7 @@ async def merge_smoke_residue(user_ids: list[int]) -> int:
         await db.executemany("DELETE FROM refusals WHERE user_id = ?", targets)
         await db.executemany("DELETE FROM users WHERE id = ?", targets)
         await db.commit()
+    forget_quota_totals()
     return len(targets)
 
 

@@ -151,7 +151,7 @@ curl -s -X POST "$GW/admin/users" \
 | Paramètre | Défaut | Description |
 |-----------|--------|-------------|
 | `rpm_limit` | 20 | Requêtes par minute maximum |
-| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429) |
+| `monthly_token_limit` | 0 | Quota de tokens sur 30 jours glissants (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429, sans `Retry-After`) |
 | `email` | — | Email institutionnel (optionnel) |
 | `notes` | — | Notes libres pour l'admin |
 
@@ -303,14 +303,16 @@ Réponse de l'API :
   paramètre, présent ou futur, est rédigée par défaut.
 
 - **Effacement sur disque.** Chaque connexion SQLite active `secure_delete` : les
-  données effacées sont remplacées par des zéros dans `gateway.db`. Trois limites
-  à connaître :
+  données effacées sont remplacées par des zéros dans `gateway.db`, et
+  `anonymize_user` exécute `PRAGMA wal_checkpoint(TRUNCATE)` après le commit pour
+  purger `gateway.db-wal`. Trois limites à connaître :
   - un nom anonymisé **avant** l'activation de ce réglage peut subsister dans les
     pages libres : lancez `purge-usage` (section 5), qui fait un `VACUUM` ;
   - les sauvegardes antérieures gardent leur contenu jusqu'à leur purge ;
-  - tant qu'une autre connexion est ouverte, l'ancienne valeur peut rester dans
-    `gateway.db-wal`. Une sauvegarde par `llm-gateway-backup.sh` n'est pas
-    concernée ; une copie brute de `gateway.db` et de son WAL peut l'être.
+  - si un lecteur SQLite bloque le checkpoint, l'ancienne valeur peut rester dans
+    `gateway.db-wal` jusqu'au prochain checkpoint (un avertissement est journalisé).
+    Une sauvegarde par `llm-gateway-backup.sh` n'est pas concernée ; une copie
+    brute de `gateway.db` et de son WAL peut l'être.
 
 > **Désactiver ≠ anonymiser.** `disable-user` bloque l'accès en conservant toutes
 > les données et se réactive avec `enable-user`. `anonymize-user` efface les
@@ -1554,7 +1556,8 @@ une libération partielle comme réussie.
 ### Activer / désactiver un modèle du registre
 
 Désactiver un modèle le rend **invisible aux clients** (`GET /v1/models` ne le liste plus)
-et les requêtes vers cet ID reçoivent un `403`. Si le modèle est actuellement chargé,
+et les requêtes vers cet ID reçoivent le même `404` `model_not_found` qu'un identifiant
+inconnu. Si le modèle est actuellement chargé,
 il est automatiquement déchargé.
 
 > Le PATCH répond `409` et **ne modifie pas le registre** si le modèle traite

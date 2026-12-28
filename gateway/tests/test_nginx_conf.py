@@ -421,3 +421,123 @@ def test_aucun_bloc_server_n_annonce_la_version_de_nginx(conf):
     # Contrôle positif : le parsing voit bien les blocs `server`.
     assert servers
     assert tokens == [("off",)] * len(servers)
+
+# ── L1-07 : les add_header de location ne masquent pas les headers sécurité ──
+
+def _parse_nginx_blocks(tokens: list[str], i: int = 0):
+    """Parseur de blocs minimal : accolades respectées, commentaires déjà retirés."""
+    directives: list[tuple[str, ...]] = []
+    blocks: list[tuple[tuple[str, ...], list, list]] = []
+    words: list[str] = []
+    while i < len(tokens):
+        token = tokens[i]
+        if token == ";":
+            if words:
+                directives.append(tuple(words))
+            words = []
+            i += 1
+        elif token == "{":
+            sub_directives, sub_blocks, i = _parse_nginx_blocks(tokens, i + 1)
+            blocks.append((tuple(words), sub_directives, sub_blocks))
+            words = []
+        elif token == "}":
+            return directives, blocks, i + 1
+        else:
+            words.append(token)
+            i += 1
+    return directives, blocks, i
+
+
+def find_security_header_losses(text: str) -> list[str]:
+    """
+    Locations dont un `add_header` coupe l'héritage des headers du parent.
+
+    Dès qu'une `location` déclare UN `add_header`, nginx cesse de reprendre les
+    `add_header` du bloc parent (`server`) : elle doit tous les redéclarer.
+    """
+    tokens = [
+        token for token in re.findall(r'#[^\n]*|"[^"]*"|[{};]|[^\s{};]+', text)
+        if not token.startswith("#")
+    ]
+    _, blocks, _ = _parse_nginx_blocks(tokens)
+    problems: list[str] = []
+
+    def header_names(directives) -> set[str]:
+        return {
+            directive[1].lower()
+            for directive in directives
+            if directive and directive[0] == "add_header" and len(directive) > 1
+        }
+
+    def walk(block_list, inherited: set[str]) -> None:
+        for header, directives, sub_blocks in block_list:
+            own = header_names(directives)
+            if header and header[0] == "location" and own:
+                missing = sorted(inherited - own)
+                if missing:
+                    label = " ".join(header[1:]) or "<sans motif>"
+                    problems.append(f"location {label}: {', '.join(missing)}")
+            walk(sub_blocks, own or inherited)
+
+    walk(blocks, set())
+    return problems
+
+
+@pytest.mark.parametrize("conf", [SHIPPED_NGINX_CONF, SHIPPED_NGINX_CONF_MACOS])
+def test_aucune_location_n_oublie_les_headers_de_securite(conf):
+    """
+    L1-07 : un `add_header` en location (ex. X-Accel-Buffering) annule
+    l'héritage des headers de sécurité du serveur. `proxy.py` émet déjà
+    `X-Accel-Buffering: no` par réponse streaming.
+    """
+    import doctor  # noqa: PLC0415
+
+    text = conf.read_text(encoding="utf-8")
+    servers = doctor.parse_nginx_servers(text)
+    locations = [loc for server in servers for loc in server.locations]
+    # Contrôle positif : le parsing voit les locations et les headers du serveur.
+    assert locations, "parsing muet : aucune location vue"
+    server_headers = {
+        args[0].lower() for name, args in parse_statements(text)
+        if name == "add_header" and args
+    }
+    assert {"x-content-type-options", "x-frame-options"} <= server_headers
+    assert find_security_header_losses(text) == []
+
+
+def test_le_detecteur_de_perte_d_headers_voit_le_defaut_dorigine():
+    """
+    Contrôle positif du détecteur : une location avec `add_header` qui omet un
+    des en-têtes du serveur parent (X-Content-Type-Options, HSTS, X-Frame-Options)
+    doit être signalée, y compris avec un `;` à l'intérieur d'une valeur citée.
+    """
+    broken = r"""
+    server {
+        listen 443 ssl;
+        ssl_certificate /etc/ssl/cert.pem;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        location /v1/ {
+            proxy_pass http://llm_gateway;
+            add_header X-Accel-Buffering no always;
+        }
+        location /v1/partiel {
+            add_header X-Content-Type-Options nosniff always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        }
+        location /v1/ok {
+            add_header X-Content-Type-Options nosniff always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header X-Frame-Options DENY always;
+        }
+    }
+    """
+    problems = find_security_header_losses(broken)
+    assert len(problems) == 2, problems
+    assert problems[0].startswith("location /v1/:")
+    assert "x-content-type-options" in problems[0]
+    assert "strict-transport-security" in problems[0]
+    assert "x-frame-options" in problems[0]
+    assert problems[1].startswith("location /v1/partiel:")
+    assert problems[1].endswith("x-frame-options")

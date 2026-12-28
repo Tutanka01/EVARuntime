@@ -918,10 +918,12 @@ async def _load_model(
     """
     try:
         return await model_manager.ensure_model_loaded(model_id)
-    except LookupError as exc:
-        return _LoadRefusal("model_unknown", _openai_error(404, str(exc), "model_not_found"))
-    except PermissionError as exc:
-        return _LoadRefusal("model_disabled", _openai_error(403, str(exc), "model_disabled"))
+    except LookupError:
+        return _LoadRefusal("model_unknown", _model_not_found(model_id))
+    except PermissionError:
+        # Même 404 que pour un identifiant inconnu : ne pas révéler l'existence
+        # d'un modèle désactivé ni les routes /admin qui le pilotent.
+        return _LoadRefusal("model_disabled", _model_not_found(model_id))
     except (CapacityQueueFull, CapacityQueueTimeout, ModelReservedError) as exc:
         # Modèle réservé par le labo de performance : indisponibilité brève et
         # voulue, même contrat qu'une capacité pleine (le client réessaie).
@@ -1180,7 +1182,7 @@ async def _handle_request(
         prompt_est = _estimate_prompt_tokens(body, path)
         registry = getattr(model_manager, "registry", None)
         model_cfg = registry.get(model_id) if registry is not None else None
-        ctx_fallback = getattr(model_cfg, "ctx_size", None)
+        ctx_fallback = getattr(getattr(model_cfg, "llama_params", None), "ctx_size", None)
         quota_lease, output_budget, used_snapshot = await acquire_quota_lease(
             user_id=user["user_id"],
             monthly_limit=monthly_limit,
@@ -1196,7 +1198,6 @@ async def _handle_request(
                 f"Quota mensuel de tokens atteint ou insuffisant pour cette requête "
                 f"({used_snapshot:,}/{monthly_limit:,} sur 30 jours glissants).",
                 "rate_limit_error",
-                headers={"Retry-After": "86400"},
             ))
         if is_gen:
             body = _cap_body_to_budget(body, path, output_budget)
@@ -2190,11 +2191,7 @@ def model_response(model_manager: ModelManager, model_id: str) -> JSONResponse:
     for model in model_manager.registry.list_enabled():
         if model.id == requested:
             return JSONResponse(content=_model_object(model))
-    return _openai_error(
-        404,
-        f"Modèle '{requested}' introuvable ou désactivé.",
-        "model_not_found",
-    )
+    return _model_not_found(requested)
 
 
 def _capability_refusal(
@@ -2212,7 +2209,9 @@ def _capability_refusal(
     inexistant réponde la même chose sur toutes les routes.
     """
     model = model_manager.registry.get(model_id)
-    if model is None:
+    if model is None or not getattr(model, "enabled", True):
+        # Inconnu ou désactivé : même 404 `model_not_found` plus loin, sans
+        # révéler l'existence du modèle par un 400 de capability.
         return None
     if capability in (getattr(model, "capabilities", ()) or ()):
         return None
@@ -2225,6 +2224,15 @@ def _capability_refusal(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _model_not_found(model_id: str) -> JSONResponse:
+    """404 générique partagé par inconnu, désactivé et routes publiques."""
+    return _openai_error(
+        404,
+        f"Modèle '{model_id}' introuvable ou désactivé.",
+        "model_not_found",
+    )
+
 
 def _openai_error(
     status_code: int,

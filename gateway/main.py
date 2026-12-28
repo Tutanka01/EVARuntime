@@ -18,9 +18,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.datastructures import URL, Headers, MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import database as db
@@ -950,6 +952,22 @@ async def embeddings(
 
 
 # ── Gestionnaire d'erreurs global ────────────────────────────────────────────
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_envelope_handler(request: Request, exc: StarletteHTTPException):
+    """
+    Enveloppe OpenAI `{"error": ...}` pour les HTTPException qui portent déjà
+    ce détail (auth, rate limit). Les autres (`/admin`, 404 de route) gardent
+    le contrat FastAPI par défaut `{"detail": ...}`.
+    """
+    if isinstance(exc.detail, dict) and "error" in exc.detail:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+            headers=exc.headers,
+        )
+    return await http_exception_handler(request, exc)
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):

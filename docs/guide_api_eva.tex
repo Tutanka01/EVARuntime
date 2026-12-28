@@ -625,11 +625,14 @@ def query_with_retry(messages: list[dict],
                       f"(tentative {attempt}/{max_attempts})...")
                 time.sleep(wait)
             elif e.status_code == 429:
-                print("Limite de debit atteinte, attente 60s...")
-                time.sleep(60)
+                retry_after = e.response.headers.get("Retry-After")
+                if not retry_after:
+                    raise ValueError("Quota de tokens sur 30 jours epuise.") from e
+                print(f"Limite de debit atteinte, attente {retry_after}s...")
+                time.sleep(int(retry_after))
             elif e.status_code == 401:
                 raise ValueError("Cle API invalide ou revoquee.") from e
-            elif e.status_code in (404, 403):
+            elif e.status_code == 404:
                 raise ValueError(f"Modele '{model}' inconnu ou desactive.") from e
             else:
                 raise
@@ -1351,11 +1354,9 @@ print("VRAM disponible :", status["vram_available_gb"], "Go")
   \addlinespace
   401 & authentication\_error & Clé absente, invalide ou révoquée & Vérifier la clé ; contacter l'admin si révoquée \\
   \addlinespace
-  403 & permission\_error & Modèle désactivé par l'administrateur & Utiliser un modèle disponible (voir \api{GET /v1/models}) \\
+  404 & model\_not\_found & Identifiant de modèle inconnu ou désactivé & Vérifier l'ID via \api{GET /v1/models} \\
   \addlinespace
-  404 & not\_found\_error & Identifiant de modèle inconnu & Vérifier l'ID via \api{GET /v1/models} \\
-  \addlinespace
-  429 & rate\_limit\_error & Limite RPM dépassée & Attendre 60~s ; voir l'en-tête \texttt{Retry-After} \\
+  429 & rate\_limit\_error & Limite RPM dépassée (\texttt{Retry-After: 60}) ou quota 30 jours épuisé (sans \texttt{Retry-After}) & Attendre 60~s pour le RPM ; pour un quota, attendre ou demander une augmentation \\
   \addlinespace
   503 & server\_error & Queue VRAM pleine/expirée ou backend temporaire & Respecter \texttt{Retry-After} si présent \\
   \addlinespace
@@ -1375,8 +1376,8 @@ Toutes les erreurs suivent le format OpenAI standard :
 \begin{lstlisting}[style=jsonstyle, caption={Format d'erreur standard}]
 {
   "error": {
-    "message": "Modele 'modele-inconnu' non trouve dans le registre.",
-    "type": "not_found_error",
+    "message": "Modele 'modele-inconnu' introuvable ou desactive.",
+    "type": "model_not_found",
     "code": "404"
   }
 }
@@ -1388,8 +1389,7 @@ Toutes les erreurs suivent le format OpenAI standard :
 from openai import (
     OpenAI,
     AuthenticationError,    # 401
-    PermissionDeniedError,  # 403 — modele desactive
-    NotFoundError,          # 404 — modele inconnu
+    NotFoundError,          # 404 — modele inconnu ou desactive
     RateLimitError,         # 429
     APIStatusError,         # 4xx / 5xx generiques
     APITimeoutError,        # timeout reseau
@@ -1415,17 +1415,17 @@ except AuthenticationError:
     print("Contacter l'admin si vous pensez qu'elle a ete revoquee.")
 
 except NotFoundError:
-    print("Erreur 404 : Modele inconnu.")
+    print("Erreur 404 : Modele inconnu ou desactive.")
     print("Listez les modeles disponibles via GET /v1/models.")
 
-except PermissionDeniedError:
-    print("Erreur 403 : Ce modele est temporairement desactive.")
-    print("Essayez un autre modele ou contactez l'admin.")
-
 except RateLimitError as e:
-    retry_after = int(e.response.headers.get("Retry-After", 60))
-    print(f"Limite de debit atteinte. Reessayer dans {retry_after}s.")
-    time.sleep(retry_after)
+    retry_after = e.response.headers.get("Retry-After")
+    if retry_after:
+        wait = int(retry_after)
+        print(f"Limite de debit atteinte. Reessayer dans {wait}s.")
+        time.sleep(wait)
+    else:
+        print("Quota de tokens sur 30 jours epuise. Demander une augmentation ou attendre.")
 
 except APIStatusError as e:
     if e.status_code == 503:
@@ -1500,7 +1500,7 @@ for i, prompt in enumerate(prompts):
   Tokens de contexte max    & 32\,768 par requête & Prompt + réponse combinés \\
   Slots parallèles (70B)    & 4 & Partagés entre tous les utilisateurs \\
   Slots parallèles (8B)     & 8 & Indépendants du 70B \\
-  Quota mensuel de tokens   & Illimité & Configurable par l'admin \\
+  Quota de tokens (30 jours glissants) & Illimité & Configurable par l'admin \\
   \bottomrule
 \end{tabular}
 \end{center}

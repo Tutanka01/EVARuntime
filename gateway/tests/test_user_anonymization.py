@@ -292,6 +292,41 @@ async def test_personal_data_is_actually_erased_in_the_row(temp_db) -> None:
 
 
 @pytest.mark.anyio
+async def test_anonymization_erases_markers_from_db_and_wal(temp_db) -> None:
+    """Les noms/e-mails/notes ne restent ni dans la base ni dans le WAL après anonymisation."""
+    await db.init_db()
+    username = "rgpd-marker-username-7f3a"
+    email = "rgpd-marker-email-8b2c@example.invalid"
+    notes = "rgpd-marker-notes-9d1e"
+    markers = (username, email, notes)
+    # Un instantané de lecture garde les trames du WAL avant l'anonymisation,
+    # comme les connexions partagées de production qui empêchent son vidage.
+    holder = sqlite3.connect(temp_db)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT id FROM users LIMIT 1").fetchall()
+        user = await db.create_user(username=username, email=email, notes=notes)
+        wal_path = Path(str(temp_db) + "-wal")
+        assert wal_path.exists()
+        wal_before = wal_path.read_bytes()
+        for marker in markers:
+            assert marker.encode() in wal_before, f"contrôle positif absent du WAL : {marker}"
+
+        # Libère l'instantané : le checkpoint de l'anonymisation doit pouvoir tronquer.
+        holder.rollback()
+        result = await db.anonymize_user(user["id"])
+        assert result is not None and result["anonymized_at"]
+
+        for path in (temp_db, wal_path):
+            if path.exists():
+                raw = path.read_bytes()
+                for marker in markers:
+                    assert marker.encode() not in raw, f"{marker} reste dans {path.name}"
+    finally:
+        holder.close()
+
+
+@pytest.mark.anyio
 async def test_api_key_free_text_name_is_erased(temp_db) -> None:
     """`api_keys.name` est un champ libre : il peut porter un nom de personne."""
     await db.init_db()
@@ -913,3 +948,19 @@ async def test_merge_smoke_residue_merges_and_cleans_refusals(temp_db) -> None:
         ("2026-03-11 09:00", smoke["id"], 6),
         ("2026-03-11 09:05", smoke["id"], 4),
     ]
+
+
+@pytest.mark.anyio
+async def test_merge_smoke_residue_refreshes_quota_cache(temp_db) -> None:
+    """Les tokens fusionnés sont visibles immédiatement par le quota en mémoire."""
+    await db.init_db()
+    smoke = await db.create_user(db.SMOKE_USERNAME)
+    residue = await db.create_user("evaruntime-smoke-cache")
+    await db.create_api_key(residue["id"], name="k")
+    await db.log_usage(residue["id"], None, "m", 30, 20, 1, 200, "req-cache")
+    await db.anonymize_user(residue["id"])
+
+    # Amorçage du cache à 0 pour le compte technique avant la fusion.
+    assert await db.tokens_used_for_quota(smoke["id"]) == 0
+    assert await db.merge_smoke_residue([residue["id"]]) == 1
+    assert await db.tokens_used_for_quota(smoke["id"]) == 50
