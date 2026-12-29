@@ -47,6 +47,10 @@ What happens automatically — with full transparency:
 
 > By default, the gateway binds to `127.0.0.1:8000` only. To expose it to your team over HTTPS, follow the [nginx + TLS guide](docs/deployment.md#8-configuration-nginx).
 
+### Try it in the browser
+
+Open `/chat/` on the gateway, paste a user key and start talking. Nothing is stored: the conversation lives in the tab.
+
 ### Call it with any OpenAI client
 
 Point your existing `openai` SDK, LangChain, Open WebUI, or IDE coding assistant at EVARuntime — zero code rewrites:

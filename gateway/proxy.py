@@ -2382,6 +2382,7 @@ def _model_object(model) -> dict:
         "created": _MODEL_CREATED,
         "owned_by": "local-uppa",
         "description": model.description,
+        "capabilities": list(model.capabilities),
     }
 
 

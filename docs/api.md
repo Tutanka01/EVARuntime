@@ -249,6 +249,41 @@ Réponse exemple :
 
 `status` vaut `idle`, `waiting`, `full`, `disabled` ou `unavailable`.
 
+### Voir sa consommation — `GET /v1/me`
+
+Renvoie le compte du porteur de la clé, et lui seul. L'appel ne consomme pas la
+limite de débit.
+
+```bash
+curl -s http://127.0.0.1:8000/v1/me \
+  -H "Authorization: Bearer $EVA_API_KEY" | python3 -m json.tool
+```
+
+```json
+{
+  "object": "account",
+  "username": "camille.r",
+  "rpm_limit": 20,
+  "monthly_token_limit": 2000000,
+  "used_30d": 1312000
+}
+```
+
+`used_30d` compte les tokens des 30 derniers jours glissants, requêtes en cours
+comprises : c'est la valeur comparée à `monthly_token_limit` pour le quota. Une
+limite à `0` signifie « sans limite ».
+
+### Discuter dans le navigateur — `GET /chat/`
+
+`https://gateway.example.com/chat/` ouvre une page de discussion : collez votre
+clé API, choisissez un modèle, écrivez. Elle passe par `/v1/chat/completions`,
+donc avec vos limites et votre quota habituels.
+
+La page n'enregistre rien : la conversation disparaît avec l'onglet ou au
+rechargement, et la clé reste dans `sessionStorage` jusqu'à la fermeture de
+l'onglet. Chaque message renvoie toute la conversation au modèle : une longue
+discussion consomme donc de plus en plus de tokens par message.
+
 ### Première requête de génération
 
 ```bash
@@ -1070,6 +1105,8 @@ tokens du prompt y sont comptés, le nombre de tokens de complétion vaut `0`
 | `GET /v1/models` | — | OpenAI standard | Lister les modèles activés |
 | `GET /v1/models/{model_id}` | — | OpenAI standard | Détail d'un modèle activé ([§2](#2-premier-test--curl)) |
 | `GET /v1/capacity` | — | JSON | État de la queue d'admission VRAM ([§2](#2-premier-test--curl)) |
+| `GET /v1/me` | — | JSON | Limites et consommation du porteur de la clé ([§2](#2-premier-test--curl)) |
+| `GET /chat/` | — | HTML | Page de discussion sans mémoire (sans authentification ; la clé se saisit dans la page) |
 | `GET /health` | — | JSON | Liveness du service (sans authentification) |
 | `GET /ready` | — | JSON | Readiness — capacité à servir maintenant (sans authentification) |
 

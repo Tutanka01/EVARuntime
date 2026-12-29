@@ -585,3 +585,27 @@ def test_le_detecteur_de_perte_d_headers_voit_aussi_dans_un_if_imbrique():
     assert "strict-transport-security" in problems[0]
     assert "x-content-type-options" in problems[0]
     assert "x-frame-options" in problems[0]
+
+
+@pytest.mark.parametrize("conf", [SHIPPED_NGINX_CONF, SHIPPED_NGINX_CONF_MACOS])
+def test_routes_lecture_legere_ne_consomment_pas_limit_conn(conf):
+    """
+    `/v1/models`, `/v1/me` et `/v1/capacity` sont des GET rapides (sondées par
+    `/chat/` pendant un cold start) : elles ne doivent pas consommer un slot
+    `limit_conn api_conn` réservé aux streams GPU.
+    """
+    import doctor  # noqa: PLC0415
+
+    servers = doctor.parse_nginx_servers(conf.read_text(encoding="utf-8"))
+    proxy_server = next(
+        s for s in servers if any("proxy_pass" in loc.directives for loc in s.locations)
+    )
+
+    # Contrôle positif : une route d'inférence porte bien `limit_conn`.
+    chat_loc = doctor.match_location(proxy_server.locations, "/v1/chat/completions")
+    assert chat_loc is not None and "limit_conn" in chat_loc.directives
+
+    for path in ("/v1/models", "/v1/me", "/v1/capacity"):
+        loc = doctor.match_location(proxy_server.locations, path)
+        assert loc is not None and "proxy_pass" in loc.directives, path
+        assert "limit_conn" not in loc.directives, f"{path} consomme api_conn ({loc.pattern})"

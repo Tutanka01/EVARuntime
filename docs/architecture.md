@@ -2042,6 +2042,25 @@ limités à `model`, `node` et un résultat technique, avec une borne stricte de
 
 ---
 
+## Page de discussion (`/chat/`)
+
+`gateway/static/chat/` : HTML, CSS et modules JavaScript écrits à la main, sans
+build ni dépendance, servis tels quels par `_ChatFiles` (`main.py`).
+
+- **Sans mémoire** : la conversation ne vit que dans la page ; la clé API est dans
+  `sessionStorage`, comme le token de la console. Rien n'est ajouté côté serveur.
+- **Aucun accès propre** : la page appelle `/v1/me`, `/v1/models`, `/v1/capacity` et
+  `/v1/chat/completions` avec la clé de l'utilisateur. Seuls les modèles qui
+  déclarent `text_generation` sont proposés.
+- **La réponse du modèle est du contenu non fiable** : `markdown.js` construit des
+  nœuds DOM avec `textContent`, jamais de HTML. Une image devient un lien, et seuls
+  les liens `http(s)` sont cliquables. La CSP est celle de la console.
+- **Décor d'accueil** : `scene.js` calcule le monument sur le GPU du visiteur (WebGL2),
+  jamais sur celui du serveur. L'heure locale place le soleil, le thème choisit le jour
+  ou le soir. Le thème suit le système, sauf choix gardé dans `localStorage` (`eva_theme`). Le calcul s'arrête une fois l'image posée et pendant la conversation ;
+  `prefers-reduced-motion` supprime le mouvement ; sans WebGL2 ou sans vrai GPU, le fond reste uni.
+- **Exposition** : contrairement à `/admin/`, nginx ne la restreint pas au réseau privé.
+
 ## Opérations de sécurité
 
 ### Rotation de l'ADMIN_SECRET

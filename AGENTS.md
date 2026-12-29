@@ -46,6 +46,8 @@ Start with `README.md`, `docs/architecture.md`, then `gateway/main.py`,
 - `frontend/`: admin console. `pnpm build` writes the tracked bundle to
   `gateway/static/admin/`: rebuild it in the same change as any `frontend/src`
   edit, and run `node_modules/.bin/tsc --noEmit`.
+- `gateway/static/chat/`: user chat page, hand-written, no build. Model output is
+  untrusted: `markdown.js` builds DOM nodes, never HTML.
 
 ## Commands and CI parity
 

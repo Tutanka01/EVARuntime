@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from starlette.routing import Mount
 
 REPO_GATEWAY = Path(__file__).resolve().parents[1]
 SMOKE_SCRIPT = REPO_GATEWAY / "deploy" / "smoke_test.sh"
@@ -1241,6 +1242,9 @@ def _iter_app_routes(router):
             continue
         path = getattr(route, "path", None)
         if path is None:  # Mount sans chemin propre
+            continue
+        if isinstance(route, Mount):  # fichiers statiques : GET sur `<chemin>/`
+            yield ("GET", f"{path}/")
             continue
         for method in getattr(route, "methods", None) or ():
             yield (method, path)

@@ -495,6 +495,7 @@ def test_retrieve_model_retourne_un_modele_active(authenticated_client):
         "created": 1704067200,
         "owned_by": "local-uppa",
         "description": "Embeddings maison",
+        "capabilities": ["embeddings"],
     }
 
 

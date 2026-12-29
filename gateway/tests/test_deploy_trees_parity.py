@@ -624,7 +624,7 @@ ROUTES_DE_CHARGEMENT = (
     "/v1/completions",
     "/completion",
 )
-ROUTES_SANS_CHARGEMENT = ("/v1/models", "/ready")
+ROUTES_SANS_CHARGEMENT = ("/v1/models", "/v1/me", "/v1/capacity", "/ready")
 
 
 def _sans_commentaires_nginx(texte: str) -> str:
