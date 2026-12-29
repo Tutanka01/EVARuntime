@@ -4,7 +4,7 @@
  */
 import { render } from "./markdown.js";
 import { createScene } from "./scene.js";
-import { decimal, duration, measure } from "./stats.js";
+import { measures } from "./stats.js";
 
 const $ = (id) => document.getElementById(id);
 const body = document.body;
@@ -378,7 +378,9 @@ async function run(turn) {
   setBusy(true);
   say("Réponse en cours");
   const endWait = watchWait(turn);
-  const marks = { sent: performance.now(), first: 0, wrote: 0 };
+  const sent = performance.now();
+  let usage;
+  let timings;
   let thinkingSince = 0;
   let finish = null;
   let problem = "";
@@ -392,14 +394,12 @@ async function run(turn) {
     for await (const event of events(response)) {
       if (event.error) throw new ApiError(0, event.error.message);
       // Posés sur le dernier événement, qui n'a pas de `choices`.
-      marks.usage = event.usage ?? marks.usage;
-      marks.timings = event.timings ?? marks.timings;
+      usage = event.usage ?? usage;
+      timings = event.timings ?? timings;
       const choice = event.choices?.[0];
       if (!choice) continue;
       finish = choice.finish_reason ?? finish;
       const { content, reasoning_content: thought } = choice.delta ?? {};
-      if (thought || content) marks.first ||= performance.now();
-      if (content) marks.wrote ||= performance.now();
       if (thought) {
         thinkingSince ||= performance.now();
         turn.thought += thought;
@@ -426,7 +426,6 @@ async function run(turn) {
       if (error.status === 401) signOut(problem);
     }
   } finally {
-    marks.end = performance.now();
     endWait();
     if (thinkingSince && !turn.text) turn.thinkingLabel.textContent = `A réfléchi ${seconds(thinkingSince)} s`;
     turn.over = true; // l'état « done » attend que tout le texte reçu soit écrit
@@ -437,59 +436,25 @@ async function run(turn) {
       say(problem || "Réponse terminée");
       if (document.hidden) document.title = problem ? "Réponse interrompue" : "Réponse prête";
     }
-    finishTurn(turn, problem, marks);
+    finishTurn(turn, problem, measures(performance.now() - sent, usage, timings));
     refreshAccount();
   }
 }
 
-/** La vitesse en clair ; une carte donne le détail, à la demande. */
-function addStats(turn, marks) {
-  const { total, speed, phases, generated, read, cached } = measure(marks);
-  const card = make("section", "stats");
-  card.popover = "auto";
-  card.setAttribute("aria-label", "Mesures de la réponse");
-
-  const name = make("p", "", turn.model);
-  name.translate = false;
-  const head = make("p", "head");
-  const [value, unit] = speed ? [decimal.format(speed), "tokens par seconde"] : [duration(total), "au total"];
-  head.append(make("strong", "", value), make("span", "", unit));
-  if (speed) head.append(make("span", "total", `en ${duration(total)}`));
-
-  const bar = make("div", "bar");
-  const list = make("dl");
-  for (const phase of phases) {
-    const part = make("i", phase.name);
-    part.style.flexGrow = phase.ms;
-    bar.append(part);
-    const item = make("div", phase.name);
-    item.append(make("dt", "", phase.label), make("dd", "", duration(phase.ms)));
-    list.append(item);
-  }
-  card.append(name, head, bar, list);
-  if (generated !== null) {
-    const reused = cached ? `, dont ${number.format(cached)} déjà en mémoire` : "";
-    card.append(make("p", "tokens", `${number.format(generated)} tokens écrits, ${number.format(read)} lus${reused}.`));
-  }
-
-  const open = make("button");
-  open.type = "button";
-  open.className = "speed";
-  open.title = "Mesures de la réponse";
-  open.popoverTargetElement = card;
-  open.append(icon("speed"), speed ? `${decimal.format(speed)} tokens/s` : duration(total));
-  turn.foot.append(open, card);
-}
-
-function finishTurn(turn, problem, marks) {
+function finishTurn(turn, problem, stats) {
   if (problem) turn.foot.append(make("p", "problem", problem));
   const retry = () => { if (!running) run(turn); };
   const again = turn.text ? iconButton("again", "Refaire la réponse", retry) : button("Réessayer", retry);
   again.classList.add("again");
   if (turn.text) turn.foot.append(iconButton("copy", "Copier la réponse", (event) => copy(turn.text, event.currentTarget)));
   else again.classList.add("retry");
-  turn.foot.append(again);
-  if (marks.first) addStats(turn, marks);
+  const name = make("span", "", turn.model);
+  name.translate = false;
+  const meta = make("p", "meta");
+  meta.append(name);
+  // Espaces insécables : la ligne ne se coupe qu'après un point médian.
+  if (turn.text || turn.thought) meta.append(...stats.map((text) => `\u00a0· ${text.replaceAll(" ", "\u00a0")}`));
+  turn.foot.append(again, meta);
 }
 
 function setBusy(busy) {

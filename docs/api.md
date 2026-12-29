@@ -285,10 +285,9 @@ elle reste alors dans ce navigateur (`localStorage`) jusqu'à « Se déconnecter
 Ne cochez pas cette case sur un poste partagé. Chaque message renvoie toute la conversation au modèle : une longue
 discussion consomme donc de plus en plus de tokens par message.
 
-Sous chaque réponse, la vitesse de génération s'affiche en tokens par seconde.
-Cliquez dessus pour le détail : attente, réflexion, écriture,
-durée totale, modèle, tokens écrits, lus et déjà en mémoire (cache). Une réponse arrêtée en route
-n'a que ses durées : le serveur n'envoie les autres chiffres qu'à la fin.
+Sous chaque réponse : le modèle, la vitesse de génération, les tokens générés
+(réflexion comprise) et la durée totale. Une réponse arrêtée en route n'affiche que
+sa durée : le serveur n'envoie les autres chiffres qu'à la fin.
 
 ### Première requête de génération
 

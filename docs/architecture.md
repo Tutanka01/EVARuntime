@@ -2057,7 +2057,7 @@ build ni dépendance, servis tels quels par `_ChatFiles` (`main.py`).
   nœuds DOM avec `textContent`, jamais de HTML. Une image devient un lien, et seuls
   les liens `http(s)` sont cliquables. La CSP est celle de la console.
 - **Mesures sous la réponse** : `stats.js` lit `usage` et `timings` (llama-server) dans
-  le dernier événement du flux ; les durées sont chronométrées dans le navigateur,
+  le dernier événement du flux ; la durée est chronométrée dans le navigateur,
   donc file d'attente, chargement du modèle et réseau compris.
 - **Décor d'accueil** : `scene.js` calcule le monument sur le GPU du visiteur (WebGL2),
   jamais sur celui du serveur. L'heure locale place le soleil, le thème choisit le jour
