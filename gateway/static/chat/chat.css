@@ -248,8 +248,8 @@ th { font-weight: 600; }
 
 .foot { display: flex; flex-wrap: wrap; align-items: center; margin: 0.5rem 0 0 -0.5rem; color: var(--soft); font-size: 0.8125rem; }
 .turn:not([data-state="done"]) .foot { visibility: hidden; }
-.foot span { margin-left: 0.5rem; overflow-wrap: anywhere; }
 .foot svg { width: 1rem; height: 1rem; }
+.speed { display: flex; align-items: center; gap: 0.375rem; min-height: 2.25rem; padding-inline: 0.625rem; font-variant-numeric: tabular-nums; }
 .foot .retry { padding: 0.375rem 0.875rem; margin-left: 0.5rem; border: 1px solid var(--line); border-radius: 1.25rem; color: var(--ink); font-size: 0.875rem; }
 .problem { flex-basis: 100%; margin: 0 0 0.625rem 0.5rem; color: var(--ink); font-size: 0.9375rem; }
 .turn:not(:last-child) .again { display: none; }
@@ -308,11 +308,41 @@ progress::-webkit-progress-bar { background: var(--hover); }
 progress::-webkit-progress-value { border-radius: 1rem; background: var(--bar, var(--clay)); }
 progress::-moz-progress-bar { border-radius: 1rem; background: var(--bar, var(--clay)); }
 
+/* Mesures d'une réponse : la carte se pose au-dessus de son bouton, dessous s'il manque de place. */
+.stats {
+  --start: light-dark(#8c8c8c, #7d7d7d);
+  --think: light-dark(#8a6fc0, #9a80d0);
+  --write: light-dark(#b5654a, #c9785a);
+  width: min(21rem, calc(100vw - 2 * var(--gutter)));
+  padding: 1rem 1.25rem 1.125rem;
+  color: var(--soft);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.stats:popover-open { inset: auto 0 calc(var(--foot) + 7rem); margin-inline: auto; }
+@supports (position-area: top) {
+  .stats:popover-open { inset: auto; margin: 0.25rem var(--gutter) 0.25rem 0; position-area: top span-right; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
+}
+.stats p { margin: 0; overflow-wrap: anywhere; }
+.stats .head { display: flex; align-items: baseline; gap: 0.375rem; margin-top: 0.25rem; }
+.stats strong { color: var(--ink); font-size: 1.75rem; font-weight: 500; line-height: 1.2; letter-spacing: -0.02em; }
+.stats .total { margin-left: auto; white-space: nowrap; }
+.stats .bar { display: flex; gap: 2px; height: 0.25rem; margin-block: 0.875rem 0.75rem; }
+.bar i { flex: 1 1 0; min-width: 0.25rem; border-radius: 1rem; background: var(--part); }
+.stats .start { --part: var(--start); }
+.stats .think { --part: var(--think); }
+.stats .write { --part: var(--write); }
+.stats dl { display: flex; justify-content: space-between; gap: 1rem; margin: 0; }
+.stats dt { display: flex; align-items: center; gap: 0.375rem; }
+.stats dt::before { content: ""; width: 0.375rem; height: 0.375rem; border-radius: 50%; background: var(--part); }
+.stats dd { margin: 0; padding-left: 0.75rem; color: var(--ink); }
+.stats .tokens { margin-top: 0.875rem; padding-top: 0.75rem; border-top: 1px solid var(--line); text-wrap: balance; }
+
 #toast { left: 50%; bottom: calc(var(--foot) + 2rem); translate: -50%; padding: 0.25rem 0.375rem 0.25rem 1.125rem; border: 0; border-radius: 2rem; background: var(--ink); color: var(--ground); font-size: 0.9375rem; white-space: nowrap; }
 #toast button { padding: 0.375rem 0.75rem; border-radius: 2rem; font-weight: 600; }
 
 @media (hover: hover) and (pointer: fine) {
-  :is(.icon, #model-open, .code button, .more, #account summary, #signout, .retry):hover { background: var(--hover); color: var(--ink); }
+  :is(.icon, #model-open, .code button, .more, #account summary, #signout, .retry, .speed):hover { background: var(--hover); color: var(--ink); }
   .send:hover { opacity: 0.85; }
   summary:hover { color: var(--ink); }
   #models label:hover { background: var(--raised); }
@@ -323,7 +353,7 @@ progress::-moz-progress-bar { border-radius: 1rem; background: var(--bar, var(--
   .icon { width: 2.75rem; height: 2.75rem; }
   #signin .keep { min-height: 2.75rem; margin-top: 0.25rem; }
   #account-open::after { content: ""; position: absolute; inset: -0.375rem; }
-  .foot .retry, .code button, #account summary, #signout, #model-open { min-height: 2.75rem; }
+  .foot :is(.retry, .speed), .code button, #account summary, #signout, #model-open { min-height: 2.75rem; }
 }
 
 /* ── Le champ glisse du centre vers le bas au premier message ──────────────── */

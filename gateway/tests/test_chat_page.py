@@ -65,9 +65,10 @@ def test_page_sources_have_no_html_sink_nor_remote_resource():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node absent")
-def test_markdown_parser():
+@pytest.mark.parametrize("script", ["chat_markdown.test.mjs", "chat_stats.test.mjs"])
+def test_page_modules(script):
     result = subprocess.run(
-        ["node", "--test", str(Path(__file__).parent / "chat_markdown.test.mjs")],
+        ["node", "--test", str(Path(__file__).parent / script)],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
