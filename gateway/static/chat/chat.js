@@ -1,6 +1,6 @@
 /**
- * Discussion sans mémoire : tout vit dans cette page. La clé reste dans
- * `sessionStorage` (détruit avec l'onglet), la conversation dans `turns`.
+ * Discussion sans mémoire : la conversation ne vit que dans `turns`. La clé
+ * disparaît avec l'onglet, sauf si la personne demande à rester connectée.
  */
 import { render } from "./markdown.js";
 import { createScene } from "./scene.js";
@@ -14,13 +14,17 @@ const touch = matchMedia("(pointer: coarse)");
 const number = new Intl.NumberFormat("fr-FR");
 
 const store = {
-  get: (name) => { try { return sessionStorage.getItem(name); } catch { return null; } },
+  get: (name) => { try { return sessionStorage.getItem(name) ?? localStorage.getItem(name); } catch { return null; } },
   set: (name, value) => {
-    try { value === null ? sessionStorage.removeItem(name) : sessionStorage.setItem(name, value); } catch { /* stockage refusé */ }
+    try {
+      for (const place of [sessionStorage, localStorage]) place.removeItem(name);
+      if (value !== null) ($("keep").checked ? localStorage : sessionStorage).setItem(name, value);
+    } catch { /* stockage refusé */ }
   },
 };
 
 let key = store.get("eva_key");
+try { $("keep").checked = localStorage.getItem("eva_key") !== null; } catch { /* stockage refusé */ }
 let account = null;
 let model = store.get("eva_model");
 let turns = [];
@@ -209,7 +213,6 @@ $("signin").addEventListener("submit", async (event) => {
     checking = false;
   }
 });
-$("key").addEventListener("paste", () => setTimeout(() => $("signin").requestSubmit()));
 
 // ── Compte ───────────────────────────────────────────────────────────────────
 
@@ -566,5 +569,11 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && !r
 addEventListener("beforeunload", (event) => { if (turns.length) event.preventDefault(); });
 
 setBusy(false);
-if (key) enter().catch((error) => signOut(explain(error)));
+if (key) enter().catch((error) => {
+  if (error.status === 401) return signOut(explain(error));
+  // Service injoignable : la clé reste bonne, Entrée suffit pour réessayer.
+  $("key").value = key;
+  note(explain(error), true);
+  show("key");
+});
 else show("key");

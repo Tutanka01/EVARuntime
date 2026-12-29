@@ -279,9 +279,10 @@ limite à `0` signifie « sans limite ».
 clé API, choisissez un modèle, écrivez. Elle passe par `/v1/chat/completions`,
 donc avec vos limites et votre quota habituels.
 
-La page n'enregistre rien : la conversation disparaît avec l'onglet ou au
-rechargement, et la clé reste dans `sessionStorage` jusqu'à la fermeture de
-l'onglet. Chaque message renvoie toute la conversation au modèle : une longue
+La conversation disparaît avec l'onglet ou au rechargement. La clé est oubliée à
+la fermeture de l'onglet, sauf si vous cochez « Rester connecté sur cet appareil » :
+elle reste alors dans ce navigateur (`localStorage`) jusqu'à « Se déconnecter ».
+Ne cochez pas cette case sur un poste partagé. Chaque message renvoie toute la conversation au modèle : une longue
 discussion consomme donc de plus en plus de tokens par message.
 
 ### Première requête de génération

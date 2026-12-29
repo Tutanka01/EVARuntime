@@ -2048,7 +2048,8 @@ limités à `model`, `node` et un résultat technique, avec une borne stricte de
 build ni dépendance, servis tels quels par `_ChatFiles` (`main.py`).
 
 - **Sans mémoire** : la conversation ne vit que dans la page ; la clé API est dans
-  `sessionStorage`, comme le token de la console. Rien n'est ajouté côté serveur.
+  `sessionStorage`, comme le token de la console, ou dans `localStorage` si
+  l'utilisateur coche « Rester connecté ». Rien n'est ajouté côté serveur.
 - **Aucun accès propre** : la page appelle `/v1/me`, `/v1/models`, `/v1/capacity` et
   `/v1/chat/completions` avec la clé de l'utilisateur. Seuls les modèles qui
   déclarent `text_generation` sont proposés.
