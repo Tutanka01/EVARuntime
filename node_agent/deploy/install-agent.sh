@@ -5,7 +5,7 @@ IFS=$'\n\t'
 
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
 # Source de vérité UNIQUE et déclarative. `docs/deployment.md` §1 doit les lister
-# toutes, et `gateway/tests/test_deploy_required_commands.py` DÉRIVE la liste
+# toutes, et `gateway/tests/test_deploy_scripts.py` DÉRIVE la liste
 # attendue de ces tableaux au lieu de la recopier. Aucun `command -v <nom
 # littéral>` ne doit exister ailleurs dans ce script.
 #

@@ -298,7 +298,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evaruntime-smoke.XXXXXX")"
 chmod 700 "$TMP_DIR"
 : > "$TMP_DIR/curl.err"
 
-# Même nom que `bootstrap/first_token.py` et `database.SMOKE_USERNAME`.
+# Même nom que `database.SMOKE_USERNAME`.
 SMOKE_USER="evaruntime-smoke"
 IDENTITY_CLEANED=false
 CLEANUP_FAILED=false

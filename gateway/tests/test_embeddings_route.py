@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -120,6 +121,8 @@ class FakeModelManager:
         model = self.registry.get(model_id)
         if model is None:
             raise LookupError(f"Modèle '{model_id}' introuvable.")
+        if not model.enabled:
+            raise PermissionError(f"Modèle '{model_id}' désactivé (/admin/models/{model_id}).")
         return self.managers.setdefault(model_id, FakeServerManager(model))
 
 
@@ -156,15 +159,6 @@ def usage_rows(monkeypatch) -> list[dict]:
     monkeypatch.setattr(proxy.db, "log_usage", _record)
     monkeypatch.setattr(proxy, "fire_and_forget", _swallow)
     return rows
-
-
-@pytest.fixture
-def restore_http_client():
-    """Restaure le client partagé après injection d'un MockTransport."""
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
 
 
 @pytest.fixture
@@ -403,20 +397,66 @@ def test_embeddings_ignore_stream_et_ne_le_forwarde_pas(
 
 
 def test_embeddings_relaie_une_erreur_backend_en_enveloppe_openai(
-    authenticated_client, restore_http_client, usage_rows,
+    authenticated_client, restore_http_client, usage_rows, caplog,
 ):
     manager = FakeModelManager([FakeModel("embed-model", ("embeddings",))])
-    _capture_backend({"error": {"message": "pooling non configuré"}}, status_code=500)
+    _capture_backend(
+        {
+            "error": {
+                "message": "pooling non configuré /srv/models/secret.gguf",
+                "type": "invalid_request_error",
+                "code": "embedding_failed",
+            }
+        },
+        status_code=500,
+    )
     client = authenticated_client(manager)
 
-    response = client.post(
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = client.post(
+            "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
+        )
+
+    assert response.status_code == 500
+    assert "secret.gguf" not in response.text
+    assert response.json() == {
+        "error": {
+            "message": "Erreur du backend d'inférence.",
+            "type": "invalid_request_error",
+            "code": "embedding_failed",
+        }
+    }
+    assert len(usage_rows) == 1
+    assert usage_rows[0]["status_code"] == 500
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "pooling non configuré" in logged
+    assert usage_rows[0]["request_id"] in logged
+
+
+def test_embeddings_modele_desactive_meme_404_que_inconnu(
+    authenticated_client, restore_http_client, usage_rows,
+):
+    """
+    Oracle L0-08 : un modèle désactivé sans capability `embeddings` ne doit
+    pas produire 400 (qui révélerait son existence) mais le même 404 que
+    l'inconnu, sans mention des routes admin.
+    """
+    _capture_backend(_embedding_payload())
+    disabled_client = authenticated_client(FakeModelManager([
+        FakeModel("embed-model", ("chat",), enabled=False),
+    ]))
+    disabled = disabled_client.post(
+        "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
+    )
+    unknown_client = authenticated_client(FakeModelManager([]))
+    unknown = unknown_client.post(
         "/v1/embeddings", json={"model": "embed-model", "input": "coucou"}
     )
 
-    assert response.status_code == 500
-    assert response.json()["error"]["message"] == "pooling non configuré"
-    assert len(usage_rows) == 1
-    assert usage_rows[0]["status_code"] == 500
+    assert disabled.status_code == unknown.status_code == 404
+    assert disabled.content == unknown.content
+    assert disabled.json()["error"]["type"] == "model_not_found"
+    assert "/admin" not in disabled.text
 
 
 def test_embeddings_modele_inconnu_reste_un_404_model_not_found(
@@ -455,6 +495,7 @@ def test_retrieve_model_retourne_un_modele_active(authenticated_client):
         "created": 1704067200,
         "owned_by": "local-uppa",
         "description": "Embeddings maison",
+        "capabilities": ["embeddings"],
     }
 
 

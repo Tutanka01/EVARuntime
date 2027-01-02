@@ -56,7 +56,7 @@
 #     la taille du GGUF.
 #   Avant de passer un modèle à `enabled: true`, vérifier la table
 #   « modèle → RAM hôte requise → VRAM requise » de docs/deployment.md §15.
-#   Le test gateway/tests/test_deploy_memory_profiles.py échoue si un modèle
+#   Le test gateway/tests/test_deploy_ops.py échoue si un modèle
 #   activé dépasse ce que les limites systemd autorisent.
 
 models:
@@ -65,8 +65,7 @@ models:
     description: "Llama 3.3 70B Instruct, quantisé Q4_K_M — modèle principal UPPA (L40S 48 GB)"
     vram_gb: 42.0
     # Une installation neuve ne doit jamais annoncer prêt un GGUF absent.
-    # Activer après téléchargement manuel ou laisser bootstrap-apply le faire
-    # provisoirement, puis définitivement après la preuve du premier token.
+    # Activer après téléchargement manuel, une fois le modèle disponible.
     enabled: false
     capabilities:
       - text_generation
@@ -98,7 +97,7 @@ models:
     # Pour l'activer : hôte avec >= 320 GB de RAM (working set ~236 GB sous
     # MemoryHigh=80 %) et ~250 GB de NVMe rapide, puis
     # `enabled: true` + mise à jour de la table docs/deployment.md §15 et du
-    # profil dans gateway/tests/test_deploy_memory_profiles.py.
+    # profil dans gateway/tests/test_deploy_ops.py.
     enabled: false
     load_timeout_seconds: 600  # 248 GB depuis NVMe — chargement ~5-10 min selon le stockage
     capabilities:

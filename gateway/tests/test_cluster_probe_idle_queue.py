@@ -73,25 +73,6 @@ class IdleModelDef(FakeModelDef):
         return d
 
 
-@pytest.fixture
-def events():
-    """Capture le journal `model_events` (le puits d'origine est restauré)."""
-    captured: list = []
-    previous = model_events._sink
-    model_events.set_sink(captured.append)
-    try:
-        yield captured
-    finally:
-        model_events.set_sink(previous)
-
-
-@pytest.fixture
-def queue_settings(monkeypatch):
-    monkeypatch.setattr(settings, "capacity_queue_enabled", True)
-    monkeypatch.setattr(settings, "capacity_queue_timeout_seconds", 5)
-    monkeypatch.setattr(settings, "capacity_queue_max_waiters", 10)
-
-
 # ── CLU-007 : sonde du plan de données ────────────────────────────────────────
 
 class TestDataPlaneProbe:

@@ -18,9 +18,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.datastructures import URL, Headers, MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import database as db
@@ -50,9 +53,10 @@ from proxy import (
     models_response,
     proxy_request,
 )
-from rate_limiter import check_rate_limit
+from rate_limiter import check_rate_limit, in_flight_tokens
 from readiness import caller_is_privileged, evaluate_readiness
 from request_context import REQUEST_ID_HEADER, resolve_request_id, set_request_id
+from schemas import AccountResponse
 from telemetry_collector import collector as telemetry_collector
 from version import VERSION
 
@@ -731,6 +735,28 @@ async def dashboard_ui_asset(asset_path: str):
     )
 
 
+class _ChatFiles(StaticFiles):
+    """
+    Page de discussion `/chat/` : fichiers statiques, sans donnée ni secret.
+
+    Servie sans authentification comme la console : c'est la clé API saisie dans
+    la page qui ouvre `/v1/*`. `no-cache` impose une revalidation (ETag) : les
+    noms de fichiers ne sont pas hachés.
+    """
+
+    async def get_response(self, path: str, scope: Scope):
+        response = await super().get_response(path, scope)
+        response.headers.update({**_DASHBOARD_SECURITY_HEADERS, "Cache-Control": "no-cache"})
+        return response
+
+
+# `check_dir=False` : un bundle absent rend la page indisponible, pas l'API.
+app.mount(
+    "/chat",
+    _ChatFiles(directory=Path(__file__).parent / "static" / "chat", html=True, check_dir=False),
+)
+
+
 @app.get("/health", include_in_schema=False)
 async def health(request: Request):
     """
@@ -813,6 +839,25 @@ async def retrieve_model(model_id: str, user: dict = Depends(get_current_user)):
     de capture d'un sous-chemin.
     """
     return model_response(model_manager, model_id)
+
+
+@app.get("/v1/me", response_model=AccountResponse)
+async def current_account(user: dict = Depends(get_current_user)) -> dict:
+    """
+    Compte du porteur de la clé : ses limites et sa consommation, rien d'autre.
+
+    `used_30d` suit la même règle que le contrôle de quota (`check_rate_limit`) :
+    tokens écrits sur 30 jours glissants, plus ceux des requêtes en vol. L'appel
+    ne consomme pas la limite de débit.
+    """
+    user_id = user["user_id"]
+    return {
+        "object": "account",
+        "username": user["username"],
+        "rpm_limit": user["rpm_limit"],
+        "monthly_token_limit": user["monthly_token_limit"] or 0,
+        "used_30d": await db.tokens_used_for_quota(user_id) + in_flight_tokens(user_id),
+    }
 
 
 @app.get("/v1/capacity")
@@ -950,6 +995,42 @@ async def embeddings(
 
 
 # ── Gestionnaire d'erreurs global ────────────────────────────────────────────
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_envelope_handler(request: Request, exc: StarletteHTTPException):
+    """
+    Enveloppe OpenAI `{"error": ...}` pour les HTTPException qui portent déjà
+    ce détail (auth, rate limit) et pour les 404/405 de route sous `/v1`. Les
+    autres (`/admin`, 404 de route hors `/v1`) gardent le contrat FastAPI par
+    défaut `{"detail": ...}`.
+    """
+    if isinstance(exc.detail, dict) and "error" in exc.detail:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+            headers=exc.headers,
+        )
+    if exc.status_code in (404, 405) and (
+        request.url.path == "/v1" or request.url.path.startswith("/v1/")
+    ):
+        message = (
+            "Route inconnue."
+            if exc.status_code == 404
+            else "Méthode HTTP non autorisée pour cette route."
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "code": str(exc.status_code),
+                }
+            },
+            headers=exc.headers,
+        )
+    return await http_exception_handler(request, exc)
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):

@@ -3,8 +3,7 @@ Un seul verdict GPU : runtime, doctor et inventaire bootstrap concordent.
 
 Il existait trois analyseurs de la sortie `nvidia-smi` et trois résolveurs de
 `CUDA_VISIBLE_DEVICES` (sonde d'admission `gpu_inventory`, `doctor`,
-`bootstrap.inventory`), plus une analyse en ligne dans l'attestation de
-calibration (`bootstrap.production`). Ils divergeaient sur les mêmes GPU :
+`bootstrap.inventory`). Ils divergeaient sur les mêmes GPU :
 `0,,1` passait doctor alors que la sonde d'admission le refusait, `-1` était
 « inconnu » pour doctor et l'inventaire mais « aucun GPU » pour le runtime,
 `0,7,1` exposait [0, 1] pour doctor contre [0] pour CUDA.
@@ -24,9 +23,7 @@ import pytest
 
 import doctor
 import gpu_inventory
-from bootstrap import calibration as cal
 from bootstrap import inventory
-from bootstrap import production as prod
 
 # Requête runtime (8 champs) : index, uuid, name, used, total, driver, cap, mig.
 FAKE_CSV = (
@@ -200,58 +197,3 @@ def test_doctor_zero_virgule_virgule_un_ne_passe_plus(fake_nvidia_smi):
     assert "élément vide" in result.message
 
 
-# ── Attestation de calibration (bootstrap.production) ────────────────────────
-
-def _attest(monkeypatch, tmp_path, csv: str, plan_uuids: tuple[str, ...]):
-    probes = prod.LlamaServerCalibrationProbes(
-        binary=tmp_path / "llama-server", targets={}, port=19091,
-        load_timeout_seconds=30, visible_gpu_uuids=plan_uuids,
-    )
-    identity = cal.CalibrationIdentity(
-        model_id="model",
-        runtime_version="b6042",
-        hardware_fingerprint=cal.hardware_fingerprint([{
-            "name": "NVIDIA L40S", "vram_total_mib": 46068,
-            "driver_version": "550.54.15", "compute_cap": "8.9",
-        }]),
-        params_fingerprint=cal.CalibrationParams(ctx_size=4096).fingerprint(),
-    )
-    seen: list[tuple[str, ...]] = []
-
-    async def version_ok(_binary):
-        return SimpleNamespace(build=6042)
-
-    async def inventory(command, *, timeout):
-        seen.append(tuple(command))
-        return 0, csv, ""
-
-    monkeypatch.setattr(prod, "probe_llama_version", version_ok)
-    monkeypatch.setattr(prod, "_subprocess_output", inventory)
-    asyncio.run(probes.validate_environment(identity))
-    return seen
-
-
-def test_attestation_utilise_la_requete_et_le_resolveur_du_runtime(monkeypatch, tmp_path):
-    seen = _attest(monkeypatch, tmp_path, FAKE_CSV, ("GPU-bbbb1111",))
-    assert seen == [(
-        "nvidia-smi", gpu_inventory.NVIDIA_SMI_QUERY, gpu_inventory.NVIDIA_SMI_FORMAT,
-    )]
-
-
-def test_attestation_refuse_un_uuid_du_plan_absent(monkeypatch, tmp_path):
-    with pytest.raises(cal.CalibrationError, match="UUID GPU visibles différents du plan"):
-        _attest(monkeypatch, tmp_path, FAKE_CSV, ("GPU-bbbb1111", "GPU-absent"))
-
-
-def test_attestation_refuse_un_gpu_du_plan_en_mode_mig(monkeypatch, tmp_path):
-    mig = FAKE_CSV.replace(
-        "1, GPU-bbbb1111, NVIDIA L40S, 2000, 46068, 550.54.15, 8.9, [N/A]",
-        "1, GPU-bbbb1111, NVIDIA L40S, 2000, 46068, 550.54.15, 8.9, Enabled",
-    )
-    with pytest.raises(cal.CalibrationError, match="mig_unsupported"):
-        _attest(monkeypatch, tmp_path, mig, ("GPU-bbbb1111",))
-
-
-def test_attestation_refuse_une_sortie_partiellement_illisible(monkeypatch, tmp_path):
-    with pytest.raises(cal.CalibrationError, match="illisible"):
-        _attest(monkeypatch, tmp_path, FAKE_CSV + "ligne, tronquee\n", ("GPU-bbbb1111",))

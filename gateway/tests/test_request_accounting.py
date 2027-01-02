@@ -289,7 +289,7 @@ def _no_placement() -> RuntimeError:
     ("exc", "reason", "status"),
     [
         (LookupError("inconnu"), "model_unknown", 404),
-        (PermissionError("désactivé"), "model_disabled", 403),
+        (PermissionError("désactivé"), "model_disabled", 404),
         (CapacityQueueFull("pleine"), "queue_full", 503),
         (CapacityQueueTimeout("trop long"), "queue_timeout", 503),
         (ModelReservedError("mesure"), "model_reserved", 503),
@@ -306,6 +306,43 @@ async def test_load_refusals(env, exc, reason, status, stream):
         response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
     assert response.status_code == status
     assert await env.refusals() == [(reason, status, MODEL, "chat", env.user_id, 1)]
+    assert await env.usage() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (CHAT, {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/embeddings", {"model": MODEL, "input": "x"}),
+    ],
+)
+async def test_unknown_and_disabled_models_share_generic_404(env, path, payload):
+    """
+    Oracle L0-08 : inconnu et désactivé renvoient des octets identiques, sans
+    révéler la route admin ni l'existence du modèle désactivé.
+    """
+    unknown_manager = Manager(LookupError("introuvable (/admin/models/x)"))
+    unknown_manager.registry.models.clear()
+    async with env.serve(unknown_manager) as client:
+        unknown = await client.post(path, json=payload, headers=env.headers)
+
+    disabled_manager = Manager(PermissionError("désactivé (/admin/models/x)"))
+    disabled_manager.registry.models[MODEL].enabled = False
+    disabled_manager.registry.models[MODEL].capabilities = ("chat",)
+    async with env.serve(disabled_manager) as client:
+        disabled = await client.post(path, json=payload, headers=env.headers)
+
+    assert unknown.status_code == disabled.status_code == 404
+    assert unknown.content == disabled.content
+    assert unknown.json() == {
+        "error": {
+            "message": f"Modèle '{MODEL}' introuvable ou désactivé.",
+            "type": "model_not_found",
+            "code": "404",
+        }
+    }
+    assert "/admin" not in unknown.text
     assert await env.usage() == [] and _idle()
 
 
@@ -374,6 +411,24 @@ def _dead_then(handler):
     return _handle
 
 
+def _resetting_then(handler):
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 9001:
+            raise httpx.ReadError("coupé", request=request)
+        return handler(request)
+    return _handle
+
+
+def _mixed_retry_then(handler):
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 9001:
+            raise httpx.ReadError("coupé", request=request)
+        if request.url.port == 9002:
+            raise httpx.ConnectError("refusé", request=request)
+        return handler(request)
+    return _handle
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_cluster_retry_failure_is_usage_not_refusal(env, monkeypatch, stream):
@@ -385,6 +440,41 @@ async def test_cluster_retry_failure_is_usage_not_refusal(env, monkeypatch, stre
     assert response.status_code == 503
     [row] = await env.usage()
     assert (row["status_code"], row["node"]) == (503, "node-a")
+    assert (row["prompt_tokens"], row["usage_estimated"]) == (0, 0)
+    assert await env.refusals() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cluster_retry_failure_after_dispatch_keeps_prompt_estimate(env, monkeypatch, stream):
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    env.backend(_resetting_then(lambda request: httpx.Response(200, json=_reply())))
+    manager = Manager(Handle("node-a", 9001), CapacityQueueFull("pleine"))
+    async with env.serve(manager) as client:
+        response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
+    assert response.status_code == 503
+    [row] = await env.usage()
+    assert (row["status_code"], row["node"]) == (503, "node-a")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 0)
+    assert row["usage_estimated"] == 1
+    assert await env.refusals() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cluster_retry_pre_dispatch_failure_keeps_prior_prompt_charge(
+    env, monkeypatch, stream
+):
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    env.backend(_mixed_retry_then(lambda request: httpx.Response(200, json=_reply())))
+    manager = Manager(Handle("node-a", 9001), Handle("node-b", 9002))
+    async with env.serve(manager) as client:
+        response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
+    assert response.status_code == 502
+    [row] = await env.usage()
+    assert (row["status_code"], row["node"]) == (502, "node-b")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 0)
+    assert row["usage_estimated"] == 1
     assert await env.refusals() == [] and _idle()
 
 
@@ -402,16 +492,99 @@ async def test_cluster_retry_success_records_the_serving_node(env, monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_cluster_retry_after_dispatch_success_counts_only_once(
+    env, monkeypatch, stream
+):
+    """ReadError après envoi puis 200 sur l'autre nœud : seule la réponse compte."""
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if stream:
+            return httpx.Response(200, content=_llama_stream(1, "stop"))
+        return httpx.Response(200, json=_reply())
+
+    env.backend(_resetting_then(handler))
+    manager = Manager(Handle("node-a", 9001), Handle("node-b", 9002))
+    async with env.serve(manager) as client:
+        response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
+    assert response.status_code == 200
+    [row] = await env.usage()
+    assert (row["status_code"], row["node"]) == (200, "node-b")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (
+        (2, 9) if stream else (3, 4)
+    )
+    assert row["usage_estimated"] == 0
+    assert await env.refusals() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cluster_retry_json_error_keeps_prior_prompt_charge(
+    env, monkeypatch, stream
+):
+    """ReadError après envoi puis 400 JSON sans usage : la 1re tentative reste due."""
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    env.backend(_resetting_then(
+        lambda request: httpx.Response(400, json={"error": {"message": "contexte"}})
+    ))
+    manager = Manager(Handle("node-a", 9001), Handle("node-b", 9002))
+    async with env.serve(manager) as client:
+        response = await client.post(CHAT, json=_chat(stream=stream), headers=env.headers)
+    assert response.status_code == 400
+    [row] = await env.usage()
+    assert (row["status_code"], row["node"]) == (400, "node-b")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 0)
+    assert row["usage_estimated"] == 1
+    assert await env.refusals() == [] and _idle()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("backend", "status"),
+    ("payload", "expected"),
     [
-        (httpx.Response(400, json={"error": {"message": "contexte"}}), 400),
-        (httpx.Response(500, content=b"pas du json"), 502),
-        (httpx.ConnectError("refusé"), 502),
-        (httpx.ReadTimeout("lent"), 504),
+        (
+            {"error": {"message": "contexte"},
+             "usage": {"prompt_tokens": 4, "completion_tokens": 2}},
+            (4, 2),
+        ),
+        (
+            {"error": {"message": "contexte"},
+             "tokens_evaluated": 6, "tokens_predicted": 1},
+            (6, 1),
+        ),
     ],
 )
-async def test_backend_errors_are_usage_not_refusals(env, backend, status, stream):
+async def test_cluster_retry_json_error_reads_reported_counters(
+    env, monkeypatch, payload, expected
+):
+    """Erreur JSON avec compteurs après retry : les chiffres rapportés gagnent."""
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    env.backend(_resetting_then(lambda request: httpx.Response(400, json=payload)))
+    manager = Manager(Handle("node-a", 9001), Handle("node-b", 9002))
+    async with env.serve(manager) as client:
+        response = await client.post(CHAT, json=_chat(stream=True), headers=env.headers)
+    assert response.status_code == 400
+    [row] = await env.usage()
+    assert (row["status_code"], row["node"]) == (400, "node-b")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == expected
+    assert row["usage_estimated"] == 0
+    assert await env.refusals() == [] and _idle()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("backend", "status", "tokens", "estimated"),
+    [
+        (httpx.Response(400, json={"error": {"message": "contexte"}}), 400, 0, 0),
+        (httpx.Response(500, content=b"pas du json"), 502, 1, 1),
+        (httpx.ConnectError("refusé"), 502, 0, 0),
+        (httpx.ReadTimeout("lent"), 504, 1, 1),
+    ],
+)
+async def test_backend_errors_are_usage_not_refusals(
+    env, backend, status, tokens, estimated, stream
+):
     def handler(request: httpx.Request) -> httpx.Response:
         if isinstance(backend, Exception):
             raise backend
@@ -423,6 +596,8 @@ async def test_backend_errors_are_usage_not_refusals(env, backend, status, strea
     assert response.status_code == status
     [row] = await env.usage()
     assert (row["status_code"], row["finish_reason"], row["stream"]) == (status, None, int(stream))
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (tokens, 0)
+    assert row["usage_estimated"] == estimated
     assert row["admission_ms"] is not None and row["node"] == "local"
     assert await env.refusals() == [] and _idle()
 
@@ -585,6 +760,7 @@ async def test_stream_finish_reason_without_decoding_every_token(env, monkeypatc
     [row] = await env.usage()
     assert (row["finish_reason"], row["stream"], row["status_code"]) == (finish, 1, 200)
     assert (row["draft_tokens"], row["draft_accepted"], row["completion_tokens"]) == (8, 5, 9)
+    assert row["usage_estimated"] == 0
     assert _idle()
 
 
@@ -681,7 +857,10 @@ async def test_stream_counts_until_its_last_byte(env, error, status):
     except ValueError:
         assert status == 500
     assert _counts() == (0, 0) and handle.pins == 0
-    assert [row["status_code"] for row in await env.usage()] == [status]
+    [row] = await env.usage()
+    assert row["status_code"] == status
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 1)
+    assert row["usage_estimated"] == 1
     assert await env.refusals() == []
 
 
@@ -692,7 +871,10 @@ async def test_stream_closed_by_the_client(env):
     await anext(response.body_iterator)
     await response.body_iterator.aclose()
     assert _counts() == (0, 0)
-    assert [row["status_code"] for row in await env.usage()] == [499]
+    [row] = await env.usage()
+    assert row["status_code"] == 499
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 1)
+    assert row["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
@@ -708,7 +890,8 @@ async def test_stream_never_started_is_released_and_logged_once(env, monkeypatch
     assert _counts() == (1, 1)
     await asyncio.sleep(0.15)
     [row] = await env.usage()
-    assert (row["status_code"], row["endpoint"], row["total_tokens"]) == (499, "chat", 0)
+    assert (row["status_code"], row["endpoint"], row["total_tokens"]) == (499, "chat", 1)
+    assert row["usage_estimated"] == 1
     assert upstream.closed and handle.pins == 0 and _idle()
 
     # Démarrage tardif, après le garde : aucune seconde ligne, aucun décompte de trop.
@@ -837,7 +1020,10 @@ async def test_real_uvicorn_stream_disconnect(env, http):
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
         assert _counts() == (0, 0) and handle.pins == 0
-        assert [row["status_code"] for row in await env.usage()] == [499]
+        [row] = await env.usage()
+        assert row["status_code"] == 499
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (1, 1)
+        assert row["usage_estimated"] == 1
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, 10)

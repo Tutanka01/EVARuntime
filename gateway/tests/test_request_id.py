@@ -41,11 +41,6 @@ from request_context import (
 )
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 # ── Validation de l'en-tête entrant ──────────────────────────────────────────
 
 @pytest.mark.parametrize(
@@ -249,14 +244,6 @@ class _FakeRequest:
 
     async def body(self) -> bytes:
         return self._body
-
-
-@pytest.fixture
-def restore_http_client():
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
 
 
 @pytest.mark.anyio

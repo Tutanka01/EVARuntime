@@ -157,9 +157,8 @@ sudo evaruntime setup
 
 Limites : proxy HTTP seulement (`http://`, pas `https://` ni SOCKS), sans
 identifiants — une valeur inutilisable arrête la commande et le dit, sans
-l'afficher. `bootstrap-apply` ne passe pas encore par le proxy. En service, la
-gateway ne l'emploie que pour le bouton Hugging Face de la console
-(`/admin/hub/*`) ; ses autres appels restent internes.
+l'afficher. En service, la gateway ne l'emploie que pour le bouton Hugging Face
+de la console (`/admin/hub/*`) ; ses autres appels restent internes.
 
 ### Ce que vous obtenez
 
@@ -1260,7 +1259,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 Les préflights refusent de continuer si l'une de ces commandes manque. La liste
 est **exhaustive** et **tenue à jour mécaniquement** : chaque script déclare ses
 dépendances dans un tableau bash unique (`INSTALL_REQUIRED_COMMANDS`,
-`AGENT_REQUIRED_COMMANDS`, …) et `gateway/tests/test_deploy_required_commands.py`
+`AGENT_REQUIRED_COMMANDS`, …) et `gateway/tests/test_deploy_scripts.py`
 dérive de ces tableaux la liste qui doit figurer ci-dessous. Une dépendance
 ajoutée à un script sans être documentée ici fait échouer la CI.
 
@@ -1312,78 +1311,27 @@ python3 --version   # doit afficher 3.11 ou supérieur
 sudo apt install python3.11 python3.11-venv python3.11-dev
 ```
 
-### Planifier avant d'installer
+### Installation du socle
 
-`evaruntime setup` est le parcours court : runtime épinglé par EVARuntime,
-modèle du catalogue, premier token prouvé, sans plan à relire. Les trois couches
-ci-dessous restent la voie où vous épinglez et relisez tout vous-même (matrice
-runtime, calibration, seuil TTFT). Elles sont volontairement séparées ; deux
-écrivent, mais pas au même moment ni avec la même autorité :
+`install.sh` est la seule voie supportée pour poser le **service** : utilisateur
+système, venv, systemd, secrets et commande `evaruntime`. Il accepte une machine
+neuve sans `llama-server` : `/health` et l'administration démarrent, tandis que
+`/ready` reste rouge tant que le runtime et un modèle n'ont pas été prouvés. Le
+registre livré est vide (`models: []`).
 
-| Couche | Commande | Privilèges | Effet sur l'hôte |
-|---|---|---|---|
-| Planification | `evaruntime bootstrap-plan` | lecture seule | **aucun** — produit un document |
-| Installation du socle | `bash gateway/deploy/install.sh` | `root` | utilisateur système, venv, systemd, secrets, commande `evaruntime` (nginx avec `--nginx`) |
-| Application relue | `evaruntime bootstrap-apply … --apply` | `root` sur le parcours supporté | runtime, modèles, registre, preuves et raccord de l'EnvironmentFile |
-
-`install.sh` reste la seule voie supportée pour poser le **service**. Sur une
-machine neuve il accepte que `llama-server` soit encore absent : `/health` et
-les routes d'administration démarrent, tandis que `/ready` reste honnêtement
-rouge jusqu'à l'application du plan. `bootstrap-apply` pose ensuite le runtime
-sous `/opt/llama.cpp/current/llama-server`, télécharge le modèle, le calibre et
-prouve le premier token à travers le chemin public.
-
-`bootstrap-plan` inventorie l'hôte, résout quel `llama-server` conviendrait,
-filtre le catalogue de modèles approuvés et rend cette séquence — **sans rien
-télécharger, compiler ni écrire**. Le seul sous-processus qu'il puisse lancer
-est `llama-server --version`, et seulement si on lui fournit `--llama-bin`.
-
-L'intérêt pratique : le plan se lit, se discute et se colle dans un ticket avant
-qu'une machine ne soit touchée, et il dit *pourquoi* chaque choix a été fait —
-là où un installeur ne dit que ce qu'il a fait.
+Une fois le service en place, `evaruntime setup` est le parcours court : il pose
+le `llama-server` officiel épinglé (compilation locale proposée si le binaire
+officiel ne tourne pas sur l'hôte), télécharge un modèle du catalogue approuvé,
+vérifie son empreinte, prouve le premier token puis l'active. Le modèle peut
+aussi venir d'un dépôt Hugging Face public (`org/nom[:quantisation]`).
+`evaruntime models pull` fait le même parcours pour un modèle supplémentaire,
+sans redémarrer le service.
 
 ```bash
-# Sur l'hôte cible, après installation du socle (§4). La planification ne fait
-# que lire ; `evaruntime` passe par sudo pour lire la configuration du service.
-sudo evaruntime bootstrap-plan --models-dir /models
+sudo evaruntime setup
+# ou, pour un modèle précis :
+sudo evaruntime setup --model qwen2.5-0.5b-instruct-q4_k_m
 ```
-
-Sans `--pin-version`/`--pin-commit`, le plan sort **bloqué** et ne propose aucune
-étape : le planificateur refuse d'inventer un numéro de build. Référence complète
-des options et des exit codes :
-[guide administrateur, section 9](admin.md#9-planificateur-damorçage--bootstrap-plan).
-
-Épingler la version ne suffit pas à rendre le plan **applicable** : la matrice
-d'artefacts livrée avec EVARuntime ne porte aucune empreinte et aucune URL
-d'archive, de sorte que seule la voie du build local y est éligible. Pour que
-`bootstrap-apply` installe réellement un runtime, fournissez votre propre matrice
-avec `--runtime-variants`, à partir du modèle commenté installé avec le service :
-
-```bash
-sudo install -d -m 0755 /etc/evaruntime
-sudo install -m 0644 \
-  /opt/llm-gateway/deploy/runtime-variants.yaml.example \
-  /etc/evaruntime/runtime-variants.yaml
-sudoedit /etc/evaruntime/runtime-variants.yaml
-# relever les vraies empreintes — le fichier refuse de se charger tant que les
-# marqueurs REMPLACER y figurent
-sudo evaruntime bootstrap-plan --json --strict \
-    --pin-version b6210 --pin-commit <sha_git> --min-build 6120 \
-    --runtime-variants /etc/evaruntime/runtime-variants.yaml \
-    --models-dir /models > /tmp/plan.json
-```
-
-Le fichier **remplace** la matrice livrée : redéclarez-y la variante
-`local-build` si vous voulez conserver cette voie. Champs, contrôles et méthode
-de relevé : [guide administrateur, section 9](admin.md#épingler-son-runtime----runtime-variants).
-
-Si `--models-dir` contient déjà les GGUF du catalogue et qu'un manifeste de
-provenance les atteste, le plan **ne propose pas de les retélécharger** : l'étape
-`download_model` disparaît, le volume annoncé est décompté, et seule la
-vérification d'empreinte subsiste. Un fichier présent dont la **taille** diffère
-de celle épinglée bloque le plan au lieu d'être écrasé. Le détail des trois cas —
-et pourquoi le plan n'a jamais à hacher les fichiers pour conclure — est dans le
-[guide administrateur, section 9](admin.md#artefacts-déjà-présents-sur-lhôte).
 
 Les sections 2 et 3 qui suivent décrivent la procédure manuelle de secours
 (compilation de llama.cpp, téléchargement des GGUF). Le parcours de production
@@ -1435,7 +1383,7 @@ cmake -S . -B build -G Ninja \
 
 cmake --build build --target llama-server --parallel "$(nproc)"
 
-# Publier une release immuable derrière le même lien que bootstrap-apply.
+# Publier une release immuable sous le lien canonique `current`.
 RELEASE="manual-$(git rev-parse --short HEAD)"
 sudo install -d -m 0755 "/opt/llama.cpp/releases/$RELEASE"
 sudo install -m 0755 build/bin/llama-server \
@@ -1453,14 +1401,14 @@ sudo mv -Tf /opt/llama.cpp/.current-new /opt/llama.cpp/current
 > CUDA plus récent, définissez `CUDACXX` vers son `nvcc`, puis reconfigurez.
 >
 > La voie manuelle ne fabrique pas le manifeste de provenance de
-> `bootstrap-apply`. Elle exige donc une attestation et une mise à jour manuelles
-> de `LLAMA_SERVER_MIN_BUILD` avant production.
+> `evaruntime runtime install`. Elle exige donc une attestation et une mise à jour
+> manuelles de `LLAMA_SERVER_MIN_BUILD` avant production.
 
 ---
 
 ## 3. Téléchargement des modèles
 
-Pour un modèle du [catalogue approuvé](#catalogue-de-modèles-approuvés-amorçage),
+Pour un modèle du [catalogue approuvé](#catalogue-de-modèles-approuvés),
 `sudo evaruntime models pull <ID>` fait tout : licence, téléchargement à
 révision figée et SHA-256 vérifié, enregistrement désactivé, premier token
 prouvé, activation (`eva models list` pour choisir). La même commande accepte
@@ -1557,11 +1505,11 @@ Le `mmproj_path` est déclaré dans `models.yaml` — voir section 6 pour la str
 > « modèle → RAM hôte requise → VRAM requise » de
 > [§15](#15-durcissement-systemd-et-profils-mémoire).
 
-### Catalogue de modèles approuvés (amorçage)
+### Catalogue de modèles approuvés
 
-Les téléchargements ci-dessus sont manuels et libres. Le planificateur
-d'amorçage, lui, ne propose que ce qui figure dans un **catalogue de modèles
-approuvés** : `gateway/bootstrap/catalog.yaml`.
+Les téléchargements ci-dessus sont manuels et libres. `evaruntime setup` et
+`evaruntime models pull` ne proposent que ce qui figure dans un **catalogue de
+modèles approuvés** : `gateway/bootstrap/catalog.yaml`.
 
 Ce fichier **n'est pas le registre opérationnel**. `models.yaml` décrit ce que
 *cette* installation sert, avec des chemins locaux et des `vram_gb` calibrés ; le
@@ -1588,8 +1536,8 @@ l'identifiant n'est pas connu du chargeur fait **échouer le chargement** : on n
 devine pas une licence.
 
 **Règle fail-closed.** Une entrée dont la révision ou l'un des SHA-256 vaut `null`
-est chargée, listée et visible — mais marquée `pending` et **écartée de toute
-planification de téléchargement**, avec un constat bloquant qui dit comment
+est chargée, listée et visible — mais marquée `pending` et **écartée de tout
+téléchargement**, avec un constat bloquant qui dit comment
 l'épingler. L'entrée reste dans le catalogue à dessein : la faire disparaître
 priverait l'opérateur de l'information qui lui permet de la corriger. Une entrée
 bloquée est un désagrément ; un SHA inventé transforme la vérification
@@ -1628,9 +1576,9 @@ une série de shards incomplète ou non contiguë, et un `mmproj` manquant quand
 runtime le déclare nécessaire.
 
 Enfin, les valeurs de `resources` ne doivent jamais être recopiées telles quelles
-dans le `vram_gb` du registre : ce sont des estimations, que seule une
-calibration par chargement réel remplace par des pics observés — voir
-[Estimé contre mesuré](architecture.md#estimé-contre-mesuré).
+dans le `vram_gb` du registre : ce sont des estimations, et le `vram_gb`
+enregistré à l'installation est recalculé sur l'en-tête du GGUF vérifié
+(`quickstart.refine_estimate`).
 
 ---
 
@@ -1771,99 +1719,38 @@ empreinte d'exemple.
    `/health` répond avant les artefacts ; `/ready` reste non prêt tant que le
    runtime et un modèle n'ont pas été prouvés.
 
-2. Épingler l'archive runtime et produire un plan strict :
+2. Poser le runtime épinglé, le modèle et prouver le premier token :
 
    ```bash
-   sudo install -d -m 0755 /etc/evaruntime
-   sudo install -m 0644 \
-     /opt/llm-gateway/deploy/runtime-variants.yaml.example \
-     /etc/evaruntime/runtime-variants.yaml
-   sudoedit /etc/evaruntime/runtime-variants.yaml
-
-   sudo evaruntime bootstrap-plan --json --strict \
-     --pin-version <bNNNNN> \
-     --pin-commit <sha_git_du_tag> \
-     --min-build <premier_build_corrige> \
-     --runtime-variants /etc/evaruntime/runtime-variants.yaml \
-     --models-dir /models \
-     --model qwen2.5-0.5b-instruct-q4_k_m \
-     > /tmp/evaruntime-plan.json
+   sudo evaruntime setup --model qwen2.5-0.5b-instruct-q4_k_m
    ```
 
-   Le code attendu est `0`. Un code `1`, `2`, `3` ou `4` doit être traité avant
-   l'application ; avec `--strict`, un avertissement n'est pas accepté comme
-   dette implicite de production.
+   `eva setup` pose le `llama-server` officiel épinglé (taille et SHA-256
+   vérifiés, compilation locale proposée si le binaire officiel ne tourne pas
+   sur l'hôte), télécharge le modèle du catalogue approuvé, le prouve par un
+   premier token puis l'active. Pour ajouter un autre modèle,
+   `sudo evaruntime models pull <ID>` suit le même parcours sans redémarrer le
+   service.
 
 3. Configurer TLS et nginx ([§7](#7-certificat-tls),
    [§8](#8-configuration-nginx) : relancer `install.sh --mode local --nginx`),
-   puis vérifier le mono-worker déjà démarré :
+   puis vérifier le service déjà démarré :
 
    ```bash
    sudo evaruntime status
    curl -fsS http://127.0.0.1:8000/health
    ```
 
-   À ce stade, un `/ready` non-200 est normal : le lien runtime et les GGUF ne
-   sont pas encore publiés.
-
-4. Déclarer une seule fois les arguments relus, simuler, puis appliquer :
+4. Revalider avant de prononcer la production :
 
    ```bash
-   BOOTSTRAP_ARGS=(
-     --allowed-root /opt/llama.cpp
-     --allowed-root /models
-     --allowed-root /var/lib/llm-gateway
-     --allowed-root /etc/llm-gateway
-     --models-dir /models
-     --registry /var/lib/llm-gateway/models.yaml
-     --runtime-root /opt/llama.cpp
-     --calibration-report-dir /var/lib/llm-gateway/calibration
-     --base-url https://<fqdn-production>
-     --admin-url http://127.0.0.1:8000
-     --env-file /etc/llm-gateway/env
-     --vram-budget-gb <budget_vram_net>
-     --accept-license qwen2.5-0.5b-instruct-q4_k_m
-     --license-reference <ticket-technique>
-     --ttft-threshold-ms <seuil_valide>
-     --ttft-gate
-   )
-
-   # Simulation : aucune mutation ; le code 3 est attendu par contrat.
-   sudo evaruntime bootstrap-apply \
-     /tmp/evaruntime-plan.json "${BOOTSTRAP_ARGS[@]}"
-
-   # Application réelle et rapport archivable, sans secret sur argv/stdout.
-   sudo evaruntime bootstrap-apply \
-     /tmp/evaruntime-plan.json --apply --json "${BOOTSTRAP_ARGS[@]}" \
-     > /tmp/evaruntime-install-report.json
-   ```
-
-   Avant toute mutation, la CLI recoupe trois chemins : `--registry` doit être
-   le `MODELS_CONFIG_PATH` du service, le runtime publié doit être son
-   `LLAMA_SERVER_BIN`, et `--min-build` doit être strictement positif. Le
-   registre est validé avec `ALLOWED_MODEL_DIRS` de ce même fichier (pas avec
-   `--models-dir` seul), et `--models-dir` doit s'y trouver. Le secret
-   admin est lu depuis `--env-file`; `/etc/llm-gateway/admin.secret` n'existe pas
-   et n'est pas nécessaire. Après succès complet, la CLI publie atomiquement
-   `LLAMA_SERVER_BIN` et `LLAMA_SERVER_MIN_BUILD` dans le même EnvironmentFile,
-   sans changer ni afficher les secrets. Une mutation observée avant la bascule
-   fait échouer l'écriture au lieu d'être écrasée.
-
-5. Archiver, redémarrer sous le plancher désormais persistant et revalider :
-
-   ```bash
-   sudo install -o root -g llmservice -m 0640 \
-     /tmp/evaruntime-install-report.json \
-     /var/lib/llm-gateway/evaruntime-install-report.json
-   sudo evaruntime restart
-
    sudo evaruntime doctor --strict
    sudo evaruntime smoke --base-url https://<fqdn-production> --json
    ```
 
-Le rapport JSON, le fichier `runtime-variants.yaml`, la révision Git déployée et
-les sorties `doctor`/smoke constituent ensemble la preuve de déploiement. Ne
-prononcez pas la production sur le seul code de sortie de `install.sh`.
+La révision Git déployée et les sorties `doctor`/smoke constituent ensemble la
+preuve de déploiement. Ne prononcez pas la production sur le seul code de
+sortie de `install.sh`.
 
 ---
 
@@ -1909,7 +1796,7 @@ Deux pièges d'exploitation :
 # Chemin vers le fichier YAML listant tous les modèles disponibles
 MODELS_CONFIG_PATH=/var/lib/llm-gateway/models.yaml
 
-# Lien atomique publié par setup, runtime install/build et bootstrap-apply. Ne
+# Lien atomique publié par setup et runtime install/build/update/rollback. Ne
 # pointez pas le service vers une release horodatée : `current` est le contrat
 # de bascule et de rollback.
 LLAMA_SERVER_BIN=/opt/llama.cpp/current/llama-server
@@ -2116,11 +2003,11 @@ Comportement :
 
 > **Coût :** hacher un GGUF de plusieurs Go prend plusieurs secondes. Le hachage
 > est exécuté hors event loop et un **cache attesté** (identité fichier :
-> taille, mtime, inode + empreinte déclarée) évite de re-hacher un fichier
+> taille, mtime, inode, ctime + empreinte déclarée) évite de re-hacher un fichier
 > inchangé : un GGUF non modifié n'est normalement haché qu'une fois par
 > processus, tant que son entrée reste dans le cache borné, même après
 > plusieurs cycles chargement/déchargement. Toute mutation du fichier (taille,
-> mtime, inode) force une re-vérification. Le hachage est hors event loop, mais
+> mtime, ctime, inode) force une re-vérification. Le hachage est hors event loop, mais
 > la première requête qui déclenche un chargement à froid peut attendre cette
 > attestation ; elle n'est pas recalculée pour les requêtes d'un modèle déjà
 > READY. À réserver aux modèles critiques.
@@ -2837,7 +2724,7 @@ et la comptabilisation.
   la clé expire de toute façon après 24 h si le `trap` n'a pas pu s'exécuter.
 - Le compte `evaruntime-smoke` est réservé aux recettes et n'a aucune clé active
   entre deux exécutions. Chaque recette le réactive et remet ses limites
-  (60 req/min, sans quota mensuel) : ne l'utilisez pas pour un usage réel.
+  (60 req/min, sans quota de tokens) : ne l'utilisez pas pour un usage réel.
 - Le rapport ne contient ni clé, ni préfixe de clé, ni contenu généré :
   seulement des compteurs et des durées.
 
@@ -3022,7 +2909,6 @@ chacune rend la base illisible par l'ancienne version.
 | Un événement SSE est relayé en un seul bloc terminé par une ligne vide | Un client qui comptait les lignes vides, ou qui attendait trois sauts de ligne entre deux événements, doit s'appuyer sur le format SSE standard. |
 | Une requête non streamée dont le client se déconnecte est annulée | La génération s'arrête, le journal d'accès et `usage_log` portent le statut `499`. Un script qui coupait la connexion en comptant sur la fin de la génération n'obtient plus de ligne d'usage facturée. |
 | `last_used` d'une clé est écrit au plus une fois par minute | Un rapport qui s'appuyait sur une précision à la seconde doit lire `usage_log`. |
-| `bootstrap-apply --registry` exige `ALLOWED_MODEL_DIRS`, en chemins absolus | Vide ou relatif, la commande sort en code 2, y compris en simulation. `--models-dir` doit être sous cette liste. Passez `--env-file` pour lire la configuration du service. |
 | `doctor` rend les mêmes verdicts GPU que la sonde d'exécution | `CUDA_VISIBLE_DEVICES=0,,1` échoue désormais ; une valeur MIG donne un avertissement non bloquant, sauf si le budget VRAM dépasse la mémoire physique de tout l'hôte, auquel cas `doctor` échoue. |
 | Cluster : `CLUSTER_UNLOAD_TIMEOUT` (30 s par défaut, au moins `CLUSTER_REQUEST_TIMEOUT`) | Une valeur explicite inférieure à `CLUSTER_REQUEST_TIMEOUT` empêche le démarrage. Gateway et node-agents doivent être mis à jour ensemble. |
 | Cluster : `POST /admin/models/{id}/unload` décharge toutes les copies suivies | Il répond `409` si l'une d'elles traite une requête. |
@@ -3142,10 +3028,6 @@ Au démarrage, la gateway (et chaque node-agent) sonde `llama-server --version` 
 Cette valeur est le **plancher de sécurité** — le premier build corrigé connu —
 et non le build effectivement installé : exiger le build épinglé reviendrait à
 refuser de démarrer après toute mise à jour manuelle vers un build plus récent.
-C'est la même grandeur que l'option `--min-build` de
-[`bootstrap-plan`](admin.md#9-planificateur-damorçage--bootstrap-plan), qui la
-dérive de la politique de release et refuse une politique épinglant un build
-inférieur à son propre plancher.
 
 ### Ajouter ou modifier des modèles
 
@@ -3998,7 +3880,7 @@ personne ne les découvre en production.
 
 | Directive | Conflit potentiel | Décision |
 |-----------|-------------------|----------|
-| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`… Un appel refusé **tue** le processus (`SIGSYS`), il ne renvoie pas d'erreur. Sur GB10 (aarch64, build CUDA), `llama-server` appelle `mbind` en service normal, dès qu'un slot passe à un autre prompt : chaque second benchmark le tuait (`code -31`, `syscall=235`). | Filtre **conservé**, avec une exception unique : `SystemCallFilter=mbind`, placée **après** la ligne `~` (avant, elle serait aussitôt retirée). `mbind` ne fixe que la politique NUMA de la mémoire de l'appelant ; déplacer celle d'un autre processus exige `CAP_SYS_NICE`, que le service n'a pas. `--numa` (utile aux modèles `cpu_moe` sur un hôte bi-socket) exigerait d'autres exceptions : décision de sécurité explicite, à valider en staging. `test_deploy_syscall_filter.py` garde cette liste. |
+| `SystemCallFilter=~@resources` | Bloque `set_mempolicy`, `mbind`, `migrate_pages`, `move_pages`, `sched_setaffinity`… Un appel refusé **tue** le processus (`SIGSYS`), il ne renvoie pas d'erreur. Sur GB10 (aarch64, build CUDA), `llama-server` appelle `mbind` en service normal, dès qu'un slot passe à un autre prompt : chaque second benchmark le tuait (`code -31`, `syscall=235`). | Filtre **conservé**, avec une exception unique : `SystemCallFilter=mbind`, placée **après** la ligne `~` (avant, elle serait aussitôt retirée). `mbind` ne fixe que la politique NUMA de la mémoire de l'appelant ; déplacer celle d'un autre processus exige `CAP_SYS_NICE`, que le service n'a pas. `--numa` (utile aux modèles `cpu_moe` sur un hôte bi-socket) exigerait d'autres exceptions : décision de sécurité explicite, à valider en staging. `test_deploy_ops.py` garde cette liste. |
 | `LimitMEMLOCK` (défaut, 8 Mo) | `--mlock` verrouillerait les poids en RAM. | `--mlock` **n'est pas utilisé** : le GGUF est lu via `mmap`, ses pages restent réclamables, ce qui est exactement ce qui évite l'OOM-kill. Ne pas relever `LimitMEMLOCK` « au cas où » : avec `--mlock`, `MemoryMax` redevient un plafond dur et le modèle entier doit tenir en RAM. Un test (`test_local_unit_does_not_grant_memlock`) garde cette décision. |
 | `ProtectSystem=strict` + `ReadWritePaths` | Un répertoire listé mais **absent** empêche l'unité de démarrer. | Les répertoires de modèles sont préfixés `-` (`-/models -/data/models`) : ignorés s'ils n'existent pas. `install.sh` ne crée que `/models`. Tout nouveau répertoire déclaré dans `models.yaml` doit être ajouté ici. |
 | `PrivateDevices` / `MemoryDenyWriteExecute` | Casseraient CUDA et le JIT. | Omises (cf. table précédente), inchangé. |
@@ -4030,7 +3912,7 @@ systemctl restart llm-gateway
 ```
 
 Puis reporter l'exception dans `gateway/deploy/llm-gateway.service`, dans le
-tableau ci-dessus et dans `test_deploy_syscall_filter.py`.
+tableau ci-dessus et dans `test_deploy_ops.py`.
 
 ### Unité `evaruntime-runtime-update` (séparation de privilèges et récupération)
 
@@ -4196,7 +4078,7 @@ Pour l'activer :
    ~250 Go d'espace NVMe rapide ;
 2. `enabled: true` dans `models.yaml` (ou `PATCH /admin/models/{id}` avec `{"enabled": true}`) ;
 3. mettre à jour la table ci-dessus **et** le profil correspondant dans
-   `gateway/tests/test_deploy_memory_profiles.py` (le test échoue sinon) ;
+   `gateway/tests/test_deploy_ops.py` (le test échoue sinon) ;
 4. vérifier après chargement : `systemctl show llm-gateway -p MemoryCurrent` et
    `cat /sys/fs/cgroup/system.slice/llm-gateway.service/memory.stat` (regarder
    `file`, `pgmajfault` : une croissance continue de `pgmajfault` en génération
@@ -4216,8 +4098,8 @@ Pour l'activer :
    dans `ReadWritePaths` de l'unité, l'ajouter (préfixé `-`) et vérifier
    `ALLOWED_MODEL_DIRS`.
 5. **Mettre à jour** la table de cette section et `MEMORY_PROFILES` dans
-   `gateway/tests/test_deploy_memory_profiles.py`, puis
-   `cd gateway && python -m pytest tests/test_deploy_memory_profiles.py -v`.
+   `gateway/tests/test_deploy_ops.py`, puis
+   `cd gateway && python -m pytest tests/test_deploy_ops.py -v`.
 6. **Charger et observer** en staging : `MemoryCurrent`, `memory.stat`
    (`pgmajfault`), TTFT. Si `pgmajfault` grimpe pendant la génération, le modèle
    ne tient pas — le désactiver.
@@ -4238,7 +4120,7 @@ du registre de l'orchestrateur.
 
 #### Test de non-régression
 
-`gateway/tests/test_deploy_memory_profiles.py` lit les unités systemd livrées et
+`gateway/tests/test_deploy_ops.py` lit les unités systemd livrées et
 `gateway/models.yaml`, et échoue si :
 
 - un modèle du registre n'a pas de profil mémoire déclaré (force la revue de
@@ -4307,8 +4189,10 @@ La `location /v1/` est scindée :
 
 > **Réglages SSE préservés à l'identique** sur les routes streamantes :
 > `proxy_buffering off`, `proxy_cache off`, `chunked_transfer_encoding on`,
-> `add_header X-Accel-Buffering no`, `proxy_read_timeout 900s`,
-> `proxy_send_timeout 900s`. Ne pas réduire ces timeouts : cela casserait les
+> `proxy_read_timeout 900s`, `proxy_send_timeout 900s`. `X-Accel-Buffering: no`
+> est émis par `gateway/proxy.py` sur les réponses streaming, pas par un
+> `add_header` nginx de location (qui annulerait l'héritage des en-têtes de
+> sécurité du bloc `server`). Ne pas réduire ces timeouts : cela casserait les
 > générations longues et les premiers appels à froid (COR-009 — la valeur est
 > dérivée du `load_timeout_seconds` maximal du registre, voir l'en-tête de
 > `gateway/deploy/nginx.conf`).
@@ -4470,8 +4354,8 @@ démarrage avec le nom de l'invariant concerné.
 Le défaut de la classe de configuration reste `0` pour le développement et les
 tests. Les chemins de production sont plus stricts : `install-agent.sh` exige
 `--llama-min-build > 0`, son préflight et `ExecStartPre` refusent `0`, et
-`bootstrap-apply --apply` exige également un plancher positif avant de publier
-le runtime de la gateway locale.
+`evaruntime setup` / `runtime install` publient un plancher au moins égal au
+build épinglé.
 
 > Le champ `sha256` par modèle (intégrité GGUF) se configure dans `models.yaml`,
 > pas ici — voir [section 6](#6-registre-des-modèles-modelsyaml).
@@ -4492,7 +4376,7 @@ le runtime de la gateway locale.
 | `IDLE_CHECK_INTERVAL_SECONDS` | `30` | Période du contrôle d'inactivité des modèles chargés ; c'est aussi la précision des délais d'inactivité, y compris `idle_timeout_seconds` par modèle (surcharge de `IDLE_TIMEOUT_SECONDS`, `0` = jamais ; voir `docs/architecture.md`). |
 | `PRELOAD_MODELS` | vide | Modèles chargés en tâche de fond au démarrage (CSV ou tableau JSON, mode local) : le premier appel après un redémarrage ou une mise à jour ne paie plus le chargement à froid. Sans éviction : un modèle qui ne tient pas dans le budget est sauté. Combiner avec `idle_timeout_seconds: 0` pour le garder chaud. |
 | `DEFAULT_RPM_LIMIT` | `20` | Requêtes par minute d'un nouvel utilisateur (de `1` à `1000`). |
-| `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota mensuel d'un nouvel utilisateur (`0` = illimité). |
+| `DEFAULT_MONTHLY_TOKEN_LIMIT` | `0` | Quota de tokens d'un nouvel utilisateur sur 30 jours glissants (`0` = illimité). |
 
 ### Bornes de génération
 

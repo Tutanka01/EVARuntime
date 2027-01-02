@@ -35,6 +35,7 @@ import dataclasses
 import hashlib
 import json
 import socket
+import time
 from pathlib import Path
 
 import pytest
@@ -1266,7 +1267,7 @@ def _compter_les_lectures(monkeypatch) -> list[str]:
 
 
 def _download_puis_verify(tmp_path, config):
-    """Un run : UNE paire d'exécuteurs, comme `applier.build_registry`."""
+    """Un run : UNE paire d'exécuteurs."""
     executeurs = downloader.make_executors(config)
     contexte = make_context(tmp_path)
     telechargement = run(executeurs[schema.ACTION_DOWNLOAD_MODEL], download_step(1), contexte)
@@ -1315,6 +1316,36 @@ def test_un_fichier_modifie_entre_download_et_verify_est_rehache_et_refuse(
     assert verification.status == execution.STEP_FAILED
     assert "empreinte SHA-256 différente" in verification.error
     assert lectures == [WEIGHTS_NAME]  # seul le fichier modifié est relu
+
+
+def test_une_reecriture_meme_taille_mtime_restaure_est_rehachee(tmp_path, monkeypatch):
+    """ctime_ns invalide le mémo même si taille et mtime_ns sont restaurés."""
+    _, config = granted(tmp_path)
+    lectures = _compter_les_lectures(monkeypatch)
+    executeurs = downloader.make_executors(config)
+    contexte = make_context(tmp_path)
+    assert run(
+        executeurs[schema.ACTION_DOWNLOAD_MODEL], download_step(1), contexte
+    ).status == execution.STEP_DONE
+
+    poids = config.models_dir / WEIGHTS_NAME
+    ancien = poids.stat()
+    # Horloge de fichier grossière (ext4 ~1-4 ms) : attendre un tick.
+    deadline = time.monotonic() + 2.0
+    while True:
+        poids.write_bytes(b"Z" * len(WEIGHTS))
+        downloader.os.utime(poids, ns=(ancien.st_atime_ns, ancien.st_mtime_ns))
+        maintenant = poids.stat()
+        if maintenant.st_ctime_ns != ancien.st_ctime_ns:
+            break
+        assert time.monotonic() < deadline, "st_ctime_ns n'a pas avancé"
+        time.sleep(0.01)
+    assert maintenant.st_mtime_ns == ancien.st_mtime_ns
+
+    verification = run(executeurs[schema.ACTION_VERIFY_ARTIFACT], verify_step(2), contexte)
+    assert verification.status == execution.STEP_FAILED
+    assert "empreinte SHA-256 différente" in verification.error
+    assert lectures == [WEIGHTS_NAME]
 
 
 # ── 12. Entrée non planifiable ───────────────────────────────────────────────

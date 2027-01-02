@@ -17,30 +17,22 @@ Fixtures reprises de `test_admin_routes.py` (client/admin_headers/temp_db) et de
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
+import time
 from pathlib import Path
 
 import aiosqlite
 import pytest
-from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+import cli
 import database as db
-import main
 from config import settings
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
 
 @pytest.fixture
 def temp_db(tmp_path, monkeypatch):
@@ -289,6 +281,101 @@ async def test_personal_data_is_actually_erased_in_the_row(temp_db) -> None:
     # Conservé : identifiants techniques non ré-identifiants.
     assert row["id"] == user["id"]
     assert row["created_at"] == user["created_at"]
+
+
+@pytest.mark.anyio
+async def test_anonymization_erases_markers_from_db_and_wal(temp_db) -> None:
+    """Les noms/e-mails/notes ne restent ni dans la base ni dans le WAL après anonymisation."""
+    await db.init_db()
+    username = "rgpd-marker-username-7f3a"
+    email = "rgpd-marker-email-8b2c@example.invalid"
+    notes = "rgpd-marker-notes-9d1e"
+    key_name = "rgpd-marker-keyname-6f0d"
+    markers = (username, email, notes, key_name)
+    # Un instantané de lecture garde les trames du WAL avant l'anonymisation,
+    # comme les connexions partagées de production qui empêchent son vidage.
+    holder = sqlite3.connect(temp_db)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT id FROM users LIMIT 1").fetchall()
+        user = await db.create_user(username=username, email=email, notes=notes)
+        await db.create_api_key(user["id"], name=key_name)
+        wal_path = Path(str(temp_db) + "-wal")
+        assert wal_path.exists()
+        wal_before = wal_path.read_bytes()
+        for marker in markers:
+            assert marker.encode() in wal_before, f"contrôle positif absent du WAL : {marker}"
+
+        # Libère l'instantané : le checkpoint de l'anonymisation doit pouvoir tronquer.
+        holder.rollback()
+        result = await db.anonymize_user(user["id"])
+        assert result is not None and result["anonymized_at"]
+
+        for path in (temp_db, wal_path):
+            if path.exists():
+                raw = path.read_bytes()
+                for marker in markers:
+                    assert marker.encode() not in raw, f"{marker} reste dans {path.name}"
+    finally:
+        holder.close()
+
+
+@pytest.mark.anyio
+async def test_incomplete_wal_checkpoint_is_logged_without_pii(
+    temp_db, caplog,
+) -> None:
+    """
+    Un lecteur concurrent empêche la troncature du WAL : l'anonymisation reste
+    valide, et un avertissement technique (sans PII) signale le checkpoint incomplet.
+    """
+    await db.init_db()
+    username = "busy-marker-user-3e7a"
+    email = "busy-marker-mail-4f8b@example.invalid"
+    notes = "busy-marker-notes-5a9c"
+    markers = (username, email, notes)
+
+    # Un instantané de lecture maintenu ouvert pendant l'anonymisation empêche
+    # `wal_checkpoint(TRUNCATE)` de passer au-delà de sa position.
+    holder = sqlite3.connect(temp_db)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT id FROM users LIMIT 1").fetchall()
+
+        user = await db.create_user(username=username, email=email, notes=notes)
+        wal_path = Path(str(temp_db) + "-wal")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+
+        with caplog.at_level(logging.WARNING, logger="database"):
+            started = time.monotonic()
+            result = await db.anonymize_user(user["id"])
+            elapsed = time.monotonic() - started
+        # Le checkpoint borné à 200 ms ne bloque pas la route admin ~5 s.
+        assert elapsed < 2.0
+
+        # L'anonymisation elle-même a bien été validée et effacée.
+        assert result is not None
+        assert result["anonymized_at"]
+        row = await _read_user_row(user["id"])
+        assert row["username"] == f"{db.ANONYMIZED_USERNAME_PREFIX}{user['id']}"
+        assert row["email"] is None
+        assert row["notes"] is None
+        assert row["is_active"] == 0
+
+        warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING and rec.name == "database"
+        ]
+        matching = [m for m in warnings if "Checkpoint WAL incomplet" in m]
+        assert len(matching) == 1, f"avertissement attendu, obtenu : {warnings}"
+        message = matching[0]
+        assert "busy=" in message
+        assert "log=" in message
+        assert "checkpointed=" in message
+        for marker in markers:
+            assert marker not in message, f"PII dans l'avertissement : {marker}"
+    finally:
+        holder.close()
 
 
 @pytest.mark.anyio
@@ -913,3 +1000,120 @@ async def test_merge_smoke_residue_merges_and_cleans_refusals(temp_db) -> None:
         ("2026-03-11 09:00", smoke["id"], 6),
         ("2026-03-11 09:05", smoke["id"], 4),
     ]
+
+
+@pytest.mark.anyio
+async def test_merge_smoke_residue_refreshes_quota_cache(temp_db) -> None:
+    """Les tokens fusionnés sont visibles immédiatement par le quota en mémoire."""
+    await db.init_db()
+    smoke = await db.create_user(db.SMOKE_USERNAME)
+    residue = await db.create_user("evaruntime-smoke-cache")
+    await db.create_api_key(residue["id"], name="k")
+    await db.log_usage(residue["id"], None, "m", 30, 20, 1, 200, "req-cache")
+    await db.anonymize_user(residue["id"])
+
+    # Amorçage du cache à 0 pour le compte technique avant la fusion.
+    assert await db.tokens_used_for_quota(smoke["id"]) == 0
+    assert await db.merge_smoke_residue([residue["id"]]) == 1
+    assert await db.tokens_used_for_quota(smoke["id"]) == 50
+
+
+# ── Regroupement des comptes jetables des anciennes recettes ─────────────────
+
+# Chaque recette de premier token créait un utilisateur puis l'anonymisait, donc
+# laissait un `anonymized-user:<id>` par mise à jour. La commande rattache leur
+# usage à `evaruntime-smoke` sans jamais toucher un compte réel.
+
+@pytest.fixture
+def smoke_db(tmp_path, monkeypatch):
+    path = tmp_path / "smoke.db"
+    monkeypatch.setattr(settings, "db_path", path)
+    asyncio.run(db.init_db())
+    return path
+
+
+async def _account(name: str, *, keys: int = 1, tokens: int = 10, anonymize: bool = True) -> int:
+    user = await db.create_user(name)
+    for _ in range(keys):
+        _, key = await db.create_api_key(user["id"], name="k")
+    async with db.get_db() as conn:
+        await conn.execute(
+            "INSERT INTO usage_log (user_id, api_key_id, model, total_tokens) VALUES (?, ?, 'm', ?)",
+            (user["id"], key["id"], tokens),
+        )
+        await conn.commit()
+    if anonymize:
+        await db.anonymize_user(user["id"])
+    return user["id"]
+
+
+def _sql(path, query: str, *params):
+    with sqlite3.connect(path) as conn:
+        return conn.execute(query, params).fetchall()
+
+
+def _seed(path) -> dict[str, int]:
+    ids = {
+        "smoke1": asyncio.run(_account("evaruntime-smoke-1")),
+        "smoke2": asyncio.run(_account("evaruntime-smoke-2")),
+        "alice": asyncio.run(_account("alice", anonymize=False)),
+        "ancien": asyncio.run(_account("ancien")),
+        "deux-cles": asyncio.run(_account("deux-cles", keys=2)),
+    }
+    # Un vrai compte : anonymisé longtemps après sa création.
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE users SET created_at = datetime(anonymized_at, '-31 minutes') WHERE id = ?",
+            (ids["ancien"],),
+        )
+    return ids
+
+
+def test_seuls_les_comptes_de_recette_sont_regroupes(smoke_db):
+    ids = _seed(smoke_db)
+    result = CliRunner().invoke(cli.app, ["merge-smoke-users", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "2 compte(s) regroupé(s)" in result.output
+
+    restants = {row[0] for row in _sql(smoke_db, "SELECT id FROM users WHERE username != ?", db.SMOKE_USERNAME)}
+    assert restants == {ids["alice"], ids["ancien"], ids["deux-cles"]}
+
+    # Usage et clés rattachés, rien de perdu, aucune référence orpheline.
+    assert _sql(smoke_db, "SELECT COUNT(*), SUM(total_tokens) FROM usage_log") == [(5, 50)]
+    technique = _sql(smoke_db, "SELECT id, is_active, monthly_token_limit FROM users WHERE username = ?",
+                     db.SMOKE_USERNAME)
+    assert [row[1:] for row in technique] == [(1, 0)]
+    smoke_id = technique[0][0]
+    assert _sql(smoke_db, "SELECT SUM(total_tokens) FROM usage_log WHERE user_id = ?", smoke_id) == [(20,)]
+    assert _sql(smoke_db, "SELECT COUNT(*), SUM(is_active) FROM api_keys WHERE user_id = ?", smoke_id) == [(2, 0)]
+    assert _sql(smoke_db, "PRAGMA foreign_key_check") == []
+
+    again = CliRunner().invoke(cli.app, ["merge-smoke-users", "--yes"])
+    assert again.exit_code == 0 and "Aucun compte" in again.output
+
+
+def test_un_compte_technique_existant_est_reutilise(smoke_db):
+    existing = asyncio.run(db.create_user(db.SMOKE_USERNAME))
+    user_id = asyncio.run(_account("evaruntime-smoke-1"))
+    assert asyncio.run(db.merge_smoke_residue([user_id])) == 1
+    assert _sql(smoke_db, "SELECT id FROM users") == [(existing["id"],)]
+
+
+def test_un_id_hors_profil_est_ignore(smoke_db):
+    """Le profil est revérifié en base : demander un vrai compte ne le supprime pas."""
+    ids = _seed(smoke_db)
+    before = _sql(smoke_db, "SELECT id, username FROM users ORDER BY id")
+    vrais = [ids["alice"], ids["ancien"], ids["deux-cles"]]
+    assert asyncio.run(db.merge_smoke_residue(vrais)) == 0
+    assert _sql(smoke_db, "SELECT id, username FROM users ORDER BY id") == before
+
+
+def test_sans_confirmation_rien_ne_change(smoke_db):
+    ids = _seed(smoke_db)
+    before = _sql(smoke_db, "SELECT id, username FROM users ORDER BY id")
+    result = CliRunner().invoke(cli.app, ["merge-smoke-users"], input="n\n")
+    assert result.exit_code == 0 and "Annulé" in result.output
+    # La liste à relire est affichée avant la question.
+    assert f"{db.ANONYMIZED_USERNAME_PREFIX}{ids['smoke1']}" in result.output
+    assert _sql(smoke_db, "SELECT id, username FROM users ORDER BY id") == before
+

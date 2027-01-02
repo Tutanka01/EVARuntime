@@ -101,6 +101,7 @@ contrôle critique en échec) :
 | `admin_secret` | `ADMIN_SECRET` présent, non-placeholder et d'au moins 32 caractères (routes `/admin` fail-closed sinon) | oui | identique |
 | `llama_server_binary` | `LLAMA_SERVER_BIN` existe et est exécutable | oui | `skip` — délégué aux node-agents |
 | `model_files` | pour chaque modèle **activé** : GGUF présent et lisible, plus `mmproj_path` si la capability `vision` est déclarée | oui | `skip` — délégué aux node-agents |
+| `model_attestation` | pour chaque modèle **activé** : champ `sha256` déclaré dans les métadonnées (aucun fichier lu ni haché) ; absence → `warn` / `model_sha256_missing` ; `eva setup` et `eva models pull` l'écrivent automatiquement | **non** (`warn`) | identique (métadonnées seulement) |
 | `database` | répertoire de la base inscriptible (WAL crée `-wal`/`-shm`) et fichier inscriptible s'il existe | oui | identique |
 | `log_dir` | `LOG_DIR` inscriptible | **non** (`warn`) | identique |
 | `vram_budget_fit` | au moins un modèle activé tient dans le budget VRAM net | oui | `skip` — budgets lus sur les nœuds |
@@ -116,10 +117,14 @@ contrôle critique en échec) :
 - **Que les GGUF sont intègres.** `/ready` fait un `stat`, jamais une lecture ni
   un hash : un fichier de 0 octet satisfait le contrôle de présence. La
   vérification SHA-256 (`sha256:` dans `models.yaml`) est fail-closed **à chaque
-  transition vers LOADING** (SEC-ART-001). Au démarrage, une passe de fond
-  pré-hache les GGUF sans retarder l'ouverture du port : un fichier altéré y est
-  journalisé en `CRITICAL`, seul ce modèle est refusé. Hors event loop et avec un
-  cache attesté — un fichier inchangé n'est haché qu'une fois par processus.
+  transition vers LOADING** (SEC-ART-001), quand `sha256` est déclaré. `eva setup`
+  et `eva models pull` l'écrivent automatiquement ; un modèle activé sans
+  `sha256` déclaré reste servi et `/ready` le signale en `warn` non bloquant
+  (`model_attestation`, code `model_sha256_missing`). Au démarrage, une passe de
+  fond pré-hache les GGUF sans retarder l'ouverture du port : un fichier altéré y
+  est journalisé en `CRITICAL`, seul ce modèle est refusé. Hors event loop et
+  avec un cache attesté — un fichier inchangé n'est haché qu'une fois par
+  processus.
 - **Que le binaire llama-server est d'une version patchée.** L'épinglage
   (`LLAMA_SERVER_MIN_BUILD`) est appliqué au démarrage : `/ready` ne lance aucun
   sous-processus.
@@ -151,6 +156,7 @@ ni secret : uniquement des identifiants de contrôle et des codes stables.
     "secrets": "pass",
     "llama_server_binary": "pass",
     "model_files": "pass",
+    "model_attestation": "pass",
     "database": "pass",
     "log_dir": "pass",
     "vram_budget_fit": "pass",

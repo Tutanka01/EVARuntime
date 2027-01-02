@@ -14,26 +14,14 @@ from __future__ import annotations
 import re
 
 import pytest
-from fastapi.testclient import TestClient
 
 import main
 import metrics as metrics_mod
 import readiness
 import telemetry
-from config import settings
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
-@pytest.fixture
-def client() -> TestClient:
-    return TestClient(main.app)
-
 
 # Regex d'une ligne d'échantillon Prometheus : nom{labels} valeur  (ou sans labels)
 _SAMPLE_RE = re.compile(

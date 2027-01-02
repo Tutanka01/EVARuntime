@@ -7,7 +7,7 @@ sans corruption, politique de sauvegarde préalable, et recréation de table
 (motif attendu par COR-002).
 
 Base temporaire (tmp_path) + monkeypatch de settings.db_path, comme
-`test_database_hardening.py`.
+`test_db_hot_path.py`.
 """
 from __future__ import annotations
 
@@ -608,7 +608,7 @@ def test_migration_6_keeps_its_place_and_schema_version_is_the_last_one() -> Non
     migration = db.MIGRATIONS[5]
     assert migration.version == 6
     assert migration.apply is not None and migration.statements == ()
-    assert db.SCHEMA_VERSION == db.MIGRATIONS[-1].version == 8
+    assert db.SCHEMA_VERSION == db.MIGRATIONS[-1].version == 9
 
 
 @pytest.mark.anyio
@@ -718,7 +718,7 @@ async def test_migrations_7_and_8_upgrade_a_v6_base_without_touching_rows(temp_d
 
     await db.init_db()
 
-    assert _user_version(temp_db) == 8
+    assert _user_version(temp_db) == db.SCHEMA_VERSION
     assert context <= set(_usage_columns(temp_db))
     assert {"refusals", "telemetry_samples"} <= _table_names(temp_db)
     assert "idx_usage_model_time" in _usage_indexes(temp_db)
@@ -759,4 +759,57 @@ async def test_log_usage_stores_the_request_context(temp_db) -> None:
     finally:
         conn.close()
     assert rows == [("chat", 1, "length", 1500, 30, 21, 0, 1, "n1"), (None,) * 9]
+    await db.close_shared_db()
+
+
+@pytest.mark.anyio
+async def test_migration_9_adds_usage_estimated_column_to_existing_rows(
+    temp_db, monkeypatch,
+) -> None:
+    """Base en v8 avec des lignes : colonne usage_estimated ajoutée, NULL, version 9."""
+    await _init_at_version(monkeypatch, 8)
+    assert _user_version(temp_db) == 8
+    assert "usage_estimated" not in _usage_columns(temp_db)
+    user = await db.create_user(username="estimated")
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.execute(
+            "INSERT INTO usage_log (user_id, model, total_tokens, status_code) VALUES (?, 'm', 7, 200)",
+            (user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    await db.close_shared_db()
+
+    await db.init_db()
+
+    assert _user_version(temp_db) == 9
+    assert _usage_columns(temp_db)["usage_estimated"] == "INTEGER"
+    conn = sqlite3.connect(temp_db)
+    try:
+        assert conn.execute("SELECT usage_estimated FROM usage_log").fetchall() == [(None,)]
+    finally:
+        conn.close()
+    await db.close_shared_db()
+
+
+@pytest.mark.anyio
+async def test_log_usage_stores_the_estimated_flag(temp_db) -> None:
+    """usage_estimated : 1 pour estimé, 0 pour mesuré, NULL si non précisé."""
+    await db.init_db()
+    user = await db.create_user(username="estimated-flag")
+    await db.log_usage(
+        user["id"], None, "m", 10, 0, 30, 200, "r-est", usage_estimated=True,
+    )
+    await db.log_usage(
+        user["id"], None, "m", 10, 0, 30, 200, "r-measured", usage_estimated=False,
+    )
+    await db.log_usage(user["id"], None, "m", 10, 0, 30, 200, "r-omitted")
+    conn = sqlite3.connect(temp_db)
+    try:
+        rows = conn.execute("SELECT usage_estimated FROM usage_log ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(1,), (0,), (None,)]
     await db.close_shared_db()

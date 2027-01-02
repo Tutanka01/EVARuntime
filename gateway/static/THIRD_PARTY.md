@@ -19,3 +19,8 @@ pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm build
 ```
+
+# Chat page
+
+`gateway/static/chat/` is hand-written and has no build step. The icons in its
+`index.html` come from **Lucide** (ISC).

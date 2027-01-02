@@ -1,9 +1,8 @@
 """
 Environnement minimal des processus llama-server.
 
-Module sans dépendance : le pool de production (`server_manager`) et la
-calibration du bootstrap (`bootstrap.production`) lancent tous deux un binaire
-qui parse des GGUF, sans partager la configuration de la gateway.
+Module sans dépendance : le pool de production (`server_manager`) lance un
+binaire qui parse des GGUF, sans partager la configuration de la gateway.
 
 LD_LIBRARY_PATH est conservé : une compilation llama.cpp liée à des bibliothèques
 hors /usr/lib échouerait au chargement sans lui. TMPDIR et HOME aussi, le binaire

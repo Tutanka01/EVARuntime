@@ -3,7 +3,7 @@
 # (OPS-032).
 #
 # Sourcé par update-agent.sh. Testé pour de vrai par
-# node_agent/tests/test_update_agent_drain.py, contre un agent HTTPS simulé.
+# node_agent/tests/test_update_agent.py, contre un agent HTTPS simulé.
 #
 # Arrêter l'agent arrête tous ses llama-server, donc tous les streams en cours
 # sur le nœud. Avant cet arrêt, on demande à l'agent local si un llama-server

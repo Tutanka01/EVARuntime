@@ -23,10 +23,8 @@ M1 — un module par producteur :
 | `schema`             | AUT-001 | Contrat du plan : structure, validation, rendu |
 | `inventory`          | AUT-002 | Inventaire matériel (CPU/RAM/disque/GPU)       |
 | `runtime_resolver`   | AUT-003 | Résolution de `llama-server` et provenance     |
-| `llmfit`             | AUT-004 | Adaptateur JSON du conseiller LLMfit           |
 | `catalog`            | AUT-005 | Catalogue de modèles approuvés et licences     |
 | `gguf_meta`          | AUT-013 | Lecture du header GGUF                         |
-| `planner`            | AUT-001 | Assemblage du plan à partir des producteurs    |
 
 M2 — un module par exécuteur, plus le contrat et les deux documents finaux :
 
@@ -36,12 +34,6 @@ M2 — un module par exécuteur, plus le contrat et les deux documents finaux :
 | `runtime_installer`  | AUT-016 | Pose de l'artefact `llama-server` vérifié      |
 | `downloader`         | AUT-006 | Licences, téléchargement et vérification GGUF  |
 | `registry_writer`    | AUT-007 | Écriture de `models.yaml`, activation sur preuve |
-| `calibration`        | AUT-008 | Chargement réel : pics, TTFT, `vram_gb` proposé |
-| `first_token`        | AUT-009 | Recette du premier token par le chemin public  |
-| `warmup`             | AUT-010 | Pré-chauffage avant ouverture du trafic        |
-| `install_report`     | AUT-011 | Rapport d'installation : ce qui tourne, d'où   |
-| `applier`            | AUT-015 | Assemblage : câblage, chaîne des preuves       |
-| `production`         | AUT-017 | Clients/sondes réels et relecture du runtime   |
 
 La règle d'indépendance, telle qu'elle est réellement appliquée
 ---------------------------------------------------------------
@@ -66,7 +58,5 @@ Ce qui est en revanche permis, et pratiqué :
   lui-même plutôt qu'avec une reformulation de ses règles.
 
 Ce qui reste interdit : qu'un exécuteur en importe un autre. `registry_writer`
-n'importe donc ni `calibration` ni `first_token`, alors même qu'il consomme
-leurs preuves — elles lui sont FOURNIES. Seuls `planner` (côté M1) et `applier`
-(côté M2) connaissent tout le monde, et c'est là que se font tous les raccords.
+reçoit ses preuves de l'appelant — elles lui sont FOURNIES.
 """

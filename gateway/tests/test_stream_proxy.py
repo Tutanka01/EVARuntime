@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import anyio
@@ -37,11 +38,6 @@ from fastapi.responses import JSONResponse
 
 import proxy
 import telemetry
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 # ── Doubles de test ───────────────────────────────────────────────────────────
@@ -162,15 +158,6 @@ def usage_recorder(monkeypatch, _no_db_logging) -> UsageRecorder:
     monkeypatch.setattr(proxy.db, "log_usage", _capture_log_usage)
     monkeypatch.setattr(proxy, "fire_and_forget", _plan)
     return recorder
-
-
-@pytest.fixture
-def restore_http_client():
-    """Restaure l'état du client partagé après injection d'un MockTransport."""
-    saved = proxy._http_client
-    proxy.set_http_client(None)
-    yield
-    proxy.set_http_client(saved)
 
 
 def _inject_client(transport: httpx.MockTransport) -> httpx.AsyncClient:
@@ -460,6 +447,7 @@ async def test_stream_client_disconnect_unpins(restore_http_client, usage_record
         start_time=0.0,
         manager=manager,
         opened=opened,
+        prompt_estimate=7,
     )
 
     # Consomme un premier chunk puis ferme prématurément le générateur.
@@ -471,12 +459,111 @@ async def test_stream_client_disconnect_unpins(restore_http_client, usage_record
     assert manager.pin_calls == 1
     assert manager.unpin_calls == 1, "pin/unpin doivent rester équilibrés à la déconnexion"
     assert len(usage_recorder.rows) == 1, "exactement UNE ligne d'usage terminale"
-    assert usage_recorder.rows[0]["status_code"] == 499
-    assert usage_recorder.rows[0]["request_id"] == "req-1"
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 499
+    assert row["request_id"] == "req-1"
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (7, 1)
+    assert row["usage_estimated"] == 1
     # Déconnecté avant le chunk final : aucun chronométrage, jamais un zéro.
     assert usage_recorder.rows[0]["cached_tokens"] is None
     assert usage_recorder.rows[0]["prompt_ms"] is None
     assert usage_recorder.rows[0]["predicted_ms"] is None
+
+
+# ── 1 bis. Stream illimité interrompu : fast-path compté sans décodage ────────
+
+@pytest.mark.anyio
+async def test_fast_path_counts_spaced_and_multi_choice_chunks(
+    restore_http_client, usage_recorder,
+):
+    """JSON espacé et choix multiples : le chemin rapide compte chaque contenu."""
+    body = _sse_stream(
+        'data: {"choices":[{"delta":{"content":"a"}}]}',
+        'data: {"choices":[{"delta": {"content": "b"}},'
+        ' {"delta": {"content": "c"}}]}',
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    manager = FakeManager()
+    opened = await _open_upstream(httpx.MockTransport(handler), manager)
+    gen = proxy._stream_proxy(
+        user=USER,
+        request_id="req-fast-spaced",
+        start_time=0.0,
+        manager=manager,
+        opened=opened,
+        prompt_estimate=3,
+    )
+    first = await anext(gen)
+    second = await anext(gen)
+    await gen.aclose()
+    await usage_recorder.flush()
+
+    assert b'"content": "b"' in first + second
+    [row] = usage_recorder.rows
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (499, 3, 3)
+    assert row["usage_estimated"] == 1
+
+
+@pytest.mark.anyio
+async def test_interrupted_unlimited_stream_counts_fast_path_chunks(
+    restore_http_client, usage_recorder, monkeypatch,
+):
+    """
+    Un compte illimité (sans bail de quota) coupé après plusieurs chunks garde
+    une ligne non nulle : seul le premier chunk (TTFT) est décodé, les suivants
+    sont comptés sur le chemin rapide sans json.loads.
+    """
+    content = _sse_stream(
+        'data: {"choices":[{"delta":{"content":"a"}}]}',
+        'data: {"choices":[{"delta":{}}]}',
+        'data: {"choices":[{"delta":{"content":""}},{"delta":{"content":"b"}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":null}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[]}},'
+        '{"delta":{"tool_calls":[{"function":{"name":"lookup","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"lookup","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"","arguments":""}}]}}]}',
+        'data: {"choices":[{"delta":{"content":""}}]}',
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content)
+
+    decoded: list[str] = []
+    real_loads = proxy.json.loads
+
+    def _counting_loads(text, *args, **kwargs):
+        if '"choices"' in text:
+            decoded.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(proxy.json, "loads", _counting_loads)
+    manager = FakeManager()
+    opened = await _open_upstream(httpx.MockTransport(handler), manager)
+    gen = proxy._stream_proxy(
+        user=USER,
+        request_id="req-fast-count",
+        start_time=0.0,
+        manager=manager,
+        opened=opened,
+        prompt_estimate=5,
+    )
+    for _ in range(9):
+        await anext(gen)
+    await gen.aclose()
+    await usage_recorder.flush()
+    monkeypatch.setattr(proxy.json, "loads", real_loads)
+
+    [row] = usage_recorder.rows
+    # Premier chunk décodé (+1), choix multiples non vide (+1), tool_calls avec
+    # nom non vide (+1, y compris après un tool_calls vide dans un autre choix) ;
+    # tool_calls [], null ou vides et content vide = 0.
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (499, 5, 4)
+    assert row["usage_estimated"] == 1
+    assert len(decoded) == 1, "seul le premier chunk doit être décodé"
 
 
 # ── 2. Erreur upstream en plein stream → chunk SSE d'erreur + unpin ───────────
@@ -508,6 +595,7 @@ async def test_stream_upstream_error_yields_sse_error_and_unpins(
         start_time=0.0,
         manager=manager,
         opened=opened,
+        prompt_estimate=7,
     )
 
     collected = b"".join([chunk async for chunk in gen])
@@ -520,7 +608,10 @@ async def test_stream_upstream_error_yields_sse_error_and_unpins(
     assert manager.unpin_calls == 1, "unpin doit être appelé malgré l'exception upstream"
     assert manager.backend_failure_calls == 0
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 504
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 504
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (7, 1)
+    assert row["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
@@ -641,31 +732,41 @@ async def test_shared_client_not_closed_after_request(restore_http_client):
 # upstream, avant la création de la StreamingResponse.
 
 @pytest.mark.anyio
-async def test_preflight_upstream_500_json_relaid_as_http_error(
-    restore_http_client, usage_recorder,
+async def test_preflight_upstream_500_json_sanitized_as_http_error(
+    restore_http_client, usage_recorder, caplog,
 ):
     """
     COR-013 : un 500 upstream ne doit PAS être relayé comme un flux SSE 200.
     Le pré-flight voit le statut avant le premier octet et renvoie une vraie
-    réponse HTTP application/json qui relaie le corps d'erreur verbatim.
+    réponse HTTP application/json sanitisée : le corps amont ne fuit pas.
     """
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": {"message": "boom"}})
 
     _inject_client(httpx.MockTransport(handler))
     manager = FakeManager()
-    response = await proxy.proxy_request(
-        _FakeRequest(_stream_request_body()),
-        "/v1/chat/completions",
-        USER,
-        _EnsureModelManager(manager),
-    )
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy.proxy_request(
+            _FakeRequest(_stream_request_body()),
+            "/v1/chat/completions",
+            USER,
+            _EnsureModelManager(manager),
+        )
     await usage_recorder.flush()
 
     assert isinstance(response, JSONResponse), "pas de StreamingResponse pour une erreur upstream"
     assert response.headers["content-type"].startswith("application/json")
     assert response.status_code == 500
-    assert json.loads(response.body) == {"error": {"message": "boom"}}
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Erreur du backend d'inférence.",
+            "type": "server_error",
+            "code": "500",
+        }
+    }
+    rid = usage_recorder.rows[0]["request_id"]
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "boom" in logged and rid in logged
     # Le pin de garde a été relâché malgré l'erreur.
     assert manager.pin_calls == manager.unpin_calls == 1
     assert len(usage_recorder.rows) == 1
@@ -704,15 +805,114 @@ async def test_preflight_upstream_400_non_json_becomes_502(
     assert error["code"] == "502"
     assert len(usage_recorder.rows) == 1
     assert usage_recorder.rows[0]["status_code"] == 502
+    assert usage_recorder.rows[0]["prompt_tokens"] == 2
+    assert usage_recorder.rows[0]["usage_estimated"] == 1
 
 
 @pytest.mark.anyio
-async def test_preflight_upstream_429_relayed_and_logged(
-    restore_http_client, usage_recorder,
+async def test_preflight_upstream_429_sanitized_and_logged(
+    restore_http_client, usage_recorder, caplog,
 ):
-    """Un 429 upstream est relayé tel quel et journalisé avec son vrai statut."""
+    """Un 429 upstream est sanitisé et journalisé avec son vrai statut."""
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, json={"error": {"message": "slow down"}})
+
+    _inject_client(httpx.MockTransport(handler))
+    manager = FakeManager()
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy.proxy_request(
+            _FakeRequest(_stream_request_body()),
+            "/v1/chat/completions",
+            USER,
+            _EnsureModelManager(manager),
+        )
+    await usage_recorder.flush()
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 429
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Le backend d'inférence est temporairement surchargé.",
+            "type": "rate_limit_error",
+            "code": "429",
+        }
+    }
+    rid = usage_recorder.rows[0]["request_id"]
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "slow down" in logged and rid in logged
+    assert len(usage_recorder.rows) == 1
+    assert usage_recorder.rows[0]["status_code"] == 429
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "expected_message"),
+    [
+        (400, "Requête invalide refusée par le backend d'inférence."),
+        (500, "Erreur du backend d'inférence."),
+    ],
+)
+async def test_preflight_upstream_error_sanitized_never_leaks_path(
+    restore_http_client, usage_recorder, caplog, status, expected_message,
+):
+    """
+    Le corps amont (chemin de modèle secret, message libre) n'atteint jamais
+    le client : seuls les `type`/`code` sûrs sont préservés ; le corps complet
+    reste dans les journaux serveur avec le rid.
+    """
+    upstream_error = {
+        "error": {
+            "message": f"impossible de charger /models/secret.gguf (HTTP {status})",
+            "type": "invalid_request_error",
+            "code": "model_load_failed",
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=upstream_error)
+
+    _inject_client(httpx.MockTransport(handler))
+    manager = FakeManager()
+    with caplog.at_level(logging.WARNING, logger="proxy"):
+        response = await proxy.proxy_request(
+            _FakeRequest(_stream_request_body()),
+            "/v1/chat/completions",
+            USER,
+            _EnsureModelManager(manager),
+        )
+    await usage_recorder.flush()
+
+    assert response.status_code == status
+    assert b"/models" not in response.body and b"secret.gguf" not in response.body
+    assert json.loads(response.body) == {
+        "error": {
+            "message": expected_message,
+            "type": "invalid_request_error",
+            "code": "model_load_failed",
+        }
+    }
+    [row] = usage_recorder.rows
+    assert row["status_code"] == status
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "secret.gguf" in logged
+    assert row["request_id"] in logged
+
+
+@pytest.mark.anyio
+async def test_preflight_upstream_error_unsafe_type_and_code_fall_back(
+    restore_http_client, usage_recorder,
+):
+    """Un `type`/`code` amont ressemblant à un hôte ou contenant un espace est remplacé."""
+    upstream_error = {
+        "error": {
+            "message": "boom",
+            "type": "gpu-node-03.cluster.internal",
+            "code": "code avec espace",
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json=upstream_error)
 
     _inject_client(httpx.MockTransport(handler))
     manager = FakeManager()
@@ -724,11 +924,115 @@ async def test_preflight_upstream_429_relayed_and_logged(
     )
     await usage_recorder.flush()
 
-    assert isinstance(response, JSONResponse)
-    assert response.status_code == 429
-    assert json.loads(response.body) == {"error": {"message": "slow down"}}
-    assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 429
+    assert response.status_code == 503
+    assert b"gpu-node-03" not in response.body
+    assert b"boom" not in response.body
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Le backend d'inférence est temporairement indisponible.",
+            "type": "server_error",
+            "code": "503",
+        }
+    }
+    assert usage_recorder.rows[0]["status_code"] == 503
+
+
+@pytest.mark.anyio
+async def test_preflight_context_size_error_gets_dedicated_generic_message(
+    restore_http_client, usage_recorder,
+):
+    """Type sûr conservé pour les clients programmatiques, message générique dédié."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "prompt too long /models/secret.gguf",
+                    "type": "exceed_context_size_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+
+    _inject_client(httpx.MockTransport(handler))
+    response = await proxy.proxy_request(
+        _FakeRequest(_stream_request_body()),
+        "/v1/chat/completions",
+        USER,
+        _EnsureModelManager(FakeManager()),
+    )
+    await usage_recorder.flush()
+
+    assert response.status_code == 400
+    assert b"secret.gguf" not in response.body
+    assert json.loads(response.body) == {
+        "error": {
+            "message": "Le contexte de la requête dépasse la taille maximale du modèle.",
+            "type": "exceed_context_size_error",
+            "code": "context_length_exceeded",
+        }
+    }
+
+
+@pytest.mark.anyio
+async def test_preflight_upstream_json_error_keeps_usage_counters(
+    restore_http_client, usage_recorder,
+):
+    """Usage : compteurs amont extraits avant sanification, statut réel conservé."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {"message": "contexte trop long /models/secret.gguf"},
+                "usage": {"prompt_tokens": 42, "completion_tokens": 3},
+            },
+        )
+
+    _inject_client(httpx.MockTransport(handler))
+    manager = FakeManager()
+    response = await proxy.proxy_request(
+        _FakeRequest(_stream_request_body()),
+        "/v1/chat/completions",
+        USER,
+        _EnsureModelManager(manager),
+    )
+    await usage_recorder.flush()
+
+    assert response.status_code == 400
+    assert b"secret.gguf" not in response.body
+    [row] = usage_recorder.rows
+    assert row["status_code"] == 400
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (42, 3)
+    assert row["usage_estimated"] == 0
+
+
+@pytest.mark.anyio
+async def test_preflight_upstream_non_json_error_logs_body_and_rid(
+    restore_http_client, usage_recorder, caplog,
+):
+    """Corps non-JSON : toujours 502, log enrichi du corps brut et du rid."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, content=b"<html>/srv/models/secret.gguf</html>",
+            headers={"content-type": "text/html"},
+        )
+
+    _inject_client(httpx.MockTransport(handler))
+    manager = FakeManager()
+    with caplog.at_level(logging.ERROR, logger="proxy"):
+        response = await proxy.proxy_request(
+            _FakeRequest(_stream_request_body()),
+            "/v1/chat/completions",
+            USER,
+            _EnsureModelManager(manager),
+        )
+    await usage_recorder.flush()
+
+    assert response.status_code == 502
+    assert b"secret.gguf" not in response.body
+    rid = usage_recorder.rows[0]["request_id"]
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.name == "proxy")
+    assert "secret.gguf" in logged and rid in logged
 
 
 @pytest.mark.anyio
@@ -760,7 +1064,10 @@ async def test_preflight_connect_error_returns_502_and_logs_usage(
     assert manager.backend_failure_calls == 1
     assert manager.pin_calls == manager.unpin_calls == 1
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 502
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 502
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (0, 0)
+    assert row["usage_estimated"] == 0
 
 
 # ── 6. ACC-001 : exactement UNE ligne d'usage terminale par requête ───────────
@@ -800,6 +1107,7 @@ async def test_stream_normal_completion_logs_exactly_one_usage_row(
     assert row["status_code"] == 200
     assert row["prompt_tokens"] == 3
     assert row["completion_tokens"] == 7
+    assert row["usage_estimated"] == 0
     assert row["request_id"] == "req-usage-ok"
     assert row["user_id"] == "u1"
     assert row["key_id"] == "k1"
@@ -915,7 +1223,10 @@ async def test_preflight_connect_timeout_returns_504(
     assert manager.backend_failure_calls == 1
     assert manager.pin_calls == manager.unpin_calls == 1
     assert len(usage_recorder.rows) == 1
-    assert usage_recorder.rows[0]["status_code"] == 504
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == 504
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (0, 0)
+    assert row["usage_estimated"] == 0
 
 
 # ── 8. Cadrage SSE : un événement upstream = un chunk ─────────────────────────
@@ -1048,6 +1359,7 @@ async def test_public_model_stream_is_relayed_byte_for_byte(
     assert '"usage"' in decoded[-1]
     assert usage_recorder.rows[0]["prompt_tokens"] == 7
     assert usage_recorder.rows[0]["completion_tokens"] == 50
+    assert usage_recorder.rows[0]["usage_estimated"] == 0
     assert isinstance(usage_recorder.rows[0]["ttft_ms"], int)
 
 
@@ -1217,7 +1529,10 @@ async def test_mid_stream_failure_reports_only_unreachable_backend(
     text = b"".join(chunks).decode()
     assert text.startswith("data: ") and '"error"' in text and "data: [DONE]" in text
     assert manager.backend_failure_calls == reported
-    assert usage_recorder.rows[0]["status_code"] == status
+    row = usage_recorder.rows[0]
+    assert row["status_code"] == status
+    assert row["completion_tokens"] == 1
+    assert row["usage_estimated"] == 1
 
 
 async def _relay_with(handler, manager: FakeManager) -> list[bytes]:
@@ -1233,19 +1548,19 @@ async def _relay_with(handler, manager: FakeManager) -> list[bytes]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("exc_type", "status", "reported"),
+    ("exc_type", "status", "reported", "charged"),
     [
-        (httpx.ConnectError, 502, 1),
-        (httpx.ConnectTimeout, 504, 1),
-        (httpx.ReadTimeout, 504, 0),
-        (httpx.PoolTimeout, 504, 0),
-        (httpx.ReadError, 502, 1),
-        (httpx.WriteError, 502, 1),
-        (httpx.RemoteProtocolError, 502, 1),
+        (httpx.ConnectError, 502, 1, False),
+        (httpx.ConnectTimeout, 504, 1, False),
+        (httpx.ReadTimeout, 504, 0, True),
+        (httpx.PoolTimeout, 504, 0, False),
+        (httpx.ReadError, 502, 1, True),
+        (httpx.WriteError, 502, 1, True),
+        (httpx.RemoteProtocolError, 502, 1, True),
     ],
 )
 async def test_preflight_failure_reports_only_unreachable_backend(
-    restore_http_client, usage_recorder, exc_type, status, reported,
+    restore_http_client, usage_recorder, exc_type, status, reported, charged,
 ):
     """
     Pré-flight du stream : statut client inchangé (504 timeout, 502 sinon),
@@ -1268,6 +1583,15 @@ async def test_preflight_failure_reports_only_unreachable_backend(
     assert response.status_code == status
     assert manager.backend_failure_calls == reported
     assert manager.pin_calls == manager.unpin_calls == 1
+    prompt = proxy._estimate_prompt_tokens(
+        json.loads(_stream_request_body()), "/v1/chat/completions"
+    )
+    row = usage_recorder.rows[0]
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (
+        prompt if charged else 0,
+        0,
+    )
+    assert row["usage_estimated"] == int(charged)
 
 
 @pytest.mark.anyio

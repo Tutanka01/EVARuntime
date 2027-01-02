@@ -157,7 +157,7 @@ _LOAD_TIMEOUT_GRACE_SECONDS = 10
 
 # RAM hôte consommée hors poids de modèle (processus gateway, RSS des
 # llama-server, buffers). Même ordre de grandeur que la baseline de
-# `docs/deployment.md` §15 et de `tests/test_deploy_memory_profiles.py`.
+# `docs/deployment.md` §15 et de `tests/test_deploy_ops.py`.
 _BASELINE_HOST_RAM_GB = 2.0
 
 # Tâches attendues par llama-server (threads de calcul, threads HTTP, threads
@@ -1347,22 +1347,27 @@ def check_model_artifacts(
             sizes,
         )
 
-    if declared_hashes and not verify_hashes:
-        findings.append(_Finding(
-            "warn", "integrity_not_verified",
-            f"{declared_hashes} modèle(s) déclarent un sha256 mais aucune "
-            "empreinte n'a été calculée (coûteux sur plusieurs centaines de Go). "
-            "Relancez avec --verify-hashes pour le contrôle d'intégrité complet.",
-            critical=False,
-        ))
+    if verify_hashes:
+        hash_note = " (empreintes SHA-256 vérifiées)."
+    elif declared_hashes:
+        # Purement informatif : `--verify-hashes` reste opt-in, et un hôte
+        # sain doit pouvoir sortir en code 0 sans hacher plusieurs centaines
+        # de Go. L'absence de `sha256` déclaré est déjà signalée par
+        # `model_attestation`.
+        hash_note = (
+            f" (empreintes SHA-256 non calculées pour {declared_hashes} "
+            "modèle(s) : relancez avec --verify-hashes pour le contrôle "
+            "d'intégrité complet)."
+        )
+    else:
+        hash_note = "."
 
     return (
         _combine(
             "model_artifacts", findings,
             f"{measured} artefact(s) mesuré(s) pour {len(models)} modèle(s) "
             f"activé(s), {total_bytes / 1024**3:.1f} Go au total, tailles "
-            f"plausibles"
-            + (" (empreintes SHA-256 vérifiées)." if verify_hashes else "."),
+            f"plausibles{hash_note}",
         ),
         sizes,
     )
@@ -1896,7 +1901,7 @@ def parse_systemd_unit(path: Path) -> dict[str, list[str]]:
     Parse minimaliste d'une unité systemd : clé → valeurs déclarées, dans l'ordre.
 
     Gère les commentaires (`#`, `;`) et les continuations (`\\`). Même logique que
-    `tests/test_deploy_memory_profiles.py::parse_unit` (COR-007) ; la duplication
+    `tests/test_deploy_ops.py::parse_unit` (COR-007) ; la duplication
     est assumée : doctor ne peut pas importer un module de tests, et l'unité de
     production n'est pas forcément celle du dépôt.
     """
@@ -2244,6 +2249,7 @@ CHECK_ORDER = (
     "vram_detected",
     "vram_budget_fit",
     "model_files",
+    "model_attestation",
     "model_artifacts",
     "port_pool",
     # Front et intégration système

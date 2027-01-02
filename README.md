@@ -20,7 +20,7 @@
 
 Stop leaving 40 GB of GPU memory hostage to an idle model — and stop deploying a Kubernetes circus just to share a handful of GPUs with your team.
 
-**EVARuntime** is a self-hosted inference control plane for `llama.cpp`. Your apps talk to a standard OpenAI API; EVARuntime handles everything around the engine: **on-demand GGUF loading**, **stream-safe VRAM scheduling**, **idle memory release**, **per-user API keys & monthly token quotas**, **SHA-256 artifact attestation**, and a **live admin dashboard**. Prompts, weights, keys, and audit logs never leave infrastructure you control.
+**EVARuntime** is a self-hosted inference control plane for `llama.cpp`. Your apps talk to a standard OpenAI API; EVARuntime handles everything around the engine: **on-demand GGUF loading**, **stream-safe VRAM scheduling**, **idle memory release**, **per-user API keys & 30-day sliding token quotas**, **SHA-256 artifact attestation**, and a **live admin dashboard**. Prompts, weights, keys, and audit logs never leave infrastructure you control.
 
 Built for **research labs, sovereign organizations, and pragmatic platform teams** who share GPUs between inference and other workloads — and want boring, rock-solid operations on bare metal.
 
@@ -46,6 +46,10 @@ What happens automatically — with full transparency:
 - **Ready-to-run service** — configures native `systemd` (Linux) or `launchd` (macOS), generates secrets silently (never printed), installs the `evaruntime` (`eva`) CLI, creates your first user, and prints your API key (`llmgw-…`) once along with a ready-to-paste streaming `curl`.
 
 > By default, the gateway binds to `127.0.0.1:8000` only. To expose it to your team over HTTPS, follow the [nginx + TLS guide](docs/deployment.md#8-configuration-nginx).
+
+### Try it in the browser
+
+Open `/chat/` on the gateway, paste a user key and start talking. Nothing is stored: the conversation lives in the tab.
 
 ### Call it with any OpenAI client
 
@@ -110,9 +114,9 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 | --- | :---: | :---: | :---: | :---: |
 | On-demand load & idle VRAM release | Router | ✅ | Sleep mode | **✅ Pinned streams + LRU** |
 | Coalesced loads & bounded admission queue | — | Queue | — | **✅ VRAM + port budgets** |
-| Per-user API keys (hashed), RPM limits & monthly quotas | — | — | — | **✅ Built-in** |
+| Per-user API keys (hashed), RPM limits & 30-day sliding quotas | — | — | — | **✅ Built-in** |
 | Usage ledger & GDPR user anonymization | — | — | — | **✅ Built-in** |
-| Fail-closed SHA-256 GGUF attestation before load | — | — | — | **✅ Built-in** |
+| Fail-closed SHA-256 GGUF attestation when declared | — | — | — | **✅ Built-in (auto-filled)** |
 | Admin dashboard + Prometheus + `doctor` preflight | Basic | CLI | Metrics | **✅ All included** |
 | Native bare-metal deploy (no Docker / no Kubernetes) | Manual | ✅ | Manual | **✅ 1-command systemd / launchd** |
 | High-throughput batched Safetensors serving | — | — | **✅** | 🗺️ Roadmap (`vLLM` backend) |
@@ -132,11 +136,11 @@ UNLOADED ── request ──> LOADING ──> READY ── idle ──> UNLOAD
 ### 2. Sovereign by Default. Ready for Teams & Compliance.
 - **100% local-first:** prompts, GGUF weights, keys, and telemetry stay strictly on your own infrastructure.
 - **Zero-trust API keys:** user keys are stored exclusively as SHA-256 hashes — never persisted in plaintext, never logged, never echoable after creation.
-- **Built-in governance:** per-user sliding-window rate limits, monthly token quotas, full usage history, and **one-call GDPR anonymization** (`DELETE /admin/users/{username}` erases PII and revokes all keys while keeping pseudonymized usage history intact for billing and audit).
+- **Built-in governance:** per-user sliding-window rate limits, 30-day sliding token quotas, full usage history, and **one-call GDPR anonymization** (`DELETE /admin/users/{username}` erases PII and revokes all keys while keeping pseudonymized usage history intact for billing and audit).
 - **Privacy-preserving logs:** prompt contents are never logged, and sensitive request paths are redacted automatically.
 
 ### 3. Verifiable Supply Chain & Boring Infrastructure
-- **Fail-closed artifact integrity:** validated model directories (`ALLOWED_MODEL_DIRS`) and mandatory SHA-256 verification before loading GGUF models and multimodal projectors.
+- **Fail-closed artifact integrity:** validated model directories (`ALLOWED_MODEL_DIRS`) and fail-closed SHA-256 verification before every load whenever a model declares `sha256` (`eva setup` and `eva models pull` write it automatically; `mmproj_sha256` stays mandatory for `vision`). An enabled model without a declared `sha256` is still served, but `/ready` and `eva doctor` report a non-blocking warning.
 - **Production observability without a monitoring circus:** built-in admin web dashboard, structural `/ready` vs `/health` probes, `eva doctor` host preflight, first-token smoke test gating upgrades, and zero-dependency Prometheus metrics.
 - **Tiny, auditable stack:** **FastAPI + SQLite WAL** (with versioned migrations and automatic pre-migration backups) **+ `llama.cpp` + `systemd` / `launchd`**. No Kubernetes, no Redis, no heavy platform runtime.
 

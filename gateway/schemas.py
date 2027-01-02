@@ -213,6 +213,15 @@ class UserUsageQuota(BaseModel):
     in_flight_tokens: int
 
 
+class AccountResponse(BaseModel):
+    """Compte du porteur de la clé (`GET /v1/me`). 0 = sans limite."""
+    object: str
+    username: str
+    rpm_limit: int
+    monthly_token_limit: int
+    used_30d: int
+
+
 class UserUsagePoint(UsageCounters):
     bucket: str
     peak_rpm: int

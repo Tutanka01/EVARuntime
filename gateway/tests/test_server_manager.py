@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+import server_manager
 from config import settings
 from server_manager import ModelState, ServerManager
 import telemetry
@@ -172,6 +173,266 @@ async def test_load_timeout_cancels_task_and_releases_process(monkeypatch):
     assert mgr.state == ModelState.UNLOADED
     assert mgr._load_task is None
     assert mgr._process is None
+
+
+# ── Attestation d'intégrité : budget distinct du démarrage ───────────────────
+
+@pytest.mark.anyio
+async def test_slow_attestation_does_not_consume_startup_timeout(monkeypatch):
+    """
+    Attestation plus longue que le budget de démarrage (hachage à froid) :
+    avec des budgets séparés, le premier ensure_loaded réussit quand même.
+    """
+    mgr = make_manager()
+    # Budget de démarrage effectif = -9.7 + 10 = 0.3 s, inférieur au hachage.
+    mgr._model.load_timeout_seconds = -9.7
+    calls = {"start": 0}
+
+    async def slow_attestation():
+        await asyncio.sleep(0.6)
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", slow_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    await asyncio.wait_for(mgr.ensure_loaded(), timeout=3.0)
+
+    assert mgr.state == ModelState.READY
+    assert calls["start"] == 1
+    await mgr.unload()
+
+
+@pytest.mark.anyio
+async def test_startup_timeout_still_enforced_after_attestation(monkeypatch):
+    """Contrôle positif : le budget de démarrage reste appliqué après l'attestation."""
+    mgr = make_manager()
+    mgr._model.load_timeout_seconds = -9.7
+    calls = {"start": 0}
+
+    async def fast_attestation():
+        return
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def never_ready():
+        await asyncio.Event().wait()
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", fast_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", never_ready)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    with pytest.raises(TimeoutError, match="n'a pas démarré"):
+        await mgr.ensure_loaded()
+
+    assert calls["start"] == 1
+    assert mgr.state == ModelState.UNLOADED
+    assert mgr._load_task is None
+    assert mgr._process is None
+
+
+@pytest.mark.anyio
+async def test_attestation_timeout_fails_without_starting_process(monkeypatch):
+    """Un hachage bloqué au-delà du budget d'attestation est borné proprement."""
+    mgr = make_manager()
+    calls = {"start": 0}
+
+    async def stuck_attestation():
+        await asyncio.Event().wait()
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(server_manager, "ATTESTATION_WAIT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", stuck_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    with pytest.raises(TimeoutError, match="attestation d'intégrité"):
+        await mgr.ensure_loaded()
+
+    assert calls["start"] == 0
+    assert mgr.state == ModelState.UNLOADED
+    assert mgr._load_task is not None and mgr._load_task.done()
+    assert isinstance(mgr._load_error, TimeoutError)
+    assert mgr._process is None
+    assert mgr._attestation_done is not None and mgr._attestation_done.is_set()
+
+
+@pytest.mark.anyio
+async def test_attestation_timeout_bounded_even_without_waiters(monkeypatch):
+    """Sans aucun waiter, la tâche de chargement borne elle-même le hachage."""
+    mgr = make_manager()
+    calls = {"start": 0}
+    entered = asyncio.Event()
+
+    async def stuck_attestation():
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(server_manager, "ATTESTATION_WAIT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", stuck_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    waiter = asyncio.create_task(mgr.ensure_loaded())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    await asyncio.wait_for(mgr._ready_event.wait(), timeout=2.0)
+    assert calls["start"] == 0
+    assert mgr.state == ModelState.UNLOADED
+    assert isinstance(mgr._load_error, TimeoutError)
+    assert "attestation" in str(mgr._load_error)
+    assert mgr._process is None
+    assert mgr._attestation_done is not None and mgr._attestation_done.is_set()
+
+
+@pytest.mark.anyio
+async def test_unload_during_attestation_never_starts_process(monkeypatch):
+    """Un unload pendant l'attestation laisse l'état UNLOADED et zéro processus."""
+    mgr = make_manager()
+    calls = {"start": 0}
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_attestation():
+        started.set()
+        await release.wait()
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", slow_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    waiter = asyncio.create_task(mgr.ensure_loaded())
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await mgr.unload(reason="test unload attestation")
+    release.set()
+
+    with pytest.raises(RuntimeError, match="déchargement concurrent"):
+        await asyncio.wait_for(waiter, timeout=2.0)
+
+    assert calls["start"] == 0
+    assert mgr.state == ModelState.UNLOADED
+    assert mgr._attestation_done is not None and mgr._attestation_done.is_set()
+    assert mgr._ready_event is not None and mgr._ready_event.is_set()
+
+
+@pytest.mark.anyio
+async def test_attestation_returning_after_concurrent_unload_never_starts(monkeypatch):
+    """
+    Piège : l'attestation rend la main alors que l'état n'est plus LOADING
+    (unload concurrent sans annulation effective) — le re-check interdit tout
+    lancement de sous-processus.
+    """
+    mgr = make_manager()
+    calls = {"start": 0}
+
+    async def attestation_unloads():
+        await mgr.unload(reason="unload concurrent pendant attestation")
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", attestation_unloads)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    with pytest.raises(RuntimeError, match="déchargement concurrent"):
+        await asyncio.wait_for(mgr.ensure_loaded(), timeout=2.0)
+
+    assert calls["start"] == 0
+    assert mgr.state == ModelState.UNLOADED
+
+
+@pytest.mark.anyio
+async def test_concurrent_waiters_during_slow_attestation_start_once(monkeypatch):
+    """N waiters pendant une attestation lente : tous rejoignent, un seul démarrage."""
+    mgr = make_manager()
+    calls = {"start": 0}
+
+    async def slow_attestation():
+        await asyncio.sleep(0.1)
+
+    async def fake_start():
+        calls["start"] += 1
+        mgr._process = FakeProcess()
+
+    async def fake_health():
+        return
+
+    async def fake_kill():
+        mgr._process = None
+
+    monkeypatch.setattr(mgr, "_verify_artifact_integrity", slow_attestation)
+    monkeypatch.setattr(mgr, "_start_process", fake_start)
+    monkeypatch.setattr(mgr, "_wait_for_health", fake_health)
+    monkeypatch.setattr(mgr, "_kill_process", fake_kill)
+
+    await asyncio.wait_for(
+        asyncio.gather(*[mgr.ensure_loaded() for _ in range(5)]),
+        timeout=2.0,
+    )
+
+    assert calls["start"] == 1
+    assert mgr.state == ModelState.READY
+    await mgr.unload()
 
 
 # ── Test 1b — durée du dernier chargement exposée (issue #31) ─────────────────

@@ -20,8 +20,6 @@ Trois interfaces sont disponibles :
 6. [Contrôle des modèles](#6-contrôle-des-modèles)
 7. [Référence API REST admin](#7-référence-api-rest-admin)
 8. [Diagnostic préflight — `doctor`](#8-diagnostic-préflight--doctor)
-9. [Planificateur d'amorçage — `bootstrap-plan`](#9-planificateur-damorçage--bootstrap-plan)
-10. [Applicateur d'amorçage — `bootstrap-apply`](#10-applicateur-damorçage--bootstrap-apply)
 
 ---
 
@@ -85,7 +83,6 @@ vers `evaruntime`.
 | Maintenance | `eva update`, `eva uninstall`, `eva smoke` | lancent `update.sh`, `uninstall.sh`, `smoke_test.sh` ; `--help` affiche l'aide du script |
 | | `eva doctor` | [§8](#8-diagnostic-préflight--doctor) |
 | | `eva version` (ou `eva --version`) | versions de la gateway, du checkout et de `llama-server` |
-| | `eva bootstrap-plan`, `eva bootstrap-apply` | [§9](#9-planificateur-damorçage--bootstrap-plan), [§10](#10-applicateur-damorçage--bootstrap-apply) |
 
 ```bash
 eva --help              # toutes les commandes, par panneau
@@ -151,7 +148,7 @@ curl -s -X POST "$GW/admin/users" \
 | Paramètre | Défaut | Description |
 |-----------|--------|-------------|
 | `rpm_limit` | 20 | Requêtes par minute maximum |
-| `monthly_token_limit` | 0 | Quota tokens/mois (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429) |
+| `monthly_token_limit` | 0 | Quota de tokens sur 30 jours glissants (0 = illimité). Appliqué en temps réel sur une fenêtre glissante de 30 jours : contrôle pré-vol avant chargement du modèle, réservation des requêtes concurrentes, plafonnement de `max_tokens` au solde restant et coupure SSE en streaming dès épuisement (429, sans `Retry-After`) |
 | `email` | — | Email institutionnel (optionnel) |
 | `notes` | — | Notes libres pour l'admin |
 
@@ -190,7 +187,7 @@ curl -s -X PATCH "$GW/admin/users/alice" \
   -H "Content-Type: application/json" \
   -d '{"rpm_limit": 50}'
 
-# Modifier le quota mensuel de tokens
+# Modifier le quota de tokens (30 jours glissants)
 curl -s -X PATCH "$GW/admin/users/alice" \
   -H "Authorization: Bearer $ADMIN_SECRET" \
   -H "Content-Type: application/json" \
@@ -303,14 +300,16 @@ Réponse de l'API :
   paramètre, présent ou futur, est rédigée par défaut.
 
 - **Effacement sur disque.** Chaque connexion SQLite active `secure_delete` : les
-  données effacées sont remplacées par des zéros dans `gateway.db`. Trois limites
-  à connaître :
+  données effacées sont remplacées par des zéros dans `gateway.db`, et
+  `anonymize_user` exécute `PRAGMA wal_checkpoint(TRUNCATE)` après le commit pour
+  purger `gateway.db-wal`. Trois limites à connaître :
   - un nom anonymisé **avant** l'activation de ce réglage peut subsister dans les
     pages libres : lancez `purge-usage` (section 5), qui fait un `VACUUM` ;
   - les sauvegardes antérieures gardent leur contenu jusqu'à leur purge ;
-  - tant qu'une autre connexion est ouverte, l'ancienne valeur peut rester dans
-    `gateway.db-wal`. Une sauvegarde par `llm-gateway-backup.sh` n'est pas
-    concernée ; une copie brute de `gateway.db` et de son WAL peut l'être.
+  - si un lecteur SQLite bloque le checkpoint, l'ancienne valeur peut rester dans
+    `gateway.db-wal` jusqu'au prochain checkpoint (un avertissement est journalisé).
+    Une sauvegarde par `llm-gateway-backup.sh` n'est pas concernée ; une copie
+    brute de `gateway.db` et de son WAL peut l'être.
 
 > **Désactiver ≠ anonymiser.** `disable-user` bloque l'accès en conservant toutes
 > les données et se réactive avec `enable-user`. `anonymize-user` efface les
@@ -324,10 +323,10 @@ Réponse de l'API :
 
 ### Regrouper les comptes des anciennes recettes
 
-Les recettes de premier token (`smoke_test.sh`, lancé à chaque mise à jour, et
-`bootstrap-apply`) créaient un compte jetable puis l'anonymisaient, donc
-laissaient un `anonymized-user:<id>` par exécution. Elles réutilisent désormais
-le compte technique `evaruntime-smoke`. Pour résorber les anciens comptes :
+Les recettes de premier token (`smoke_test.sh`, lancé à chaque mise à jour)
+créaient un compte jetable puis l'anonymisaient, donc laissaient un
+`anonymized-user:<id>` par exécution. Elles réutilisent désormais le compte
+technique `evaruntime-smoke`. Pour résorber les anciens comptes :
 
 ```bash
 eva merge-smoke-users        # affiche la liste, puis demande confirmation
@@ -1554,7 +1553,8 @@ une libération partielle comme réussie.
 ### Activer / désactiver un modèle du registre
 
 Désactiver un modèle le rend **invisible aux clients** (`GET /v1/models` ne le liste plus)
-et les requêtes vers cet ID reçoivent un `403`. Si le modèle est actuellement chargé,
+et les requêtes vers cet ID reçoivent le même `404` `model_not_found` qu'un identifiant
+inconnu. Si le modèle est actuellement chargé,
 il est automatiquement déchargé.
 
 > Le PATCH répond `409` et **ne modifie pas le registre** si le modèle traite
@@ -1810,6 +1810,21 @@ une réécriture globale.
   le **propriétaire et le groupe** sont rétablis après le renommage. Si le
   service n'a pas le droit de le faire, un avertissement est journalisé : vérifiez
   alors `ls -l` sur le fichier.
+
+### Activation provisoire — `bootstrap-sync`
+
+Pendant la recette du premier token, `eva setup` et `eva models pull` activent
+provisoirement le modèle **en mémoire** dans la gateway mono-worker via
+`POST /admin/models/{id}/bootstrap-sync`, sous `ADMIN_SECRET` et sur l'origin
+admin loopback. Les transitions `activate`, `confirm` et `rollback` portent
+l'empreinte SHA-256 exacte de `models.yaml` ; `activate` porte aussi la VRAM et
+la durée du bail. Le fichier reste `enabled: false` pendant la fenêtre : un
+redémarrage revient à l'état sûr, et un bail expiré ferme l'admission et
+décharge le modèle. Une mutation concurrente du fichier ou de l'état mémoire est
+refusée, et les mutations admin ordinaires du registre le sont tant que la
+transition est ouverte. `GET /admin/status` expose les transitions en cours dans
+`bootstrap_transitions` ; un `rolling_back` explique un `409` sur les mutations
+du registre, le temps du déchargement.
 
 ### Enregistrer un nouveau modèle (sans redémarrage)
 
@@ -2223,6 +2238,7 @@ Contrôles structurels, partagés avec `GET /ready` (module `readiness.py`) :
 | `secrets` | secrets non laissés à `CHANGE_ME_*`, et `ADMIN_SECRET` comme `INTERNAL_API_KEY` (mode local) d'au moins 32 caractères (avertissement ; `admin_secret` ci-dessous en fait un blocage pour `doctor`) | contrôlé |
 | `llama_server_binary` | binaire présent et exécutable | `skip` (vit sur les nœuds) |
 | `model_files` | GGUF et projecteurs présents et lisibles | `skip` (vivent sur les nœuds) |
+| `model_attestation` | chaque modèle activé déclare un `sha256` dans `models.yaml` (métadonnées seulement, aucun hash) ; absence → `warn` non bloquant `model_sha256_missing`, `eva setup` et `eva models pull` l'écrivent automatiquement | contrôlé |
 | `database` | répertoire et fichier SQLite inscriptibles | contrôlé |
 | `log_dir` | répertoire de logs inscriptible (avertissement) | contrôlé |
 | `vram_budget_fit` | au moins un modèle activé tient dans le budget VRAM | `skip` (budget des nœuds) |
@@ -2256,7 +2272,10 @@ Points de conception à connaître :
 - **Aucune empreinte SHA-256 n'est calculée par défaut.** Un catalogue de
   production pèse plusieurs centaines de gigaoctets : hacher à chaque diagnostic
   saturerait le stockage. `doctor` se limite à des `stat` ; l'intégrité est
-  réservée à `--verify-hashes`.
+  réservée à `--verify-hashes`, et l'absence de calcul reste une note
+  informative dans `model_artifacts` (`pass`, code de sortie `0` possible).
+  `model_attestation` ne lit ni ne hache aucun fichier : il vérifie seulement
+  que chaque modèle activé déclare un `sha256`.
 - **Politique fail-closed de version.** Si `LLAMA_SERVER_MIN_BUILD > 0` mais que
   la version du binaire est illisible, le contrôle **échoue** : on ne peut pas
   prouver que le binaire est patché. Avec `LLAMA_SERVER_MIN_BUILD=0`, `doctor`
@@ -2327,7 +2346,10 @@ EVARuntime doctor — mode local
                                   budget net 39.8 Go.
   [ OK ] vram_budget_fit          Au moins un modèle activé tient dans le budget VRAM net (39.8 GB).
   [ OK ] model_files              Artefacts présents et lisibles pour les 3 modèle(s) activé(s).
-  [ OK ] model_artifacts          4 artefact(s) mesuré(s) pour 3 modèle(s) activé(s), 77.5 Go au total, tailles plausibles.
+  [ OK ] model_attestation        Les 3 modèle(s) activé(s) déclarent un sha256.
+  [ OK ] model_artifacts          4 artefact(s) mesuré(s) pour 3 modèle(s) activé(s), 77.5 Go au total, tailles plausibles
+                                  (empreintes SHA-256 non calculées pour 3 modèle(s) : relancez avec --verify-hashes pour le
+                                  contrôle d'intégrité complet).
   [ OK ] port_pool                Pool de ports 8081–8085 entièrement libre sur 127.0.0.1 (5 modèle(s) simultané(s)).
   [WARN] nginx_timeouts           Timeout nginx trop court pour chargement admin : proxy_read_timeout 30s sur
                                   « /admin/ », alors que la gateway peut légitimement attendre 310s
@@ -2345,7 +2367,7 @@ EVARuntime doctor — mode local
   [SKIP] serving_capacity         Capacité de service non évaluable hors process vivant : doctor n'interroge aucun
                                   service. Utilisez GET /ready (COR-005) ou le smoke test (COR-006).
 
-  Résumé  : 17 conforme(s), 2 avertissement(s), 0 échec(s) dont 0 bloquant(s), 5 ignoré(s)
+  Résumé  : 18 conforme(s), 2 avertissement(s), 0 échec(s) dont 0 bloquant(s), 5 ignoré(s)
   Verdict : AVERTISSEMENTS SEULEMENT
   Exit code : 3
 ```
@@ -2413,841 +2435,6 @@ c'est sur eux qu'un script doit s'appuyer, jamais sur le texte du `message`.
 
 Toute évolution non rétro-compatible de ce document incrémente
 `schema_version`.
-
----
-
-## 9. Planificateur d'amorçage — `bootstrap-plan`
-
-`bootstrap-plan` calcule ce qu'il faudrait installer sur un hôte pour atteindre
-le premier token — et **n'applique rien**. Aucun téléchargement, aucune
-compilation, aucune écriture de registre, aucun `systemctl`. Le seul
-sous-processus que la chaîne puisse lancer est `llama-server --version`, et
-seulement si `--llama-bin` est fourni. La commande ne demande donc **aucun
-privilège**.
-
-À situer parmi les autres outils hors-service :
-
-| Outil | Question à laquelle il répond | Hôte déjà installé |
-|---|---|---|
-| `bootstrap-plan` | Que faudrait-il installer ici, et pourquoi ? | **non** |
-| `doctor` | L'hôte et la configuration sont-ils corrects ? | oui |
-| `smoke_test.sh` | La chaîne publique sert-elle réellement un token ? | oui, et démarré |
-
-L'installation elle-même reste le domaine de `install.sh` : la séparation entre
-les trois étapes — plan, installation du socle et application relue — sont
-détaillées dans l'[architecture](architecture.md#trois-étapes-et-pourquoi-elles-sont-séparées).
-
-### Usage
-
-```bash
-# Plan complet, sortie humaine — lecture seule (sous Linux, eva passe par sudo
-# pour lire la configuration du service)
-eva bootstrap-plan
-
-# Plan JSON (schéma versionné) pour un script de déploiement
-eva bootstrap-plan --json
-
-# Cas nominal : runtime épinglé, plancher de sécurité, volume des modèles explicite
-eva bootstrap-plan \
-    --pin-version b6210 \
-    --pin-commit <sha_git_du_tag_b6210> \
-    --min-build 6120 \
-    --models-dir /models
-
-# Évaluer un llama-server déjà en place (`--version` sera exécuté sur ce binaire)
-eva bootstrap-plan \
-    --llama-bin /opt/llama.cpp/current/llama-server
-
-# Restreindre le plan à une entrée du catalogue
-eva bootstrap-plan --model qwen2.5-0.5b-instruct-q4_k_m
-
-# Traiter les avertissements comme bloquants (recette de mise en production)
-eva bootstrap-plan --strict
-```
-
-| Option | Effet | Défaut |
-|---|---|---|
-| `--json` | Document JSON (schéma versionné) au lieu du rapport texte | texte |
-| `--mode` | Topologie visée : `local` ou `cluster` | `local` |
-| `--catalog` | Catalogue de modèles approuvés à lire | `gateway/bootstrap/catalog.yaml` |
-| `--hardware-profile` | Profil matériel **déclaré** (JSON) au lieu de sonder l'hôte | sonde |
-| `--models-dir` | Volume où atterriraient les GGUF | `/models` |
-| `--model` | Restreindre à ces identifiants de catalogue (option répétable) | toutes les entrées |
-| `--max-models` | Nombre maximal de modèles retenus | `1` |
-| `--llama-bin` | Binaire `llama-server` déjà en place, à évaluer | aucun |
-| `--pin-version` | Version llama.cpp épinglée, au format « bNNNNN » | aucune |
-| `--pin-commit` | Commit git correspondant à `--pin-version` | aucun |
-| `--min-build` | Premier build patché connu — plancher de sécurité | `0` |
-| `--runtime-variants` | Matrice d'artefacts `llama-server` épinglée par l'opérateur (YAML) — **remplace** la matrice livrée | matrice livrée |
-| `--allow-container` | Accepter une image conteneur épinglée par digest (étape 2 de §6) | refusé |
-| `--allow-local-build` / `--no-local-build` | Accepter le build local reproductible (étape 4 de §6) | accepté |
-| `--allow-cpu-fallback` | **Assumer** la dégradation GPU → CPU si aucune variante GPU sûre n'existe | refusé |
-| `--llmfit-bin` | Binaire LLMfit à consulter | recherché dans le `PATH` |
-| `--llmfit-version` | Version LLMfit attendue — va de pair avec `--llmfit-sha256` | aucune |
-| `--llmfit-sha256` | Empreinte attendue du binaire LLMfit (64 hex minuscules) | aucune |
-| `--llmfit-timeout` | Délai maximal accordé à LLMfit, en secondes | `20` |
-| `--llmfit-profile` | Recommandation écrite à la main, à la place de LLMfit | aucune |
-| `--no-llmfit` | Ne pas consulter LLMfit du tout | désactivé |
-| `--strict` | Les avertissements deviennent bloquants | désactivé |
-
-`--llmfit-version` et `--llmfit-sha256` vont ensemble, pour la même raison que
-`--pin-version` et `--pin-commit` : une version seule se déclare — c'est une
-chaîne que le binaire choisit —, une empreinte seule ne dit pas ce qu'on croyait
-installer. **Sans les deux, le binaire LLMfit n'est pas exécuté** et la section
-sort en `skip` : un conseiller non épinglé n'est pas un conseiller de confiance.
-`--llmfit-profile` remplace intégralement LLMfit par un profil écrit à la main,
-qui passe par **la même validation** — une entrée d'opérateur n'est pas plus
-fiable qu'une sortie d'outil, elle est seulement plus facile à corriger.
-
-#### Le mode `cluster` est refusé au jalon M1
-
-`--mode cluster` sort en code `2` avec un message explicite. Ce n'est pas un
-oubli : en cluster, le binaire `llama-server` et les GGUF vivent sur les nœuds,
-alors que le planificateur inventorie l'hôte sur lequel il tourne. Accepter
-l'option produirait un plan **cohérent et entièrement faux** — il proposerait un
-runtime local et des modèles sous le volume de la gateway. En attendant que la
-planification des nœuds existe, planifiez chaque nœud séparément avec
-`--hardware-profile` et `--models-dir`, ou restez en `--mode local`.
-
-`--pin-version` et `--pin-commit` vont ensemble : l'un sans l'autre n'épingle
-rien et la commande refuse (code `2`). `--min-build` est la valeur d'où
-`LLAMA_SERVER_MIN_BUILD` est dérivé — c'est le **plancher de sécurité**, pas le
-build épinglé, pour que la gateway accepte tout binaire au moins aussi patché
-que le premier build corrigé connu (cf.
-[section 11 du guide de déploiement](deployment.md#11-mise-à-jour)). Une politique
-qui épinglerait un build inférieur à son propre plancher est refusée à la
-construction.
-
-### Grille des exit codes
-
-Mêmes conventions que `doctor`, volontairement.
-
-| Code | Signification | Conduite à tenir |
-|---|---|---|
-| `0` | Plan complet et applicable | appliquer |
-| `1` | Au moins un bloqueur | **ne rien appliquer**, même partiellement ; corriger d'abord |
-| `2` | Erreur d'usage : la commande désigne quelque chose qui n'existe pas | corriger la ligne de commande |
-| `3` | Avertissements seulement — applicable | applicable, dette à traiter |
-| `4` | Erreur d'exécution du planificateur | signaler ; ne pas conclure sur l'état de l'hôte |
-
-Les trois codes d'échec disent trois choses différentes, et un script doit
-pouvoir les distinguer : `1` = **cet hôte** est bloqué, `2` = **votre commande**
-est mal formée, `4` = **l'outil** a cassé. Relèvent du code `2` : une option
-inconnue, `--mode cluster` (non planifiable au jalon M1) ou un `--mode` hors
-`local`/`cluster`, un `--pin-version` sans son commit, un `--llmfit-version` sans
-son empreinte, un `--model` absent du catalogue, un `--hardware-profile`
-illisible ou invalide.
-
-**Tout plan qui sort en code `1` ne décrit aucune étape**, quelle que soit la
-cause — runtime non résolu, catalogue illisible, aucun modèle ne tenant sur
-l'hôte, **ou `--strict` sur un plan qui ne portait que des avertissements**. Le
-critère est le statut, pas la seule présence de bloqueurs : `--strict` promeut
-les avertissements en blocage, et cette promotion vaut pour `applicable` et pour
-les étapes exactement comme elle vaut pour le code de sortie.
-
-Les étapes ne disparaissent pas en silence : le rendu humain indique combien
-avaient été calculées et invite à lever les bloqueurs. La règle est portée par le
-contrat lui-même — un document qui porterait à la fois un statut non applicable
-et des étapes est rejeté par la validation. Sans quoi un applicateur pourrait
-n'exécuter que la moitié du plan, et c'est justement la moitié qui consomme du
-disque et du réseau.
-
-`--strict` change donc le **document**, pas seulement son affichage : le JSON
-produit avec `--strict` porte `strict: true`, `applicable: false` et
-`steps: []`. Un plan enregistré reste ainsi cohérent avec le code de sortie qui
-l'accompagnait.
-
-### Sans épinglage, le plan sort bloqué — et c'est voulu
-
-Lancée sans `--pin-version`/`--pin-commit`, la commande ne propose **aucune
-étape** et sort en code `1`. Ce n'est pas un défaut d'ergonomie :
-
-- le planificateur refuse d'inventer un numéro de build. Un numéro inventé se
-  propagerait dans tous les manifestes de provenance produits, où il aurait
-  l'apparence d'un fait vérifié ;
-- une séquence de téléchargements sans binaire capable de servir les modèles
-  inviterait à n'exécuter que la moitié du plan — et cette moitié-là est
-  justement celle qui consomme du disque et du réseau.
-
-Ce qui *serait* retenu reste visible dans la section « Modèles retenus » : rien
-n'est caché, seule la séquence est retenue. Pour débloquer, fournir la version
-épinglée, le commit correspondant et le plancher de sécurité :
-
-```bash
-eva bootstrap-plan \
-    --pin-version b6210 --pin-commit <sha_git> --min-build 6120
-```
-
-### Épingler son runtime — `--runtime-variants`
-
-`--pin-version`/`--pin-commit` disent **quelle version** installer. Ils ne disent
-pas **quel artefact** : c'est le rôle de la matrice d'artefacts, qui associe un
-couple (backend, plateforme) à une archive, une image ou un build local.
-
-La matrice **livrée** avec EVARuntime ne porte **aucune empreinte**. C'est
-délibéré : aucune n'a été vérifiée dans ce dépôt, et en inventer une
-transformerait le contrôle d'intégrité en théâtre. Deux conséquences à connaître :
-
-- seules ses variantes `local-build` sont éligibles — les autres apparaissent
-  dans les motifs de rejet du plan avec la mention « non épinglé » ;
-- aucune de ses variantes ne porte d'URL d'archive exploitable. Un plan produit
-  sans `--runtime-variants` est lisible et honnête, mais `bootstrap-apply` ne
-  peut pas en installer de runtime.
-
-Fournir sa propre matrice se fait avec un fichier YAML :
-
-```bash
-eva bootstrap-plan --json \
-    --pin-version b6210 --pin-commit <sha_git> --min-build 6120 \
-    --runtime-variants /etc/evaruntime/runtime-variants.yaml
-```
-
-Le modèle commenté est livré dans **`gateway/deploy/runtime-variants.yaml.example`**.
-Il ne se charge pas tel quel, et c'est voulu : les valeurs que le dépôt ne peut
-pas connaître y portent le marqueur `REMPLACER`, que le chargeur reconnaît et
-nomme dans son refus. Copiez-le, relevez les vraies valeurs, chargez-le.
-
-**Le fichier remplace la matrice livrée, il ne s'y ajoute pas.** Ce que vous y
-écrivez est l'intégralité de ce que le résolveur examinera. Si vous voulez
-conserver la voie du build local, redéclarez-la explicitement. Le remplacement
-est délibéré : en union, une faute de frappe dans `platform` rendrait votre
-entrée épinglée invisible et une variante `local-build` livrée l'emporterait en
-silence — vous liriez un plan réussi qui ignore intégralement votre épinglage.
-
-Champs, par source :
-
-| Source | `reference` | `artifact_sha256` | `container_digest` | `approx_bytes` |
-|---|---|---|---|---|
-| `official-release`, `evaruntime-build` | URL HTTPS d'**archive** | obligatoire | interdit | obligatoire |
-| `official-container` | `hôte/chemin:tag` | interdit | obligatoire | facultatif |
-| `local-build` | interdit | interdit | interdit | interdit |
-
-`evidence` et `recorded_on` sont obligatoires dans **tous** les cas. Ils ne sont
-pas décoratifs : une variante fournie ici est un **constat opérateur**, et le
-plan la présentera comme tel — jamais comme une affirmation de la spécification.
-Écrivez comment vous avez relevé l'empreinte, pas ce que vous supposez, et n'y
-mettez aucun nom de personne : le champ est recopié dans le plan et les journaux.
-
-Relever les valeurs :
-
-```bash
-curl -fL -o llama.zip \
-  https://github.com/ggml-org/llama.cpp/releases/download/<version>/<archive>
-sha256sum llama.zip   # -> artifact_sha256
-stat -c%s llama.zip   # -> approx_bytes
-
-docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server-cuda
-                      # -> container_digest, sous la forme sha256:<64 hex>
-```
-
-Recoupez la somme avec celle publiée par la release amont. Une somme calculée sur
-un fichier que vous venez de télécharger ne prouve que la cohérence du transfert ;
-c'est le recoupement avec la source qui prouve la provenance.
-
-La validation est **fail-closed et sans repli** : un fichier malformé fait sortir
-la commande en code `2` (erreur d'usage) sans produire de plan. Il ne retombe
-**jamais** sur la matrice livrée — un opérateur qui fournit un fichier attend que
-ce fichier soit employé, pas qu'il soit ignoré. Sont refusés, entre autres : une
-URL non HTTPS, une URL portant des identifiants ou une chaîne de requête (elle
-transporterait un secret jusque dans le plan et les journaux), une URL qui ne
-désigne pas une archive — une page de releases en est une —, une empreinte qui
-n'est pas 64 hexadécimaux minuscules, un champ hors schéma, deux entrées pour le
-même couple (source, backend, plateforme).
-
-`--runtime-variants` exige `--pin-version` et `--pin-commit` : la matrice dit
-quel artefact installer, l'épinglage dit quelle version il porte, et le manifeste
-de provenance a besoin des deux.
-
-L'option n'existe que sur `bootstrap-plan`. `bootstrap-apply` reconstruit la
-décision depuis le plan relu : c'est le plan qui porte la variante retenue, son
-empreinte et son URL, et rien ne se redécide au moment d'appliquer.
-
-Enfin, ce que fournir une matrice **ne fait pas** : cela n'autorise aucun repli
-CPU tacite (§6 reste appliqué à l'identique), et cela ne prouve pas que l'archive
-désignée contient un `llama-server` compilé pour le backend annoncé —
-`--version` ne le dit pas. Le plan porte ce constat.
-
-### Ouvrir une branche de §6 — les trois drapeaux de politique
-
-L'ordre de résolution de §6 comporte des branches que l'opérateur doit accepter
-explicitement. Elles étaient jusqu'ici inatteignables autrement que depuis du code
-Python : on pouvait épingler une image conteneur par digest et la voir
-**systématiquement** écartée — « mode conteneur non accepté par la politique ».
-
-| Option | Ce qu'elle ouvre ou ferme | Défaut |
-|---|---|---|
-| `--allow-container` | L'étape 2 de §6 : les images officielles épinglées **par digest** entrent dans l'ordre de résolution | refusé |
-| `--no-local-build` | Ferme l'étape 4. Sur la matrice livrée, qui ne porte aucune empreinte, il ne reste alors **aucune** variante éligible et la résolution échoue | l'étape est ouverte |
-| `--allow-cpu-fallback` | Assume la dégradation GPU → CPU quand aucune variante GPU sûre n'existe | refusé |
-
-Les trois exigent `--pin-version` et `--pin-commit`, pour la même raison que
-`--runtime-variants` : autoriser une branche sans épingler de version ne résout
-rien, et laisser passer l'option ferait croire qu'elle a été prise en compte.
-
-`--allow-container` a une limite qui n'est pas dans la politique mais dans le
-code : `server_manager` ne sait lancer que des sous-processus natifs. Le plan est
-descriptible, son application ne l'est pas encore — le plan porte ce constat.
-
-#### `--allow-cpu-fallback` n'est pas un détail d'invocation
-
-Le défaut qui compte est que ce drapeau soit **faux**. Une installation CPU
-démarre, répond et passe le smoke test : elle a toutes les apparences d'une
-installation réussie, et son TTFT ne se verra qu'en production, des semaines plus
-tard. §6 exige donc que cette dégradation soit demandée, jamais subie.
-
-La politique retenue est inscrite dans le plan, sous `sections.runtime.data.policy`,
-et pas seulement dans la ligne de commande : un plan relu six mois après doit dire
-sous quelles règles il a été calculé, sans quoi on le compare à un autre sans
-savoir que les règles différaient. Deux constats accompagnent le drapeau :
-
-- `cpu_fallback_authorized` (`info`) dès que l'autorisation est debout, **même si
-  le repli n'est pas emprunté** ;
-- `cpu_fallback_degraded` (`warn`) quand il l'est — avec ce que l'opérateur perd :
-  GPU inutilisé, TTFT et débit d'un ordre de grandeur inférieurs, `vram_gb` de
-  `models.yaml` privé de sens.
-
-Le rendu humain, lui, porte l'annonce en toutes lettres dans les notes de la
-section : `Repli CPU EMPRUNTÉ` et `CE PLAN EST DÉGRADÉ`. `data` n'est pas imprimé,
-`notes` l'est — et un repli CPU qui ne se lirait que dans le JSON serait un repli
-silencieux. Avec `--strict`, l'avertissement devient bloquant.
-
-### Exemple de sortie humaine
-
-Exécution **sans aucune option**, sur un poste de développement macOS sans GPU
-et sans `/models` — ce n'est donc pas le cas nominal, mais c'est exactement la
-sortie qu'un opérateur obtient quand rien n'est encore en place, et elle montre
-les quatre familles de constats. Sortie tronquée après les sections :
-
-```text
-PLAN DE BOOTSTRAP EVARUNTIME
-  Généré le    : 2026-07-31T09:11:48+00:00
-  Mode         : local
-  Schéma       : v1
-  Verdict      : BLOQUÉ
-
-Ce document décrit ce qui SERAIT fait. Rien n'a été installé, téléchargé
-ni modifié pour le produire.
-
-SECTIONS
-  [XX] Inventaire matériel — macos 25.5.0 arm64 (mesuré) — 24.0 Go de RAM, 0.0 Go libres sur /models, aucun GPU ; backends : metal, cpu
-       · warn [cpu_model_unknown] Modèle de CPU non lisible (`/proc/cpuinfo` absent). Le profil reste exploitable, mais aucune variante CPU optimisée ne pourra être justifiée.
-       · warn [cpu_flags_unavailable] Jeux d'instructions du CPU non détectables : impossible de confirmer AVX2/AVX-512. La liste vide signifie « non mesuré », pas « absent » — ne l'interprétez pas comme un CPU sans SIMD.
-       · warn [ram_available_unknown] RAM disponible non mesurable ; seule la RAM totale sera utilisée pour dimensionner, ce qui surestime la marge réelle.
-       · fail [disk_unreadable] Espace libre illisible sur « /models » (FileNotFoundError sur /models). Aucun téléchargement ne peut être planifié sans connaître la place disponible : créez le répertoire ou pointez --models-dir sur le bon volume.
-       · warn [gpu_probe_unavailable] Sonde GPU impossible : nvidia-smi introuvable dans le PATH. L'hôte est traité comme dépourvu de GPU NVIDIA — légitime sur un poste de développement ou un orchestrateur de cluster, anormal sur un nœud d'inférence, où seul un backend CPU pourra être proposé.
-  [XX] Runtime llama-server — aucune politique de release fournie
-       · fail [politique_de_release_absente] Aucune politique de release n'a été fournie : le planificateur ne peut pas décider quel llama-server installer, et il refuse d'en inventer une. Fournissez une version épinglée (« bNNNNN »), le commit correspondant et le premier build patché connu (plancher de sécurité, cf. GHSA-8947-pfff-2f3c) — c'est de là que LLAMA_SERVER_MIN_BUILD est généré (§6).
-       Un numéro de build inventé se propagerait dans tous les manifestes de
-       provenance produits, où il aurait l'apparence d'un fait vérifié.
-       Tant que le runtime n'est pas résolu, AUCUNE étape n'est proposée : ce qui
-       serait retenu reste visible dans la section « Modèles retenus », mais une
-       séquence de téléchargements sans binaire capable de servir les modèles
-       inviterait à n'exécuter que la moitié du plan.
-  [--] Recommandation — conseil consultatif — LLMfit absent, aucune recommandation
-       LLMfit est un conseiller, pas une autorité. Ses estimations ignorent :
-         · tous les paramètres EVARuntime
-         · le coût exact de ctx_size × parallel
-         · les caches K/V sélectionnés
-         · le comportement exact de cpu_moe
-         · l'empreinte des projecteurs multimodaux
-         · la fragmentation VRAM
-         · les autres modèles chargés simultanément
-         · les contraintes systemd de l'hôte
-
-       Règle d'activation : recommandation LLMfit + modèle approuvé par le catalogue EVARuntime + estimation conservatrice + chargement réel de calibration = modèle activable.
-  [ok] Catalogue approuvé — 2 modèle(s) approuvé(s), épinglé(s) et sous licence identifiée (apache-2.0).
-  [XX] Modèles retenus — aucun modèle retenu
-       · fail [aucun_modele_retenu] Aucun modèle du catalogue ne peut être retenu sur cet hôte : qwen2.5-0.5b-instruct-q4_k_m → disque insuffisant sur le volume des modèles : 0.0 Go libres pour 0.6 Go requis (marge ×1.25); smollm2-360m-instruct-q8_0 → disque insuffisant sur le volume des modèles : 0.0 Go libres pour 0.4 Go requis (marge ×1.25). Sans modèle, le parcours jusqu'au premier token n'a pas d'objet.
-       Les valeurs de ressources sont des ESTIMATIONS conservatrices, jamais des
-       mesures. L'étape `calibrate_model` du plan est ce qui les remplace par des
-       pics observés ; tant qu'elle n'a pas eu lieu, l'entrée de registre reste
-       désactivée (AUT-007).
-
-DÉCISIONS
-  · runtime llama-server → aucun
-      parce que aucune politique de release n'a été fournie au planificateur
-  · modèle par défaut → aucun
-      parce que aucune entrée approuvée du catalogue ne tient dans les ressources de cet hôte
-      écarté : qwen2.5-0.5b-instruct-q4_k_m (disque insuffisant sur le volume des modèles : 0.0 Go libres pour 0.6 Go requis (marge ×1.25)), smollm2-360m-instruct-q8_0 (disque insuffisant sur le volume des modèles : 0.0 Go libres pour 0.4 Go requis (marge ×1.25))
-
-ÉTAPES QUE L'APPLICATION EXÉCUTERAIT
-  (aucune)
-```
-
-Le rapport se poursuit par les blocs `BLOQUEURS`, `AVERTISSEMENTS` et la ligne
-`Sortie : 1`, tronqués ici.
-
-Quatre marques de statut se lisent en tête de section : `[ok]` complète, `[!!]`
-dégradée mais utilisable, `[XX]` inexploitable — bloquante — et `[--]` non
-applicable ici, qui n'est **jamais** un échec (LLMfit absent est un `[--]`).
-
-### Séquence d'étapes proposée
-
-Extrait d'une exécution où une politique de release est fournie et où le volume
-des modèles est lisible. Le plan de cette exécution portait par ailleurs d'autres
-constats ; seule la séquence est reproduite ici, et le chemin du volume de test a
-été remplacé par `/models` :
-
-```text
-ÉTAPES QUE L'APPLICATION EXÉCUTERAIT
-   1. [accept_license] qwen2.5-0.5b-instruct-q4_k_m — apache-2.0
-      Acceptation explicite par l'opérateur avant tout téléchargement. Modèle de base : apache-2.0 ; fine-tune : apache-2.0 ; redistribution du GGUF autorisée.
-   2. [download_model] Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db79a29953eb74d5343926648285ec7e67  (root, 468.6 Mio)
-      Télécharger l'ensemble indivisible (qwen2.5-0.5b-instruct-q4_k_m.gguf) vers /models, à révision figée, par fichier temporaire puis renommage atomique.
-   3. [verify_artifact] qwen2.5-0.5b-instruct-q4_k_m
-      Vérifier le SHA-256 de chaque fichier de l'ensemble contre le catalogue, avant toute mise en service. Un écart annule l'installation du modèle.
-   4. [write_registry] models.yaml → qwen2.5-0.5b-instruct-q4_k_m  (root)
-      Écrire l'entrée de registre avec `enabled: false` et les paramètres du catalogue. Elle reste désactivée tant que la calibration et la recette n'ont pas réussi (AUT-007).
-   5. [calibrate_model] qwen2.5-0.5b-instruct-q4_k_m
-      Chargement réel de calibration : relever les pics RAM/VRAM, la durée de chargement et le TTFT, puis PROPOSER un `vram_gb` — sans l'appliquer silencieusement (§9).
-   6. [enable_model] qwen2.5-0.5b-instruct-q4_k_m  (root)
-      Publier `enabled: true` uniquement dans le registre vivant, avec la capacité issue de la calibration, à titre PROVISOIRE. Le fichier reste `enabled: false` jusqu'au succès de la recette.
-   7. [smoke_test] qwen2.5-0.5b-instruct-q4_k_m
-      Recette du premier token pour ce modèle à travers nginx → gateway → llama-server. Succès : activation confirmée ; échec : retour immédiat à `enabled: false`.
-   8. [warmup_model] qwen2.5-0.5b-instruct-q4_k_m
-      Préchauffer le modèle pour que le premier utilisateur ne paie pas le chargement après un déploiement réussi (AUT-010).
-```
-
-Chaque étape annonce si elle exige `root` et si elle est réversible : ce sont les
-deux questions que se pose l'opérateur avant de valider, et les cacher
-reviendrait à lui demander une signature à l'aveugle. L'ordre n'est pas
-négociable — le
-[détail des trois inversions interdites](architecture.md#ordre-des-étapes) est
-dans le document d'architecture.
-
-> **Aucune de ces étapes n'est exécutée par `bootstrap-plan`.** Le document
-> décrit ce qui *serait* fait ; `bootstrap-apply` l'exécute seulement après
-> relecture et avec `--apply`. `install.sh` reste chargé de poser le socle
-> système (utilisateur, venv, systemd, nginx et secrets).
-
-### Artefacts déjà présents sur l'hôte
-
-Sur une réinstallation, une bascule de branche ou un hôte de test, les GGUF du
-catalogue sont souvent **déjà là**. Le plan le constate et adapte sa séquence —
-il ne propose jamais de retélécharger ce qu'il sait déjà en place et vérifié.
-
-Trois situations, trois conduites :
-
-| État constaté au chemin cible | Ce que le plan propose |
-|---|---|
-| Ensemble complet, tailles conformes, manifeste de provenance cohérent | L'étape `download_model` **disparaît** ; son volume est décompté du total annoncé ; la `verify_artifact` reste seule et porte le motif |
-| Un fichier présent dont la **taille diffère** de celle épinglée | **Bloqueur** `artefact_local_divergent` : le plan sort en code 1, sans aucune étape. Le fichier n'est ni réutilisé ni écrasé — déplacez-le ou supprimez-le vous-même, puis régénérez le plan |
-| Tout autre cas — ensemble incomplet, taille non épinglée, manifeste absent ou périmé | Le téléchargement reste proposé **en entier**. L'ensemble est indivisible (§8) : une moitié présente n'est jamais créditée |
-
-La séquence devient alors, pour ce modèle :
-
-```text
-   2. [verify_artifact] qwen2.5-0.5b-instruct-q4_k_m
-      Aucun téléchargement proposé : les 1 fichier(s) de l'ensemble sont déjà au chemin cible, à la taille épinglée, et le manifeste de provenance atteste qu'ils ont été confrontés octet à octet aux empreintes du catalogue — aucun octet à retélécharger. Cette étape reste la seule preuve d'intégrité : elle relit les octets et confronte le SHA-256 de chaque fichier de l'ensemble au catalogue, avant toute mise en service. Un écart annule l'installation du modèle.
-```
-
-> **`bootstrap-plan` ne hache aucun octet.** Relire un GGUF de 40 Gio à chaque
-> planification transformerait une commande rapide et rejouable — appelée aussi
-> par `doctor` — en opération de plusieurs minutes. La conformité est donc
-> **attestée**, pas recalculée : le plan s'appuie sur le manifeste de provenance
-> écrit par un téléchargement vérifié antérieur, et c'est l'étape
-> `verify_artifact`, à l'application, qui relit réellement les octets et
-> confronte les empreintes. La **divergence**, elle, se prouve pour rien : une
-> taille différente interdit mathématiquement au SHA-256 de correspondre, et le
-> plan la traite lui-même.
->
-> Conséquence à connaître : si les fichiers sont bien là mais qu'aucun manifeste
-> ne les atteste — GGUF recopiés à la main, par exemple —, le plan continue de
-> proposer le téléchargement. Ce n'est pas un gaspillage : le téléchargeur
-> revérifie et ne transfère rien s'il n'y a rien à transférer, puis écrit le
-> manifeste manquant.
-
-Le détail complet est lisible dans la sortie JSON, sous
-`sections[].data.retained[].local_artifact` : fichiers attendus, présents,
-manquants, divergents, chemin de l'attestation et motif en clair.
-
-### Sortie JSON
-
-```bash
-eva bootstrap-plan --json > /tmp/plan.json
-```
-
-```json
-{
-  "tool": "eva-bootstrap-plan",
-  "schema_version": 1,
-  "generated_at": "2026-07-31T09:14:38+00:00",
-  "mode": "local",
-  "strict": false,
-  "status": "blocked",
-  "applicable": false,
-  "exit_code": 1,
-  "counts": {
-    "ok": 1,
-    "warn": 0,
-    "fail": 3,
-    "skip": 1,
-    "steps": 0,
-    "decisions": 2
-  },
-  "estimated_download_bytes": 0,
-  "sections": [ ... ],
-  "steps": [ ... ],
-  "decisions": [ ... ],
-  "blockers": [ ... ],
-  "warnings": [ ... ]
-}
-```
-
-Les `code` des constats (`disk_unreadable`, `politique_de_release_absente`,
-`catalogue_entree_non_epinglee`…) sont des identifiants machine stables : c'est
-sur eux qu'un script doit s'appuyer, jamais sur le texte du `message`. Toute
-évolution non rétro-compatible du document incrémente `schema_version` ; un plan
-dont le `schema_version` dépasse celui de l'outil est signalé comme tel par le
-validateur du schéma, plutôt que lu de travers.
-
-Les six valeurs de `counts` sont des entiers positifs ou nuls. Les booléens et
-les flottants sont refusés, même lorsqu'ils sont numériquement égaux à l'entier
-attendu (`true == 1`, par exemple), ainsi que toute clé absente ou inconnue.
-
-Le plan est destiné à être collé dans un ticket : le rendu — JSON **comme**
-texte — refuse de publier un document contenant une valeur ressemblant à un
-secret, et la commande échoue alors en code `4` plutôt que d'émettre le
-document. Détail des deux filets :
-[non-divulgation](architecture.md#non-divulgation).
-
-### Profil matériel déclaré (`--hardware-profile`)
-
-Sur une VM, en passthrough, ou sur un hôte où les outils constructeur échouent,
-sonder rend une réponse *fausse* plutôt qu'aucune réponse. `--hardware-profile`
-remplace alors intégralement la sonde par un document JSON décrivant l'hôte :
-
-```json
-{
-  "os": "linux",
-  "os_version": "22.04",
-  "arch": "x86_64",
-  "cpu_model": "Intel(R) Xeon(R) Gold 6338",
-  "cpu_flags": ["avx2", "avx512f"],
-  "ram_total_bytes": 137438953472,
-  "ram_available_bytes": 128849018880,
-  "disk_available_bytes": 2199023255552,
-  "disk_path": "/models",
-  "gpus": [
-    {
-      "index": 0,
-      "uuid": "GPU-00000000-0000-0000-0000-000000000000",
-      "vendor": "nvidia",
-      "model": "NVIDIA L40S",
-      "vram_total_bytes": 48305504256,
-      "driver_version": "535.183.01",
-      "compute_capability": "8.9"
-    }
-  ],
-  "backend_candidates": ["cuda12", "vulkan", "cpu"]
-}
-```
-
-Le document est traité comme une **entrée non fiable**, au même titre qu'un corps
-de requête. Sont refusés, avec le chemin du champ fautif : un champ obligatoire
-absent ou vide, une taille qui n'est pas un entier d'octets, `ram_total_bytes`
-à zéro, une `ram_available_bytes` supérieure au total, un `uuid` de GPU en double
-(qui doublerait le budget VRAM), une `vram_total_bytes` nulle ou négative, un
-backend inconnu, un backend GPU annoncé alors que `gpus` est vide, et toute
-valeur ressemblant à un secret. `CUDA_VISIBLE_DEVICES` s'applique au profil
-déclaré comme à un profil sondé, avec le résolveur du runtime (`gpu_inventory`,
-partagé avec `doctor`) : `-1` → `cuda_visible_devices_empty`, `0,,1` →
-`cuda_visible_devices_invalid`, instance MIG → `mig_unsupported` (`warn`).
-
-Un profil déclaré porte **toujours** un avertissement
-`hardware_profile_declared` : les capacités n'ont été confrontées à aucune sonde,
-et un chiffre trop généreux ne se verra qu'au chargement du premier modèle. Le
-silence serait ici le vrai défaut — un plan bâti sur des chiffres affirmés par un
-humain n'a pas la même valeur de preuve qu'un plan bâti sur une mesure.
-
-### Lecture depuis un script
-
-```bash
-set +e
-eva bootstrap-plan --json > /tmp/plan.json
-status=$?
-set -e
-case "$status" in
-    0) echo "Plan applicable." ;;
-    3) echo "Avertissements — voir /tmp/plan.json." ;;
-    *) echo "Plan bloqué ou en erreur (code $status) — arrêt." >&2; exit 1 ;;
-esac
-```
-
-Un plan bloqué ne doit être appliqué par personne, **jamais partiellement** : le
-champ `applicable` du document le dit aussi explicitement que l'exit code.
-
----
-
-## 10. Applicateur d'amorçage — `bootstrap-apply`
-
-`bootstrap-plan` décrit ce qu'il faudrait installer. `bootstrap-apply` **exécute
-ce plan** : installation du runtime, téléchargement des modèles, écriture du
-registre, calibration, activation, pré-chauffage, recette du premier token, puis
-rapport d'installation.
-
-> **État au 2026-08-03 — lisez ceci avant d'essayer.** Les neuf actions ont un
-> câblage de production depuis la CLI : décision runtime reconstruite depuis le
-> plan relu, téléchargement, acceptation explicite de licence, sondes réelles
-> RAM/VRAM et `llama-server` isolé sur loopback, client HTTP asynchrone pour la
-> recette et le pré-chauffage. COR-022 est fermé par DEC-010 : chaque modèle suit
-> `calibrate → enable` provisoire `→ smoke_test → warmup`, avec retour immédiat à
-> l'état désactivé si la recette ou sa preuve échoue. La fenêtre provisoire est
-> uniquement en mémoire : `models.yaml` ne passe à `enabled: true` qu'après le
-> premier token prouvé.
->
-> Cette livraison reste une **capacité codée et testée contre des doubles**. Le
-> parcours `bootstrap-apply --apply` n'a encore été exécuté ni sur un GPU réel,
-> ni à travers un nginx réel ; le jalon M2 n'est donc pas prononcé. En outre, les
-> variantes runtime par défaut sans SHA-256 restent volontairement
-> ininstallables : fournissez une décision épinglée dans le plan.
-
-Les deux téléchargements sortants — archive du runtime et fichiers GGUF/mmproj —
-emploient la même politique HTTPS publique. L'endpoint initial et chaque
-redirection sont validés avant émission ; identifiants dans l'URL, loopback,
-link-local, réseaux privés, adresses non globales et réponses DNS mixtes sont
-refusés. La connexion TCP est épinglée sur la résolution contrôlée tout en
-gardant le hostname d'origine pour SNI et le certificat TLS. Le transport ne
-consulte pas les variables de proxy de l'environnement : seul un proxy désigné
-par l'appelant est suivi, par tunnel `CONNECT` — `setup`, `runtime install`,
-`models pull` et la console (`/admin/hub/*`) le lisent dans `DOWNLOAD_PROXY`,
-sinon dans le `https_proxy` du processus, et la résolution des noms revient
-alors au proxy
-([deployment.md](deployment.md#derrière-un-proxy-sortant)). Une empreinte SHA-256
-reste obligatoire en aval : le contrôle réseau et l'intégrité de l'artefact
-protègent deux risques distincts.
-
-> **Précondition d'exploitation : un seul worker gateway.** L'activation
-> provisoire, son verrou et son bail sont locaux au processus FastAPI. L'unité
-> systemd officielle lance bien `--workers 1`. N'exécutez pas cette commande
-> contre une gateway lancée manuellement avec plusieurs workers ; certaines
-> variables usuelles (`WEB_CONCURRENCY`, `UVICORN_WORKERS`) sont refusées si
-> elles annoncent une valeur supérieure à 1, mais elles ne peuvent pas détecter
-> toutes les topologies improvisées.
-
-### La simulation est le défaut
-
-```bash
-# Simule — n'écrit rien, ne télécharge rien, ne charge aucun modèle
-eva bootstrap-apply /tmp/plan.json \
-    --allowed-root /models --allowed-root /opt/llama.cpp \
-    --allowed-root /var/lib/llm-gateway --allowed-root /etc/llm-gateway \
-    --models-dir /models --registry /var/lib/llm-gateway/models.yaml \
-    --runtime-root /opt/llama.cpp \
-    --calibration-report-dir /var/lib/llm-gateway/calibration \
-    --env-file /etc/llm-gateway/env \
-    --base-url https://eva.example.edu --admin-url http://127.0.0.1:8000 \
-    --vram-budget-gb 43.6 \
-    --accept-license qwen2.5-0.5b-instruct-q4_k_m \
-    --license-reference CHG-2026-081
-
-# Applique réellement — le drapeau est obligatoire et il n'a pas d'équivalent court
-eva bootstrap-apply /tmp/plan.json --apply \
-    --allowed-root /models --allowed-root /opt/llama.cpp \
-    --allowed-root /var/lib/llm-gateway --allowed-root /etc/llm-gateway \
-    --models-dir /models --registry /var/lib/llm-gateway/models.yaml \
-    --runtime-root /opt/llama.cpp \
-    --calibration-report-dir /var/lib/llm-gateway/calibration \
-    --env-file /etc/llm-gateway/env \
-    --base-url https://eva.example.edu --admin-url http://127.0.0.1:8000 \
-    --vram-budget-gb 43.6 \
-    --accept-license qwen2.5-0.5b-instruct-q4_k_m \
-    --license-reference CHG-2026-081
-```
-
-La simulation n'exige aucun secret : ses raccords HTTP sont décrits mais jamais
-appelés. Sur le parcours de production, `--env-file /etc/llm-gateway/env` charge
-la configuration exacte du service et fournit son `ADMIN_SECRET` sans créer un
-second fichier secret. `--admin-secret-file` reste une surcharge possible pour
-un déploiement autonome ; il doit être régulier, non symlink, appartenir à root
-ou à l'utilisateur courant et être en mode 0600. Un secret n'est jamais accepté
-en argument de CLI.
-
-Une installation réelle de runtime exige `--env-file` et un `--min-build`
-strictement positif dans le plan. La commande vérifie que `--registry` correspond
-à `MODELS_CONFIG_PATH` et que le binaire publié correspond à
-`LLAMA_SERVER_BIN`. Après succès complet, elle met atomiquement à jour ce binaire
-et `LLAMA_SERVER_MIN_BUILD` dans l'EnvironmentFile ; un échec ou un résultat
-partiel ne durcit jamais prématurément le service.
-
-Un mode d'exécution ne s'obtient **jamais** par omission d'argument. Une
-simulation complète sort en **3**, jamais en 0 : rien n'a été appliqué, et un
-script d'exploitation ne doit pas pouvoir confondre « j'ai simulé sans
-problème » et « la machine est installée ».
-
-### Options
-
-| Option | Rôle |
-|---|---|
-| `--apply` | Appliquer réellement. Sans lui, la commande simule. |
-| `--json` | Rapport d'installation JSON au lieu du rendu français. |
-| `--allowed-root` | Répertoire que l'application a le droit de toucher. **Répétable et obligatoire** : une liste vide n'autorise rien. |
-| `--catalog` | Catalogue de modèles approuvés (défaut : celui du dépôt). |
-| `--models-dir` | Volume où atterrissent les GGUF. Doit être sous `ALLOWED_MODEL_DIRS` du service, sinon refus au câblage (exit 2). |
-| `--registry` | `models.yaml` à écrire. Validé avec l'allowlist **du service** — `ALLOWED_MODEL_DIRS` lu dans `--env-file` — et non avec `--models-dir` seul : une entrée existante hors de `--models-dir` mais autorisée par le service (le registre livré déclare `/models` et `/data/models`) reste valide, et une entrée que la gateway refuserait au redémarrage n'est jamais écrite. **Sans `--env-file`, c'est l'environnement de la CLI** qui est lu : via la commande `evaruntime`, le fichier du service (`$EVARUNTIME_ENV_FILE`) ; avec `python cli.py` hors installation, les variables et le `.env` du répertoire courant, et la garantie ne vaut alors que s'ils portent la même valeur que le service. `ALLOWED_MODEL_DIRS` vide ou absent, ou contenant un chemin relatif (la CLI et la gateway ne le résoudraient pas depuis le même répertoire) : refus (exit 2). |
-| `--runtime-root` | Racine versionnée où installer les releases de `llama-server`. |
-| `--llama-server-bin` | Binaire à employer pour la calibration ; sinon release installée ou configuration de la gateway. |
-| `--env-file` | EnvironmentFile systemd à relire et durcir. Obligatoire pour poser réellement un runtime ; en production : `/etc/llm-gateway/env`. |
-| `--calibration-report-dir` | Répertoire des preuves JSON de calibration. |
-| `--calibration-port` | Port loopback du `llama-server` isolé de calibration (défaut : `19091`). |
-| `--calibration-load-timeout` | Borne de chargement ; sinon `MODEL_LOAD_TIMEOUT_SECONDS`. |
-| `--base-url` | **Origin** publique de recette, nginx compris (sans chemin, query ni fragment). HTTPS est exigé hors loopback. |
-| `--admin-url` | Origin directe de la gateway pour `/ready` et `/admin`, sans chemin/query/fragment et limitée à loopback afin que `ADMIN_SECRET` ne quitte pas l'hôte. |
-| `--admin-secret-file` | Surcharge par fichier régulier privé, non symlink, mode 0600 et propriétaire attendu ; sinon `ADMIN_SECRET` vient de l'EnvironmentFile relu ou de l'environnement. La valeur n'est jamais acceptée en argv. |
-| `--accept-license` | ID dont l'opérateur accepte explicitement la licence. Répétable. |
-| `--license-reference` | Référence technique de changement/ticket associée aux acceptations ; n'y placez ni nom ni email. |
-| `--ttft-threshold-ms` | Seuil de TTFT en millisecondes ; `0` mesure sans seuil. |
-| `--ttft-gate` | Transforme le dépassement du seuil TTFT en échec. |
-| `--runtime-version` | Build servi (ex. `b6042`). S'il est aussi déductible du plan, toute divergence est refusée. |
-| `--hardware-fingerprint` | Empreinte matérielle (§9). Si l'inventaire du plan permet de la recalculer, toute divergence est refusée. |
-| `--vram-budget-gb` | Budget VRAM net de l'hôte, en Go. |
-
-La version runtime et l'empreinte matérielle servent à décider si une preuve de
-calibration est réutilisable. Quand le plan les porte, la CLI les reconstruit
-depuis le document validé ; une valeur explicitement fournie qui diverge est un
-refus, jamais un remplacement silencieux. Avant de réutiliser une preuve — et
-avant toute nouvelle mesure — l'applicateur sonde à nouveau le binaire courant,
-les UUID GPU visibles, leur modèle, VRAM, pilote et compute capability. Un plan
-ancien ne peut donc pas étiqueter le matériel ou le runtime courant avec son
-ancien état.
-
-### Grille des exit codes
-
-| Code | Signification | Conduite à tenir |
-|---:|---|---|
-| 0 | Installation complète et prouvée | Rien — le rapport est archivable en l'état. |
-| 1 | Échec, ou plan inapplicable | Lire les échecs du rapport. Le plan a pu être refusé à la relecture. |
-| 2 | Commande mal formée, ou câblage incomplet | Corriger les options. **Rien n'a été entamé.** |
-| 3 | Partiel — dont **toute simulation** | Normal après une simulation. Après un `--apply`, lire ce qui n'a pas été tenté. |
-| 4 | L'applicateur lui-même a cassé | Ce n'est pas un diagnostic sur l'hôte. À remonter comme un défaut. |
-
-La séparation 1 / 2 / 4 est la même que pour `bootstrap-plan` : « l'hôte est
-bloqué », « la commande est mal formée », « l'outil a cassé » sont trois
-conséquences différentes, et un script d'exploitation doit pouvoir les
-distinguer.
-
-### Ce que l'applicateur garantit
-
-- **Les impossibilités prévisibles sont refusées avant toute mutation.** Une
-  action sans exécuteur ou un triplet d'activation non compensable arrête la
-  commande au pré-vol.
-- **Un échec métier peut laisser les étapes antérieures appliquées.** Runtime,
-  téléchargements et registre sont idempotents et restent en place pour une
-  reprise ; le journal les distingue des étapes non tentées. Ce n'est pas une
-  transaction globale, et la documentation ne prétend plus le contraire.
-- **L'activation provisoire, elle, est compensée et résistante au crash.** Le
-  fichier reste `enabled: false` pendant la recette ; seule la gateway
-  mono-worker voit temporairement le modèle, sous un bail borné que la gateway
-  annule automatiquement si l'applicateur disparaît. Un échec ferme d'abord l'admission
-  en mémoire, laisse terminer les requêtes déjà actives, puis décharge sans
-  forçage. Un redémarrage avant confirmation relit donc l'état désactivé. Un
-  modèle actif avant le run n'est jamais désactivé sous couvert de rollback.
-- **Un rollback dont le déchargement est refusé converge seul, porte fermée.**
-  Cas typique : le bail expire alors qu'une requête plus longue que
-  `ADMIN_UNLOAD_DRAIN_TIMEOUT_SECONDS` est encore en vol sur le modèle
-  provisoire. La transition reste en `rolling_back` : admission du modèle
-  fermée, et toute mutation du registre — `POST /admin/unload` compris —
-  répond 409. La gateway retente alors le déchargement en tâche de fond, avec
-  un backoff de 1 s doublé jusqu'à 30 s et sans limite de tentatives, jusqu'à
-  la fin de la requête ; elle passe ensuite en `rolled_back` et rouvre
-  l'admission. Il en va de même après un `rollback` explicite refusé, même si
-  l'applicateur ne revient pas. Procédure d'exploitation :
-  1. `GET /admin/status` : le champ `bootstrap_transitions` liste le modèle,
-     sa phase, `lease_expired` et `rollback_attempts` ; le journal porte un
-     `Rollback bootstrap de '<id>'` par tentative.
-  2. Attendre : la sortie est automatique dès que la requête en vol se
-     termine. Rien n'est à forcer.
-  3. Si une requête ne se termine jamais, redémarrer le service : l'état
-     provisoire est en mémoire seulement, et le disque porte toujours
-     `enabled: false`. Le modèle redémarre désactivé.
-  La durée du bail additionne les pires bornes séquentielles de readiness,
-  identité, chargement, stream, log d'usage, nettoyage et confirmation, plus
-  une marge ; si le total dépasse 3600 s, la commande refuse au lieu de le
-  tronquer et d'expirer pendant une recette encore valide.
-- **La synchronisation live recoupe chaque snapshot.** Le client loopback
-  appelle `POST /admin/models/{id}/bootstrap-sync` sous `ADMIN_SECRET` pour
-  `activate`, `confirm` ou `rollback`. Chaque transition porte le SHA-256 exact
-  de `models.yaml`; la gateway refuse un fichier ou un autre modèle modifié
-  concurremment. Une réponse de confirmation perdue reste compensable et un
-  rollback arrivé après l'expiration du bail est idempotent.
-- **Une annulation n'abandonne pas un thread d'écriture.** La persistance du
-  registre doit terminer avant que l'annulation soit propagée ; le rollback lit
-  ainsi l'état final réel, jamais un `enabled: false` qui serait remplacé juste
-  après par un thread encore actif.
-- **Une preuve n'est jamais présumée.** La calibration autorise seulement la
-  fenêtre provisoire ; seule la calibration ET la recette du premier token
-  réussies confirment l'activation. Aucune valeur par défaut ni équivalent
-  approchant n'est accepté.
-- **Le journal distingue « sauté » de « non tenté ».** Les étapes qui suivent un
-  échec n'ont pas été atteintes ; ce n'est pas la même information pour qui
-  diagnostique.
-- **Le plan relu est revalidé intégralement.** Version de schéma, cohérence des
-  champs dérivés, bloqueurs recalculés depuis les sections, numérotation des
-  étapes, absence de secret : un document retouché à la main est refusé.
-- **Le même instantané de plan est câblé puis exécuté.** La CLI ne relit pas le
-  chemin après avoir dérivé runtime, modèles et matériel ; remplacer le fichier
-  pendant l'exécution ne peut pas substituer un second plan.
-- **Le serveur de calibration est identifié.** Un port déjà occupé est refusé
-  avant lancement ; le processus est encore vivant après `/health` et doit
-  annoncer l'alias exact du modèle via `/v1/models`.
-- **La mise en page de `models.yaml` ne décide pas de l'issue** (COR-028).
-  L'écriture et l'activation localisent une entrée quel que soit l'ordre de ses
-  clés — un fichier déjà passé par une mutation admin a `capabilities` avant
-  `id`, et l'étape `enable_model` le refusait auparavant. Ce localisateur est
-  celui de `model_registry`, pas un second : il n'y a qu'une politique
-  d'écriture de `models.yaml` dans le dépôt. Une entrée réellement introuvable
-  ou présente deux fois reste **refusée**, sans rien écrire.
-- **Aucune ligne de commentaire n'est perdue par une retouche.** Valeur
-  repliée, bloc `|`/`>`, valeur écrite sous sa clé : la valeur est remplacée en
-  entier et le commentaire de fin conservé. Toute retouche (bootstrap ou
-  `PATCH /admin/models/{id}`) qui ferait disparaître une ligne de commentaire
-  est refusée (422 côté admin), sans rien écrire. Le bootstrap conserve les
-  fins de ligne du fichier (CRLF compris) ; le chemin admin, lui, réécrit
-  toujours le fichier en LF.
-- **Aucun secret dans la sortie**, y compris dans un message d'erreur, y compris
-  le chemin du fichier de plan.
-
-### Le rapport d'installation
-
-Chaque exécution produit le document qu'un opérateur archive : versions,
-empreintes, licences, matériel, modèle, performances et contrôles, plus l'état
-des **sept conditions du jalon M2** et la preuve de chacune.
-
-Deux propriétés à connaître :
-
-- il **ne prétend jamais plus que ce qui a été fait**. Une installation
-  partielle se lit comme telle au premier coup d'œil ;
-- il **distingue le constat de l'hypothèse**. Certaines variantes d'artefact
-  `llama-server` sont retenues sur hypothèse et non sur constat ; le rapport le
-  dit, parce que c'est exactement ce qu'un lecteur pressé prendrait pour un fait
-  vérifié six mois plus tard.
-
-#### Ce qui prouve quoi (COR-026)
-
-L'action `verify_artifact` sert **deux domaines** : l'archive de `llama-server`
-et les ensembles de GGUF. Une étape ne prouve donc une condition que si sa
-**cible** appartient au domaine de cette condition — la vérification du GGUF
-d'un modèle ne prouve rien du runtime, et réciproquement. Une vérification dont
-la cible n'est rattachable à aucun domaine ne prouve rien du tout, et le rapport
-écrit pourquoi.
-
-Conséquence pratique, sur un hôte où les GGUF étaient **déjà présents et
-attestés** : `bootstrap-plan` n'émet plus d'étape `download_model` (AUT-014), et
-la condition « Modèle en place à révision figée » est alors tenue par la seule
-`verify_artifact` du modèle. Le rapport écrit littéralement *« aucune étape
-"download_model" n'était au programme »* — à ne pas confondre avec *« rien
-n'atteste cette condition »*, qui reste le verdict quand aucune vérification
-n'a eu lieu. Les deux se lisent différemment parce qu'ils ne se réparent pas de
-la même façon.
-
-Élargir ce que le rapport sait voir ne l'a pas rendu plus complaisant : une
-vérification en échec, sautée, simulée ou jamais tentée laisse sa condition
-**non satisfaite**, exactement comme avant.
-
-`bootstrap-apply` ne remplace pas `doctor` (§8). `doctor` répond à « cet hôte
-peut-il démarrer **maintenant** ? » en sondant le système vivant ; le rapport
-d'installation répond à « qu'a produit **cette** installation, et qu'est-ce qui
-reste à faire ? » et ne périme pas. Les deux sont nécessaires.
 
 ---
 

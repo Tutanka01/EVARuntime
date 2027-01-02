@@ -22,7 +22,7 @@ EXIT_SERVICE_DOWN=9
 
 # ── Commandes exigées par le préflight (OPS-011) ──────────────────────────────
 # Même convention déclarative que `install-agent.sh` : source unique, dérivée par
-# `gateway/tests/test_deploy_required_commands.py`, documentée en
+# `gateway/tests/test_deploy_scripts.py`, documentée en
 # `docs/deployment.md` §1. Aucun `command -v <nom littéral>` ailleurs.
 AGENT_UPDATE_REQUIRED_COMMANDS=(python3 rsync systemctl)
 # Exigée seulement quand le dépôt est rafraîchi (sans --no-pull).

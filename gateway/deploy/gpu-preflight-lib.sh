@@ -13,7 +13,7 @@
 # La décision est isolée ici pour une raison de testabilité : le préflight
 # d'`install.sh` vit derrière un contrôle root, donc inexerçable en test. Sourcée,
 # cette fonction se pilote pour de vrai, dans ses deux branches, sans privilège
-# ni GPU — cf. `gateway/tests/test_deploy_no_gpu.py`.
+# ni GPU — cf. `gateway/tests/test_deploy_install.py`.
 
 # Clé écrite dans /etc/llm-gateway/env quand l'absence de GPU est assumée.
 # `gateway/doctor.py` lit EXACTEMENT cette clé (doctor.GPU_WAIVER_ENV_KEY).

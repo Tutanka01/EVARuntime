@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -22,11 +23,6 @@ import proxy
 import rate_limiter
 from background import drain_pending
 from config import settings
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
 
 
 @pytest.fixture
@@ -62,7 +58,8 @@ async def _make_user(limit: int, username: str = "u-quota") -> dict:
 class _FakeModel:
     def __init__(self, mid: str = "test-model", ctx_size: int = 4096) -> None:
         self.id = mid
-        self.ctx_size = ctx_size
+        # Miroir de ModelDefinition : ctx_size vit dans llama_params.
+        self.llama_params = SimpleNamespace(ctx_size=ctx_size)
         self.capabilities = ("chat", "embeddings")
 
 
@@ -108,8 +105,10 @@ class _ModelManagerStub:
 
 
 class _FakeRequest:
-    def __init__(self, payload: dict) -> None:
+    def __init__(self, payload: dict, receive=None) -> None:
         self._body = json.dumps(payload).encode()
+        if receive is not None:
+            self.receive = receive
 
     async def body(self) -> bytes:
         return self._body
@@ -158,6 +157,15 @@ async def _collect_stream(response: StreamingResponse) -> list[str]:
     async for chunk in response.body_iterator:
         out.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
     return out
+
+
+async def _usage_rows() -> list[dict]:
+    async with db.get_db() as conn:
+        rows = await (await conn.execute(
+            "SELECT status_code, prompt_tokens, completion_tokens, usage_estimated "
+            "FROM usage_log ORDER BY id"
+        )).fetchall()
+    return [dict(row) for row in rows]
 
 
 # ── 1. Coupure nette en plein stream avant envoi du token excédentaire ────────
@@ -308,7 +316,7 @@ async def test_oversized_prompt_rejected_before_model_load(quota_env) -> None:
         mm,
     )
     assert resp.status_code == 429
-    assert resp.headers.get("Retry-After") == "86400"
+    assert "Retry-After" not in resp.headers
     assert mm.load_calls == 0, "le modèle ne doit jamais être chargé si le prompt dépasse le quota"
     assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
 
@@ -488,6 +496,300 @@ async def test_client_disconnect_mid_stream_logs_emitted_tokens(quota_env) -> No
     assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
     # 1 token prompt estimé + 4 tokens déjà livrés = 5 tokens débités du quota.
     assert await db.tokens_used_for_quota(user["user_id"]) == 5
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (499, 1, 4)
+    assert row["usage_estimated"] == 1
+
+
+# ── 6 bis. Échecs après envoi : le prompt estimé reste dû, avant envoi = 0 ────
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc_type", "status", "charged"),
+    [
+        (httpx.ConnectError, 502, False),
+        (httpx.ConnectTimeout, 504, False),
+        (httpx.PoolTimeout, 504, False),
+        (httpx.ReadTimeout, 504, True),
+        (httpx.ReadError, 502, True),
+    ],
+)
+async def test_non_stream_failure_keeps_prompt_estimate_only_after_dispatch(
+    quota_env, exc_type, status, charged,
+) -> None:
+    user = await _make_user(limit=100, username=f"u-ns-{exc_type.__name__}")
+    mm = _ModelManagerStub()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_type("panne simulée", request=request)
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == status
+    expected = 30 if charged else 0
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == expected
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (
+        status,
+        10 if charged else 0,
+        20 if charged else 0,
+    )
+    assert row["usage_estimated"] == int(charged)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc_type", "status", "charged"),
+    [
+        (httpx.ConnectError, 502, False),
+        (httpx.ConnectTimeout, 504, False),
+        (httpx.PoolTimeout, 504, False),
+        (httpx.ReadTimeout, 504, True),
+        (httpx.ReadError, 502, True),
+        (httpx.WriteError, 502, True),
+        (httpx.RemoteProtocolError, 502, True),
+    ],
+)
+async def test_stream_preflight_failure_keeps_prompt_estimate_only_after_dispatch(
+    quota_env, exc_type, status, charged,
+) -> None:
+    user = await _make_user(limit=100, username=f"u-sp-{exc_type.__name__}")
+    mm = _ModelManagerStub()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_type("panne simulée", request=request)
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "stream": True,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == status
+    expected = 10 if charged else 0
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == expected
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (
+        status, expected, 0,
+    )
+    assert row["usage_estimated"] == int(charged)
+
+
+@pytest.mark.anyio
+async def test_non_stream_disconnect_499_keeps_prompt_estimate(quota_env) -> None:
+    user = await _make_user(limit=100, username="u-ns-499")
+    mm = _ModelManagerStub()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return httpx.Response(200, json={"choices": []})
+
+    async def receive():
+        await started.wait()
+        await asyncio.sleep(0)
+        return {"type": "http.disconnect"}
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }, receive=receive),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 499
+    assert cancelled.is_set()
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 30
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (499, 10, 20)
+    assert row["usage_estimated"] == 1
+
+
+@pytest.mark.anyio
+async def test_non_stream_non_json_502_keeps_prompt_and_reserved_output(quota_env) -> None:
+    user = await _make_user(limit=100, username="u-ns-nonjson")
+    mm = _ModelManagerStub()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>not json")
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 502
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 30
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (502, 10, 20)
+    assert row["usage_estimated"] == 1
+
+
+@pytest.mark.anyio
+async def test_cluster_retry_json_error_keeps_prompt_and_reserved_output(
+    quota_env, monkeypatch,
+) -> None:
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    user = await _make_user(limit=100, username="u-retry-json")
+    mm = _ModelManagerStub()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadError("coupé", request=request)
+        return httpx.Response(400, json={"error": {"message": "contexte"}})
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 400
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 30
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (400, 10, 20)
+    assert row["usage_estimated"] == 1
+
+
+@pytest.mark.anyio
+async def test_cluster_retry_after_dispatch_success_does_not_double_charge(
+    quota_env, monkeypatch,
+) -> None:
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    user = await _make_user(limit=100, username="u-retry-ok")
+    mm = _ModelManagerStub()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadError("coupé", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+            },
+        )
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 200
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 5
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (200, 2, 3)
+    assert row["usage_estimated"] == 0
+
+
+@pytest.mark.anyio
+async def test_cluster_retry_reload_refusal_keeps_prompt_and_reserved_output(
+    quota_env, monkeypatch,
+) -> None:
+    monkeypatch.setattr(settings, "cluster_mode", "cluster")
+    user = await _make_user(limit=100, username="u-retry-refusal")
+
+    class _ReloadRefusalManager(_ModelManagerStub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.loads = 0
+
+        async def ensure_model_loaded(self, model_id: str) -> _FakeManager:
+            self.loads += 1
+            if self.loads > 1:
+                raise LookupError("inconnu")
+            return self._manager
+
+    mm = _ReloadRefusalManager()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("coupé", request=request)
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 20,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 404
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 30
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (404, 10, 20)
+    assert row["usage_estimated"] == 1
 
 
 # ── 7. Aucune fuite de réservation sur échec chargement / pré-flight / orphelin
@@ -531,6 +833,9 @@ async def test_reservation_released_on_load_failure_and_unclaimed_stream(quota_e
         await asyncio.sleep(0.12)
         await drain_pending(2.0)
         assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+        assert await db.tokens_used_for_quota(user["user_id"]) == 2
+        [row] = await _usage_rows()
+        assert (row["status_code"], row["prompt_tokens"], row["usage_estimated"]) == (499, 2, 1)
         assert manager.pin_calls == manager.unpin_calls
     finally:
         proxy._STREAM_GUARD_SECONDS = guard_orig
@@ -677,3 +982,200 @@ async def test_end_to_end_fastapi_app_auth_quota_stream_cutoff_then_429(
         )
         assert r2.status_code == 429
         assert mm.load_calls == 1
+
+
+# ── 11. Retry-After : RPM 429 le porte, quota 429 non ─────────────────────────
+
+@pytest.mark.anyio
+async def test_rpm_429_has_retry_after_quota_429_does_not(quota_env) -> None:
+    rpm_user = await _make_user(limit=100, username="u-rpm-retry")
+    rpm_user["rpm_limit"] = 1
+    await rate_limiter.check_rate_limit(user=rpm_user)
+    with pytest.raises(HTTPException) as rpm_exc:
+        await rate_limiter.check_rate_limit(user=rpm_user)
+    assert rpm_exc.value.status_code == 429
+    assert rpm_exc.value.headers["Retry-After"] == "60"
+    assert rpm_exc.value.headers["X-RateLimit-Limit"] == "1"
+
+    quota_user = await _make_user(limit=5, username="u-quota-retry")
+    await db.log_usage(
+        quota_user["user_id"], quota_user["key_id"], "test-model", 10, 0, 1, 200, "r0"
+    )
+    with pytest.raises(HTTPException) as quota_exc:
+        await rate_limiter.check_rate_limit(user=quota_user)
+    assert quota_exc.value.status_code == 429
+    assert "Retry-After" not in (quota_exc.value.headers or {})
+
+
+# ── 12. Sans max_tokens, la réservation non-streaming est bornée au ctx_size ──
+
+@pytest.mark.anyio
+async def test_non_stream_reserves_ctx_size_not_whole_remaining_budget(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx")
+    mm = _ModelManagerStub()
+    r1_entered = asyncio.Event()
+    release_r1 = asyncio.Event()
+    captured: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        captured.append(payload)
+        if len(captured) == 1:
+            r1_entered.set()
+            await release_r1.wait()
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    first = asyncio.create_task(proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    ))
+    await r1_entered.wait()
+    # Prompt "hi" (1) + ctx_size (4096) : pas les 99 999 tokens restants.
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 1 + 4096
+    assert captured[0]["max_tokens"] == 4096
+
+    second_resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    assert second_resp.status_code == 200
+    assert captured[1]["max_tokens"] == 10
+
+    release_r1.set()
+    first_resp = await first
+    assert first_resp.status_code == 200
+    await drain_pending(2.0)
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+    assert await db.tokens_used_for_quota(user["user_id"]) == 6
+
+
+@pytest.mark.anyio
+async def test_requested_max_tokens_reserve_is_capped_to_ctx_size(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx-max")
+    mm = _ModelManagerStub()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    captured: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    task = asyncio.create_task(proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 50_000,
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    ))
+    await entered.wait()
+    # Prompt "hi" (1) + ctx_size (4096), pas max_tokens (50 000).
+    assert captured[0]["max_tokens"] == 4096
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 1 + 4096
+
+    release.set()
+    resp = await task
+    assert resp.status_code == 200
+    await drain_pending(2.0)
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+
+
+@pytest.mark.anyio
+async def test_non_stream_failure_retains_output_capped_to_ctx_size(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-ctx-fail")
+    mm = _ModelManagerStub()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("lent", request=request)
+
+    proxy.set_http_client(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    resp = await proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "max_tokens": 50_000,
+            "messages": [{"role": "user", "content": "x" * 40}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    )
+    await drain_pending(2.0)
+
+    assert resp.status_code == 504
+    assert await db.tokens_used_for_quota(user["user_id"]) == 10 + 4096
+    [row] = await _usage_rows()
+    assert (row["status_code"], row["prompt_tokens"], row["completion_tokens"]) == (
+        504, 10, 4096,
+    )
+    assert row["usage_estimated"] == 1
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0
+
+
+@pytest.mark.anyio
+async def test_disabled_model_reserves_like_unknown_not_ctx_size(quota_env) -> None:
+    user = await _make_user(limit=100_000, username="u-disabled-ctx")
+
+    class _BlockingDisabledManager(_ModelManagerStub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self._manager.model.enabled = False
+
+        async def ensure_model_loaded(self, model_id: str) -> _FakeManager:
+            self.load_calls += 1
+            self.entered.set()
+            await self.release.wait()
+            raise PermissionError("désactivé")
+
+    mm = _BlockingDisabledManager()
+    task = asyncio.create_task(proxy.proxy_request(
+        _FakeRequest({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+        "/v1/chat/completions",
+        user,
+        mm,
+    ))
+    await mm.entered.wait()
+    # Même réservation que pour un modèle inconnu : pas de ctx_size (4096) qui
+    # distinguerait le modèle désactivé.
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 100_000
+    mm.release.set()
+    resp = await task
+    assert resp.status_code == 404
+    assert rate_limiter.in_flight_tokens(user["user_id"]) == 0

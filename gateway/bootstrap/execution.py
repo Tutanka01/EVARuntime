@@ -92,7 +92,7 @@ EXECUTION_SCHEMA_VERSION = 1
 
 # Nom de l'outil, présent dans le rapport pour qu'un JSON isolé reste
 # identifiable sans son contexte d'appel.
-EXECUTION_TOOL_NAME = "eva-bootstrap-apply"
+EXECUTION_TOOL_NAME = "eva-bootstrap"
 
 EXIT_OK = schema.EXIT_OK
 EXIT_FAILED = schema.EXIT_BLOCKED
@@ -669,7 +669,7 @@ def load_plan_file(path: Path | str) -> LoadedPlan:
 
 def load_plan_document(text: str, *, origin: str = "<plan>") -> LoadedPlan:
     """
-    Charge un plan produit par `cli.py bootstrap-plan` et l'autorise, ou refuse.
+    Charge un document de plan et l'autorise, ou refuse.
 
     Aucune exécution partielle n'existe ici : soit le document est complet, à la
     bonne version, valide, sans secret, applicable et cohérent avec lui-même,

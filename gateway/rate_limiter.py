@@ -138,6 +138,11 @@ class QuotaLease:
         persisted = db.quota_used_live(self.user_id, self._base_used, self._base_logged)
         return persisted + in_flight_tokens(self.user_id)
 
+    @property
+    def reserved_tokens(self) -> int:
+        """Réservation encore tenue en vol (prompt + sortie non encore imputée)."""
+        return self._reserved
+
     def consume_stream_tokens(self, count: int = 1) -> bool:
         """
         Débite `count` tokens générés en streaming AVANT de les relayer au client.
@@ -226,14 +231,17 @@ async def acquire_quota_lease(
         initial_reserved = prompt_est
     else:
         # En non-streaming, la sortie n'est connue qu'à la fin : on réserve la
-        # borne effective (demandée par le client, sinon ctx_size du modèle,
-        # bornée au budget restant).
+        # borne effective (demandée par le client, sinon ctx_size du modèle),
+        # plafonnée au contexte du modèle ET au budget restant. Sans le plafond
+        # ctx_size, un client demandant max_tokens=50000 sur ctx_size=4096
+        # immobiliserait une réserve fantôme et serait surfacturé sur échec.
+        effective_cap = output_budget
+        if max_output_fallback is not None and max_output_fallback > 0:
+            effective_cap = min(effective_cap, max_output_fallback)
         if requested_output is not None:
-            output_reserve = min(requested_output, output_budget)
-        elif max_output_fallback is not None and max_output_fallback > 0:
-            output_reserve = min(max_output_fallback, output_budget)
+            output_reserve = min(requested_output, effective_cap)
         else:
-            output_reserve = output_budget
+            output_reserve = effective_cap
         initial_reserved = prompt_est + output_reserve
 
     lease = QuotaLease(
@@ -300,14 +308,13 @@ async def check_rate_limit(
                 detail={
                     "error": {
                         "message": (
-                            f"Quota mensuel de tokens atteint "
+                            f"Quota de tokens atteint "
                             f"({used:,}/{monthly_limit:,} sur 30 jours glissants)."
                         ),
                         "type": "rate_limit_error",
                         "code": "429",
                     }
                 },
-                headers={"Retry-After": "86400"},
             )
 
     return user

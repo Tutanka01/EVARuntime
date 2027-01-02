@@ -2,7 +2,7 @@
 # agent-venv-lib.sh — stratégie de venv du node-agent (COR-016).
 #
 # Sourcé par update-agent.sh. Testé pour de vrai par
-# node_agent/tests/test_update_agent_venv.py, qui construit un vrai venv et
+# node_agent/tests/test_update_agent.py, qui construit un vrai venv et
 # vérifie qu'un exécutable de bin/ est encore lançable après la bascule.
 #
 # ── Pourquoi un venv ne se déplace pas ───────────────────────────────────────

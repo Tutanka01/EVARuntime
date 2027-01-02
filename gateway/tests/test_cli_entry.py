@@ -132,7 +132,7 @@ def test_help_panels_follow_the_contract():
     }
     assert {n for n, p in panels.items() if p == cli.PANEL_USERS} == cli.DB_COMMANDS
     assert {n for n, p in panels.items() if p == cli.PANEL_MAINTENANCE} == {
-        "update", "uninstall", "doctor", "smoke", "version", "bootstrap-plan", "bootstrap-apply",
+        "update", "uninstall", "doctor", "smoke", "version",
     }
     assert None not in panels.values()
 
@@ -253,7 +253,6 @@ def test_repair_commands_run_without_the_env_file(runner, shim, monkeypatch):
 def test_config_free_commands_never_include_database_commands():
     assert not (cli.COMMANDS_WITHOUT_CONFIG & cli.DB_COMMANDS)
     assert "status" not in cli.COMMANDS_WITHOUT_CONFIG
-    assert "bootstrap-apply" not in cli.COMMANDS_WITHOUT_CONFIG
 
 
 def test_doctor_defaults_to_the_declared_env_file(tmp_path, monkeypatch):

@@ -67,11 +67,6 @@ _UNREACHABLE = [
 ]
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 # ── Doubles de test ───────────────────────────────────────────────────────────
 
 class FakeModel:
@@ -178,11 +173,8 @@ def usage(monkeypatch) -> UsageRecorder:
 
 
 @pytest.fixture(autouse=True)
-def restore_http_client():
-    saved = proxy._http_client
-    proxy.set_http_client(None)
+def _restore_http_client_autouse(restore_http_client):
     yield
-    proxy.set_http_client(saved)
 
 
 @pytest.fixture

@@ -581,6 +581,14 @@ async def _ensure_usage_context_columns(db: aiosqlite.Connection) -> None:
             await db.execute(f"ALTER TABLE usage_log ADD COLUMN {column} {sql_type}")
 
 
+async def _ensure_usage_estimated_column(db: aiosqlite.Connection) -> None:
+    """`usage_log.usage_estimated` : 1 = estimé, 0 = non estimé, NULL = legacy."""
+    rows = await (await db.execute("PRAGMA table_info(usage_log)")).fetchall()
+    if any(row["name"] == "usage_estimated" for row in rows):
+        return
+    await db.execute("ALTER TABLE usage_log ADD COLUMN usage_estimated INTEGER")
+
+
 # Liste ordonnée des migrations. Ajouter une entrée en fin de tuple, jamais
 # réécrire une entrée déjà livrée (une base en production l'a déjà appliquée).
 MIGRATIONS: tuple[Migration, ...] = (
@@ -714,6 +722,15 @@ MIGRATIONS: tuple[Migration, ...] = (
             "CREATE INDEX IF NOT EXISTS idx_usage_model_time "
             "ON usage_log(model, timestamp)",
         ),
+    ),
+    Migration(
+        version=9,
+        description="Colonne usage_log.usage_estimated (compteurs estimés ou non)",
+        # 1 quand au moins un compteur vient du repli heuristique (échec après
+        # envoi, stream interrompu sans chunk d'usage), 0 sinon (compteurs exacts
+        # rapportés par llama-server, échec avant envoi ou réponse d'erreur sans
+        # compteurs), NULL pour les lignes antérieures.
+        apply=_ensure_usage_estimated_column,
     ),
 )
 
@@ -983,7 +1000,7 @@ ANONYMIZED_USERNAME_PREFIX = "anonymized-user:"
 
 
 # Compte technique permanent des recettes de premier token : même nom dans
-# `deploy/smoke_test.sh` et `bootstrap/first_token.py`.
+# `deploy/smoke_test.sh`.
 SMOKE_USERNAME = "evaruntime-smoke"
 
 # Les recettes utilisaient auparavant un compte jetable, anonymisé en fin
@@ -1264,6 +1281,24 @@ async def anonymize_user(user_id: int) -> dict | None:
         )
         await db.commit()
 
+        # Le WAL peut encore contenir les anciennes pages (nom, e-mail, notes)
+        # jusqu'au prochain checkpoint automatique : on le tronque tout de suite
+        # sur la même connexion. Un lecteur concurrent peut empêcher la
+        # troncature sans invalider l'anonymisation déjà validée : on le signale.
+        # On borne l'attente du checkpoint à 200 ms (au lieu du busy_timeout de
+        # session de 5 s) pour ne jamais bloquer la route admin derrière une
+        # sauvegarde ou une requête analytique, puis on restaure le réglage.
+        await db.execute("PRAGMA busy_timeout = 200")
+        try:
+            ckpt = await (await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")).fetchone()
+        finally:
+            await db.execute("PRAGMA busy_timeout = 5000")
+        if ckpt is not None and (ckpt[0] or ckpt[2] < ckpt[1]):
+            logger.warning(
+                "Checkpoint WAL incomplet après anonymisation : busy=%s, log=%s, checkpointed=%s",
+                ckpt[0], ckpt[1], ckpt[2],
+            )
+
         final = await (await db.execute(
             "SELECT username, anonymized_at FROM users WHERE id = ?", (user_id,)
         )).fetchone()
@@ -1333,6 +1368,7 @@ async def merge_smoke_residue(user_ids: list[int]) -> int:
         await db.executemany("DELETE FROM refusals WHERE user_id = ?", targets)
         await db.executemany("DELETE FROM users WHERE id = ?", targets)
         await db.commit()
+    forget_quota_totals()
     return len(targets)
 
 
@@ -1477,6 +1513,7 @@ async def log_usage(
     has_tools: bool | None = None,
     has_images: bool | None = None,
     node: str | None = None,
+    usage_estimated: bool | None = None,
 ) -> None:
     """
     Une ligne d'usage, sur la connexion partagée d'écriture (autocommit).
@@ -1495,8 +1532,9 @@ async def log_usage(
                  duration_ms, status_code, request_id,
                  cached_tokens, prompt_ms, predicted_ms, ttft_ms,
                  endpoint, stream, finish_reason, admission_ms,
-                 draft_tokens, draft_accepted, has_tools, has_images, node)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 draft_tokens, draft_accepted, has_tools, has_images, node,
+                 usage_estimated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id, key_id, model,
@@ -1505,6 +1543,7 @@ async def log_usage(
                 cached_tokens, prompt_ms, predicted_ms, ttft_ms,
                 endpoint, stream, finish_reason, admission_ms,
                 draft_tokens, draft_accepted, has_tools, has_images, node,
+                None if usage_estimated is None else int(usage_estimated),
             ),
         )
     _record_quota_usage(user_id, prompt_tokens + completion_tokens)

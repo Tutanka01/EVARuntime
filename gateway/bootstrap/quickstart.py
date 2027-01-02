@@ -1,8 +1,8 @@
 """
 Parcours « premier token » d'`evaruntime setup` : runtime, modèle, utilisateur.
 
-Ce module assemble les briques éprouvées du paquet au lieu de piloter
-`bootstrap-apply` : extraction défensive et transport de `runtime_installer`,
+Ce module assemble les briques éprouvées du paquet : extraction défensive et
+transport de `runtime_installer`,
 téléchargement vérifié de `downloader`, entrée de registre de `registry_writer`,
 réécriture atomique de l'EnvironmentFile de `service_env`. Pas de plan, pas de
 calibration : la seule preuve exigée est la recette du premier token
@@ -1146,6 +1146,11 @@ def _single_entry_catalog(catalog: catalog_mod.Catalog, entry: catalog_mod.Catal
     )
 
 
+def _no_token() -> str | None:
+    """Les téléchargements du Hub passent par des dépôts publics : jamais de jeton."""
+    return None
+
+
 def _execute(action: str, target: str, config: downloader.DownloadConfig) -> execution.StepResult:
     step = schema.PlanStep(order=1, action=action, target=target, detail="evaruntime")
     context = execution.ExecutionContext(
@@ -1170,7 +1175,11 @@ def license_recorded(catalog: catalog_mod.Catalog, entry: catalog_mod.CatalogEnt
         return True
     if not models_dir.is_dir():
         return False
-    config = downloader.DownloadConfig(catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir)
+    config = downloader.DownloadConfig(
+        catalog=_single_entry_catalog(catalog, entry),
+        models_dir=models_dir,
+        token_provider=_no_token,
+    )
     result = _execute(schema.ACTION_ACCEPT_LICENSE, entry.id, config)
     return result.status == execution.STEP_ALREADY_SATISFIED
 
@@ -1191,7 +1200,8 @@ def record_license(
         accepted=True,
     )
     config = downloader.DownloadConfig(
-        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir, acceptances=(acceptance,),
+        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir,
+        acceptances=(acceptance,), token_provider=_no_token,
     )
     result = _execute(schema.ACTION_ACCEPT_LICENSE, entry.id, config)
     if result.status not in (execution.STEP_DONE, execution.STEP_ALREADY_SATISFIED):
@@ -1209,7 +1219,8 @@ def download_model(
     _make_dir(models_dir)
     options: dict[str, Any] = {} if transport is None else {"transport": transport}
     config = downloader.DownloadConfig(
-        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir, **options,
+        catalog=_single_entry_catalog(catalog, entry), models_dir=models_dir,
+        token_provider=_no_token, **options,
     )
     result = _execute(schema.ACTION_DOWNLOAD_MODEL, f"{entry.repo_id}@{entry.revision}", config)
     if result.status == execution.STEP_FAILED:

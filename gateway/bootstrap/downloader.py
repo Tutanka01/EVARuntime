@@ -58,9 +58,9 @@ Quatre raisons, dans l'ordre de leur poids opérationnel.
    sans lui. Déléguer le renommage à une bibliothèque rendrait cet invariant
    invérifiable depuis nos tests.
 
-3. **La disposition sur disque n'est pas la nôtre.** Le planificateur attend
-   les fichiers à plat dans `models_dir` (`planner._model_steps`,
-   `inventory`), pas dans un cache à liens symboliques dont le format a changé
+3. **La disposition sur disque n'est pas la nôtre.** Les fichiers sont attendus
+   à plat dans `models_dir` (cf. `inventory`), pas dans un cache à liens
+   symboliques dont le format a changé
    plusieurs fois. `local_dir=` existe mais sa sémantique a bougé d'une version
    à l'autre : notre épinglage fail-closed dépendrait alors de la version
    installée du client.
@@ -530,7 +530,7 @@ def resolve_entry(step: schema.PlanStep, catalog: catalog_mod.Catalog) -> catalo
     """
     Retrouve l'entrée que cette étape désigne, ou refuse. Jamais « au mieux ».
 
-    La grammaire de `target` est celle que `planner._model_steps` écrit, et elle
+    La grammaire de `target` est celle des étapes `schema.PlanStep`, et elle
     diffère par action (`repo_id@revision`, `entry_id`, `entry_id — licence`).
     Ce couplage est une fragilité réelle et assumée : le plan est un document
     JSON, pas une API. Il est ici concentré en un seul endroit, contrôlé, et il
@@ -707,17 +707,20 @@ async def _hash_file_async(path: Path, chunk_bytes: int) -> str:
     return await asyncio.to_thread(_hash_file, path, chunk_bytes)
 
 
-_FileKey = tuple[str, int, int, int, int]
+_FileKey = tuple[str, int, int, int, int, int]
 
 
 def _file_key(path: Path) -> _FileKey | None:
-    """Identité matérielle (chemin résolu, dev, inode, taille, mtime_ns), ou `None`."""
+    """Identité matérielle (chemin résolu, dev, inode, taille, mtime_ns, ctime_ns), ou `None`."""
     try:
         resolved = path.resolve(strict=True)
         etat = resolved.stat()
     except OSError:
         return None
-    return (str(resolved), etat.st_dev, etat.st_ino, etat.st_size, etat.st_mtime_ns)
+    return (
+        str(resolved), etat.st_dev, etat.st_ino, etat.st_size,
+        etat.st_mtime_ns, etat.st_ctime_ns,
+    )
 
 
 def _hash_with_key(path: Path, chunk_bytes: int) -> tuple[str, _FileKey | None]:
@@ -736,8 +739,8 @@ class _DigestMemo:
     flux au téléchargement, puis `verify_artifact`) et deux fois à la reprise
     (`download_model` recontrôle l'existant, `verify_artifact` recommence). La
     clé suit `integrity.py` : un fichier remplacé, tronqué ou réécrit change
-    d'inode, de taille ou de mtime_ns, la clé ne correspond plus et l'empreinte
-    est recalculée — la vérification reste fail-closed. Une instance par
+    d'inode, de taille, de mtime_ns ou de ctime_ns, la clé ne correspond plus et
+    l'empreinte est recalculée — la vérification reste fail-closed. Une instance par
     `make_executors()`, donc par run : rien ne survit d'une exécution à l'autre.
     """
 

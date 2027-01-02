@@ -15,7 +15,7 @@ Ce que ces tests verrouillent
 - le mode cluster : les contrôles délégués aux nœuds sont `skip`, pas `fail`.
 
 Style repris de `test_readiness.py` (fabrication d'un environnement
-structurellement sain dans `tmp_path`) et de `test_deploy_memory_profiles.py`
+structurellement sain dans `tmp_path`) et de `test_deploy_ops.py`
 (lecture des artefacts de déploiement réels).
 
 Déterminisme
@@ -27,6 +27,7 @@ port. Sans cela le résultat dépendrait de l'hôte qui exécute la suite.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import socket
@@ -199,7 +200,10 @@ def write_env(host: Host, **overrides) -> None:
 
 def write_models_yaml(host: Host, *, entries: list[dict] | None = None) -> None:
     if entries is None:
-        entries = [{"id": "m1", "path": str(host.gguf), "vram_gb": 5.0}]
+        sha256 = hashlib.sha256(host.gguf.read_bytes()).hexdigest()
+        entries = [{
+            "id": "m1", "path": str(host.gguf), "vram_gb": 5.0, "sha256": sha256,
+        }]
     blocks = []
     for entry in entries:
         lines = [f"  - id: \"{entry['id']}\"", f"    path: \"{entry['path']}\""]
@@ -328,8 +332,8 @@ def test_healthy_host_exits_zero(tmp_path, monkeypatch):
     for name in (
         "config_env_file", "models_registry", "database_permissions",
         "disk_space", "llama_server_version", "gpu_inventory", "vram_detected",
-        "model_artifacts", "port_pool", "nginx_timeouts", "tls_certificate",
-        "systemd_limits",
+        "model_attestation", "model_artifacts", "port_pool", "nginx_timeouts",
+        "tls_certificate", "systemd_limits",
     ):
         assert name in by_name(report)
 
@@ -343,7 +347,8 @@ def test_report_order_is_stable_and_covers_reused_checks(tmp_path, monkeypatch):
     assert names == [n for n in doctor.CHECK_ORDER if n in names]
     for reused in (
         "models_config", "enabled_models", "secrets", "llama_server_binary",
-        "model_files", "database", "log_dir", "vram_budget_fit",
+        "model_files", "model_attestation", "database", "log_dir",
+        "vram_budget_fit",
         "cluster_nodes_config", "cluster_nodes_online", "serving_capacity",
     ):
         assert reused in names
@@ -926,13 +931,15 @@ def test_no_hash_is_computed_by_default(tmp_path, monkeypatch):
         raise AssertionError("verify_integrity ne doit pas être appelé par défaut")
 
     monkeypatch.setattr(ModelDefinition, "verify_integrity", _explode)
+    assert doctor.DoctorOptions().verify_hashes is False
 
     report = run(host.options())
     result = check(report, "model_artifacts")
-    assert result.status == "warn"
-    assert result.code == "integrity_not_verified"
+    assert result.status == "pass"
+    assert result.code == "ok"
     assert "--verify-hashes" in result.message
     assert result.is_blocking is False
+    assert report.exit_code() == doctor.EXIT_OK
 
 
 def test_verify_hashes_detects_a_mismatch(tmp_path, monkeypatch):
@@ -947,6 +954,7 @@ def test_verify_hashes_detects_a_mismatch(tmp_path, monkeypatch):
     assert result.status == "fail"
     assert result.code == "model_integrity_mismatch"
     assert result.is_blocking is True
+    assert check(report, "model_attestation").status == "pass"
 
 
 def test_empty_gguf_is_detected(tmp_path, monkeypatch):
@@ -954,7 +962,7 @@ def test_empty_gguf_is_detected(tmp_path, monkeypatch):
     host = healthy_host(tmp_path, monkeypatch)
     host.gguf.write_bytes(b"")
 
-    report = run(host.options())
+    report = run(host.options(verify_hashes=False))
     assert check(report, "model_files").status == "pass"  # le stat passe
     result = check(report, "model_artifacts")
     assert result.status == "fail"
@@ -966,9 +974,38 @@ def test_suspiciously_small_gguf_warns(tmp_path, monkeypatch):
     host = healthy_host(tmp_path, monkeypatch)
     host.gguf.write_bytes(b"GGUF" * 16)
 
-    result = check(run(host.options()), "model_artifacts")
+    result = check(run(host.options(verify_hashes=False)), "model_artifacts")
     assert result.status == "warn"
     assert result.code == "model_file_suspiciously_small"
+
+
+def test_missing_model_sha256_warns_without_blocking(tmp_path, monkeypatch):
+    host = healthy_host(tmp_path, monkeypatch)
+    write_models_yaml(host, entries=[{
+        "id": "m1", "path": str(host.gguf), "vram_gb": 5.0,
+    }])
+
+    report = run(host.options())
+    result = check(report, "model_attestation")
+    assert result.status == "warn"
+    assert result.code == "model_sha256_missing"
+    assert result.critical is False
+    assert result.is_blocking is False
+    assert "m1" in result.message
+    assert "renseignez" in result.message.lower()
+    assert result.message.strip().endswith(".")
+    assert report.exit_code() == doctor.EXIT_WARNINGS
+    assert check(report, "model_artifacts").status == "pass"
+
+
+def test_model_attestation_passes_when_sha256_declared(tmp_path, monkeypatch):
+    host = healthy_host(tmp_path, monkeypatch)
+    report = run(host.options())
+
+    result = check(report, "model_attestation")
+    assert result.status == "pass"
+    assert result.code == "ok"
+    assert result.critical is False
 
 
 def test_invalid_models_yaml_is_blocking_without_cascade(tmp_path, monkeypatch):
@@ -1398,9 +1435,10 @@ def cluster_host(root: Path, monkeypatch, **env_overrides) -> Host:
     overrides.update(env_overrides)
     healthy_host(root, monkeypatch, **overrides)
     # Le GGUF vit sur le nœud, pas ici.
-    write_models_yaml(host, entries=[
-        {"id": "m1", "path": str(root / "sur-le-noeud.gguf"), "vram_gb": 5.0}
-    ])
+    write_models_yaml(host, entries=[{
+        "id": "m1", "path": str(root / "sur-le-noeud.gguf"),
+        "vram_gb": 5.0, "sha256": "c" * 64,
+    }])
     fake_gpus(monkeypatch, None, "nvidia-smi introuvable dans le PATH")
     return host
 
@@ -1575,7 +1613,7 @@ def test_every_check_has_an_actionable_message(tmp_path, monkeypatch):
     host.cert.write_text(EXPIRED_CERT_PEM, encoding="utf-8")
     host.gguf.write_bytes(b"")
 
-    report = run(host.options())
+    report = run(host.options(verify_hashes=False))
     assert report.failed
     for result in report.checks:
         assert result.name and result.code and result.message

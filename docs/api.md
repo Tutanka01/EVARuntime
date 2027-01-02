@@ -249,6 +249,46 @@ Réponse exemple :
 
 `status` vaut `idle`, `waiting`, `full`, `disabled` ou `unavailable`.
 
+### Voir sa consommation — `GET /v1/me`
+
+Renvoie le compte du porteur de la clé, et lui seul. L'appel ne consomme pas la
+limite de débit.
+
+```bash
+curl -s http://127.0.0.1:8000/v1/me \
+  -H "Authorization: Bearer $EVA_API_KEY" | python3 -m json.tool
+```
+
+```json
+{
+  "object": "account",
+  "username": "camille.r",
+  "rpm_limit": 20,
+  "monthly_token_limit": 2000000,
+  "used_30d": 1312000
+}
+```
+
+`used_30d` compte les tokens des 30 derniers jours glissants, requêtes en cours
+comprises : c'est la valeur comparée à `monthly_token_limit` pour le quota. Une
+limite à `0` signifie « sans limite ».
+
+### Discuter dans le navigateur — `GET /chat/`
+
+`https://gateway.example.com/chat/` ouvre une page de discussion : collez votre
+clé API, choisissez un modèle, écrivez. Elle passe par `/v1/chat/completions`,
+donc avec vos limites et votre quota habituels.
+
+La conversation disparaît avec l'onglet ou au rechargement. La clé est oubliée à
+la fermeture de l'onglet, sauf si vous cochez « Rester connecté sur cet appareil » :
+elle reste alors dans ce navigateur (`localStorage`) jusqu'à « Se déconnecter ».
+Ne cochez pas cette case sur un poste partagé. Chaque message renvoie toute la conversation au modèle : une longue
+discussion consomme donc de plus en plus de tokens par message.
+
+Sous chaque réponse : le modèle, la vitesse de génération, les tokens générés
+(réflexion comprise) et la durée totale. Une réponse arrêtée en route n'affiche que
+sa durée : le serveur n'envoie les autres chiffres qu'à la fin.
+
 ### Première requête de génération
 
 ```bash
@@ -457,9 +497,7 @@ def query_with_retry(
             elif e.status_code == 401:
                 raise ValueError("Clé API invalide ou révoquée.") from e
             elif e.status_code == 404:
-                raise ValueError(f"Modèle '{model}' inconnu — vérifier GET /v1/models.") from e
-            elif e.status_code == 403:
-                raise ValueError(f"Modèle '{model}' désactivé par l'administrateur.") from e
+                raise ValueError(f"Modèle '{model}' inconnu ou désactivé — vérifier GET /v1/models.") from e
             else:
                 raise
 
@@ -1072,6 +1110,8 @@ tokens du prompt y sont comptés, le nombre de tokens de complétion vaut `0`
 | `GET /v1/models` | — | OpenAI standard | Lister les modèles activés |
 | `GET /v1/models/{model_id}` | — | OpenAI standard | Détail d'un modèle activé ([§2](#2-premier-test--curl)) |
 | `GET /v1/capacity` | — | JSON | État de la queue d'admission VRAM ([§2](#2-premier-test--curl)) |
+| `GET /v1/me` | — | JSON | Limites et consommation du porteur de la clé ([§2](#2-premier-test--curl)) |
+| `GET /chat/` | — | HTML | Page de discussion sans mémoire (sans authentification ; la clé se saisit dans la page) |
 | `GET /health` | — | JSON | Liveness du service (sans authentification) |
 | `GET /ready` | — | JSON | Readiness — capacité à servir maintenant (sans authentification) |
 
@@ -1299,9 +1339,10 @@ print("Requêtes en attente :", capacity["waiters"])
 | `400` | `invalid_request_error` | `max_tokens`, `max_completion_tokens` ou `n_predict` négatif, booléen, non entier ou au-delà de `MAX_NEW_TOKENS_PER_REQUEST` | Omettre le champ ou envoyer un entier positif dans la borne du déploiement |
 | `400` | `invalid_request_error` | Modèle sans la capability exigée par la route (`/v1/embeddings`) | Choisir un modèle qui déclare `embeddings` dans `models.yaml` |
 | `401` | `authentication_error` | Clé absente, invalide ou révoquée | Vérifier la clé ; contacter l'admin si révoquée |
-| `403` | `model_disabled` | Modèle désactivé par l'administrateur | Utiliser un modèle disponible via `GET /v1/models` |
-| `404` | `model_not_found` | Identifiant de modèle inconnu | Vérifier l'ID du modèle via `GET /v1/models` |
-| `429` | `rate_limit_error` | Limite de débit dépassée | Attendre 60 s ; consulter l'en-tête `Retry-After` |
+| `404` | `model_not_found` | Identifiant de modèle inconnu **ou désactivé** | Vérifier l'ID du modèle via `GET /v1/models` |
+| `404` | `invalid_request_error` | Route inconnue sous `/v1` | Vérifier l'URL |
+| `405` | `invalid_request_error` | Méthode HTTP non autorisée sur une route `/v1` | Utiliser la méthode documentée (en-tête `Allow`) |
+| `429` | `rate_limit_error` | Limite de débit RPM dépassée (`Retry-After: 60`) ou quota de tokens sur 30 jours épuisé (sans `Retry-After`) | Consulter `Retry-After` si présent, sinon attendre |
 | `503` | `server_error` | Queue VRAM pleine/expirée, aucun nœud avec la capacité (mode cluster), modèle en cours de déchargement, modèle réservé par une mesure de performance de l'administrateur, modèle impossible à charger ou backend temporairement indisponible | Respecter `Retry-After` si présent, sinon attendre 30 à 90 s |
 | `504` | `server_error` | Timeout de génération | Réduire `max_tokens` ou simplifier le prompt |
 | `502` | `server_error` | Moteur d'inférence injoignable | Transitoire — réessayer dans 30 s |
@@ -1314,7 +1355,7 @@ Toutes les erreurs suivent le format OpenAI standard :
 ```json
 {
   "error": {
-    "message": "Modèle 'modele-inconnu' non trouvé dans le registre.",
+    "message": "Modèle 'modele-inconnu' introuvable ou désactivé.",
     "type": "model_not_found",
     "code": "404"
   }
@@ -1327,6 +1368,17 @@ Toutes les erreurs suivent le format OpenAI standard :
 > message générique identifiant le modèle ; le détail technique complet reste
 > dans les journaux serveur (corrélation avec l'`request_id` du journal
 > d'usage).
+>
+> Pour toute réponse d'erreur JSON (`>= 400`) du moteur d'inférence, le client
+> reçoit une enveloppe OpenAI sanitisée : le statut HTTP amont est conservé,
+> `error.type` et `error.code` ne sont repris du backend que s'ils sont sûrs
+> (`[a-z0-9_]{1,64}`, sinon valeurs génériques), et `error.message` est toujours
+> un message générique français. Un corps d'erreur non-JSON reste converti en
+> `502` générique. Le corps amont n'est jamais renvoyé au client : un extrait
+> borné (2 048 octets, échappé sur une ligne) reste dans les journaux serveur,
+> corrélé par l'en-tête `X-Request-Id` / `request_id`. Une réponse `2xx` dont le
+> JSON est invalide ou tronqué n'est jamais journalisée dans son corps (statut,
+> taille et identifiant seulement).
 >
 > En mode cluster, tout `503` d'un échec de chargement porte le même message
 > générique, « Le modèle est momentanément indisponible ; réessayez plus
@@ -1388,8 +1440,7 @@ qu'un identifiant franchement différent.
 from openai import (
     OpenAI,
     AuthenticationError,    # 401
-    PermissionDeniedError,  # 403 — modèle désactivé
-    NotFoundError,          # 404 — modèle inconnu
+    NotFoundError,          # 404 — modèle inconnu ou désactivé
     RateLimitError,         # 429
     APIStatusError,         # 4xx / 5xx génériques
     APITimeoutError,        # timeout réseau
@@ -1415,17 +1466,17 @@ except AuthenticationError:
     print("Contactez l'admin si vous pensez qu'elle a été révoquée.")
 
 except NotFoundError:
-    print("Erreur 404 : identifiant de modèle inconnu.")
+    print("Erreur 404 : identifiant de modèle inconnu ou désactivé.")
     print("Listez les modèles disponibles via GET /v1/models.")
 
-except PermissionDeniedError:
-    print("Erreur 403 : ce modèle est temporairement désactivé.")
-    print("Essayez un autre modèle ou contactez l'admin.")
-
 except RateLimitError as e:
-    retry_after = int(e.response.headers.get("Retry-After", 60))
-    print(f"Limite de débit atteinte — réessayer dans {retry_after} s.")
-    time.sleep(retry_after)
+    retry_after = e.response.headers.get("Retry-After")
+    if retry_after:
+        wait = int(retry_after)
+        print(f"Limite de débit atteinte — réessayer dans {wait} s.")
+        time.sleep(wait)
+    else:
+        print("Quota de tokens sur 30 jours épuisé — demander une augmentation ou attendre.")
 
 except APIStatusError as e:
     if e.status_code == 503:
@@ -1499,10 +1550,12 @@ for i, prompt in enumerate(prompts):
 | Tokens de contexte max | 32 768 par requête | Prompt + réponse combinés (dépend du modèle) |
 | Slots parallèles — modèle 70B | 4 | Partagés entre tous les utilisateurs du même modèle |
 | Slots parallèles — modèle 8B | 8 | Indépendants de ceux du 70B |
-| Quota mensuel de tokens | Illimité | Configurable par l'admin ; appliqué en temps réel sur une fenêtre glissante de 30 jours (budget en vol réservé avant chargement du modèle, `max_tokens` plafonné au solde restant, coupure SSE avec erreur `429` dès épuisement en streaming) — dépassement → 429 avec `Retry-After` |
+| Quota de tokens sur 30 jours glissants | Illimité | Configurable par l'admin ; appliqué en temps réel sur une fenêtre glissante de 30 jours (budget en vol réservé avant chargement du modèle, `max_tokens` plafonné au solde restant, coupure SSE avec erreur `429` dès épuisement en streaming) — dépassement → 429 sans `Retry-After` |
 
 > Les slots parallèles sont propres à chaque modèle. Des requêtes simultanées vers le 70B
 > et vers le 8B ne se bloquent pas mutuellement.
+>
+> Une requête transmise au backend puis en échec (502/504/499, timeout ou erreur de lecture en streaming) conserve au moins le prompt estimé dans le quota — et, en non-streaming, la réservation de sortie plafonnée comme complétion estimée — marqué `usage_estimated = 1` dans `usage_log` ; un échec prouvé avant envoi (`ConnectError`, `ConnectTimeout`, `PoolTimeout`) compte zéro (`usage_estimated = 0`).
 
 Si vous avez besoin de limites plus élevées pour un projet spécifique (annotation de corpus,
 pipeline d'inférence à grande échelle, etc.), contactez l'admin en précisant le volume attendu.

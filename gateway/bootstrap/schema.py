@@ -72,7 +72,7 @@ PLAN_SCHEMA_VERSION = 1
 
 # Nom de l'outil, présent dans le document pour qu'un JSON isolé reste
 # identifiable sans son contexte d'appel.
-PLAN_TOOL_NAME = "eva-bootstrap-plan"
+PLAN_TOOL_NAME = "eva-bootstrap"
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1

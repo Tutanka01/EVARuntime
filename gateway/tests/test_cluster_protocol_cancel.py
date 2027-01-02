@@ -37,23 +37,6 @@ _LOGGER = "cluster.cluster_manager"
 _INCOMPATIBLE = [0, NODE_PROTOCOL_VERSION + 1]
 
 
-@pytest.fixture
-def events():
-    """Capture le journal `model_events` (le puits d'origine est restauré)."""
-    captured: list = []
-    previous = model_events._sink
-    model_events.set_sink(captured.append)
-    try:
-        yield captured
-    finally:
-        model_events.set_sink(previous)
-
-
-@pytest.fixture
-def admin_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {settings.admin_secret}"}
-
-
 def _incompatibility_errors(caplog) -> list[logging.LogRecord]:
     return [
         record

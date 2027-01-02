@@ -217,7 +217,7 @@ def _parse_timestamp(value: Any, champ: str) -> datetime:
 # ── Empreinte des paramètres de service ───────────────────────────────────────
 
 # Champs de `LlamaParams` exclus de l'empreinte quand ils valent None (cf.
-# `params_fingerprint`). `calibration.CalibrationParams.target` suit la même règle.
+# `params_fingerprint`).
 FINGERPRINT_OMIT_WHEN_NONE = ("cache_ram_mib",)
 
 def params_fingerprint(llama_params: Mapping[str, Any] | None) -> str:

@@ -1,6 +1,40 @@
 {
   "components": {
     "schemas": {
+      "AccountResponse": {
+        "description": "Compte du porteur de la clé (`GET /v1/me`). 0 = sans limite.",
+        "properties": {
+          "monthly_token_limit": {
+            "title": "Monthly Token Limit",
+            "type": "integer"
+          },
+          "object": {
+            "title": "Object",
+            "type": "string"
+          },
+          "rpm_limit": {
+            "title": "Rpm Limit",
+            "type": "integer"
+          },
+          "used_30d": {
+            "title": "Used 30D",
+            "type": "integer"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "username",
+          "rpm_limit",
+          "monthly_token_limit",
+          "used_30d"
+        ],
+        "title": "AccountResponse",
+        "type": "object"
+      },
       "AdvancedDraftOptionResponse": {
         "properties": {
           "convert_command": {
@@ -15827,6 +15861,30 @@
           }
         ],
         "summary": "Embeddings"
+      }
+    },
+    "/v1/me": {
+      "get": {
+        "description": "Compte du porteur de la clé : ses limites et sa consommation, rien d'autre.\n\n`used_30d` suit la même règle que le contrôle de quota (`check_rate_limit`) :\ntokens écrits sur 30 jours glissants, plus ceux des requêtes en vol. L'appel\nne consomme pas la limite de débit.",
+        "operationId": "current_account_v1_me_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Current Account"
       }
     },
     "/v1/models": {
